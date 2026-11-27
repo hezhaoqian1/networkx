@@ -419,6 +419,69 @@ class TestGenericPath:
         assert sorted(paths03d) == sorted(p[::-1] for p in paths30b)
         assert sorted(paths03b) == sorted(p[::-1] for p in paths30b)
 
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+    def test_all_shortest_paths_zero_weight_incident_to_source(self, method):
+        G2 = nx.Graph([(0, 1, {"weight": 0})])
+        assert list(
+            nx.all_shortest_paths(G2, 0, 0, weight="weight", method=method)
+        ) == [[0]]
+
+        G3 = nx.Graph([(0, 1, {"weight": 0}), (0, 2, {"weight": 1})])
+        assert list(
+            nx.all_shortest_paths(G3, 0, 2, weight="weight", method=method)
+        ) == [[0, 2]]
+
+        G3_tied = nx.Graph(
+            [(0, 1, {"weight": 0}), (1, 2, {"weight": 1}), (0, 2, {"weight": 1})]
+        )
+        paths = list(
+            nx.all_shortest_paths(G3_tied, 0, 2, weight="weight", method=method)
+        )
+        assert sorted(paths) == [[0, 1, 2], [0, 2]]
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+    def test_all_shortest_paths_directed_zero_weight_cycle_at_source(self, method):
+        D = nx.DiGraph(
+            [(0, 1, {"weight": 0}), (1, 0, {"weight": 0}), (0, 2, {"weight": 1})]
+        )
+        assert list(nx.all_shortest_paths(D, 0, 0, weight="weight", method=method)) == [
+            [0]
+        ]
+        assert list(nx.all_shortest_paths(D, 0, 2, weight="weight", method=method)) == [
+            [0, 2]
+        ]
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+    @pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+    def test_all_shortest_paths_multigraph_zero_weight_at_source(
+        self, graph_cls, method
+    ):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=0)
+        G.add_edge(0, 1, weight=5)
+        if G.is_directed():
+            G.add_edge(1, 0, weight=0)
+        G.add_edge(0, 2, weight=1)
+        assert list(nx.all_shortest_paths(G, 0, 0, weight="weight", method=method)) == [
+            [0]
+        ]
+        assert list(nx.all_shortest_paths(G, 0, 2, weight="weight", method=method)) == [
+            [0, 2]
+        ]
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+    def test_single_source_all_shortest_paths_zero_weight_at_source(self, method):
+        G = nx.Graph(
+            [(0, 1, {"weight": 0}), (1, 2, {"weight": 1}), (0, 2, {"weight": 1})]
+        )
+        got = {
+            target: sorted(paths)
+            for target, paths in nx.single_source_all_shortest_paths(
+                G, 0, weight="weight", method=method
+            )
+        }
+        assert got == {0: [[0]], 1: [[0, 1]], 2: [[0, 1, 2], [0, 2]]}
+
 
 class TestAverageShortestPathLength:
     def test_cycle_graph(self):

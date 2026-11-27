@@ -707,6 +707,9 @@ def _build_paths_from_predecessors(sources, target, pred):
         node = path[-1]
         if node in sources:
             yield path[::-1]
+            stack.popitem()
+            path.pop()
+            continue
         for predecessor in stack[node]:
             if predecessor in stack:
                 continue
