@@ -93,6 +93,7 @@ def _validate_matching(G, matching):
     when ``is_valid`` is True.
     """
     nodes = set()
+    valid = True
     if isinstance(matching, dict):
         seen_mirrors = set()
         for u, v in matching.items():
@@ -100,21 +101,27 @@ def _validate_matching(G, matching):
                 raise nx.NetworkXError(
                     f"matching contains edge {(u, v)} with node not in G"
                 )
+            if not valid:
+                continue
             if u == v:
-                return False, nodes
+                valid = False
+                continue
             if v in matching and matching[v] == u:
                 if (v, u) in seen_mirrors:
                     continue
                 if not (G.has_edge(u, v) or G.has_edge(v, u)):
-                    return False, nodes
+                    valid = False
+                    continue
                 seen_mirrors.add((u, v))
             elif not G.has_edge(u, v):
-                return False, nodes
+                valid = False
+                continue
             if u in nodes or v in nodes:
-                return False, nodes
+                valid = False
+                continue
             nodes.add(u)
             nodes.add(v)
-        return True, nodes
+        return valid, nodes
 
     for edge in matching:
         if len(edge) != 2:
@@ -122,14 +129,13 @@ def _validate_matching(G, matching):
         u, v = edge
         if u not in G or v not in G:
             raise nx.NetworkXError(f"matching contains edge {edge} with node not in G")
-        if u == v:
-            return False, nodes
-        if not G.has_edge(u, v):
-            return False, nodes
-        if u in nodes or v in nodes:
-            return False, nodes
+        if not valid:
+            continue
+        if u == v or not G.has_edge(u, v) or u in nodes or v in nodes:
+            valid = False
+            continue
         nodes.update(edge)
-    return True, nodes
+    return valid, nodes
 
 
 @nx._dispatchable

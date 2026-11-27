@@ -109,6 +109,41 @@ def test_is_matching_dict_selfloop_node_not_in_G(fn):
         fn(G, {5: 5, 0: 1, 1: 0})
 
 
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+@pytest.mark.parametrize(
+    ("matching", "match"),
+    (
+        ({0: 0, 99: 100}, "matching.*with node not in G"),
+        ({99: 100, 0: 0}, "matching.*with node not in G"),
+        ({0: 3, 99: 100}, "matching.*with node not in G"),
+        ({99: 100, 0: 3}, "matching.*with node not in G"),
+        ({0: 3, 3: 0, 99: 100}, "matching.*with node not in G"),
+        ({0: 1, 2: 1, 99: 100}, "matching.*with node not in G"),
+        ([(0, 0), (99, 100)], "matching.*with node not in G"),
+        ([(0, 3), (99, 100)], "matching.*with node not in G"),
+        ([(0, 1), (0, 2), (99, 100)], "matching.*with node not in G"),
+        ([(0, 0), (0, 1, 2)], ".*non-2-tuple edge.*"),
+    ),
+)
+def test_is_matching_validation_order_independence(fn, matching, match):
+    """Structural validation errors must not be masked by earlier invalid entries."""
+    G = nx.path_graph(4)
+    with pytest.raises(nx.NetworkXError, match=match):
+        fn(G, matching)
+
+
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+def test_is_matching_generator_validation_order_independence(fn):
+    """Generator matchings must still raise on later missing nodes."""
+    G = nx.path_graph(4)
+    with pytest.raises(nx.NetworkXError, match="matching.*with node not in G"):
+        fn(G, (e for e in [(0, 0), (99, 100)]))
+
+
 @pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.DiGraph, nx.MultiDiGraph))
 @pytest.mark.parametrize(
     "fn", (nx.max_weight_matching, nx.min_weight_matching, nx.maximal_matching)
