@@ -45,8 +45,6 @@ class GraphCase:
     weight_arg: str | Callable[..., Any] | None
     weight_is_callable_hiding: bool = False
     exact_weights: bool = True
-    has_negative_weights: bool = False
-    may_have_negative_cycle: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -113,12 +111,12 @@ def make_callable_weight(
 ) -> Callable[[Any, Any, Any], float | None]:
     """Build a deterministic symmetric callable ``weight(u, v, d)`` for simple or multi graphs."""
 
-    def _weight_simple(u: Any, v: Any, d: dict[str, Any]) -> float | None:
+    def _weight_simple(_u: Any, _v: Any, d: dict[str, Any]) -> float | None:
         if allow_none and d.get("hidden", False):
             return None
         return d.get(attr, default) * scale + offset
 
-    def _weight_multi(u: Any, v: Any, d: dict[Any, dict[str, Any]]) -> float | None:
+    def _weight_multi(_u: Any, _v: Any, d: dict[Any, dict[str, Any]]) -> float | None:
         vals: list[float] = []
         for sub in d.values():
             if allow_none and sub.get("hidden", False):
@@ -259,41 +257,41 @@ def _assign_shortest_path_weights(
     rng: random.Random,
     *,
     is_dag: bool = False,
-) -> tuple[str | Callable[..., Any] | None, bool, bool, bool, bool]:
+) -> tuple[str | Callable[..., Any] | None, bool, bool]:
     """Attach weights to ``G`` for shortest-path tests.
 
-    Returns ``(weight_arg, is_callable_hiding, exact_weights, has_neg, may_have_neg_cyc)``.
+    Returns ``(weight_arg, is_callable_hiding, exact_weights)``.
     """
     edges = _iter_edge_dicts(G)
 
     if regime == "unweighted":
-        return None, False, True, False, False
+        return None, False, True
 
     if regime == "all_zero":
         for _, _, d in edges:
             d["weight"] = 0
-        return "weight", False, True, False, False
+        return "weight", False, True
 
     if regime == "missing_subset":
         for _, _, d in edges:
             if rng.random() < 0.55:
                 d["weight"] = rng.randint(0, 6)
-        return "weight", False, True, False, False
+        return "weight", False, True
 
     if regime == "nonneg_int":
         for _, _, d in edges:
             d["weight"] = rng.randint(0, 9)
-        return "weight", False, True, False, False
+        return "weight", False, True
 
     if regime == "dyadic_float":
         for _, _, d in edges:
             d["weight"] = rng.randint(0, 16) * 0.25
-        return "weight", False, True, False, False
+        return "weight", False, True
 
     if regime == "nonneg_float":
         for _, _, d in edges:
             d["weight"] = round(rng.uniform(0.0, 10.0), 3)
-        return "weight", False, False, False, False
+        return "weight", False, False
 
     if regime == "neg_acyclic":
         # Directed graphs only: either DAG with negative ints or potential-reweighted
@@ -306,8 +304,7 @@ def _assign_shortest_path_weights(
             for u, v, d in edges:
                 base = rng.randint(0, 4)
                 d["weight"] = base + potentials[u] - potentials[v]
-        has_neg = any(d.get("weight", 1) < 0 for _, _, d in edges)
-        return "weight", False, True, has_neg, False
+        return "weight", False, True
 
     if regime == "neg_cycle":
         for _, _, d in edges:
@@ -326,7 +323,7 @@ def _assign_shortest_path_weights(
             G.add_edge(nodes[0], nodes[1], weight=-2)
         elif len(nodes) == 1:
             G.add_edge(nodes[0], nodes[0], weight=-1)
-        return "weight", False, True, True, True
+        return "weight", False, True
 
     if regime == "callable_num":
         for _, _, d in edges:
@@ -340,7 +337,7 @@ def _assign_shortest_path_weights(
             scale=0.5,
             offset=0.25,
         )
-        return wf, False, True, False, False
+        return wf, False, True
 
     if regime == "callable_hide":
         for _, _, d in edges:
@@ -356,7 +353,7 @@ def _assign_shortest_path_weights(
             scale=1.0,
             offset=0.0,
         )
-        return wf, True, True, False, False
+        return wf, True, True
 
     raise ValueError(f"Unknown shortest-path weight regime: {regime}")
 
@@ -431,7 +428,7 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
         G = GRAPH_CLASSES[gtype]()
         nodes = make_nodes(n, nkind)
         extra = _add_edges_topology(G, nodes, topo, rng)
-        w_arg, is_hide, exact, has_neg, may_neg_cyc = _assign_shortest_path_weights(
+        w_arg, is_hide, exact = _assign_shortest_path_weights(
             G, regime, rng, is_dag=extra.get("is_dag", False)
         )
         cases.append(
@@ -447,8 +444,6 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
                 weight_arg=w_arg,
                 weight_is_callable_hiding=is_hide,
                 exact_weights=exact,
-                has_negative_weights=has_neg,
-                may_have_negative_cycle=may_neg_cyc,
                 extra=extra,
             )
         )
@@ -700,16 +695,16 @@ def generate_mst_cases(seed: int, n_cases: int) -> list[GraphCase]:
         elif regime == "distinct_int":
             pool = list(range(-len(edges) - 2, len(edges) + 3))
             rng.shuffle(pool)
-            for (_, _, d), w in zip(edges, pool):
-                d["weight"] = w
+            for (_, _, d), w_int in zip(edges, pool[: len(edges)], strict=True):
+                d["weight"] = w_int
             boruvka_eligible = not G.is_multigraph() and not G.is_directed()
         elif regime == "distinct_float":
             exact = False
             # Construct strictly distinct float weights.
             vals = [round(-5.0 + 0.371 * i, 4) for i in range(len(edges))]
             rng.shuffle(vals)
-            for (_, _, d), w in zip(edges, vals):
-                d["weight"] = w
+            for (_, _, d), w_flt in zip(edges, vals, strict=True):
+                d["weight"] = w_flt
             boruvka_eligible = not G.is_multigraph() and not G.is_directed()
 
         extra["boruvka_eligible"] = boruvka_eligible
@@ -727,7 +722,6 @@ def generate_mst_cases(seed: int, n_cases: int) -> list[GraphCase]:
                 weight_regime=regime,
                 weight_arg="weight",
                 exact_weights=exact,
-                has_negative_weights=any(d.get("weight", 1) < 0 for _, _, d in edges),
                 extra=extra,
             )
         )
@@ -852,7 +846,6 @@ def generate_matching_cases(seed: int, n_cases: int) -> list[GraphCase]:
                 weight_regime=regime,
                 weight_arg=weight_arg,
                 exact_weights=exact,
-                has_negative_weights=any(d.get("weight", 1) < 0 for _, _, d in edges),
                 extra=extra,
             )
         )

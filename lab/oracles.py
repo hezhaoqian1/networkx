@@ -7,6 +7,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -86,6 +87,11 @@ def _num_close(a: float, b: float, *, tol: float = FLOAT_TOL) -> bool:
     if math.isinf(a) or math.isinf(b):
         return math.isinf(a) and math.isinf(b) and (a > 0) == (b > 0)
     return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+
+
+def _zero_heuristic(_u: Any, _v: Any) -> int:
+    """Admissible zero heuristic for A* equivalence with Dijkstra."""
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -622,19 +628,11 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
         if all_nonneg:
             if not reachable:
                 for fn_name, call in (
-                    (
-                        "bidirectional_dijkstra",
-                        lambda: nx.bidirectional_dijkstra(G, s, t, weight=w_algo),
-                    ),
-                    (
-                        "astar_path",
-                        lambda: nx.astar_path(
-                            G, s, t, heuristic=lambda u, v: 0, weight=w_algo
-                        ),
-                    ),
+                    ("bidirectional_dijkstra", nx.bidirectional_dijkstra),
+                    ("astar_path", partial(nx.astar_path, heuristic=_zero_heuristic)),
                 ):
                     try:
-                        out = call()
+                        out = call(G, s, t, weight=w_algo)
                         diffs.append(
                             _make_discrepancy(
                                 case,
@@ -670,7 +668,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                     return diffs
 
-                ap = nx.astar_path(G, s, t, heuristic=lambda u, v: 0, weight=w_algo)
+                ap = nx.astar_path(G, s, t, heuristic=_zero_heuristic, weight=w_algo)
                 err = _validate_path(eff_adj, s, t, ap, exp_d)
                 if err:
                     diffs.append(
@@ -1099,17 +1097,17 @@ def _tree_path_edge_weights(
         if cur == v:
             wts: list[float] = []
             node = v
-            while parent[node] is not None:
-                prev, w = parent[node]  # type: ignore[misc]
+            while (step := parent[node]) is not None:
+                prev, w = step
                 wts.append(w)
                 node = prev
             return wts
         for nbr in T[cur]:
             if nbr in parent:
                 continue
-            w = resolve_edge_weight(T, cur, nbr, weight_key, default=1, agg="min")
-            assert w is not None
-            parent[nbr] = (cur, w)
+            edge_w = resolve_edge_weight(T, cur, nbr, weight_key, default=1, agg="min")
+            assert edge_w is not None
+            parent[nbr] = (cur, edge_w)
             q.append(nbr)
     return None
 
@@ -1221,7 +1219,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                 return diffs
 
             # Verify every edge in T belongs to G (including multigraph key & weight) and has no self-loops.
-            if T.is_multigraph():
+            if isinstance(T, nx.MultiGraph) and isinstance(G, nx.MultiGraph):
                 for u, v, k, d in T.edges(keys=True, data=True):
                     if u == v:
                         diffs.append(
@@ -1640,7 +1638,10 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
             r_ind, c_ind = csgraph.min_weight_full_bipartite_matching(csr_wt)
             sp_full_feasible = True
             sp_full_wt = float(
-                sum(G[U[r]][V[c]].get(w_key, 1) for r, c in zip(r_ind, c_ind))
+                sum(
+                    G[U[r]][V[c]].get(w_key, 1)
+                    for r, c in zip(r_ind, c_ind, strict=True)
+                )
             )
         except ValueError:
             sp_full_feasible = False
@@ -1739,7 +1740,7 @@ def _build_binary_csr(G: nx.Graph, nodes: list[Any]) -> csr_array:
 
 def _labels_to_sets(nodes: list[Any], labels: np.ndarray) -> set[frozenset[Any]]:
     groups: dict[int, set[Any]] = {}
-    for node, lbl in zip(nodes, labels):
+    for node, lbl in zip(nodes, labels, strict=True):
         groups.setdefault(int(lbl), set()).add(node)
     return {frozenset(g) for g in groups.values()}
 
@@ -1774,7 +1775,7 @@ def _check_valid_topo_order(G: nx.Graph, order: list[Any]) -> str | None:
 
 
 def _check_lex_topo_optimality(
-    G: nx.Graph,
+    G: nx.DiGraph,
     order: list[Any],
     key_fn: Callable[[Any], Any],
 ) -> str | None:
@@ -1818,7 +1819,7 @@ def check_components_topo(case: GraphCase) -> list[OracleDiscrepancy]:
     csr = _build_binary_csr(G, nodes)
     diffs: list[OracleDiscrepancy] = []
 
-    if not G.is_directed():
+    if not isinstance(G, nx.DiGraph):
         _, sp_labels = csgraph.connected_components(csr, directed=False)
         sp_comps = _labels_to_sets(nodes, sp_labels)
         nx_comps = [frozenset(c) for c in nx.connected_components(G)]
