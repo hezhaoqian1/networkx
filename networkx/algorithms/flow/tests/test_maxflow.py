@@ -820,6 +820,189 @@ def test_dinitz_numpy_scalar_preserves_type_and_precision():
     assert math.copysign(1.0, float(R_f32["b"]["a"]["flow"])) > 0
 
 
+_AUGMENTING_FLOW_FUNCS = [
+    pytest.param(edmonds_karp, {}, id="edmonds_karp"),
+    pytest.param(shortest_augmenting_path, {"two_phase": False}, id="sap_1phase"),
+    pytest.param(shortest_augmenting_path, {"two_phase": True}, id="sap_2phase"),
+    pytest.param(boykov_kolmogorov, {}, id="boykov_kolmogorov"),
+    pytest.param(dinitz, {}, id="dinitz"),
+]
+
+
+def _assert_augmenting_flow_float_invariants(
+    G, s, t, flow_func, expected_value, **kwargs
+):
+    R = flow_func(G, s, t, **kwargs)
+    assert R.graph["flow_value"] == pytest.approx(expected_value, abs=1e-12)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=flow_func, **kwargs)
+    assert flow_val_pub == pytest.approx(expected_value, abs=1e-12)
+    for u, nbrs in flow_dict.items():
+        for v, f in nbrs.items():
+            assert 0 <= f <= G[u][v]["capacity"]
+    for node in G:
+        if node in (s, t):
+            continue
+        outflow = sum(flow_dict[node].values())
+        inflow = sum(flow_dict[u].get(node, 0) for u in G)
+        assert outflow == pytest.approx(inflow, abs=1e-12)
+    return R
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_float_capacity_overshoot(graph_cls, flow_func, kwargs):
+    # Two-phase augmentation on edge ("s", "a") with capacity 0.45:
+    # 0.15 + (0.45 - 0.15) == 0.45000000000000007 (+1 ULP overshoot).
+    G = graph_cls(
+        [
+            ("s", "a", {"capacity": 0.45}),
+            ("a", "t", {"capacity": 0.15}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_augmenting_flow_float_invariants(G, "s", "t", flow_func, 0.45, **kwargs)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_float_opposite_sign_overshoot_and_undershoot(
+    flow_func, kwargs
+):
+    # Opposite-sign +1 ULP overshoot on ("b", "a") with capacity 0.3 and prior
+    # flow -0.1: -0.1 + (0.3 - (-0.1)) == 0.30000000000000004.
+    G_over = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.1}),
+            ("a", "b", {"capacity": 0.1}),
+            ("b", "t", {"capacity": 0.1}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.3}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_augmenting_flow_float_invariants(G_over, "s", "t", flow_func, 0.5, **kwargs)
+
+    # Opposite-sign Outcome-C -1 ULP undershoot on ("b", "a") with capacity 0.1
+    # and prior flow -0.6: -0.6 + (0.1 - (-0.6)) == 0.09999999999999998.
+    G_under = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.6}),
+            ("a", "b", {"capacity": 0.6}),
+            ("b", "t", {"capacity": 0.6}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.1}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    R_under = _assert_augmenting_flow_float_invariants(
+        G_under, "s", "t", flow_func, 1.3, **kwargs
+    )
+    assert R_under["b"]["a"]["flow"] == R_under["b"]["a"]["capacity"]
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_undirected_overshoot(flow_func, kwargs):
+    # Undirected 4-node graph triggering +1 ULP overshoot on (1, 5) across
+    # boykov_kolmogorov, edmonds_karp, and shortest_augmenting_path.
+    G = nx.Graph(
+        [
+            (0, 1, {"capacity": 0.15}),
+            (0, 2, {"capacity": 0.45}),
+            (1, 2, {"capacity": 1.0}),
+            (1, 5, {"capacity": 0.45}),
+        ]
+    )
+    _assert_augmenting_flow_float_invariants(G, 0, 5, flow_func, 0.45, **kwargs)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_multitype_reverse_cancel_preserves_type(flow_func, kwargs):
+    # 3-pass Decimal graph: pass 2 saturates reverse zero-cap (int 0) edge b->a;
+    # pass 3 reuses a->b and would raise TypeError if flow was promoted to float.
+    G_dec = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Decimal("0.5")}),
+            ("a", "b", {"capacity": Decimal("1.0")}),
+            ("b", "t", {"capacity": Decimal("0.5")}),
+            ("s", "x", {"capacity": Decimal("0.5")}),
+            ("x", "b", {"capacity": Decimal("0.5")}),
+            ("a", "y", {"capacity": Decimal("0.5")}),
+            ("y", "t", {"capacity": Decimal("0.5")}),
+            ("s", "p1", {"capacity": Decimal("0.5")}),
+            ("p1", "p2", {"capacity": Decimal("0.5")}),
+            ("p2", "p3", {"capacity": Decimal("0.5")}),
+            ("p3", "a", {"capacity": Decimal("0.5")}),
+            ("b", "r1", {"capacity": Decimal("0.5")}),
+            ("r1", "r2", {"capacity": Decimal("0.5")}),
+            ("r2", "r3", {"capacity": Decimal("0.5")}),
+            ("r3", "t", {"capacity": Decimal("0.5")}),
+        ]
+    )
+    R_dec = flow_func(G_dec, "s", "t", **kwargs)
+    assert R_dec.graph["flow_value"] == Decimal("1.5")
+    assert type(R_dec["a"]["b"]["flow"]) is Decimal
+    assert type(R_dec["b"]["a"]["flow"]) is Decimal
+
+    G_frac = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Fraction(1, 2)}),
+            ("a", "b", {"capacity": Fraction(1, 1)}),
+            ("b", "t", {"capacity": Fraction(1, 2)}),
+            ("s", "x", {"capacity": Fraction(1, 2)}),
+            ("x", "b", {"capacity": Fraction(1, 2)}),
+            ("a", "y", {"capacity": Fraction(1, 2)}),
+            ("y", "t", {"capacity": Fraction(1, 2)}),
+        ]
+    )
+    R_frac = flow_func(G_frac, "s", "t", **kwargs)
+    assert R_frac.graph["flow_value"] == Fraction(1, 1)
+    assert type(R_frac["a"]["b"]["flow"]) is Fraction
+    assert type(R_frac["b"]["a"]["flow"]) is Fraction
+
+    np = pytest.importorskip("numpy")
+    big = np.int64(2**55 + 1)
+    G_i64 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "b", {"capacity": np.int64(2) * big}),
+            ("b", "t", {"capacity": big}),
+            ("s", "x", {"capacity": big}),
+            ("x", "b", {"capacity": big}),
+            ("a", "y", {"capacity": big}),
+            ("y", "t", {"capacity": big}),
+        ]
+    )
+    R_i64 = flow_func(G_i64, "s", "t", **kwargs)
+    assert R_i64.graph["flow_value"] == np.int64(2) * big
+    assert type(R_i64["a"]["b"]["flow"]) is np.int64
+    assert type(R_i64["b"]["a"]["flow"]) is np.int64
+
+    G_f32 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float32(0.5)}),
+            ("a", "b", {"capacity": np.float32(1.0)}),
+            ("b", "t", {"capacity": np.float32(0.5)}),
+            ("s", "x", {"capacity": np.float32(0.5)}),
+            ("x", "b", {"capacity": np.float32(0.5)}),
+            ("a", "y", {"capacity": np.float32(0.5)}),
+            ("y", "t", {"capacity": np.float32(0.5)}),
+        ]
+    )
+    R_f32 = flow_func(G_f32, "s", "t", **kwargs)
+    assert R_f32.graph["flow_value"] == np.float32(1.0)
+    assert type(R_f32["a"]["b"]["flow"]) is np.float32
+    assert type(R_f32["b"]["a"]["flow"]) is np.float32
+    assert math.copysign(1.0, float(R_f32["b"]["a"]["flow"])) > 0
+
+
 class TestCutoff:
     def test_cutoff(self):
         k = 5

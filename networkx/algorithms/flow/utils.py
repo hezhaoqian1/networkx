@@ -229,3 +229,26 @@ def _capacity_function(G, capacity):
     # string representing the edge attribute containing the capacity of
     # the edge.
     return lambda u, v, data: data.get(capacity, inf)
+
+
+def _augment_residual_edge(attr_fwd, attr_rev, flow):
+    """Push `flow` along a residual edge pair and clamp saturation on float drift.
+
+    Returns True if the forward residual edge is saturated.
+    """
+    cap = attr_fwd["capacity"]
+    old_flow = attr_fwd["flow"]
+    saturated = cap - old_flow <= flow
+    new_flow = old_flow + flow
+    new_rev = attr_rev["flow"] - flow
+    if not saturated:
+        saturated = new_flow >= cap
+    if saturated and (new_flow != cap or new_rev != -cap):
+        if type(cap) is int:
+            cap = type(new_flow)(cap)
+        attr_fwd["flow"] = cap
+        attr_rev["flow"] = cap if cap == 0 else -cap
+    else:
+        attr_fwd["flow"] = new_flow
+        attr_rev["flow"] = new_rev
+    return saturated

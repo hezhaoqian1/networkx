@@ -3,7 +3,10 @@ Edmonds-Karp algorithm for maximum flow problems.
 """
 
 import networkx as nx
-from networkx.algorithms.flow.utils import build_residual_network
+from networkx.algorithms.flow.utils import (
+    _augment_residual_edge,
+    build_residual_network,
+)
 
 __all__ = ["edmonds_karp"]
 
@@ -13,6 +16,7 @@ def edmonds_karp_core(R, s, t, cutoff):
     R_nodes = R.nodes
     R_pred = R.pred
     R_succ = R.succ
+    _augment = _augment_residual_edge
 
     inf = R.graph["inf"]
 
@@ -32,8 +36,7 @@ def edmonds_karp_core(R, s, t, cutoff):
         it = iter(path)
         u = next(it)
         for v in it:
-            R_succ[u][v]["flow"] += flow
-            R_succ[v][u]["flow"] -= flow
+            _augment(R_succ[u][v], R_succ[v][u], flow)
             u = v
         return flow
 

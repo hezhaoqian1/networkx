@@ -7,7 +7,7 @@ from collections import deque
 import networkx as nx
 
 from .edmondskarp import edmonds_karp_core
-from .utils import CurrentEdge, build_residual_network
+from .utils import CurrentEdge, _augment_residual_edge, build_residual_network
 
 __all__ = ["shortest_augmenting_path"]
 
@@ -66,6 +66,7 @@ def shortest_augmenting_path_impl(G, s, t, capacity, residual, two_phase, cutoff
         counts[R_nodes[u]["height"]] += 1
 
     inf = R.graph["inf"]
+    _augment = _augment_residual_edge
 
     def augment(path):
         """Augment flow along a path from s to t."""
@@ -83,8 +84,7 @@ def shortest_augmenting_path_impl(G, s, t, capacity, residual, two_phase, cutoff
         it = iter(path)
         u = next(it)
         for v in it:
-            R_succ[u][v]["flow"] += flow
-            R_succ[v][u]["flow"] -= flow
+            _augment(R_succ[u][v], R_succ[v][u], flow)
             u = v
         return flow
 

@@ -5,7 +5,10 @@ Dinitz' algorithm for maximum flow problems.
 from collections import deque
 
 import networkx as nx
-from networkx.algorithms.flow.utils import build_residual_network
+from networkx.algorithms.flow.utils import (
+    _augment_residual_edge,
+    build_residual_network,
+)
 from networkx.utils import pairwise
 
 __all__ = ["dinitz"]
@@ -197,12 +200,7 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                         queue.append((v, dist + 1))
         return parents
 
-    def _clamp_saturated(attr_fwd, attr_rev):
-        cap = attr_fwd["capacity"]
-        if type(cap) is int:
-            cap = type(attr_fwd["flow"])(cap)
-        attr_fwd["flow"] = cap
-        attr_rev["flow"] = cap if cap == 0 else -cap
+    _augment = _augment_residual_edge
 
     def depth_first_search(parents):
         # DFS to find all the shortest augmenting paths
@@ -228,20 +226,8 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                 for u, v in pairwise(path):
                     flow = min(flow, R_pred[u][v]["capacity"] - R_pred[u][v]["flow"])
                 for u, v in pairwise(reversed(path)):
-                    attr_fwd = R_pred[v][u]
-                    attr_rev = R_pred[u][v]
-                    saturated = attr_fwd["capacity"] - attr_fwd["flow"] <= flow
-                    attr_fwd["flow"] += flow
-                    attr_rev["flow"] -= flow
-                    if not saturated:
-                        saturated = attr_fwd["flow"] >= attr_fwd["capacity"]
-                    if saturated and (
-                        attr_fwd["flow"] != attr_fwd["capacity"]
-                        or attr_rev["flow"] != -attr_fwd["capacity"]
-                    ):
-                        _clamp_saturated(attr_fwd, attr_rev)
-                    # Find the proper node to continue the search
-                    if saturated:
+                    if _augment(R_pred[v][u], R_pred[u][v], flow):
+                        # Find the proper node to continue the search
                         parents[v].popleft()
                         while path[-1] != v:
                             path.pop()

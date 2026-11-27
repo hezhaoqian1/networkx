@@ -6,7 +6,10 @@ from collections import deque
 from operator import itemgetter
 
 import networkx as nx
-from networkx.algorithms.flow.utils import build_residual_network
+from networkx.algorithms.flow.utils import (
+    _augment_residual_edge,
+    build_residual_network,
+)
 
 __all__ = ["boykov_kolmogorov"]
 
@@ -199,6 +202,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
 
     R_succ = R.succ
     R_pred = R.pred
+    _augment = _augment_residual_edge
 
     def grow():
         """Bidirectional breadth-first search for the growth stage.
@@ -270,9 +274,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
         u = next(it)
         these_orphans = []
         for v in it:
-            R_succ[u][v]["flow"] += flow
-            R_succ[v][u]["flow"] -= flow
-            if R_succ[u][v]["flow"] == R_succ[u][v]["capacity"]:
+            if _augment(R_succ[u][v], R_succ[v][u], flow):
                 if v in source_tree:
                     source_tree[v] = None
                     these_orphans.append(v)
