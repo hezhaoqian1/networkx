@@ -393,6 +393,119 @@ class TestMaxWeightMatching:
         answer = {(1, 2), (3, 4)}
         assert edges_equal(nx.min_weight_matching(G), answer)
 
+    @pytest.mark.parametrize(
+        ("dtype_name", "lo", "hi"),
+        [
+            ("int8", 10, 100),
+            ("int32", 10, (1 << 30) + 100),
+        ],
+    )
+    def test_numpy_fixed_width_int_no_overflow(self, dtype_name, lo, hi):
+        np = pytest.importorskip("numpy")
+        dtype = getattr(np, dtype_name)
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, dtype(lo)),
+                (1, 2, dtype(hi)),
+                (2, 3, dtype(lo)),
+                (3, 0, dtype(hi)),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G), {(1, 2), (3, 0)})
+        assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+    def test_numpy_int64_precision(self):
+        np = pytest.importorskip("numpy")
+        base = np.int64(1 << 55)
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, base + np.int64(20)),
+                (1, 2, base),
+                (2, 3, base + np.int64(1)),
+                (3, 4, base + np.int64(3)),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G), {(0, 1), (3, 4)})
+        assert edges_equal(nx.min_weight_matching(G), {(1, 2), (3, 4)})
+
+    def test_min_weight_matching_ignores_large_selfloop(self):
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 0, 1e18),
+                (0, 1, 1),
+                (1, 2, 5),
+                (2, 3, 1),
+                (3, 0, 5),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+    def test_min_weight_matching_ignores_inf_selfloop(self):
+        G1 = nx.Graph()
+        G1.add_weighted_edges_from([(0, 0, math.inf), (1, 2, 1), (2, 3, 5)])
+        assert edges_equal(nx.min_weight_matching(G1), {(1, 2)})
+
+        G2 = nx.Graph()
+        G2.add_weighted_edges_from([(0, 0, math.inf), (1, 2, 5), (2, 3, 1)])
+        assert edges_equal(nx.min_weight_matching(G2), {(2, 3)})
+
+    def test_pos_inf_edge_weights(self):
+        G1 = nx.Graph()
+        G1.add_weighted_edges_from([(0, 1, math.inf), (1, 2, 1.0)])
+        assert edges_equal(nx.max_weight_matching(G1), {(0, 1)})
+        assert edges_equal(nx.max_weight_matching(G1, maxcardinality=True), {(0, 1)})
+        assert edges_equal(nx.min_weight_matching(G1), {(1, 2)})
+
+        G2 = nx.Graph()
+        G2.add_weighted_edges_from([(0, 1, 1.0), (1, 2, math.inf)])
+        assert edges_equal(nx.max_weight_matching(G2), {(1, 2)})
+        assert edges_equal(nx.max_weight_matching(G2, maxcardinality=True), {(1, 2)})
+        assert edges_equal(nx.min_weight_matching(G2), {(0, 1)})
+
+    def test_neg_inf_edge_weights(self):
+        G_tri = nx.Graph()
+        G_tri.add_weighted_edges_from([(2, 3, 5.0), (2, 4, 1.0), (3, 4, -math.inf)])
+        assert edges_equal(nx.min_weight_matching(G_tri), {(3, 4)})
+        assert edges_equal(nx.max_weight_matching(G_tri), {(2, 3)})
+        assert edges_equal(nx.max_weight_matching(G_tri, maxcardinality=True), {(2, 3)})
+
+        G_path = nx.Graph()
+        G_path.add_weighted_edges_from([(0, 1, -math.inf), (1, 2, 5.0), (2, 3, 5.0)])
+        M_max = nx.max_weight_matching(G_path, maxcardinality=False)
+        assert len(M_max) == 1
+        assert (0, 1) not in M_max and (1, 0) not in M_max
+        assert edges_equal(
+            nx.max_weight_matching(G_path, maxcardinality=True), {(0, 1), (2, 3)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_path), {(0, 1), (2, 3)})
+
+        G_both = nx.Graph()
+        G_both.add_weighted_edges_from([(0, 1, -math.inf), (1, 2, math.inf)])
+        assert edges_equal(nx.max_weight_matching(G_both), {(1, 2)})
+        assert edges_equal(
+            nx.max_weight_matching(G_both, maxcardinality=True), {(1, 2)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_both), {(0, 1)})
+
+        G_both_rev = nx.Graph()
+        G_both_rev.add_weighted_edges_from([(0, 1, math.inf), (1, 2, -math.inf)])
+        assert edges_equal(nx.max_weight_matching(G_both_rev), {(0, 1)})
+        assert edges_equal(
+            nx.max_weight_matching(G_both_rev, maxcardinality=True), {(0, 1)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_both_rev), {(1, 2)})
+
+        G_single = nx.Graph()
+        G_single.add_weighted_edges_from([(0, 1, -math.inf)])
+        assert nx.max_weight_matching(G_single, maxcardinality=False) == set()
+        assert edges_equal(
+            nx.max_weight_matching(G_single, maxcardinality=True), {(0, 1)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_single), {(0, 1)})
+
 
 class TestIsMatching:
     """Unit tests for the

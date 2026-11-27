@@ -1,6 +1,7 @@
 """Functions for computing and verifying matchings in a graph."""
 
 from itertools import repeat
+from numbers import Integral
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -305,12 +306,28 @@ def min_weight_matching(G, weight="weight"):
     --------
     max_weight_matching
     """
-    if len(G.edges) == 0:
-        return max_weight_matching(G, maxcardinality=True, weight=weight)
-    G_edges = G.edges(data=weight, default=1)
-    max_weight = 1 + max(w for _, _, w in G_edges)
+    inf = float("inf")
+    non_loop_edges = []
+    finite_max = None
+    for u, v, w in G.edges(data=weight, default=1):
+        if u == v:
+            continue
+        if type(w) is not int and isinstance(w, Integral) and not isinstance(w, bool):
+            w = int(w)
+        non_loop_edges.append((u, v, w))
+        if w != inf and w != -inf:
+            if finite_max is None or w > finite_max:
+                finite_max = w
+
+    if not non_loop_edges:
+        return set()
+
+    max_weight = 1 + finite_max if finite_max is not None else 1
     InvG = nx.Graph()
-    edges = ((u, v, max_weight - w) for u, v, w in G_edges)
+    edges = (
+        (u, v, -w if (w == inf or w == -inf) else max_weight - w)
+        for u, v, w in non_loop_edges
+    )
     InvG.add_weighted_edges_from(edges, weight=weight)
     return max_weight_matching(InvG, maxcardinality=True, weight=weight)
 
@@ -426,14 +443,44 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     if not gnodes:
         return set()  # don't bother with empty graphs
 
+    # Pre-extract non-loop edge weights, converting fixed-width Integral types
+    # (e.g. numpy ints) to arbitrary-precision Python int and mapping +/-inf
+    # to a dominating finite Big-M weight.
+    inf = float("inf")
+    wt_adj = {u: {} for u in gnodes}
+    allinteger = True
+    has_inf = False
+    finite_abs_sum = 0
+    for i, j, d in G.edges(data=True):
+        if i == j:
+            continue
+        wt = d.get(weight, 1)
+        if type(wt) is not int:
+            if isinstance(wt, Integral) and not isinstance(wt, bool):
+                wt = int(wt)
+            elif wt == inf or wt == -inf:
+                has_inf = True
+            else:
+                allinteger = False
+        if wt != inf and wt != -inf:
+            finite_abs_sum += abs(wt)
+        wt_adj[i][j] = wt_adj[j][i] = wt
+
+    if has_inf:
+        big_m = 2 * finite_abs_sum if finite_abs_sum else 1
+        for nbrs in wt_adj.values():
+            for j, wt in nbrs.items():
+                if wt == inf:
+                    nbrs[j] = big_m
+                elif wt == -inf:
+                    nbrs[j] = -big_m
+
     # Find the maximum edge weight.
     maxweight = 0
-    allinteger = True
-    for i, j, d in G.edges(data=True):
-        wt = d.get(weight, 1)
-        if i != j and wt > maxweight:
-            maxweight = wt
-        allinteger = allinteger and (str(type(wt)).split("'")[1] in ("int", "long"))
+    for nbrs in wt_adj.values():
+        for wt in nbrs.values():
+            if wt > maxweight:
+                maxweight = wt
 
     # If v is a matched vertex, mate[v] is its partner vertex.
     # If v is a single vertex, v does not occur as a key in mate.
@@ -506,7 +553,7 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
 
     # Return 2 * slack of edge (v, w) (does not work inside blossoms).
     def slack(v, w):
-        return dualvar[v] + dualvar[w] - 2 * G[v][w].get(weight, 1)
+        return dualvar[v] + dualvar[w] - 2 * wt_adj[v][w]
 
     # Assign label t to the top-level blossom containing vertex w,
     # coming through an edge from vertex v.
@@ -894,9 +941,9 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         # 0. all edges have non-negative slack and
         # 1. all matched edges have zero slack;
         for i, j, d in G.edges(data=True):
-            wt = d.get(weight, 1)
             if i == j:
                 continue  # ignore self-loops
+            wt = wt_adj[i][j]
             s = dualvar[i] + dualvar[j] - 2 * wt
             iblossoms = [i]
             jblossoms = [j]
