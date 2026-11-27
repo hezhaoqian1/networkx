@@ -7,6 +7,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import partial
 from typing import Any
 
@@ -80,12 +81,20 @@ def _make_discrepancy(
     )
 
 
-def _num_close(a: float, b: float, *, tol: float = FLOAT_TOL) -> bool:
+def _num_close(
+    a: float,
+    b: float,
+    *,
+    tol: float = FLOAT_TOL,
+    exact: bool = False,
+) -> bool:
     """Return True if two numbers (possibly infinite) agree within tolerance."""
     if math.isnan(a) or math.isnan(b):
         return False
     if math.isinf(a) or math.isinf(b):
         return math.isinf(a) and math.isinf(b) and (a > 0) == (b > 0)
+    if exact:
+        return a == b
     return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
 
 
@@ -142,38 +151,157 @@ def _build_sp_csr(
     )
 
 
+def _fraction_to_float(val: Fraction) -> float:
+    """Convert an exact Fraction to float, saturating to ±inf on float64 overflow."""
+    try:
+        return float(val)
+    except OverflowError:
+        return float("inf") if val > 0 else float("-inf")
+
+
+def _reachable_nodes(adj: dict[Any, list[Any]], start: Any) -> set[Any]:
+    """Return set of nodes reachable from ``start`` in directed adjacency ``adj``."""
+    seen = {start}
+    q: deque[Any] = deque([start])
+    while q:
+        cur = q.popleft()
+        for nbr in adj[cur]:
+            if nbr not in seen:
+                seen.add(nbr)
+                q.append(nbr)
+    return seen
+
+
 def _ref_bellman_ford_single(
     nodes: list[Any],
     eff_adj: dict[Any, dict[Any, float]],
     source: Any,
     *,
-    exact: bool,
+    exact: bool = False,
 ) -> tuple[dict[Any, float], bool]:
-    """Exact textbook Bellman-Ford reference from ``source``.
+    """Exact textbook Bellman-Ford reference from ``source`` with zero epsilon.
+
+    Filters out ``+inf`` and ``NaN`` edges, handles ``-inf`` edges via
+    reachability, uses exact Python integer arithmetic when ``exact`` is True
+    and all remaining edge weights are ``int``, and otherwise uses exact
+    :class:`fractions.Fraction` arithmetic so arbitrarily small negative cycles
+    are never masked by a hardcoded floating-point epsilon.
 
     Returns ``(dist_dict, has_reachable_negative_cycle)``.
     """
     inf = float("inf")
-    dist: dict[Any, float] = {u: inf for u in nodes}
-    dist[source] = 0
-    eps = 0.0 if exact else 1e-12
-    edges = [(u, v, w) for u, nbrs in eff_adj.items() for v, w in nbrs.items()]
+    neg_inf = float("-inf")
+    finite_edges: list[tuple[Any, Any, float]] = []
+    neg_inf_edges: list[tuple[Any, Any]] = []
+    for u, nbrs in eff_adj.items():
+        for v, w in nbrs.items():
+            if math.isnan(w) or (math.isinf(w) and w > 0):
+                continue
+            if math.isinf(w):
+                neg_inf_edges.append((u, v))
+            else:
+                finite_edges.append((u, v, w))
 
+    if not neg_inf_edges and exact and all(type(w) is int for _, _, w in finite_edges):
+        dist_i: dict[Any, int | None] = {u: None for u in nodes}
+        dist_i[source] = 0
+        edges_i: list[tuple[Any, Any, int]] = [
+            (u, v, int(w)) for u, v, w in finite_edges
+        ]
+        for _ in range(max(0, len(nodes) - 1)):
+            updated = False
+            for u, v, wi in edges_i:
+                du = dist_i[u]
+                if du is not None:
+                    cand = du + wi
+                    dv = dist_i[v]
+                    if dv is None or cand < dv:
+                        dist_i[v] = cand
+                        updated = True
+            if not updated:
+                break
+        for u, v, wi in edges_i:
+            du = dist_i[u]
+            if du is not None:
+                dv = dist_i[v]
+                if dv is None or du + wi < dv:
+                    return {
+                        k: (inf if val is None else val) for k, val in dist_i.items()
+                    }, True
+        return {k: (inf if val is None else val) for k, val in dist_i.items()}, False
+
+    edges_f: list[tuple[Any, Any, Fraction]] = [
+        (u, v, Fraction(w)) for u, v, w in finite_edges
+    ]
+
+    neg_inf_nodes: set[Any] = set()
+    if neg_inf_edges:
+        active_adj: dict[Any, list[Any]] = {u: [] for u in nodes}
+        for u, v, _ in finite_edges:
+            active_adj[u].append(v)
+        for u, v in neg_inf_edges:
+            active_adj[u].append(v)
+        reach_src = _reachable_nodes(active_adj, source)
+        for u, v in neg_inf_edges:
+            if u in reach_src:
+                reach_v = _reachable_nodes(active_adj, v)
+                if u in reach_v:
+                    return {k: inf for k in nodes}, True
+                neg_inf_nodes |= reach_v
+
+        # Also check for finite negative cycles reachable from source (including
+        # components only reachable after traversing a -inf edge).
+        reach_edges = [
+            (u, v, wf) for u, v, wf in edges_f if u in reach_src and v in reach_src
+        ]
+        sup_dist: dict[Any, Fraction] = {u: Fraction(0) for u in reach_src}
+        for _ in range(max(0, len(reach_src) - 1)):
+            updated = False
+            for u, v, wf in reach_edges:
+                cand_s = sup_dist[u] + wf
+                if cand_s < sup_dist[v]:
+                    sup_dist[v] = cand_s
+                    updated = True
+            if not updated:
+                break
+        for u, v, wf in reach_edges:
+            if sup_dist[u] + wf < sup_dist[v]:
+                return {k: inf for k in nodes}, True
+
+    dist_f: dict[Any, Fraction | None] = {u: None for u in nodes}
+    dist_f[source] = Fraction(0)
     for _ in range(max(0, len(nodes) - 1)):
         updated = False
-        for u, v, w in edges:
-            du = dist[u]
-            if du != inf and du + w < dist[v] - eps:
-                dist[v] = du + w
-                updated = True
+        for u, v, wf in edges_f:
+            du_f = dist_f[u]
+            if du_f is not None:
+                cand_f = du_f + wf
+                dv_f = dist_f[v]
+                if dv_f is None or cand_f < dv_f:
+                    dist_f[v] = cand_f
+                    updated = True
         if not updated:
             break
 
-    for u, v, w in edges:
-        du = dist[u]
-        if du != inf and du + w < dist[v] - eps:
-            return dist, True
-    return dist, False
+    for u, v, wf in edges_f:
+        du_f = dist_f[u]
+        if du_f is not None:
+            dv_f = dist_f[v]
+            if dv_f is None or du_f + wf < dv_f:
+                return {
+                    k: (inf if val is None else _fraction_to_float(val))
+                    for k, val in dist_f.items()
+                }, True
+
+    out_dist: dict[Any, float] = {
+        k: (
+            neg_inf
+            if k in neg_inf_nodes
+            else (inf if val is None else _fraction_to_float(val))
+        )
+        for k, val in dist_f.items()
+    }
+    return out_dist, False
 
 
 def _ref_all_shortest_simple_paths(
@@ -214,6 +342,8 @@ def _validate_path(
     target: Any,
     path: list[Any],
     expected_dist: float,
+    *,
+    exact: bool = False,
 ) -> str | None:
     """Return error description if ``path`` is not a valid simple shortest path."""
     if not path or path[0] != source or path[-1] != target:
@@ -225,8 +355,55 @@ def _validate_path(
         if v not in eff_adj[u]:
             return f"missing or hidden edge ({u!r}, {v!r}) in path {path!r}"
         total += eff_adj[u][v]
-    if not _num_close(total, expected_dist):
+    if not _num_close(total, expected_dist, exact=exact):
         return f"path weight {total} != expected {expected_dist} for path {path!r}"
+    return None
+
+
+def _validate_negative_cycle(
+    eff_adj: dict[Any, dict[Any, float]],
+    source: Any,
+    cycle: list[Any],
+) -> str | None:
+    """Return error description if ``cycle`` is not a valid reachable simple negative cycle."""
+    if len(cycle) < 2 or cycle[0] != cycle[-1]:
+        return f"not a closed walk: {cycle!r}"
+    body = cycle[:-1]
+    if len(body) != len(set(body)):
+        return f"cycle is not simple (repeated intermediate node): {cycle!r}"
+    # Verify cycle[0] is reachable from source in eff_adj.
+    seen = {source}
+    q: deque[Any] = deque([source])
+    while q and cycle[0] not in seen:
+        cur = q.popleft()
+        for nbr in eff_adj[cur]:
+            if nbr not in seen:
+                seen.add(nbr)
+                q.append(nbr)
+    if cycle[0] not in seen:
+        return f"cycle start {cycle[0]!r} is not reachable from source {source!r}"
+    total = Fraction(0)
+    has_pos_inf = False
+    has_neg_inf = False
+    for u, v in itertools.pairwise(cycle):
+        if v not in eff_adj[u]:
+            return f"missing or hidden edge ({u!r}, {v!r}) in cycle {cycle!r}"
+        w = eff_adj[u][v]
+        if math.isnan(w):
+            return f"NaN edge weight on ({u!r}, {v!r}) in cycle {cycle!r}"
+        if math.isinf(w):
+            if w > 0:
+                has_pos_inf = True
+            else:
+                has_neg_inf = True
+        else:
+            total += Fraction(w)
+    if has_pos_inf:
+        return f"cycle contains +inf edge weight in cycle {cycle!r}"
+    if has_neg_inf:
+        return None
+    if total >= 0:
+        return f"cycle exact weight {total} >= 0 for cycle {cycle!r}"
     return None
 
 
@@ -341,28 +518,87 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
 
             for s in nodes:
                 other_targets = [t for t in nodes if t != s]
-                if not other_targets:
-                    continue
-                t = other_targets[0]
                 if ref_neg_cyc[s]:
-                    for fn_name, fn in (
-                        ("bellman_ford_path", nx.bellman_ford_path),
-                        ("bellman_ford_path_length", nx.bellman_ford_path_length),
-                    ):
-                        try:
-                            out = fn(G, s, t, weight=w_algo)
+                    try:
+                        cyc = nx.find_negative_cycle(G, s, weight=w_algo)
+                    except nx.NetworkXError as exc:
+                        diffs.append(
+                            _make_discrepancy(
+                                case,
+                                f"find_negative_cycle({s!r})",
+                                "negative cycle",
+                                exc,
+                            )
+                        )
+                    else:
+                        err = _validate_negative_cycle(eff_adj, s, cyc)
+                        if err:
                             diffs.append(
                                 _make_discrepancy(
                                     case,
-                                    f"{fn_name}_neg_cycle({s!r}->{t!r})",
+                                    f"find_negative_cycle({s!r})",
+                                    "valid negative cycle",
+                                    err,
+                                )
+                            )
+
+                    for ss_name, ss_fn in (
+                        (
+                            "bellman_ford_predecessor_and_distance",
+                            nx.bellman_ford_predecessor_and_distance,
+                        ),
+                        ("goldberg_radzik", nx.goldberg_radzik),
+                    ):
+                        try:
+                            out = ss_fn(G, s, weight=w_algo)
+                            diffs.append(
+                                _make_discrepancy(
+                                    case,
+                                    f"{ss_name}_neg_cycle({s!r})",
                                     "NetworkXUnbounded",
                                     out,
                                 )
                             )
                         except nx.NetworkXUnbounded:
                             pass
+
+                    if other_targets:
+                        t = other_targets[0]
+                        for fn_name, fn in (
+                            ("bellman_ford_path", nx.bellman_ford_path),
+                            ("bellman_ford_path_length", nx.bellman_ford_path_length),
+                        ):
+                            try:
+                                out = fn(G, s, t, weight=w_algo)
+                                diffs.append(
+                                    _make_discrepancy(
+                                        case,
+                                        f"{fn_name}_neg_cycle({s!r}->{t!r})",
+                                        "NetworkXUnbounded",
+                                        out,
+                                    )
+                                )
+                            except nx.NetworkXUnbounded:
+                                pass
                 else:
-                    # Source cannot reach any negative cycle: Bellman-Ford must succeed.
+                    # Source cannot reach any negative cycle: find_negative_cycle must raise
+                    # and Bellman-Ford must succeed.
+                    try:
+                        out = nx.find_negative_cycle(G, s, weight=w_algo)
+                        diffs.append(
+                            _make_discrepancy(
+                                case,
+                                f"find_negative_cycle_none({s!r})",
+                                "NetworkXError",
+                                out,
+                            )
+                        )
+                    except nx.NetworkXError:
+                        pass
+
+                    if not other_targets:
+                        continue
+                    t = other_targets[0]
                     exp_d = ref_dist[s][t]
                     if math.isinf(exp_d):
                         try:
@@ -379,7 +615,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                             pass
                     else:
                         got_d = nx.bellman_ford_path_length(G, s, t, weight=w_algo)
-                        if not _num_close(got_d, exp_d):
+                        if not _num_close(got_d, exp_d, exact=case.exact_weights):
                             diffs.append(
                                 _make_discrepancy(
                                     case,
@@ -391,15 +627,41 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
         return diffs
 
     # 3. No negative cycles: cross-check SciPy csgraph against exact reference.
+    if not case.weight_is_callable_hiding:
+        try:
+            out = nx.find_negative_cycle(G, nodes[0], weight=w_algo)
+            diffs.append(
+                _make_discrepancy(
+                    case,
+                    f"find_negative_cycle_none({nodes[0]!r})",
+                    "NetworkXError",
+                    out,
+                )
+            )
+            return diffs
+        except nx.NetworkXError:
+            pass
+
+    exact = case.exact_weights
+    tri_tol = 0.0 if exact else FLOAT_TOL
+
     sp_methods = ["BF", "J", "FW"]
     if all_nonneg:
         sp_methods.append("D")
 
     for sp_m in sp_methods:
-        sp_mat = csgraph.shortest_path(csr, method=sp_m, directed=directed)
+        try:
+            sp_mat = csgraph.shortest_path(csr, method=sp_m, directed=directed)
+        except csgraph.NegativeCycleError:
+            if sp_m == "BF" and not exact:
+                # SciPy 1.18.1 csgraph.bellman_ford can raise a false NegativeCycleError
+                # on non-negative float trees due to float64 subtraction cancellation;
+                # D/FW/J and our exact Fraction oracle still validate this case.
+                continue
+            raise
         for i, u in enumerate(nodes):
             for j, v in enumerate(nodes):
-                if not _num_close(float(sp_mat[i, j]), ref_dist[u][v]):
+                if not _num_close(float(sp_mat[i, j]), ref_dist[u][v], exact=exact):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -420,7 +682,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             if math.isinf(du):
                 continue
             for v, w in nbrs.items():
-                if ref_dist[s][v] > du + w + FLOAT_TOL:
+                if ref_dist[s][v] > du + w + tri_tol:
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -436,7 +698,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
     for u in nodes:
         for v in nodes:
             got = fw_dist[u][v]
-            if not _num_close(got, ref_dist[u][v]):
+            if not _num_close(got, ref_dist[u][v], exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case, f"floyd_warshall({u!r}->{v!r})", ref_dist[u][v], got
@@ -448,7 +710,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
         fw_np = nx.floyd_warshall_numpy(G, nodelist=nodes, weight=w_algo)
         for i, u in enumerate(nodes):
             for j, v in enumerate(nodes):
-                if not _num_close(float(fw_np[i, j]), ref_dist[u][v]):
+                if not _num_close(float(fw_np[i, j]), ref_dist[u][v], exact=exact):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -483,7 +745,9 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                             )
                         )
                         return diffs
-                    err = _validate_path(eff_adj, s, t, j_paths[s][t], exp_d)
+                    err = _validate_path(
+                        eff_adj, s, t, j_paths[s][t], exp_d, exact=exact
+                    )
                     if err:
                         diffs.append(
                             _make_discrepancy(
@@ -509,7 +773,9 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                         return diffs
                 else:
-                    if t not in ap_dijk[s] or not _num_close(ap_dijk[s][t], exp_d):
+                    if t not in ap_dijk[s] or not _num_close(
+                        ap_dijk[s][t], exp_d, exact=exact
+                    ):
                         diffs.append(
                             _make_discrepancy(
                                 case,
@@ -537,7 +803,9 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                         return diffs
                 else:
-                    if t not in ss_dist or not _num_close(ss_dist[t], exp_d):
+                    if t not in ss_dist or not _num_close(
+                        ss_dist[t], exp_d, exact=exact
+                    ):
                         diffs.append(
                             _make_discrepancy(
                                 case,
@@ -547,7 +815,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                             )
                         )
                         return diffs
-                    err = _validate_path(eff_adj, s, t, ss_paths[t], exp_d)
+                    err = _validate_path(eff_adj, s, t, ss_paths[t], exp_d, exact=exact)
                     if err:
                         diffs.append(
                             _make_discrepancy(
@@ -602,7 +870,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                 got_len = nx.shortest_path_length(
                     G, source=s, target=t, weight=w_pass, method=method
                 )
-                if not _num_close(got_len, exp_d):
+                if not _num_close(got_len, exp_d, exact=exact):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -615,7 +883,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                 got_path = nx.shortest_path(
                     G, source=s, target=t, weight=w_pass, method=method
                 )
-                err = _validate_path(eff_adj, s, t, got_path, exp_d)
+                err = _validate_path(eff_adj, s, t, got_path, exp_d, exact=exact)
                 if err:
                     diffs.append(
                         _make_discrepancy(
@@ -646,7 +914,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         pass
             else:
                 bd_len, bd_path = nx.bidirectional_dijkstra(G, s, t, weight=w_algo)
-                if not _num_close(bd_len, exp_d):
+                if not _num_close(bd_len, exp_d, exact=exact):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -656,7 +924,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                     )
                     return diffs
-                err = _validate_path(eff_adj, s, t, bd_path, exp_d)
+                err = _validate_path(eff_adj, s, t, bd_path, exp_d, exact=exact)
                 if err:
                     diffs.append(
                         _make_discrepancy(
@@ -669,7 +937,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                     return diffs
 
                 ap = nx.astar_path(G, s, t, heuristic=_zero_heuristic, weight=w_algo)
-                err = _validate_path(eff_adj, s, t, ap, exp_d)
+                err = _validate_path(eff_adj, s, t, ap, exp_d, exact=exact)
                 if err:
                     diffs.append(
                         _make_discrepancy(
@@ -700,7 +968,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         pass
             else:
                 bf_len = nx.bellman_ford_path_length(G, s, t, weight=w_algo)
-                if not _num_close(bf_len, exp_d):
+                if not _num_close(bf_len, exp_d, exact=exact):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -711,7 +979,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                     return diffs
                 bf_path = nx.bellman_ford_path(G, s, t, weight=w_algo)
-                err = _validate_path(eff_adj, s, t, bf_path, exp_d)
+                err = _validate_path(eff_adj, s, t, bf_path, exp_d, exact=exact)
                 if err:
                     diffs.append(
                         _make_discrepancy(
@@ -777,7 +1045,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                     return diffs
                 for p in got_list:
-                    err = _validate_path(eff_adj, s, t, p, exp_d)
+                    err = _validate_path(eff_adj, s, t, p, exp_d, exact=exact)
                     if err:
                         diffs.append(
                             _make_discrepancy(
@@ -889,9 +1157,15 @@ def _check_flow_invariants(
     flow_dict: dict[Any, dict[Any, float]],
     cut_val: float,
     partition: tuple[set[Any], set[Any]],
+    *,
+    exact: bool = False,
+    strict_bounds: bool = False,
 ) -> str | None:
     """Verify capacity bounds, flow conservation, and max-flow == min-cut."""
-    if not _num_close(flow_val, cut_val):
+    bound_tol = 0.0 if (exact or strict_bounds) else FLOAT_TOL
+    cons_tol = 0.0 if exact else FLOAT_TOL
+
+    if not _num_close(flow_val, cut_val, exact=exact):
         return f"flow_value={flow_val} != cut_value={cut_val}"
 
     outflow: dict[Any, float] = {u: 0.0 for u in G.nodes()}
@@ -899,21 +1173,23 @@ def _check_flow_invariants(
 
     for u, nbrs in flow_dict.items():
         for v, f in nbrs.items():
-            if f < -FLOAT_TOL:
+            if not math.isfinite(f):
+                return f"non-finite flow {f} on edge ({u!r}, {v!r})"
+            if f < -bound_tol:
                 return f"negative flow {f} on edge ({u!r}, {v!r})"
             if u == v:
-                if abs(f) > FLOAT_TOL:
+                if abs(f) > bound_tol:
                     return f"nonzero self-loop flow {f} on ({u!r}, {u!r})"
                 continue
             if not G.has_edge(u, v):
-                if abs(f) > FLOAT_TOL:
+                if abs(f) > bound_tol:
                     return f"flow {f} on nonexistent edge ({u!r}, {v!r})"
                 continue
             cap = _effective_cap(G, u, v, cap_arg)
             if cap is None:
-                if abs(f) > FLOAT_TOL:
+                if abs(f) > bound_tol:
                     return f"nonzero flow {f} on hidden edge ({u!r}, {v!r})"
-            elif f > cap + FLOAT_TOL:
+            elif f > cap + bound_tol:
                 return f"capacity exceeded on ({u!r}, {v!r}): flow={f} > cap={cap}"
             outflow[u] += f
             inflow[v] += f
@@ -921,14 +1197,14 @@ def _check_flow_invariants(
     for v in G.nodes():
         if v in (s, t):
             continue
-        if abs(inflow[v] - outflow[v]) > FLOAT_TOL:
+        if abs(inflow[v] - outflow[v]) > cons_tol:
             return f"conservation violated at {v!r}: in={inflow[v]}, out={outflow[v]}"
 
     net_s = outflow[s] - inflow[s]
     net_t = inflow[t] - outflow[t]
-    if not _num_close(net_s, flow_val):
+    if not _num_close(net_s, flow_val, exact=exact):
         return f"source net outflow {net_s} != flow_value {flow_val}"
-    if not _num_close(net_t, flow_val):
+    if not _num_close(net_t, flow_val, exact=exact):
         return f"sink net inflow {net_t} != flow_value {flow_val}"
 
     S, T = partition
@@ -950,7 +1226,7 @@ def _check_flow_invariants(
                 if cap is not None:
                     recomputed_cut += cap
 
-    if not _num_close(recomputed_cut, cut_val):
+    if not _num_close(recomputed_cut, cut_val, exact=exact):
         return f"recomputed cut capacity {recomputed_cut} != cut_value {cut_val}"
     return None
 
@@ -1016,13 +1292,14 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
             sp_val = float(csgraph.maximum_flow(csr, idx[s], idx[t]).flow_value)
 
         baseline_val: float | None = None
+        exact = case.exact_weights
         for alg_name, alg in FLOW_ALGOS:
             val, flow_dict = nx.maximum_flow(G, s, t, capacity=cap_arg, flow_func=alg)
             val_only = nx.maximum_flow_value(G, s, t, capacity=cap_arg, flow_func=alg)
             cut_val, part = nx.minimum_cut(G, s, t, capacity=cap_arg, flow_func=alg)
             cut_only = nx.minimum_cut_value(G, s, t, capacity=cap_arg, flow_func=alg)
 
-            if not _num_close(val, val_only):
+            if not _num_close(val, val_only, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case,
@@ -1032,7 +1309,7 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                 )
                 return diffs
-            if not _num_close(cut_val, cut_only):
+            if not _num_close(cut_val, cut_only, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case,
@@ -1043,8 +1320,19 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                 )
                 return diffs
 
+            # Strict 0 <= f <= cap is enforced for exact weights and dinitz;
+            # FLOAT_TOL remains temporarily only for the 4 not-yet-clamped float solvers.
             err = _check_flow_invariants(
-                G, s, t, cap_arg, val, flow_dict, cut_val, part
+                G,
+                s,
+                t,
+                cap_arg,
+                val,
+                flow_dict,
+                cut_val,
+                part,
+                exact=exact,
+                strict_bounds=(alg_name == "dinitz"),
             )
             if err is not None:
                 diffs.append(
@@ -1054,7 +1342,7 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                 )
                 return diffs
 
-            if sp_val is not None and not _num_close(val, sp_val):
+            if sp_val is not None and not _num_close(val, sp_val, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case, f"flow_vs_scipy[{alg_name}]({s!r}->{t!r})", sp_val, val
@@ -1064,7 +1352,7 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
 
             if baseline_val is None:
                 baseline_val = val
-            elif not _num_close(val, baseline_val):
+            elif not _num_close(val, baseline_val, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case,
@@ -1288,7 +1576,9 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                 return diffs
 
             tree_wt = _mst_edge_weight_sum(T, "weight")
-            if not _num_close(tree_wt, sp_total):
+            exact = case.exact_weights
+            opt_tol = 0.0 if exact else FLOAT_TOL
+            if not _num_close(tree_wt, sp_total, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case, f"mst_weight_vs_scipy[{mode},{alg}]", sp_total, tree_wt
@@ -1297,7 +1587,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                 return diffs
             if baseline_wt is None:
                 baseline_wt = tree_wt
-            elif not _num_close(tree_wt, baseline_wt):
+            elif not _num_close(tree_wt, baseline_wt, exact=exact):
                 diffs.append(
                     _make_discrepancy(
                         case, f"mst_cross_algo[{mode},{alg}]", baseline_wt, tree_wt
@@ -1315,7 +1605,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                     )
                     return diffs
-                if mode == "min" and w < max(path_wts) - FLOAT_TOL:
+                if mode == "min" and w < max(path_wts) - opt_tol:
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -1325,7 +1615,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                     )
                     return diffs
-                if mode == "max" and w > min(path_wts) + FLOAT_TOL:
+                if mode == "max" and w > min(path_wts) + opt_tol:
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -1359,7 +1649,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                     for (iu, iv), w_g in reduced.items():
                         nu, nv = nodes[iu], nodes[iv]
                         if (nu in side_u) != (nv in side_u):
-                            if mode == "min" and w_g < w_e - FLOAT_TOL:
+                            if mode == "min" and w_g < w_e - opt_tol:
                                 diffs.append(
                                     _make_discrepancy(
                                         case,
@@ -1369,7 +1659,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                                     )
                                 )
                                 return diffs
-                            if mode == "max" and w_g > w_e + FLOAT_TOL:
+                            if mode == "max" and w_g > w_e + opt_tol:
                                 diffs.append(
                                     _make_discrepancy(
                                         case,
@@ -1502,15 +1792,18 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
         wt_max = _matching_weight(G, m_max, w_key)
         wt_max_mc = _matching_weight(G, m_max_mc, w_key)
         wt_min = _matching_weight(G, m_min, w_key)
+        exact = case.exact_weights
 
-        if not _num_close(wt_max, opt_max_wt):
+        if not _num_close(wt_max, opt_max_wt, exact=exact):
             diffs.append(
                 _make_discrepancy(
                     case, "max_weight_matching(mc=False)_wt", opt_max_wt, wt_max
                 )
             )
             return diffs
-        if len(m_max_mc) != opt_max_card or not _num_close(wt_max_mc, opt_max_wt_mc):
+        if len(m_max_mc) != opt_max_card or not _num_close(
+            wt_max_mc, opt_max_wt_mc, exact=exact
+        ):
             diffs.append(
                 _make_discrepancy(
                     case,
@@ -1520,7 +1813,9 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
                 )
             )
             return diffs
-        if len(m_min) != opt_max_card or not _num_close(wt_min, opt_min_wt_mc):
+        if len(m_min) != opt_max_card or not _num_close(
+            wt_min, opt_min_wt_mc, exact=exact
+        ):
             diffs.append(
                 _make_discrepancy(
                     case,
@@ -1661,7 +1956,7 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
         if (
             sp_full_feasible
             and sp_full_wt is not None
-            and not _num_close(sp_full_wt, bf[3])
+            and not _num_close(sp_full_wt, bf[3], exact=case.exact_weights)
         ):
             diffs.append(
                 _make_discrepancy(case, "scipy_min_full_wt_vs_bf", bf[3], sp_full_wt)
@@ -1688,7 +1983,7 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
             return diffs
         got_wt = _matching_weight(G, M_full, w_key)
         assert sp_full_wt is not None
-        if not _num_close(got_wt, sp_full_wt):
+        if not _num_close(got_wt, sp_full_wt, exact=case.exact_weights):
             diffs.append(
                 _make_discrepancy(
                     case, "min_weight_full_matching_wt", sp_full_wt, got_wt

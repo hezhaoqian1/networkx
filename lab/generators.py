@@ -103,20 +103,31 @@ def resolve_edge_weight(
 def make_callable_weight(
     is_multigraph: bool,
     *,
+    is_directed: bool = False,
     allow_none: bool = False,
     attr: str = "weight",
     default: float = 1,
     scale: float = 1.0,
     offset: float = 0.0,
 ) -> Callable[[Any, Any, Any], float | None]:
-    """Build a deterministic symmetric callable ``weight(u, v, d)`` for simple or multi graphs."""
+    """Build a deterministic callable ``weight(u, v, d)`` for simple or multi graphs.
 
-    def _weight_simple(_u: Any, _v: Any, d: dict[str, Any]) -> float | None:
+    When ``is_directed`` is True, adds a deterministic directional bias based on
+    ``(u, v)`` so reversing edge endpoints changes the returned weight; undirected
+    graphs remain strictly symmetric.
+    """
+
+    def _dir_bias(u: Any, v: Any) -> float:
+        if is_directed and u != v and total_order_key(u) < total_order_key(v):
+            return 1.0
+        return 0.0
+
+    def _weight_simple(u: Any, v: Any, d: dict[str, Any]) -> float | None:
         if allow_none and d.get("hidden", False):
             return None
-        return d.get(attr, default) * scale + offset
+        return d.get(attr, default) * scale + offset + _dir_bias(u, v)
 
-    def _weight_multi(_u: Any, _v: Any, d: dict[Any, dict[str, Any]]) -> float | None:
+    def _weight_multi(u: Any, v: Any, d: dict[Any, dict[str, Any]]) -> float | None:
         vals: list[float] = []
         for sub in d.values():
             if allow_none and sub.get("hidden", False):
@@ -124,7 +135,7 @@ def make_callable_weight(
             vals.append(sub.get(attr, default) * scale + offset)
         if not vals:
             return None
-        return min(vals)
+        return min(vals) + _dir_bias(u, v)
 
     return _weight_multi if is_multigraph else _weight_simple
 
@@ -331,6 +342,7 @@ def _assign_shortest_path_weights(
                 d["cost"] = rng.randint(0, 8)
         wf = make_callable_weight(
             G.is_multigraph(),
+            is_directed=G.is_directed(),
             allow_none=False,
             attr="cost",
             default=2,
@@ -347,6 +359,7 @@ def _assign_shortest_path_weights(
                 d["hidden"] = True
         wf = make_callable_weight(
             G.is_multigraph(),
+            is_directed=G.is_directed(),
             allow_none=True,
             attr="weight",
             default=1,
@@ -543,6 +556,7 @@ def generate_max_flow_cases(seed: int, n_cases: int) -> list[GraphCase]:
                     d["cap_val"] = rng.randint(0, 10)
             cap_arg = make_callable_weight(
                 G.is_multigraph(),
+                is_directed=G.is_directed(),
                 allow_none=False,
                 attr="cap_val",
                 default=3,
@@ -559,6 +573,7 @@ def generate_max_flow_cases(seed: int, n_cases: int) -> list[GraphCase]:
                     d["hidden"] = True
             cap_arg = make_callable_weight(
                 G.is_multigraph(),
+                is_directed=G.is_directed(),
                 allow_none=True,
                 attr="capacity",
                 default=4,
