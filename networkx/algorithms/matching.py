@@ -83,6 +83,52 @@ def matching_dict_to_set(matching):
     return edges
 
 
+def _validate_matching(G, matching):
+    """Validate that `matching` is a valid matching of `G`.
+
+    Returns ``(is_valid, nodes)`` where ``nodes`` is the set of matched nodes
+    when ``is_valid`` is True.
+    """
+    nodes = set()
+    if isinstance(matching, dict):
+        seen_mirrors = set()
+        for u, v in matching.items():
+            if u not in G or v not in G:
+                raise nx.NetworkXError(
+                    f"matching contains edge {(u, v)} with node not in G"
+                )
+            if u == v:
+                return False, nodes
+            if v in matching and matching[v] == u:
+                if (v, u) in seen_mirrors:
+                    continue
+                if not (G.has_edge(u, v) or G.has_edge(v, u)):
+                    return False, nodes
+                seen_mirrors.add((u, v))
+            elif not G.has_edge(u, v):
+                return False, nodes
+            if u in nodes or v in nodes:
+                return False, nodes
+            nodes.add(u)
+            nodes.add(v)
+        return True, nodes
+
+    for edge in matching:
+        if len(edge) != 2:
+            raise nx.NetworkXError(f"matching has non-2-tuple edge {edge}")
+        u, v = edge
+        if u not in G or v not in G:
+            raise nx.NetworkXError(f"matching contains edge {edge} with node not in G")
+        if u == v:
+            return False, nodes
+        if not G.has_edge(u, v):
+            return False, nodes
+        if u in nodes or v in nodes:
+            return False, nodes
+        nodes.update(edge)
+    return True, nodes
+
+
 @nx._dispatchable
 def is_matching(G, matching):
     """Return True if ``matching`` is a valid matching of ``G``
@@ -124,24 +170,7 @@ def is_matching(G, matching):
     True
 
     """
-    if isinstance(matching, dict):
-        matching = matching_dict_to_set(matching)
-
-    nodes = set()
-    for edge in matching:
-        if len(edge) != 2:
-            raise nx.NetworkXError(f"matching has non-2-tuple edge {edge}")
-        u, v = edge
-        if u not in G or v not in G:
-            raise nx.NetworkXError(f"matching contains edge {edge} with node not in G")
-        if u == v:
-            return False
-        if not G.has_edge(u, v):
-            return False
-        if u in nodes or v in nodes:
-            return False
-        nodes.update(edge)
-    return True
+    return _validate_matching(G, matching)[0]
 
 
 @nx._dispatchable
@@ -175,35 +204,19 @@ def is_maximal_matching(G, matching):
     True
 
     """
-    if isinstance(matching, dict):
-        matching = matching_dict_to_set(matching)
     # If the given set is not a matching, then it is not a maximal matching.
-    edges = set()
-    nodes = set()
-    for edge in matching:
-        if len(edge) != 2:
-            raise nx.NetworkXError(f"matching has non-2-tuple edge {edge}")
-        u, v = edge
-        if u not in G or v not in G:
-            raise nx.NetworkXError(f"matching contains edge {edge} with node not in G")
-        if u == v:
-            return False
-        if not G.has_edge(u, v):
-            return False
-        if u in nodes or v in nodes:
-            return False
-        nodes.update(edge)
-        edges.add(edge)
-        edges.add((v, u))
+    valid, nodes = _validate_matching(G, matching)
+    if not valid:
+        return False
     # A matching is maximal if adding any new edge from G to it
     # causes the resulting set to match some node twice.
     # Be careful to check for adding selfloops
-    for u, v in G.edges:
-        if (u, v) not in edges:
-            # could add edge (u, v) to edges and have a bigger matching
-            if u not in nodes and v not in nodes and u != v:
-                return False
-    return True
+    return all(
+        v in nodes or u == v
+        for u, nbrs in G.adj.items()
+        if u not in nodes
+        for v in nbrs
+    )
 
 
 @nx._dispatchable
@@ -238,24 +251,8 @@ def is_perfect_matching(G, matching):
     True
 
     """
-    if isinstance(matching, dict):
-        matching = matching_dict_to_set(matching)
-
-    nodes = set()
-    for edge in matching:
-        if len(edge) != 2:
-            raise nx.NetworkXError(f"matching has non-2-tuple edge {edge}")
-        u, v = edge
-        if u not in G or v not in G:
-            raise nx.NetworkXError(f"matching contains edge {edge} with node not in G")
-        if u == v:
-            return False
-        if not G.has_edge(u, v):
-            return False
-        if u in nodes or v in nodes:
-            return False
-        nodes.update(edge)
-    return len(nodes) == len(G)
+    valid, nodes = _validate_matching(G, matching)
+    return valid and len(nodes) == len(G)
 
 
 @not_implemented_for("multigraph")

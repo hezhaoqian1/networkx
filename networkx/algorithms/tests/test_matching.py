@@ -45,6 +45,70 @@ def test_is_matching_invalid_edge(fn, edgeset):
         fn(G, edgeset)
 
 
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+def test_is_matching_digraph_dict_order_independence(fn):
+    """Mirrored dict matchings on DiGraph must not depend on insertion order."""
+    G = nx.DiGraph([(0, 1)])
+    assert fn(G, {0: 1, 1: 0})
+    assert fn(G, {1: 0, 0: 1})
+    assert fn(G, {0: 1})
+    assert not fn(G, {1: 0})
+
+    G_path = nx.DiGraph([(0, 1), (1, 2)])
+    assert not fn(G_path, {0: 1, 1: 2})
+    assert not fn(G_path, {1: 2, 0: 1})
+
+    G_branch = nx.DiGraph([(0, 1), (2, 0)])
+    assert not fn(G_branch, {0: 1, 1: 0, 2: 0})
+    assert not fn(G_branch, {2: 0, 0: 1, 1: 0})
+
+
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+@pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.MultiDiGraph))
+def test_is_matching_multigraph(fn, graph_type):
+    """Matching predicates work on MultiGraph/MultiDiGraph with parallel edges."""
+    G = graph_type([(0, 1), (0, 1), (0, 0)])
+    assert fn(G, {(0, 1)})
+    assert fn(G, {0: 1, 1: 0})
+    assert fn(G, {1: 0, 0: 1})
+    assert fn(G, {0: 1})
+    assert fn(G, {1: 0}) is (graph_type is nx.MultiGraph)
+    assert not fn(G, {0: 0})
+
+    G_unmatched = graph_type([(0, 1), (0, 1), (2, 3), (2, 3)])
+    assert nx.is_matching(G_unmatched, {(0, 1)})
+    assert not nx.is_maximal_matching(G_unmatched, {(0, 1)})
+    assert not nx.is_perfect_matching(G_unmatched, {(0, 1)})
+
+
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+@pytest.mark.parametrize("graph_type", (nx.Graph, nx.DiGraph))
+def test_is_matching_dict_selfloop_returns_false(fn, graph_type):
+    """Dict self-loops return False, consistent with set self-loops."""
+    G_with_loop = graph_type([(1, 1), (1, 2)])
+    assert not fn(G_with_loop, {1: 1})
+    G_no_loop = graph_type([(1, 2)])
+    assert not fn(G_no_loop, {1: 1})
+
+
+@pytest.mark.parametrize(
+    "fn", (nx.is_matching, nx.is_maximal_matching, nx.is_perfect_matching)
+)
+def test_is_matching_dict_selfloop_node_not_in_G(fn):
+    """Dict self-loop on a missing node hits node-not-in-G validation first."""
+    G = nx.path_graph(3)
+    with pytest.raises(nx.NetworkXError, match="matching.*with node not in G"):
+        fn(G, {5: 5})
+    with pytest.raises(nx.NetworkXError, match="matching.*with node not in G"):
+        fn(G, {5: 5, 0: 1, 1: 0})
+
+
 @pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.DiGraph, nx.MultiDiGraph))
 @pytest.mark.parametrize(
     "fn", (nx.max_weight_matching, nx.min_weight_matching, nx.maximal_matching)
