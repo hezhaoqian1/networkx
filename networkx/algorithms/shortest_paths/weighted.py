@@ -1386,6 +1386,25 @@ def _bellman_ford(
     return dist
 
 
+def _extract_negative_cycle(pred_edge, u, v):
+    """Walk strict-improvement predecessor pointers backwards from edge `(u, v)`
+    to extract a simple negative cycle, or return `None` if no cycle is reached.
+    """
+    seen = {v: 0}
+    chain = [v]
+    curr = u
+    while curr is not None:
+        if curr in seen:
+            cycle = chain[seen[curr] :]
+            cycle.append(curr)
+            cycle.reverse()
+            return cycle
+        seen[curr] = len(chain)
+        chain.append(curr)
+        curr = pred_edge.get(curr)
+    return None
+
+
 def _inner_bellman_ford(
     G,
     sources,
@@ -1393,6 +1412,7 @@ def _inner_bellman_ford(
     pred,
     dist=None,
     heuristic=True,
+    pred_edge=None,
 ):
     """Inner Relaxation loop for Bellman–Ford algorithm.
 
@@ -1425,6 +1445,11 @@ def _inner_bellman_ford(
         Determines whether to use a heuristic to early detect negative
         cycles at a hopefully negligible cost.
 
+    pred_edge : dict, optional (default=None)
+        If provided, stores the single strict-improvement predecessor for each
+        node and ensures a negative cycle is present in `pred_edge` reachable
+        from the returned node before returning.
+
     Returns
     -------
     node or None
@@ -1448,7 +1473,13 @@ def _inner_bellman_ford(
 
     # Heuristic Storage setup. Note: use None because nodes cannot be None
     nonexistent_edge = (None, None)
-    pred_edge = {v: None for v in sources}
+    if pred_edge is None:
+        pred_edge = {v: None for v in sources}
+        check_cycle = False
+    else:
+        for v in sources:
+            pred_edge.setdefault(v, None)
+        check_cycle = True
     recent_update = {v: nonexistent_edge for v in sources}
 
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
@@ -1477,9 +1508,14 @@ def _inner_bellman_ford(
                     # therefore u is always in the dict recent_update
                     if heuristic:
                         if v in recent_update[u]:
-                            # Negative cycle found!
-                            pred[v].append(u)
-                            return v
+                            if (
+                                not check_cycle
+                                or _extract_negative_cycle(pred_edge, u, v) is not None
+                            ):
+                                # Negative cycle found!
+                                pred[v].append(u)
+                                pred_edge[v] = u
+                                return v
 
                         # Transfer the recent update info from u to v if the
                         # same source node is the head of the update path.
@@ -1494,16 +1530,26 @@ def _inner_bellman_ford(
                         q.append(v)
                         in_q.add(v)
                         count_v = count.get(v, 0) + 1
-                        if count_v == n:
-                            # Negative cycle found!
-                            return v
+                        if count_v >= n:
+                            if (
+                                not check_cycle
+                                or _extract_negative_cycle(pred_edge, u, v) is not None
+                            ):
+                                # Negative cycle found!
+                                pred[v] = [u]
+                                pred_edge[v] = u
+                                return v
 
                         count[v] = count_v
                     dist[v] = dist_v
                     pred[v] = [u]
                     pred_edge[v] = u
 
-                elif dist.get(v) is not None and dist_v == dist.get(v):
+                elif (
+                    not check_cycle
+                    and dist.get(v) is not None
+                    and dist_v == dist.get(v)
+                ):
                     pred[v].append(u)
 
     # successfully found shortest_path. No negative cycles found.
@@ -2269,38 +2315,16 @@ def find_negative_cycle(G, source, weight="weight"):
     """
     weight = _weight_function(G, weight)
     pred = {source: []}
+    pred_edge = {source: None}
 
-    v = _inner_bellman_ford(G, [source], weight, pred=pred)
+    v = _inner_bellman_ford(G, [source], weight, pred=pred, pred_edge=pred_edge)
     if v is None:
         raise nx.NetworkXError("No negative cycles detected.")
 
-    # negative cycle detected... find it
-    neg_cycle = []
-    stack = [(v, list(pred[v]))]
-    seen = {v}
-    while stack:
-        node, preds = stack[-1]
-        if v in preds:
-            # found the cycle
-            neg_cycle.extend([node, v])
-            neg_cycle = list(reversed(neg_cycle))
-            return neg_cycle
-
-        if preds:
-            nbr = preds.pop()
-            if nbr not in seen:
-                stack.append((nbr, list(pred[nbr])))
-                neg_cycle.append(node)
-                seen.add(nbr)
-        else:
-            stack.pop()
-            if neg_cycle:
-                neg_cycle.pop()
-            else:
-                if v in G[v] and weight(G, v, v) < 0:
-                    return [v, v]
-                # should not reach here
-                raise nx.NetworkXError("Negative cycle is detected but not found")
+    # negative cycle detected... extract it from strict-improvement predecessors
+    neg_cycle = _extract_negative_cycle(pred_edge, pred_edge[v], v)
+    if neg_cycle is not None:
+        return neg_cycle
     # should not get here...
     msg = "negative cycle detected but not identified"
     raise nx.NetworkXUnbounded(msg)

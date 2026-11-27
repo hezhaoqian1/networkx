@@ -639,6 +639,86 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
         G.add_edge(0, 1, weight=-1)
         assert nx.find_negative_cycle(G, 1) == [1, 0, 1]
 
+    @staticmethod
+    def _assert_negative_cycle(G, cycle, weight="weight"):
+        assert len(cycle) >= 2
+        assert cycle[0] == cycle[-1]
+        assert len(cycle[:-1]) == len(set(cycle[:-1]))
+        total = 0
+        for u, v in nx.utils.pairwise(cycle):
+            assert G.has_edge(u, v)
+            if callable(weight):
+                total += weight(u, v, G[u][v])
+            elif G.is_multigraph():
+                total += min(d.get(weight, 1) for d in G[u][v].values())
+            else:
+                total += G[u][v].get(weight, 1)
+        assert total < 0
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_find_negative_cycle_self_loop(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 0, weight=-1)
+        cycle = nx.find_negative_cycle(G, 0)
+        assert cycle == [0, 0]
+        self._assert_negative_cycle(G, cycle)
+
+    def test_find_negative_cycle_ignores_zero_weight_self_loop(self):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 0, 0), (0, 1, -3), (1, 0, 2)])
+        cycle = nx.find_negative_cycle(G, 0)
+        self._assert_negative_cycle(G, cycle)
+        assert set(cycle) == {0, 1}
+
+    def test_find_negative_cycle_downstream_of_cycle(self):
+        # Sink node 4 (out-degree 0) reaches n relaxations before the negative
+        # cycle 1->2->3->1 triggers early detection, so Bellman-Ford reports an
+        # off-cycle node whose predecessor walk still leads back into the cycle.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 4, 100),
+                (0, 1, 0),
+                (1, 4, 50),
+                (1, 2, 0),
+                (2, 4, 20),
+                (2, 3, 0),
+                (3, 4, 10),
+                (3, 1, -100),
+            ]
+        )
+        cycle = nx.find_negative_cycle(G, 0)
+        self._assert_negative_cycle(G, cycle)
+        assert set(cycle) == {1, 2, 3}
+
+    def test_find_negative_cycle_stale_heuristic_acyclic_pred(self):
+        # Cycle 1->2->3->4->1 (total weight -1) plus deeper negative chain
+        # 0->x0->...->x5->1 (weight -100) triggers heuristic detection while
+        # predecessor pointers are temporarily acyclic.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 1, -1)]
+        )
+        chain = [0, "x0", "x1", "x2", "x3", "x4", "x5", 1]
+        for u, v in nx.utils.pairwise(chain):
+            G.add_edge(u, v, weight=-100 if v == 1 else 0)
+        cycle = nx.find_negative_cycle(G, 0)
+        self._assert_negative_cycle(G, cycle)
+        assert set(cycle) == {1, 2, 3, 4}
+
+    def test_find_negative_cycle_callable_weight_and_noncomparable_nodes(self):
+        a, b = object(), object()
+        G = nx.DiGraph([(a, a, {"cost": 0}), (a, b, {"cost": -3}), (b, a, {"cost": 2})])
+
+        def wf(u, v, d):
+            return d["cost"]
+
+        cycle = nx.find_negative_cycle(G, a, weight=wf)
+        self._assert_negative_cycle(G, cycle, weight=wf)
+        assert set(cycle) == {a, b}
+
     def test_negative_weight(self):
         G = nx.cycle_graph(5, create_using=nx.DiGraph())
         G.add_edge(1, 2, weight=-3)
