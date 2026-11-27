@@ -197,6 +197,13 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                         queue.append((v, dist + 1))
         return parents
 
+    def _clamp_saturated(attr_fwd, attr_rev):
+        cap = attr_fwd["capacity"]
+        if type(cap) is int:
+            cap = type(attr_fwd["flow"])(cap)
+        attr_fwd["flow"] = cap
+        attr_rev["flow"] = cap if cap == 0 else -cap
+
     def depth_first_search(parents):
         # DFS to find all the shortest augmenting paths
         """Build a path using DFS starting from the sink"""
@@ -223,20 +230,16 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                 for u, v in pairwise(reversed(path)):
                     attr_fwd = R_pred[v][u]
                     attr_rev = R_pred[u][v]
-                    saturated = False
-                    if attr_fwd["capacity"] - attr_fwd["flow"] <= flow:
-                        cap = attr_fwd["capacity"]
-                        attr_fwd["flow"] = cap
-                        attr_rev["flow"] = -cap
-                        saturated = True
-                    else:
-                        attr_fwd["flow"] += flow
-                        attr_rev["flow"] -= flow
-                        if attr_fwd["capacity"] - attr_fwd["flow"] <= 0:
-                            cap = attr_fwd["capacity"]
-                            attr_fwd["flow"] = cap
-                            attr_rev["flow"] = -cap
-                            saturated = True
+                    saturated = attr_fwd["capacity"] - attr_fwd["flow"] <= flow
+                    attr_fwd["flow"] += flow
+                    attr_rev["flow"] -= flow
+                    if not saturated:
+                        saturated = attr_fwd["flow"] >= attr_fwd["capacity"]
+                    if saturated and (
+                        attr_fwd["flow"] != attr_fwd["capacity"]
+                        or attr_rev["flow"] != -attr_fwd["capacity"]
+                    ):
+                        _clamp_saturated(attr_fwd, attr_rev)
                     # Find the proper node to continue the search
                     if saturated:
                         parents[v].popleft()

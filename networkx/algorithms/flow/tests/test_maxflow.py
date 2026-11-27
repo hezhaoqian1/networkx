@@ -1,5 +1,9 @@
 """Maximum flow algorithms test suite."""
 
+import math
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
@@ -672,6 +676,148 @@ def test_dinitz_float_capacity_opposite_sign_undershoot():
         ]
     )
     _assert_dinitz_float_invariants(G, "s", "t")
+
+
+def test_dinitz_mixed_int_float_saturation_preserves_float_type():
+    G = nx.DiGraph([("s", "a", {"capacity": 1}), ("a", "t", {"capacity": 1.0})])
+    R = dinitz(G, "s", "t")
+    assert R.graph["flow_value"] == 1.0
+    assert type(R["s"]["a"]["flow"]) is float
+    assert type(R["a"]["s"]["flow"]) is float
+    assert R["s"]["a"]["flow"] == 1.0
+    assert R["a"]["s"]["flow"] == -1.0
+
+
+def test_dinitz_reverse_zero_cap_saturation_preserves_pos_zero_float():
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.5}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 0.5}),
+            ("s", "x", {"capacity": 0.5}),
+            ("x", "b", {"capacity": 0.5}),
+            ("a", "y", {"capacity": 0.5}),
+            ("y", "t", {"capacity": 0.5}),
+        ]
+    )
+    R = dinitz(G, "s", "t")
+    assert R.graph["flow_value"] == 1.0
+    assert type(R["a"]["b"]["flow"]) is float
+    assert type(R["b"]["a"]["flow"]) is float
+    assert R["a"]["b"]["flow"] == 0.0
+    assert R["b"]["a"]["flow"] == 0.0
+    assert math.copysign(1.0, R["b"]["a"]["flow"]) > 0
+
+
+def test_dinitz_decimal_preserves_type():
+    # Pure-Decimal 3-pass graph: pass 1 pushes 0.5 on a->b, pass 2 cancels it
+    # via reverse edge b->a (capacity=0 int), pass 3 reuses a->b. Promoting
+    # int capacity 0 to float would crash pass 3 with TypeError (Decimal - float).
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Decimal("0.5")}),
+            ("a", "b", {"capacity": Decimal("1.0")}),
+            ("b", "t", {"capacity": Decimal("0.5")}),
+            ("s", "x", {"capacity": Decimal("0.5")}),
+            ("x", "b", {"capacity": Decimal("0.5")}),
+            ("a", "y", {"capacity": Decimal("0.5")}),
+            ("y", "t", {"capacity": Decimal("0.5")}),
+            ("s", "p1", {"capacity": Decimal("0.5")}),
+            ("p1", "p2", {"capacity": Decimal("0.5")}),
+            ("p2", "p3", {"capacity": Decimal("0.5")}),
+            ("p3", "a", {"capacity": Decimal("0.5")}),
+            ("b", "r1", {"capacity": Decimal("0.5")}),
+            ("r1", "r2", {"capacity": Decimal("0.5")}),
+            ("r2", "r3", {"capacity": Decimal("0.5")}),
+            ("r3", "t", {"capacity": Decimal("0.5")}),
+        ]
+    )
+    R = dinitz(G, "s", "t")
+    assert R.graph["flow_value"] == Decimal("1.5")
+    assert type(R["a"]["b"]["flow"]) is Decimal
+    assert type(R["b"]["a"]["flow"]) is Decimal
+    assert R["a"]["b"]["flow"] == Decimal("0.5")
+    assert R["b"]["a"]["flow"] == Decimal("-0.5")
+
+    # Mixed int / Decimal capacities must preserve Decimal flow type.
+    G_mix = nx.DiGraph(
+        [("s", "a", {"capacity": 1}), ("a", "t", {"capacity": Decimal("1.0")})]
+    )
+    R_mix = dinitz(G_mix, "s", "t")
+    assert R_mix.graph["flow_value"] == Decimal("1.0")
+    assert type(R_mix["s"]["a"]["flow"]) is Decimal
+    assert type(R_mix["a"]["s"]["flow"]) is Decimal
+
+
+def test_dinitz_fraction_preserves_type():
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Fraction(1, 2)}),
+            ("a", "b", {"capacity": Fraction(1, 1)}),
+            ("b", "t", {"capacity": Fraction(1, 2)}),
+            ("s", "x", {"capacity": Fraction(1, 2)}),
+            ("x", "b", {"capacity": Fraction(1, 2)}),
+            ("a", "y", {"capacity": Fraction(1, 2)}),
+            ("y", "t", {"capacity": Fraction(1, 2)}),
+        ]
+    )
+    R = dinitz(G, "s", "t")
+    assert R.graph["flow_value"] == Fraction(1, 1)
+    assert type(R["a"]["b"]["flow"]) is Fraction
+    assert type(R["b"]["a"]["flow"]) is Fraction
+    assert R["a"]["b"]["flow"] == Fraction(0, 1)
+    assert R["b"]["a"]["flow"] == Fraction(0, 1)
+
+
+def test_dinitz_numpy_scalar_preserves_type_and_precision():
+    np = pytest.importorskip("numpy")
+
+    # np.int64 > 2**53 must not lose precision via float promotion.
+    big = np.int64(2**55 + 1)
+    G_i64_mix = nx.DiGraph(
+        [("s", "a", {"capacity": int(big)}), ("a", "t", {"capacity": big})]
+    )
+    R_i64_mix = dinitz(G_i64_mix, "s", "t")
+    assert R_i64_mix.graph["flow_value"] == big
+    assert type(R_i64_mix["s"]["a"]["flow"]) is np.int64
+    assert type(R_i64_mix["a"]["s"]["flow"]) is np.int64
+    assert int(R_i64_mix["s"]["a"]["flow"]) == 2**55 + 1
+
+    G_i64 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "b", {"capacity": np.int64(2) * big}),
+            ("b", "t", {"capacity": big}),
+            ("s", "x", {"capacity": big}),
+            ("x", "b", {"capacity": big}),
+            ("a", "y", {"capacity": big}),
+            ("y", "t", {"capacity": big}),
+        ]
+    )
+    R_i64 = dinitz(G_i64, "s", "t")
+    assert R_i64.graph["flow_value"] == np.int64(2) * big
+    assert type(R_i64["a"]["b"]["flow"]) is np.int64
+    assert type(R_i64["b"]["a"]["flow"]) is np.int64
+
+    # np.float32 reverse-edge cancel must preserve np.float32 type and +0.0 sign.
+    G_f32 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float32(0.5)}),
+            ("a", "b", {"capacity": np.float32(1.0)}),
+            ("b", "t", {"capacity": np.float32(0.5)}),
+            ("s", "x", {"capacity": np.float32(0.5)}),
+            ("x", "b", {"capacity": np.float32(0.5)}),
+            ("a", "y", {"capacity": np.float32(0.5)}),
+            ("y", "t", {"capacity": np.float32(0.5)}),
+        ]
+    )
+    R_f32 = dinitz(G_f32, "s", "t")
+    assert R_f32.graph["flow_value"] == np.float32(1.0)
+    assert type(R_f32["a"]["b"]["flow"]) is np.float32
+    assert type(R_f32["b"]["a"]["flow"]) is np.float32
+    assert R_f32["a"]["b"]["flow"] == np.float32(0.0)
+    assert R_f32["b"]["a"]["flow"] == np.float32(0.0)
+    assert math.copysign(1.0, float(R_f32["b"]["a"]["flow"])) > 0
 
 
 class TestCutoff:
