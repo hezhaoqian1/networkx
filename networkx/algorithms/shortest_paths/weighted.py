@@ -1490,7 +1490,8 @@ def _inner_bellman_ford(
     q = deque(sources)
     in_q = set(sources)
     skipped = set()
-    expanded = set()
+    last_expanded_dist = {}
+    pred_sets = {}
     while q:
         u = q.popleft()
         in_q.remove(u)
@@ -1498,12 +1499,12 @@ def _inner_bellman_ford(
         # Skip relaxations if any of the predecessors of u is in the queue.
         if all(pred_u not in in_q for pred_u in pred[u]):
             skipped.discard(u)
-            u_expanded = u in expanded
-            if not u_expanded:
-                expanded.add(u)
             dist_u = dist[u]
+            prev_dist_u = last_expanded_dist.get(u)
+            last_expanded_dist[u] = dist_u
             for v, e in G_succ[u].items():
-                dist_v = dist_u + weight(u, v, e)
+                w_e = weight(u, v, e)
+                dist_v = dist_u + w_e
 
                 if dist_v < dist.get(v, inf):
                     # In this conditional branch we are updating the path with v.
@@ -1536,7 +1537,7 @@ def _inner_bellman_ford(
                         q.append(v)
                         in_q.add(v)
                         count_v = count.get(v, 0) + 1
-                        if count_v >= n:
+                        if count_v % n == 0:
                             if (
                                 not check_cycle
                                 or _extract_negative_cycle(pred_edge, u, v) is not None
@@ -1549,10 +1550,22 @@ def _inner_bellman_ford(
                         count[v] = count_v
                     dist[v] = dist_v
                     pred[v] = [u]
+                    pred_sets.pop(v, None)
                     pred_edge[v] = u
 
                 elif dist.get(v) is not None and dist_v == dist.get(v):
-                    if not check_cycle and (not u_expanded or u not in pred[v]):
+                    s = pred_sets.get(v)
+                    if prev_dist_u is not None and prev_dist_u + w_e == dist_v:
+                        if s is None:
+                            s = set(pred[v])
+                            pred_sets[v] = s
+                        if u not in s:
+                            s.add(u)
+                            pred[v].append(u)
+                    elif s is None:
+                        pred[v].append(u)
+                    elif u not in s:
+                        s.add(u)
                         pred[v].append(u)
                     if v in skipped and v not in in_q:
                         q.append(v)

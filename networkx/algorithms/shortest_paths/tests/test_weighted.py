@@ -719,6 +719,25 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
         self._assert_negative_cycle(G, cycle, weight=wf)
         assert set(cycle) == {a, b}
 
+    def test_find_negative_cycle_spfa_skip_order_preserved(self):
+        # Equal-distance predecessor (1 -> 2, weight 0) must still participate
+        # in SPFA skip checks during find_negative_cycle so valid-input cycle
+        # selection matches standard Bellman-Ford order.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1),
+                (0, 5, 2),
+                (0, 2, 1),
+                (1, 4, -1),
+                (1, 2, 0),
+                (5, 1, -2),
+                (2, 2, -1),
+                (4, 1, -5),
+            ]
+        )
+        assert nx.find_negative_cycle(G, 0) == [1, 4, 1]
+
     def test_negative_weight(self):
         G = nx.cycle_graph(5, create_using=nx.DiGraph())
         G.add_edge(1, 2, weight=-3)
@@ -1016,6 +1035,60 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
         assert list(
             nx.all_shortest_paths(G, "s", "c", weight="weight", method="bellman-ford")
         ) == [["s", "a", "b", "c"]]
+
+    def test_bellman_ford_two_pass_dense_equal_weight_predecessors(self):
+        # 2-pass K_{m,m} equal-weight DAG: L1 nodes expand twice (first at dist
+        # 10, then at dist 4); every L2 node must record all L1 predecessors
+        # without duplicates and in exact relaxation order.
+        m = 10
+        layer1 = [f"L1_{i}" for i in range(m)]
+        layer2 = [f"L2_{j}" for j in range(m)]
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                ("s", "a", 10),
+                ("s", "b1", 1),
+                ("b1", "b2", 1),
+                ("b2", "b3", 1),
+                ("b3", "a", 1),
+            ]
+        )
+        for u in layer1:
+            G.add_edge("a", u, weight=0)
+            for v in layer2:
+                G.add_edge(u, v, weight=0)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
+        assert dist["a"] == 4
+        for u in layer1:
+            assert dist[u] == 4
+            assert pred[u] == ["a"]
+        for v in layer2:
+            assert dist[v] == 4
+            assert pred[v] == layer1
+
+    def test_bellman_ford_two_pass_float_absorption_multi_predecessor(self):
+        # Node b expands twice with absorbed float distance into multi-predecessor
+        # node c (whose other predecessor is e); c must be re-enqueued after skip
+        # and retain duplicate-free ordered predecessors ["b", "e"].
+        G = nx.DiGraph(
+            [
+                ("s", "b", {"weight": 1e-16}),
+                ("s", "e", {"weight": 0.0}),
+                ("s", "a", {"weight": 0.0}),
+                ("a", "b", {"weight": 0.0}),
+                ("b", "c", {"weight": 1.0}),
+                ("e", "c", {"weight": 1.0}),
+                ("c", "d", {"weight": 1.0}),
+            ]
+        )
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
+        assert dist["d"] == pytest.approx(2.0)
+        assert pred["c"] == ["b", "e"]
+        assert pred["d"] == ["c"]
+        assert list(
+            nx.all_shortest_paths(G, "s", "d", weight="weight", method="bellman-ford")
+        ) == [["s", "a", "b", "c", "d"], ["s", "e", "c", "d"]]
 
 
 class TestJohnsonAlgorithm(WeightedTestBase):
