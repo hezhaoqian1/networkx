@@ -570,6 +570,152 @@ class TestMaxWeightMatching:
         )
         assert edges_equal(nx.min_weight_matching(G_single), {(0, 1)})
 
+    @pytest.mark.parametrize("big", [5e307, 1e308])
+    def test_inf_weights_no_big_m_overflow(self, big):
+        G1 = nx.Graph()
+        G1.add_weighted_edges_from([(0, 1, big), (1, 2, math.inf)])
+        assert edges_equal(nx.max_weight_matching(G1), {(1, 2)})
+        assert edges_equal(nx.max_weight_matching(G1, maxcardinality=True), {(1, 2)})
+        assert edges_equal(nx.min_weight_matching(G1), {(0, 1)})
+
+        G2 = nx.Graph()
+        G2.add_weighted_edges_from([(0, 1, math.inf), (1, 2, big)])
+        assert edges_equal(nx.max_weight_matching(G2), {(0, 1)})
+        assert edges_equal(nx.max_weight_matching(G2, maxcardinality=True), {(0, 1)})
+        assert edges_equal(nx.min_weight_matching(G2), {(1, 2)})
+
+    def test_inf_weights_preserve_disjoint_finite_precision(self):
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, math.inf),
+                (0, 5, 1e10),
+                (2, 3, 1.0),
+                (3, 4, 1.0 + 1e-10),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G), {(0, 1), (3, 4)})
+
+        G_star = nx.Graph()
+        G_star.add_weighted_edges_from([(2, 3, 5e-9), (3, 4, 1e-8), (0, 1, math.inf)])
+        for k in range(10):
+            G_star.add_edge(0, 10 + k, weight=1e7)
+        assert edges_equal(nx.max_weight_matching(G_star), {(0, 1), (3, 4)})
+
+    @pytest.mark.parametrize("fin_w", [3, 3.0])
+    def test_min_weight_matching_mixed_inf_no_shift_bias(self, fin_w):
+        # Matching {(0, 1), (2, 3)} has exact (+inf) + (-inf) net count 0 and
+        # finite sum 0, beating {(1, 2), (3, 0)} with finite sum 2 * fin_w.
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, math.inf),
+                (2, 3, -math.inf),
+                (1, 2, fin_w),
+                (3, 0, fin_w),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+    def test_inf_weights_with_nan_edge(self):
+        G1 = nx.Graph()
+        G1.add_weighted_edges_from([(0, 1, math.nan), (1, 2, math.inf)])
+        assert edges_equal(nx.max_weight_matching(G1), {(1, 2)})
+
+        G2 = nx.Graph()
+        G2.add_weighted_edges_from([(0, 1, math.inf), (2, 3, math.nan)])
+        assert edges_equal(nx.max_weight_matching(G2), {(0, 1)})
+
+    @pytest.mark.parametrize("scale", [1, 1.0])
+    def test_inf_weights_odd_cycle_blossom(self, scale):
+        # 5-node graph: +inf triangle (0, 1, 2) with tails (0, 3)=5 and (1, 4)=10.
+        # Contracting the +inf blossom is required to pick {(0, 2), (1, 4)}
+        # with lexicographic weight (+1, 10) over (+1, 5) and (0, 15).
+        G_pos = nx.Graph()
+        G_pos.add_weighted_edges_from(
+            [
+                (0, 1, math.inf),
+                (1, 2, math.inf),
+                (0, 2, math.inf),
+                (0, 3, 5 * scale),
+                (1, 4, 10 * scale),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_pos), {(0, 2), (1, 4)})
+        assert edges_equal(
+            nx.max_weight_matching(G_pos, maxcardinality=True), {(0, 2), (1, 4)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_pos), {(0, 3), (1, 4)})
+
+        # Symmetric -inf triangle: min_weight_matching must pick {(1, 2), (0, 3)}
+        # with lexicographic weight (-1, 5) over (-1, 10) and (0, 15).
+        G_neg = nx.Graph()
+        G_neg.add_weighted_edges_from(
+            [
+                (0, 1, -math.inf),
+                (1, 2, -math.inf),
+                (0, 2, -math.inf),
+                (0, 3, 5 * scale),
+                (1, 4, 10 * scale),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_neg), {(1, 2), (0, 3)})
+        assert edges_equal(nx.max_weight_matching(G_neg), {(0, 3), (1, 4)})
+        assert edges_equal(
+            nx.max_weight_matching(G_neg, maxcardinality=True), {(0, 3), (1, 4)}
+        )
+
+    def test_inf_weights_large_finite_and_nan_no_overflow(self):
+        # Fraction(2e308) combined with float("nan") must not overflow on float() coercion.
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1e308),
+                (1, 2, 1e308),
+                (0, 2, math.nan),
+                (3, 4, math.inf),
+            ]
+        )
+        m = nx.max_weight_matching(G)
+        assert nx.is_matching(G, m)
+        assert frozenset((3, 4)) in {frozenset(e) for e in m}
+        assert len(m) == 2
+
+    def test_inf_weights_numpy_float32_and_float16(self):
+        np = pytest.importorskip("numpy")
+        for dtype in (np.float32, np.float16):
+            G = nx.Graph()
+            G.add_weighted_edges_from(
+                [
+                    (0, 1, math.inf),
+                    (1, 2, math.inf),
+                    (0, 2, math.inf),
+                    (0, 3, dtype(5.0)),
+                    (1, 4, dtype(10.0)),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G), {(0, 2), (1, 4)})
+            assert edges_equal(nx.min_weight_matching(G), {(0, 3), (1, 4)})
+
+            G_nan = nx.Graph()
+            G_nan.add_weighted_edges_from(
+                [(0, 1, dtype(math.nan)), (1, 2, math.inf), (2, 3, dtype(2.5))]
+            )
+            assert edges_equal(nx.max_weight_matching(G_nan), {(1, 2)})
+
+    def test_bool_weights_standalone_and_with_inf(self):
+        G_bool = nx.Graph()
+        G_bool.add_weighted_edges_from([(0, 1, True), (1, 2, False), (2, 3, True)])
+        assert edges_equal(nx.max_weight_matching(G_bool), {(0, 1), (2, 3)})
+        assert edges_equal(nx.min_weight_matching(G_bool), {(0, 1), (2, 3)})
+
+        G_bool_inf = nx.Graph()
+        G_bool_inf.add_weighted_edges_from(
+            [(0, 1, True), (1, 2, math.inf), (2, 3, False)]
+        )
+        assert edges_equal(nx.max_weight_matching(G_bool_inf), {(1, 2)})
+        assert edges_equal(nx.min_weight_matching(G_bool_inf), {(0, 1), (2, 3)})
+
 
 class TestIsMatching:
     """Unit tests for the

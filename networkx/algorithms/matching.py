@@ -1,6 +1,9 @@
 """Functions for computing and verifying matchings in a graph."""
 
+from decimal import Decimal
+from fractions import Fraction
 from itertools import repeat
+from math import isnan
 from numbers import Integral
 
 import networkx as nx
@@ -306,27 +309,193 @@ def min_weight_matching(G, weight="weight"):
     inf = float("inf")
     non_loop_edges = []
     finite_max = None
+    has_inf = False
     for u, v, w in G.edges(data=weight, default=1):
         if u == v:
             continue
-        if type(w) is not int and isinstance(w, Integral) and not isinstance(w, bool):
+        if type(w) is not int and isinstance(w, Integral):
             w = int(w)
         non_loop_edges.append((u, v, w))
-        if w != inf and w != -inf:
-            if finite_max is None or w > finite_max:
-                finite_max = w
+        if w == inf or w == -inf:
+            has_inf = True
+        elif finite_max is None or w > finite_max:
+            finite_max = w
 
     if not non_loop_edges:
         return set()
 
-    max_weight = 1 + finite_max if finite_max is not None else 1
     InvG = nx.Graph()
-    edges = (
-        (u, v, -w if (w == inf or w == -inf) else max_weight - w)
-        for u, v, w in non_loop_edges
-    )
+    if has_inf:
+        edges = ((u, v, -w) for u, v, w in non_loop_edges)
+    else:
+        max_weight = 1 + finite_max if finite_max is not None else 1
+        edges = ((u, v, max_weight - w) for u, v, w in non_loop_edges)
     InvG.add_weighted_edges_from(edges, weight=weight)
     return max_weight_matching(InvG, maxcardinality=True, weight=weight)
+
+
+def _fin_add(a, b):
+    if (isinstance(a, float) and isnan(a)) or (isinstance(b, float) and isnan(b)):
+        return float("nan")
+    return a + b
+
+
+def _fin_sub(a, b):
+    if (isinstance(a, float) and isnan(a)) or (isinstance(b, float) and isnan(b)):
+        return float("nan")
+    return a - b
+
+
+class _InfWeight:
+    """Exact lexicographic scalar ``inf * M + fin`` as ``M -> +inf``.
+
+    Used internally by :func:`max_weight_matching` only when a graph contains
+    ``+inf`` or ``-inf`` edge weights, avoiding numeric Big-M overflow and
+    floating-point precision loss.
+    """
+
+    __slots__ = ("inf", "fin")
+
+    def __init__(self, inf, fin):
+        self.inf = inf
+        self.fin = fin
+
+    def __bool__(self):
+        return bool(self.inf or self.fin)
+
+    def __neg__(self):
+        return _InfWeight(-self.inf, -self.fin)
+
+    def __add__(self, other):
+        if isinstance(other, _InfWeight):
+            return _InfWeight(self.inf + other.inf, _fin_add(self.fin, other.fin))
+        if isinstance(other, (int, float, Fraction)):
+            return _InfWeight(self.inf, _fin_add(self.fin, other))
+        if isinstance(other, Decimal):
+            other_fin = float("nan") if other.is_nan() else Fraction(other)
+            return _InfWeight(self.inf, _fin_add(self.fin, other_fin))
+        return NotImplemented
+
+    def __radd__(self, other):
+        if isinstance(other, (int, float, Fraction)):
+            return _InfWeight(self.inf, _fin_add(other, self.fin))
+        if isinstance(other, Decimal):
+            other_fin = float("nan") if other.is_nan() else Fraction(other)
+            return _InfWeight(self.inf, _fin_add(other_fin, self.fin))
+        return NotImplemented
+
+    def __sub__(self, other):
+        if isinstance(other, _InfWeight):
+            return _InfWeight(self.inf - other.inf, _fin_sub(self.fin, other.fin))
+        if isinstance(other, (int, float, Fraction)):
+            return _InfWeight(self.inf, _fin_sub(self.fin, other))
+        if isinstance(other, Decimal):
+            other_fin = float("nan") if other.is_nan() else Fraction(other)
+            return _InfWeight(self.inf, _fin_sub(self.fin, other_fin))
+        return NotImplemented
+
+    def __rsub__(self, other):
+        if isinstance(other, (int, float, Fraction)):
+            return _InfWeight(-self.inf, _fin_sub(other, self.fin))
+        if isinstance(other, Decimal):
+            other_fin = float("nan") if other.is_nan() else Fraction(other)
+            return _InfWeight(-self.inf, _fin_sub(other_fin, self.fin))
+        return NotImplemented
+
+    def __mul__(self, other):
+        if isinstance(other, int):
+            fin_mul = (
+                self.fin
+                if isinstance(self.fin, float) and isnan(self.fin)
+                else self.fin * other
+            )
+            return _InfWeight(self.inf * other, fin_mul)
+        return NotImplemented
+
+    def __rmul__(self, other):
+        if isinstance(other, int):
+            fin_mul = (
+                self.fin
+                if isinstance(self.fin, float) and isnan(self.fin)
+                else other * self.fin
+            )
+            return _InfWeight(other * self.inf, fin_mul)
+        return NotImplemented
+
+    def __floordiv__(self, other):
+        if isinstance(other, int):
+            return _InfWeight(self.inf // other, self.fin // other)
+        return NotImplemented
+
+    def __mod__(self, other):
+        if isinstance(other, int):
+            return _InfWeight(self.inf % other, self.fin % other)
+        return NotImplemented
+
+    def __truediv__(self, other):
+        if isinstance(other, (int, float, Fraction)):
+            denom = Fraction(other)
+            fin_div = (
+                self.fin
+                if isinstance(self.fin, float) and isnan(self.fin)
+                else (
+                    self.fin / other
+                    if isinstance(self.fin, float)
+                    else Fraction(self.fin) / denom
+                )
+            )
+            return _InfWeight(Fraction(self.inf) / denom, fin_div)
+        return NotImplemented
+
+    def __eq__(self, other):
+        if isinstance(other, _InfWeight):
+            return self.inf == other.inf and self.fin == other.fin
+        if isinstance(other, (int, float, Fraction, Decimal)):
+            return self.inf == 0 and self.fin == other
+        return NotImplemented
+
+    def __lt__(self, other):
+        if isinstance(other, _InfWeight):
+            return (self.inf, self.fin) < (other.inf, other.fin)
+        if isinstance(other, (int, float, Fraction, Decimal)):
+            return (self.inf, self.fin) < (0, other)
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, _InfWeight):
+            return (self.inf, self.fin) <= (other.inf, other.fin)
+        if isinstance(other, (int, float, Fraction, Decimal)):
+            return (self.inf, self.fin) <= (0, other)
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, _InfWeight):
+            return (self.inf, self.fin) > (other.inf, other.fin)
+        if isinstance(other, (int, float, Fraction, Decimal)):
+            return (self.inf, self.fin) > (0, other)
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, _InfWeight):
+            return (self.inf, self.fin) >= (other.inf, other.fin)
+        if isinstance(other, (int, float, Fraction, Decimal)):
+            return (self.inf, self.fin) >= (0, other)
+        return NotImplemented
+
+
+def _to_exact_fin(wt):
+    """Convert a finite non-integer weight to an exact Fraction, preserving NaN."""
+    if isinstance(wt, (int, Fraction)):
+        return Fraction(wt)
+    if isinstance(wt, Decimal):
+        return float("nan") if wt.is_nan() else Fraction(wt)
+    if isinstance(wt, float):
+        return wt if isnan(wt) else Fraction(wt)
+    try:
+        f = float(wt)
+    except (TypeError, ValueError):
+        return wt
+    return f if isnan(f) else Fraction(f)
 
 
 @not_implemented_for("multigraph")
@@ -441,43 +610,43 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         return set()  # don't bother with empty graphs
 
     # Pre-extract non-loop edge weights, converting fixed-width Integral types
-    # (e.g. numpy ints) to arbitrary-precision Python int and mapping +/-inf
-    # to a dominating finite Big-M weight.
+    # (e.g. numpy ints) to arbitrary-precision Python int and representing
+    # +/-inf via exact lexicographic _InfWeight scalars only when present.
     inf = float("inf")
     wt_adj = {u: {} for u in gnodes}
     allinteger = True
     has_inf = False
-    finite_abs_sum = 0
+    maxweight = 0
     for i, j, d in G.edges(data=True):
         if i == j:
             continue
         wt = d.get(weight, 1)
         if type(wt) is not int:
-            if isinstance(wt, Integral) and not isinstance(wt, bool):
+            if isinstance(wt, Integral):
                 wt = int(wt)
             elif wt == inf or wt == -inf:
                 has_inf = True
             else:
                 allinteger = False
-        if wt != inf and wt != -inf:
-            finite_abs_sum += abs(wt)
+        if not has_inf and wt > maxweight:
+            maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
     if has_inf:
-        big_m = 2 * finite_abs_sum if finite_abs_sum else 1
+        maxweight = _InfWeight(0, 0)
         for nbrs in wt_adj.values():
             for j, wt in nbrs.items():
                 if wt == inf:
-                    nbrs[j] = big_m
+                    lw = _InfWeight(1, 0)
                 elif wt == -inf:
-                    nbrs[j] = -big_m
-
-    # Find the maximum edge weight.
-    maxweight = 0
-    for nbrs in wt_adj.values():
-        for wt in nbrs.values():
-            if wt > maxweight:
-                maxweight = wt
+                    lw = _InfWeight(-1, 0)
+                elif allinteger:
+                    lw = _InfWeight(0, wt)
+                else:
+                    lw = _InfWeight(0, _to_exact_fin(wt))
+                nbrs[j] = lw
+                if lw > maxweight:
+                    maxweight = lw
 
     # If v is a matched vertex, mate[v] is its partner vertex.
     # If v is a single vertex, v does not occur as a key in mate.
