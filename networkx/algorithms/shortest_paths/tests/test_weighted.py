@@ -980,6 +980,43 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
         _, dist = nx.goldberg_radzik(G, 4)
         assert dist == {0: 1, 1: 1, 2: 3, 3: 2, 4: 0, 5: 2, 6: 3}
 
+    def test_bellman_ford_float_absorption_reachability(self):
+        # Float absorption on b->c (0.0 + 1.0 == 1e-16 + 1.0) must not drop c
+        # from the relaxation queue and leave downstream node d unreachable.
+        G = nx.DiGraph(
+            [
+                ("s", "b", {"weight": 1e-16}),
+                ("s", "a", {"weight": 0.0}),
+                ("a", "b", {"weight": 0.0}),
+                ("b", "c", {"weight": 1.0}),
+                ("c", "d", {"weight": 1.0}),
+            ]
+        )
+        assert nx.bellman_ford_path_length(G, "s", "d") == pytest.approx(2.0)
+        assert nx.bellman_ford_path(G, "s", "d") == ["s", "a", "b", "c", "d"]
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
+        assert dist["d"] == pytest.approx(2.0)
+        assert pred["d"] == ["c"]
+        assert list(
+            nx.all_shortest_paths(G, "s", "d", weight="weight", method="bellman-ford")
+        ) == [["s", "a", "b", "c", "d"]]
+
+    def test_bellman_ford_float_absorption_no_duplicate_predecessor(self):
+        G = nx.DiGraph(
+            [
+                ("s", "b", {"weight": 1e-16}),
+                ("s", "a", {"weight": 0.0}),
+                ("a", "b", {"weight": 0.0}),
+                ("b", "c", {"weight": 1.0}),
+                ("c", "d", {"weight": 1.0}),
+            ]
+        )
+        pred, _ = nx.bellman_ford_predecessor_and_distance(G, "s")
+        assert pred["c"] == ["b"]
+        assert list(
+            nx.all_shortest_paths(G, "s", "c", weight="weight", method="bellman-ford")
+        ) == [["s", "a", "b", "c"]]
+
 
 class TestJohnsonAlgorithm(WeightedTestBase):
     def test_single_node_graph(self):
@@ -1061,3 +1098,35 @@ class TestJohnsonAlgorithm(WeightedTestBase):
         validate_path(self.XG3, 0, 3, 15, nx.johnson(self.XG3)[0][3])
         validate_path(self.XG4, 0, 2, 4, nx.johnson(self.XG4)[0][2])
         validate_path(self.MXG4, 0, 2, 4, nx.johnson(self.MXG4)[0][2])
+
+    def test_johnson_float_absorption_no_spurious_negative_weight(self):
+        # Negative-cycle-free directed float graph where float absorption during
+        # multi-source Bellman-Ford previously skipped relaxing edge (2, 0),
+        # leaving a large negative reweighted edge and crashing Dijkstra.
+        G = nx.DiGraph(
+            [
+                (0, 2, {"weight": 8.71729431744276}),
+                (0, 3, {"weight": 15.13998812782569}),
+                (0, 6, {"weight": 14.394379182768455}),
+                (2, 0, {"weight": -8.517294317442762}),
+                (3, 1, {"weight": -7.564770821455991}),
+                (3, 6, {"weight": -0.6456089450572352}),
+                (6, 2, {"weight": -5.877084865325694}),
+                (1, 6, {"weight": 6.919161876398755}),
+                (5, 0, {"weight": -3.1043611156617095}),
+            ]
+        )
+        assert not nx.negative_edge_cycle(G)
+        fw = nx.floyd_warshall(G)
+        paths = nx.johnson(G)
+        for u in G:
+            for v in G:
+                if fw[u][v] == float("inf"):
+                    assert v not in paths[u]
+                else:
+                    path = paths[u][v]
+                    assert path[0] == u and path[-1] == v
+                    path_len = sum(
+                        G[x][y]["weight"] for x, y in nx.utils.pairwise(path)
+                    )
+                    assert path_len == pytest.approx(fw[u][v], abs=1e-9)

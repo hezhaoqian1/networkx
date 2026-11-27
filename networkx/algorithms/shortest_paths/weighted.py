@@ -1489,12 +1489,18 @@ def _inner_bellman_ford(
     count = {}
     q = deque(sources)
     in_q = set(sources)
+    skipped = set()
+    expanded = set()
     while q:
         u = q.popleft()
         in_q.remove(u)
 
         # Skip relaxations if any of the predecessors of u is in the queue.
         if all(pred_u not in in_q for pred_u in pred[u]):
+            skipped.discard(u)
+            u_expanded = u in expanded
+            if not u_expanded:
+                expanded.add(u)
             dist_u = dist[u]
             for v, e in G_succ[u].items():
                 dist_v = dist_u + weight(u, v, e)
@@ -1545,12 +1551,14 @@ def _inner_bellman_ford(
                     pred[v] = [u]
                     pred_edge[v] = u
 
-                elif (
-                    not check_cycle
-                    and dist.get(v) is not None
-                    and dist_v == dist.get(v)
-                ):
-                    pred[v].append(u)
+                elif dist.get(v) is not None and dist_v == dist.get(v):
+                    if not check_cycle and (not u_expanded or u not in pred[v]):
+                        pred[v].append(u)
+                    if v in skipped and v not in in_q:
+                        q.append(v)
+                        in_q.add(v)
+        else:
+            skipped.add(u)
 
     # successfully found shortest_path. No negative cycles found.
     return None
