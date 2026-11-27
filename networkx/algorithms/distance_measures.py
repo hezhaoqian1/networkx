@@ -139,17 +139,27 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         minlowernode = None
 
         # update node bounds
+        old_low = ecc_lower[current]
+        old_upp = ecc_upper[current]
+        ecc_lower[current] = current_ecc
+        ecc_upper[current] = current_ecc
         for i in candidates:
-            # update eccentricity bounds
-            d = dist[i]
-            ecc_lower[i] = low = max(ecc_lower[i], max(d, (current_ecc - d)))
-            ecc_upper[i] = upp = min(ecc_upper[i], current_ecc + d)
+            if i != current:
+                # update eccentricity bounds
+                d = dist[i]
+                ecc_lower[i] = max(ecc_lower[i], max(d, (current_ecc - d)))
+                ecc_upper[i] = min(ecc_upper[i], current_ecc + d)
 
             # update min/max values of lower and upper bounds
             minlower = min(ecc_lower[i], minlower)
             maxlower = max(ecc_lower[i], maxlower)
             minupper = min(ecc_upper[i], minupper)
             maxupper = max(ecc_upper[i], maxupper)
+
+        if old_low > current_ecc:
+            maxlower = max(ecc_lower.values())
+        if old_upp < current_ecc:
+            minupper = min(ecc_upper.values())
 
         # update candidate set
         if compute == "diameter":
@@ -169,6 +179,7 @@ def _extrema_bounding(G, compute="diameter", weight=None):
                 i
                 for i in candidates
                 if ecc_upper[i] < maxlower
+                and ecc_lower[i] < maxlower
                 and (maxlower == maxupper or ecc_lower[i] > maxupper)
             }
         elif compute == "center":
@@ -176,6 +187,7 @@ def _extrema_bounding(G, compute="diameter", weight=None):
                 i
                 for i in candidates
                 if ecc_lower[i] > minupper
+                and ecc_upper[i] > minupper
                 and (minlower == minupper or ecc_upper[i] + 1 < 2 * minlower)
             }
         elif compute == "eccentricities":
@@ -185,6 +197,7 @@ def _extrema_bounding(G, compute="diameter", weight=None):
             raise ValueError(msg)
 
         ruled_out.update(i for i in candidates if ecc_lower[i] == ecc_upper[i])
+        ruled_out.add(current)
         candidates -= ruled_out
 
         #        for i in ruled_out:
