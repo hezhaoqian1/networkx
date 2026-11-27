@@ -188,7 +188,7 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
             u, dist = queue.popleft()
             for v, attr in R_succ[u].items():
                 if attr["capacity"] - attr["flow"] > 0:
-                    if v in parents:
+                    if v in vertex_dist:
                         if vertex_dist[v] == dist + 1:
                             parents[v].append(u)
                     else:
@@ -221,10 +221,24 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                 for u, v in pairwise(path):
                     flow = min(flow, R_pred[u][v]["capacity"] - R_pred[u][v]["flow"])
                 for u, v in pairwise(reversed(path)):
-                    R_pred[v][u]["flow"] += flow
-                    R_pred[u][v]["flow"] -= flow
+                    attr_fwd = R_pred[v][u]
+                    attr_rev = R_pred[u][v]
+                    saturated = False
+                    if attr_fwd["capacity"] - attr_fwd["flow"] <= flow:
+                        cap = attr_fwd["capacity"]
+                        attr_fwd["flow"] = cap
+                        attr_rev["flow"] = -cap
+                        saturated = True
+                    else:
+                        attr_fwd["flow"] += flow
+                        attr_rev["flow"] -= flow
+                        if attr_fwd["capacity"] - attr_fwd["flow"] <= 0:
+                            cap = attr_fwd["capacity"]
+                            attr_fwd["flow"] = cap
+                            attr_rev["flow"] = -cap
+                            saturated = True
                     # Find the proper node to continue the search
-                    if R_pred[v][u]["capacity"] - R_pred[v][u]["flow"] == 0:
+                    if saturated:
                         parents[v].popleft()
                         while path[-1] != v:
                             path.pop()

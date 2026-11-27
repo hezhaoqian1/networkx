@@ -602,6 +602,78 @@ def test_shortest_augmenting_path_two_phase():
     assert R.graph["flow_value"] == k
 
 
+def _assert_dinitz_float_invariants(G, s, t):
+    R = dinitz(G, s, t)
+    flow_val = R.graph["flow_value"]
+    ek_val = nx.maximum_flow_value(G, s, t, flow_func=edmonds_karp)
+    pp_val = nx.maximum_flow_value(G, s, t, flow_func=preflow_push)
+    assert flow_val == pytest.approx(ek_val, abs=1e-9)
+    assert flow_val == pytest.approx(pp_val, abs=1e-9)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=dinitz)
+    assert flow_val_pub == pytest.approx(flow_val, abs=1e-9)
+    for node in G:
+        if node in (s, t):
+            continue
+        outflow = sum(flow_dict[node].values())
+        inflow = sum(flow_dict[u].get(node, 0) for u in G)
+        assert outflow == pytest.approx(inflow, abs=1e-9)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_dinitz_float_capacity_overshoot(graph_cls):
+    # Two-phase augmentation on edge ("s", "a") with capacity 0.45:
+    # 0.15 + (0.45 - 0.15) == 0.45000000000000007 (+1 ULP overshoot).
+    G = graph_cls(
+        [
+            ("s", "a", {"capacity": 0.45}),
+            ("a", "t", {"capacity": 0.15}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_dinitz_float_invariants(G, "s", "t")
+
+
+def test_dinitz_float_capacity_opposite_sign_overshoot():
+    # Opposite-sign augmentation on ("b", "a") with capacity 0.3 and prior
+    # flow -0.1: -0.1 + (0.3 - (-0.1)) == 0.30000000000000004 (+1 ULP).
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.1}),
+            ("a", "b", {"capacity": 0.1}),
+            ("b", "t", {"capacity": 0.1}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.3}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_dinitz_float_invariants(G, "s", "t")
+
+
+def test_dinitz_float_capacity_opposite_sign_undershoot():
+    # Opposite-sign augmentation on ("b", "a") with capacity 0.1 and prior
+    # flow -0.6: -0.6 + (0.1 - (-0.6)) == 0.09999999999999998 (-1 ULP).
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.6}),
+            ("a", "b", {"capacity": 0.6}),
+            ("b", "t", {"capacity": 0.6}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.1}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_dinitz_float_invariants(G, "s", "t")
+
+
 class TestCutoff:
     def test_cutoff(self):
         k = 5
