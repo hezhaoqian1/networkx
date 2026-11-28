@@ -2,6 +2,7 @@ import math
 import time
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from random import Random
 
 import pytest
@@ -674,12 +675,8 @@ class TestFloyd:
         assert dist[0][1] == 2
 
 
-def test_floyd_warshall_tree_decimal_neg_inf_into_zero_cycle_acyclic():
-    # A complete K_4 Decimal graph with a Decimal("-Infinity") edge would
-    # contain a negative cycle via any finite return edge to 0, while
-    # floyd_warshall_predecessor_and_distance raises TypeError on missing
-    # Decimal edges (float("inf") + Decimal). floyd_warshall_tree skips inf
-    # entries and exercises Decimal("-Infinity") propagation on exact fallback.
+@pytest.mark.parametrize("floyd_fn", floyd_fns)
+def test_floyd_warshall_decimal_neg_inf_into_zero_cycle_acyclic(floyd_fn):
     G = nx.DiGraph()
     G.add_weighted_edges_from(
         [
@@ -689,7 +686,7 @@ def test_floyd_warshall_tree_decimal_neg_inf_into_zero_cycle_acyclic():
             (3, 2, Decimal("-1")),
         ]
     )
-    pred, dist = nx.floyd_warshall_tree(G)
+    pred, dist = floyd_fn(G)
     assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
     assert _timed_reconstruct_path(1, 2, pred) == [1, 2]
     assert dist[0][2] == Decimal("-Infinity")
@@ -956,6 +953,466 @@ def test_floyd_warshall_numpy_neg_inf_3cycle_with_isolated_node_raises():
         warnings.simplefilter("error")
         with pytest.raises(nx.NetworkXUnbounded):
             nx.floyd_warshall_numpy(G)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_float64_rounding_missed_negative_3cycle(floyd_fn):
+    if floyd_fn is nx.floyd_warshall_numpy:
+        pytest.importorskip("numpy")
+    # Exact cycle sum is (2**54 + 4) - (2**53 + 8) - (2**53 - 3) == -1 < 0,
+    # while float64 FW in node order [2, 0, 1] rounds every diagonal up to 0.0
+    # with acyclic predecessors.
+    G = nx.DiGraph()
+    G.add_nodes_from([2, 0, 1])
+    G.add_weighted_edges_from(
+        [
+            (0, 1, float(2**54 + 4)),
+            (1, 2, float(-(2**53 + 8))),
+            (2, 0, float(-(2**53 - 3))),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        floyd_fn(G)
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        pytest.param([(0, 1, 2**53), (1, 0, -(2**53 + 1))], id="int"),
+        pytest.param(
+            [(0, 1, Decimal("1.0")), (1, 0, Decimal("-1.00000000000000000001"))],
+            id="decimal",
+        ),
+        pytest.param(
+            [(0, 1, Fraction(1, 1)), (1, 0, Fraction(-(10**20 + 1), 10**20))],
+            id="fraction",
+        ),
+    ],
+)
+def test_floyd_warshall_numpy_exact_negative_2cycle_raises(edges):
+    pytest.importorskip("numpy")
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(edges)
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_np_float64_negative_dag_no_exact_fallback(
+    monkeypatch, floyd_fn
+):
+    np = pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    orig_exact = dense._floyd_warshall_exact
+    exact_calls = 0
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    orig_nec = nx.negative_edge_cycle
+    nec_calls = 0
+
+    def _spy_nec(*args, **kwargs):
+        nonlocal nec_calls
+        nec_calls += 1
+        return orig_nec(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "_floyd_warshall_exact", _spy_exact)
+    monkeypatch.setattr(nx, "negative_edge_cycle", _spy_nec)
+
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, np.float64(-1.5)),
+            (1, 2, np.float64(2.5)),
+            (0, 2, np.float64(2.0)),
+            (2, 3, np.float64(-0.5)),
+        ]
+    )
+    res = floyd_fn(G)
+    assert exact_calls == 0
+    assert nec_calls == 0
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert res[0, 1] == -1.5
+        assert res[0, 2] == 1.0
+        assert res[0, 3] == 0.5
+        assert res[3, 0] == np.inf
+    elif floyd_fn is nx.floyd_warshall:
+        assert res[0][1] == -1.5
+        assert res[0][2] == 1.0
+        assert res[0][3] == 0.5
+        assert res[3][0] == math.inf
+    else:
+        pred, dist = res
+        assert dist[0][1] == -1.5
+        assert dist[0][2] == 1.0
+        assert dist[0][3] == 0.5
+        assert dist[3][0] == math.inf
+        assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+    ],
+)
+def test_floyd_warshall_mixed_large_int_and_float_dag_preserves_types(floyd_fn):
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, 2**53 + 1), (0, 2, -1.0)])
+    res = floyd_fn(G)
+    dist = res if floyd_fn is nx.floyd_warshall else res[1]
+    assert type(dist[0][1]) is int and dist[0][1] == 2**53 + 1
+    assert type(dist[0][2]) is float and dist[0][2] == -1.0
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+    ],
+)
+def test_floyd_warshall_mixed_fraction_large_int_and_float_dag_preserves_types(
+    floyd_fn,
+):
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, Fraction(1, 3)), (0, 2, -1.0), (0, 3, 2**53 + 1)])
+    res = floyd_fn(G)
+    dist = res if floyd_fn is nx.floyd_warshall else res[1]
+    assert type(dist[0][1]) is Fraction and dist[0][1] == Fraction(1, 3)
+    assert type(dist[0][2]) is float and dist[0][2] == -1.0
+    assert type(dist[0][3]) is int and dist[0][3] == 2**53 + 1
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+    ],
+)
+def test_floyd_warshall_mixed_huge_fraction_and_float_dag_no_overflow(floyd_fn):
+    huge = Fraction(-(10**400), 1)
+    G_base = nx.DiGraph()
+    G_base.add_weighted_edges_from([(0, 1, huge), (0, 2, -1.0)])
+    res_base = floyd_fn(G_base)
+    dist_base = res_base if floyd_fn is nx.floyd_warshall else res_base[1]
+    assert type(dist_base[0][1]) is Fraction and dist_base[0][1] == huge
+    assert type(dist_base[0][2]) is float and dist_base[0][2] == -1.0
+
+    G_extra = nx.DiGraph()
+    G_extra.add_weighted_edges_from([(0, 1, huge), (0, 2, -1.0), (1, 3, 1.0)])
+    res_extra = floyd_fn(G_extra)
+    dist_extra = res_extra if floyd_fn is nx.floyd_warshall else res_extra[1]
+    assert type(dist_extra[0][1]) is Fraction and dist_extra[0][1] == huge
+    assert type(dist_extra[0][2]) is float and dist_extra[0][2] == -1.0
+    assert dist_extra[0][3] == -math.inf
+
+
+def test_floyd_warshall_numpy_midloop_neginf_overflow_dag():
+    np = pytest.importorskip("numpy")
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, -1e308), (1, 2, -1e308), (2, 3, 1.0)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        A = nx.floyd_warshall_numpy(G)
+    assert not np.any(np.isnan(A))
+    assert A[0].tolist() == [0.0, -1e308, -math.inf, -math.inf]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["simple_cycle_15", "doubling_scc_15", "doubling_scc_with_isolated_15"],
+)
+def test_floyd_warshall_numpy_exponential_doubling_overflow_cycle(case):
+    pytest.importorskip("numpy")
+    G = nx.DiGraph()
+    if case == "simple_cycle_15":
+        G.add_weighted_edges_from([(i, (i + 1) % 15, -1e305) for i in range(15)])
+    elif case == "doubling_scc_15":
+        # 15-node directed graph with no 2-cycles where a negative 3-cycle
+        # closes early and doubles exponentially (2**k) across iterations 3..14,
+        # overflowing float64 to -inf even though 15 * (-1e305) is well within range.
+        G.add_weighted_edges_from([(0, 1, -1e305), (1, 2, -1e305), (2, 0, -1e305)])
+        for k in range(3, 15):
+            G.add_weighted_edges_from([(2, k, -1e305), (k, 0, -1e305)])
+    else:
+        # Same exponential 2**k doubling with an isolated node so unguarded
+        # (-inf) + (+inf) produces NaN and wipes the negative diagonal.
+        G.add_weighted_edges_from([(0, 1, -1e305), (1, 2, -1e305), (2, 0, -1e305)])
+        for k in range(3, 14):
+            G.add_weighted_edges_from([(2, k, -1e305), (k, 0, -1e305)])
+        G.add_node(14)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.floyd_warshall_numpy(G)
+
+
+@pytest.mark.parametrize(
+    ("graph_cls", "edges"),
+    [
+        pytest.param(
+            nx.DiGraph,
+            [(0, 0, {"weight": Decimal("-1e-400")})],
+            id="dir_self_decimal",
+        ),
+        pytest.param(
+            nx.Graph,
+            [(0, 1, {"weight": Decimal("-1e-400")})],
+            id="undir_decimal",
+        ),
+        pytest.param(
+            nx.DiGraph,
+            [
+                (0, 1, {"weight": Decimal("-1e-400")}),
+                (1, 0, {"weight": Decimal("0")}),
+            ],
+            id="dir_2cycle_decimal",
+        ),
+        pytest.param(
+            nx.DiGraph,
+            [(0, 0, {"weight": Fraction(-1, 10**400)})],
+            id="dir_self_fraction",
+        ),
+        pytest.param(
+            nx.Graph,
+            [(0, 1, {"weight": Fraction(-1, 10**400)})],
+            id="undir_fraction",
+        ),
+        pytest.param(
+            nx.DiGraph,
+            [
+                (0, 1, {"weight": Fraction(-1, 10**400)}),
+                (1, 0, {"weight": Fraction(0)}),
+            ],
+            id="dir_2cycle_fraction",
+        ),
+    ],
+)
+def test_floyd_warshall_numpy_underflow_negative_cycle_raises(graph_cls, edges):
+    pytest.importorskip("numpy")
+    G = graph_cls(edges)
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G)
+
+
+def test_floyd_warshall_numpy_neg_zero_float_not_unbounded_no_fallback(monkeypatch):
+    pytest.importorskip("numpy")
+
+    orig_nec = nx.negative_edge_cycle
+    nec_calls = 0
+
+    def _spy_nec(*args, **kwargs):
+        nonlocal nec_calls
+        nec_calls += 1
+        return orig_nec(*args, **kwargs)
+
+    monkeypatch.setattr(nx, "negative_edge_cycle", _spy_nec)
+
+    G = nx.Graph([(0, 1, {"weight": -0.0})])
+    A = nx.floyd_warshall_numpy(G)
+    assert nec_calls == 0
+    assert A[0, 1] == 0.0
+    assert A[1, 0] == 0.0
+    assert A[0, 0] == 0.0
+    assert A[1, 1] == 0.0
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        pytest.param(
+            [
+                (0, 1, {"weight": Decimal("1e400")}),
+                (1, 2, {"weight": Decimal("-1e400")}),
+                (2, 0, {"weight": Decimal("-1")}),
+            ],
+            id="decimal",
+        ),
+        pytest.param(
+            [
+                (0, 1, {"weight": Fraction(10**400, 1)}),
+                (1, 2, {"weight": Fraction(-(10**400), 1)}),
+                (2, 0, {"weight": Fraction(-1, 1)}),
+            ],
+            id="fraction",
+        ),
+    ],
+)
+def test_floyd_warshall_numpy_overflow_negative_cycle_raises(edges):
+    pytest.importorskip("numpy")
+    G = nx.DiGraph(edges)
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G)
+
+
+@pytest.mark.parametrize(
+    ("graph_nodes", "nodelist"),
+    [
+        pytest.param([2, 0, 1], [1, 0, 2], id="permuted_nodelist_1_0_2"),
+        pytest.param([0, 1, 2], [2, 0, 1], id="permuted_nodelist_2_0_1"),
+    ],
+)
+def test_floyd_warshall_numpy_float64_rounding_missed_negative_3cycle_nodelist(
+    graph_nodes, nodelist
+):
+    pytest.importorskip("numpy")
+    G = nx.DiGraph()
+    G.add_nodes_from(graph_nodes)
+    G.add_weighted_edges_from(
+        [
+            (0, 1, float(2**54 + 4)),
+            (1, 2, float(-(2**53 + 8))),
+            (2, 0, float(-(2**53 - 3))),
+        ]
+    )
+    assert list(G) != nodelist
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G, nodelist=nodelist)
+
+
+@pytest.mark.parametrize(
+    ("graph_nodes", "nodelist"),
+    [
+        pytest.param(
+            [6, 5, 0, 4, 3, 2, 1],
+            [1, 2, 3, 4, 0, 5, 6],
+            id="reversed_nodelist",
+        ),
+        pytest.param(
+            [0, 1, 2, 3, 4, 5, 6],
+            [1, 2, 3, 4, 0, 6, 5],
+            id="permuted_nodelist",
+        ),
+    ],
+)
+def test_floyd_warshall_numpy_early_break_false_alarm_nodelist(graph_nodes, nodelist):
+    np = pytest.importorskip("numpy")
+    # 5-node positive cycle (exact sum +1) whose float64 diagonal turns
+    # negative before node 0 is processed in nodelist order, triggering an
+    # early loop break with upstream/downstream paths still unrelaxed.
+    G = nx.DiGraph()
+    G.add_nodes_from(graph_nodes)
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 2**53),
+            (1, 2, 1),
+            (2, 3, 1),
+            (3, 4, -(2**53)),
+            (4, 0, -1),
+            (4, 5, 7),
+            (6, 0, 3),
+        ]
+    )
+    assert list(G) != nodelist
+    A = nx.floyd_warshall_numpy(G, nodelist=nodelist)
+    dist = nx.floyd_warshall(G)
+    expected = np.array(
+        [[dist[u][v] for v in nodelist] for u in nodelist], dtype=A.dtype
+    )
+    assert np.array_equal(A, expected)
+    idx = {u: i for i, u in enumerate(nodelist)}
+    assert A[idx[6], idx[5]] == 12.0
+    assert A[idx[0], idx[4]] == 2.0
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_spfa_polish_avoids_exact_fallback(monkeypatch, floyd_fn):
+    if floyd_fn is nx.floyd_warshall_numpy:
+        np = pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    # In node order [3, 2, 1, 0, 4], FW parenthesizes
+    # h[2] = -0.1 + -0.2 = -0.30000000000000004 and
+    # h[3] = -0.1 + (-0.2 + -0.3) = -0.6, leaving a 1-ULP violation on (2, 3)
+    # since h[2] + (-0.3) < h[3]. SPFA polish inside _verify_johnson_potential
+    # repairs h[3] and propagates across (3, 4) so neither _floyd_warshall_exact
+    # nor nx.negative_edge_cycle is needed.
+    G = nx.DiGraph()
+    G.add_nodes_from([3, 2, 1, 0, 4])
+    G.add_weighted_edges_from([(0, 1, -0.1), (1, 2, -0.2), (2, 3, -0.3), (3, 4, -0.25)])
+
+    orig_neff = dense._needs_exact_float_fallback
+    neff_results = []
+
+    def _spy_neff(*args, **kwargs):
+        result = orig_neff(*args, **kwargs)
+        neff_results.append(result)
+        return result
+
+    orig_exact = dense._floyd_warshall_exact
+    exact_calls = 0
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    orig_nec = nx.negative_edge_cycle
+    nec_calls = 0
+
+    def _spy_nec(*args, **kwargs):
+        nonlocal nec_calls
+        nec_calls += 1
+        return orig_nec(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "_needs_exact_float_fallback", _spy_neff)
+    monkeypatch.setattr(dense, "_floyd_warshall_exact", _spy_exact)
+    monkeypatch.setattr(nx, "negative_edge_cycle", _spy_nec)
+
+    res = floyd_fn(G)
+    assert neff_results == [True, False]
+    assert exact_calls == 0
+    assert nec_calls == 0
+    if floyd_fn is nx.floyd_warshall_numpy:
+        idx = {u: i for i, u in enumerate(G)}
+        assert math.isclose(res[idx[0], idx[3]], -0.6, rel_tol=1e-15, abs_tol=0.0)
+        assert math.isclose(res[idx[0], idx[4]], -0.85, rel_tol=1e-15, abs_tol=0.0)
+        assert res[idx[4], idx[0]] == np.inf
+    elif floyd_fn is nx.floyd_warshall:
+        assert math.isclose(res[0][3], -0.6, rel_tol=1e-15, abs_tol=0.0)
+        assert math.isclose(res[0][4], -0.85, rel_tol=1e-15, abs_tol=0.0)
+        assert res[4][0] == math.inf
+    else:
+        pred, dist = res
+        assert math.isclose(dist[0][3], -0.6, rel_tol=1e-15, abs_tol=0.0)
+        assert math.isclose(dist[0][4], -0.85, rel_tol=1e-15, abs_tol=0.0)
+        assert dist[4][0] == math.inf
+        assert _timed_reconstruct_path(0, 4, pred) == [0, 1, 2, 3, 4]
 
 
 def test_exact_cycle_is_negative_mixed_decimal_and_numpy_float32():

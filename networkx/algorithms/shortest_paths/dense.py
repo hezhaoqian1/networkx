@@ -1,7 +1,8 @@
 """Floyd-Warshall algorithm for shortest paths."""
 
 import math
-from collections import defaultdict
+import sys
+from collections import defaultdict, deque
 from decimal import Decimal
 from fractions import Fraction
 from numbers import Integral
@@ -13,6 +14,7 @@ from networkx.algorithms.shortest_paths.weighted import (
     _exact_cycle_is_negative,
     _fraction_to_float,
     _is_nan,
+    _needs_exact_float_fallback,
     _to_fraction,
     _weight_function,
 )
@@ -65,26 +67,194 @@ def _has_inexact_or_large_int_weight(G, weight):
     return False
 
 
+def _dist_to_float(d):
+    """Convert a distance value to float without overflowing on huge exact values."""
+    if type(d) is float:
+        return d
+    if type(d) is int:
+        try:
+            return float(d)
+        except OverflowError:
+            return -math.inf if d < 0 else math.inf
+    if isinstance(d, Fraction):
+        return _fraction_to_float(d)
+    if isinstance(d, Integral):
+        d_int = int(d)
+        try:
+            return float(d_int)
+        except OverflowError:
+            return -math.inf if d_int < 0 else math.inf
+    if _is_nan(d):
+        return math.nan
+    try:
+        return float(d)
+    except OverflowError:
+        return -math.inf if d < 0 else math.inf
+
+
+def _edge_w_weight(u, v, w):
+    """Weight adapter reading pre-evaluated edge weights from ``edge_w``."""
+    return w
+
+
+def _compute_johnson_potential(G, dist):
+    """Compute ``h[v] = min_u dist[u][v]`` without mutating ``dist``."""
+    h = dict.fromkeys(G, 0)
+    for u in G:
+        du = dist.get(u)
+        if du is None:
+            continue
+        for v, d_uv in du.items():
+            if not _is_nan(d_uv) and d_uv < h[v]:
+                h[v] = d_uv
+    return h
+
+
+def _verify_johnson_potential(G_succ, weight_fn, h):
+    """Return True if float64 distances with potential ``h`` may hide a negative cycle.
+
+    First checks ``_needs_exact_float_fallback`` directly on ``h``. Because
+    Floyd-Warshall sums along paths in node-order parenthesizations, float64
+    non-associativity can leave 1-ULP ``h[u] + w < h[v]`` mismatches on normal
+    negative-edge graphs without negative cycles. When the direct check fails,
+    performs a bounded SPFA polish on ``h`` and re-verifies with
+    ``_needs_exact_float_fallback``. Any finite potential passing
+    ``_needs_exact_float_fallback`` proves no negative cycle exists.
+    """
+    if not _needs_exact_float_fallback(G_succ, weight_fn, h, h):
+        return False
+
+    inf = float("inf")
+    isfinite = math.isfinite
+    for u, hu in h.items():
+        if type(hu) is float:
+            if not isfinite(hu):
+                return True
+        elif type(hu) is int:
+            if hu > _MAX_EXACT_FLOAT_INT or hu < -_MAX_EXACT_FLOAT_INT:
+                return True
+            h[u] = float(hu)
+        elif isinstance(hu, float):
+            hu = float(hu)
+            if not isfinite(hu):
+                return True
+            h[u] = hu
+        elif isinstance(hu, Integral):
+            hu_int = int(hu)
+            if hu_int > _MAX_EXACT_FLOAT_INT or hu_int < -_MAX_EXACT_FLOAT_INT:
+                return True
+            h[u] = float(hu_int)
+        else:
+            return True
+
+    q = deque()
+    in_q = set()
+    changed = False
+    for u in h:
+        hu = h[u]
+        for v, e in G_succ[u].items():
+            w_e = weight_fn(u, v, e)
+            if type(w_e) is float:
+                if w_e != w_e or w_e == inf:
+                    continue
+                w = w_e
+            elif type(w_e) is int:
+                if w_e > _MAX_EXACT_FLOAT_INT or w_e < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                w = float(w_e)
+            elif isinstance(w_e, float):
+                w = float(w_e)
+                if w != w or w == inf:
+                    continue
+            elif isinstance(w_e, Integral):
+                w_int = int(w_e)
+                if w_int > _MAX_EXACT_FLOAT_INT or w_int < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                w = float(w_int)
+            else:
+                if _is_nan(w_e) or w_e == inf:
+                    continue
+                return True
+            if not isfinite(w):
+                return True
+            if u == v:
+                if w < 0.0:
+                    return True
+                continue
+            s = hu + w
+            if not isfinite(s):
+                return True
+            if s < h[v]:
+                h[v] = s
+                changed = True
+                if v not in in_q:
+                    q.append(v)
+                    in_q.add(v)
+
+    if not changed:
+        return True
+
+    budget = 4 * len(h)
+    pops = 0
+    while q:
+        pops += 1
+        if pops > budget:
+            return True
+        u = q.popleft()
+        in_q.remove(u)
+        hu = h[u]
+        for v, e in G_succ[u].items():
+            if u == v:
+                continue
+            w_e = weight_fn(u, v, e)
+            if type(w_e) is float:
+                if w_e != w_e or w_e == inf:
+                    continue
+                w = w_e
+            elif type(w_e) is int:
+                w = float(w_e)
+            elif isinstance(w_e, float):
+                w = float(w_e)
+                if w != w or w == inf:
+                    continue
+            elif isinstance(w_e, Integral):
+                w = float(int(w_e))
+            else:
+                if _is_nan(w_e) or w_e == inf:
+                    continue
+                return True
+            s = hu + w
+            if not isfinite(s):
+                return True
+            if s < h[v]:
+                h[v] = s
+                if v not in in_q:
+                    q.append(v)
+                    in_q.add(v)
+
+    return _needs_exact_float_fallback(G_succ, weight_fn, h, h)
+
+
 def _floyd_warshall_exact(G, edge_w):
     """Exact Fraction Floyd-Warshall fallback for inexact negative-weight drift.
 
-    Every entry stores ``(flag, key, hops)`` where finite distances use
-    ``(0, Fraction, hops)`` and ``-inf`` distances use ``(-1, hops, hops)``.
-    Relaxations compare ``(flag, key)`` so finite paths compare by exact
-    ``Fraction`` weight while ``-inf`` relaxations strictly reduce exact hop
-    count and cannot cycle in ``pred``, and any ``-inf`` or negative
-    ``Fraction`` on the diagonal raises ``NetworkXUnbounded``. Direct ``NaN``
-    and ``+inf`` edges are preserved without participating in relaxations.
+    Every entry stores ``(flag, key, hops, tag, ftype)`` where finite distances
+    use ``(0, Fraction, hops, tag, ftype)`` and ``-inf`` distances use
+    ``(-1, hops, hops, tag, ftype)``. Type tags follow the lattice
+    ``0=int/Integral, 1=Fraction, 2=float/subclass, 3=Decimal`` so each
+    ``(u, v)`` pair preserves its own path numeric representation. Relaxations
+    compare ``(flag, key)`` so finite paths compare by exact ``Fraction``
+    weight while ``-inf`` relaxations strictly reduce exact hop count and
+    cannot cycle in ``pred``, and any ``-inf`` or negative ``Fraction`` on the
+    diagonal raises ``NetworkXUnbounded``. Direct ``NaN`` and ``+inf`` edges
+    are preserved without participating in relaxations.
     """
     nodes = list(G)
-    zero_val = (0, _FRAC_ZERO, 0)
+    zero_val = (0, _FRAC_ZERO, 0, 0, None)
     exact_dist = {u: {u: zero_val} for u in nodes}
     exact_pred = {u: {} for u in nodes}
     nan_edges = {}
     pos_inf_edges = {}
-
-    has_decimal = False
-    inexact_types = set()
 
     for u, nbrs in edge_w.items():
         ed_u = exact_dist[u]
@@ -93,18 +263,17 @@ def _floyd_warshall_exact(G, edge_w):
             if u == v:
                 continue
             if isinstance(w, Decimal):
-                has_decimal = True
                 if w.is_nan():
                     nan_edges[(u, v)] = w
                     continue
                 if w.is_infinite():
                     if w < 0:
-                        ed_u[v] = (-1, 1, 1)
+                        ed_u[v] = (-1, 1, 1, 3, None)
                         ep_u[v] = u
                     else:
                         pos_inf_edges[(u, v)] = w
                     continue
-                ed_u[v] = (0, Fraction(w), 1)
+                ed_u[v] = (0, Fraction(w), 1, 3, None)
                 ep_u[v] = u
             else:
                 if w != w:  # NaN
@@ -114,12 +283,20 @@ def _floyd_warshall_exact(G, edge_w):
                     pos_inf_edges[(u, v)] = w
                     continue
                 if w == -math.inf:
-                    ed_u[v] = (-1, 1, 1)
+                    ed_u[v] = (-1, 1, 1, 2, type(w))
                     ep_u[v] = u
                     continue
-                if type(w) is not int and not isinstance(w, (Integral, Fraction)):
-                    inexact_types.add(type(w))
-                ed_u[v] = (0, _to_fraction(w), 1)
+                tw = type(w)
+                if tw is int:
+                    ed_u[v] = (0, Fraction(w), 1, 0, None)
+                elif tw is float:
+                    ed_u[v] = (0, Fraction(w), 1, 2, float)
+                elif isinstance(w, Integral):
+                    ed_u[v] = (0, Fraction(int(w)), 1, 0, None)
+                elif isinstance(w, Fraction):
+                    ed_u[v] = (0, w if tw is Fraction else Fraction(w), 1, 1, None)
+                else:
+                    ed_u[v] = (0, _to_fraction(w), 1, 2, tw)
                 ep_u[v] = u
 
     for w in nodes:
@@ -135,30 +312,38 @@ def _floyd_warshall_exact(G, edge_w):
             d_uw = ed_u.get(w)
             if d_uw is None:
                 continue
-            f1, k1, h1 = d_uw
+            f1, k1, h1, t1, ft1 = d_uw
             ep_u = exact_pred[u]
             for v, d_wv in ed_w_items:
-                f2, k2, h2 = d_wv
+                f2, k2, h2, t2, ft2 = d_wv
                 hops = h1 + h2
                 if f1 == 0 and f2 == 0:
-                    cand = (0, k1 + k2, hops)
+                    cand_flag = 0
+                    cand_key = k1 + k2
                 else:
-                    cand = (-1, hops, hops)
+                    cand_flag = -1
+                    cand_key = hops
                 old = ed_u.get(v)
-                if old is None or (cand[0], cand[1]) < (old[0], old[1]):
-                    if u == v and (cand[0] < 0 or cand[1] < 0):
+                if (
+                    old is None
+                    or cand_flag < old[0]
+                    or (cand_flag == old[0] and cand_key < old[1])
+                ):
+                    if u == v and (cand_flag < 0 or cand_key < 0):
                         raise nx.NetworkXUnbounded("Negative cycle detected.")
-                    ed_u[v] = cand
+                    if t1 >= t2:
+                        tag = t1
+                        if tag == 2:
+                            ftype = ft1 if (t2 != 2 or ft1 is ft2) else float
+                        else:
+                            ftype = None
+                    else:
+                        tag = t2
+                        ftype = ft2 if tag == 2 else None
+                    ed_u[v] = (cand_flag, cand_key, hops, tag, ftype)
                     ep_u[v] = ep_w[v]
 
-    # Convert exact distances back to the caller's numeric representation.
-    single_float_type = (
-        next(iter(inexact_types))
-        if (not has_decimal and len(inexact_types) == 1)
-        else None
-    )
-    neg_inf_val = Decimal("-Infinity") if has_decimal else -math.inf
-
+    # Convert exact distances back to each pair's path numeric representation.
     inf = float("inf")
     out_dist = defaultdict(lambda: defaultdict(lambda: float("inf")))
     out_pred = defaultdict(dict)
@@ -174,15 +359,23 @@ def _floyd_warshall_exact(G, edge_w):
             if entry is None:
                 du[v] = inf
                 continue
-            flag, q, _ = entry
+            flag, q, _, tag, ftype = entry
             if flag < 0:
-                du[v] = neg_inf_val
-            elif has_decimal:
+                if tag == 3:
+                    du[v] = Decimal("-Infinity")
+                elif tag == 2 and ftype is not float:
+                    du[v] = ftype(-math.inf)
+                else:
+                    du[v] = -math.inf
+            elif tag == 0:
+                du[v] = int(q.numerator)
+            elif tag == 1:
+                du[v] = q
+            elif tag == 3:
                 du[v] = Decimal(q.numerator) / Decimal(q.denominator)
-            elif single_float_type is not None and single_float_type is not float:
-                du[v] = single_float_type(_fraction_to_float(q))
             else:
-                du[v] = _fraction_to_float(q)
+                val = _fraction_to_float(q)
+                du[v] = val if ftype is float else ftype(val)
             out_pred[u][v] = ep_u[v]
 
     for (u, v), w in pos_inf_edges.items():
@@ -244,6 +437,11 @@ def _verify_or_fallback(G, pred, dist, edge_w, force_exact=False):
             for node in chain:
                 state[node] = 2
 
+    if not needs_exact:
+        h = _compute_johnson_potential(G, dist)
+        if _verify_johnson_potential(edge_w, _edge_w_weight, h):
+            needs_exact = True
+
     if needs_exact:
         return _floyd_warshall_exact(G, edge_w)
     return dict(pred), dict(dist)
@@ -263,7 +461,11 @@ def _init_pred_dist(G, weight):
     has_inexact = False
     has_large_int = False
     has_decimal = False
-    max_safe_int = _MAX_EXACT_FLOAT_INT // max(len(G), 1)
+    has_huge_exact = False
+    n = max(len(G), 1)
+    max_safe_int = _MAX_EXACT_FLOAT_INT // n
+    max_safe_float_int = int(sys.float_info.max) // (2 * n)
+    max_safe_frac = sys.float_info.max / (2 * n)
     for u, unbr in G._adj.items():
         du = dist[u]
         for v, e_attr in unbr.items():
@@ -275,38 +477,65 @@ def _init_pred_dist(G, weight):
                 if tc is int:
                     if not has_neg and cost < 0:
                         has_neg = True
-                    if not has_large_int and (
+                    if not has_huge_exact and (
                         cost > max_safe_int or cost < -max_safe_int
                     ):
                         has_large_int = True
+                        if u != v and (
+                            cost > max_safe_float_int or cost < -max_safe_float_int
+                        ):
+                            has_huge_exact = True
                 elif tc is float:
+                    has_inexact = True
+                    if not has_neg and cost < 0:
+                        has_neg = True
+                elif isinstance(cost, float):
                     has_inexact = True
                     if not has_neg and cost < 0:
                         has_neg = True
                 elif isinstance(cost, Integral):
                     if not has_neg and cost < 0:
                         has_neg = True
-                    if not has_large_int and abs(int(cost)) > max_safe_int:
-                        has_large_int = True
+                    if not has_huge_exact:
+                        c_int = int(cost)
+                        if c_int > max_safe_int or c_int < -max_safe_int:
+                            has_large_int = True
+                            if u != v and (
+                                c_int > max_safe_float_int
+                                or c_int < -max_safe_float_int
+                            ):
+                                has_huge_exact = True
+                elif isinstance(cost, Fraction):
+                    if not has_neg and cost < 0:
+                        has_neg = True
+                    if u != v and not has_huge_exact:
+                        try:
+                            f_cost = float(cost)
+                        except OverflowError:
+                            has_huge_exact = True
+                        else:
+                            if not math.isfinite(f_cost) or abs(f_cost) > max_safe_frac:
+                                has_huge_exact = True
                 else:
                     if not has_neg and not _is_nan(cost) and cost < 0:
                         has_neg = True
-                    if not isinstance(cost, Fraction):
-                        has_inexact = True
-                        if u != v and isinstance(cost, Decimal):
-                            has_decimal = True
+                    has_inexact = True
+                    if u != v and isinstance(cost, Decimal):
+                        has_decimal = True
         if u in du:
             d_uu = du[u]
             if not _is_nan(d_uu) and d_uu < 0:  # negative self loop
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     edge_w = (
         {u: dict(d) for u, d in dist.items()}
-        if (has_inexact and has_neg) or has_decimal
+        if (has_inexact and has_neg) or has_decimal or has_huge_exact
         else None
     )
     for u in G:
         dist[u][u] = 0
-    force_exact = edge_w is not None and (has_large_int or has_decimal)
+    force_exact = edge_w is not None and (
+        has_large_int or has_decimal or has_huge_exact
+    )
     return pred, dist, edge_w, force_exact
 
 
@@ -381,22 +610,41 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
 
     # To handle cases when an edge has weight=0, we must make sure that
     # nonedges are not given the value 0 as well.
-    A = nx.to_numpy_array(
-        G, nodelist, multigraph_weight=min, weight=weight, nonedge=np.inf
-    )
+    try:
+        A = nx.to_numpy_array(
+            G, nodelist, multigraph_weight=min, weight=weight, nonedge=np.inf
+        )
+    except OverflowError:
+        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
+        nodes = list(G) if nodelist is None else nodelist
+        return np.array(
+            [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
+            dtype=float,
+        )
     n, m = A.shape
     if np.any(np.diag(A) < 0):
         raise nx.NetworkXUnbounded("Negative cycle detected.")
-    if np.any(A < 0):
-        with np.errstate(invalid="ignore"):
+    has_neg = bool(np.any(A < 0))
+    has_neg_zero = not has_neg and bool(np.any(np.signbit(A)))
+    if has_neg:
+        with np.errstate(invalid="ignore", over="ignore"):
             if not G.is_directed() or np.any(A + A.T < 0):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     np.fill_diagonal(A, 0)  # diagonal elements should be zero
-    if np.any(np.isneginf(A)):
-        with np.errstate(invalid="ignore"):
+    if has_neg:
+        if np.any(A <= -sys.float_info.max / (2 * max(n, 1))):
+            with np.errstate(invalid="ignore", over="ignore"):
+                for i in range(n):
+                    if A[i, i] < 0:
+                        break
+                    cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
+                    A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
+        else:
             for i in range(n):
-                cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
-                A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
+                if A[i, i] < 0:
+                    break
+                # The second term has the same shape as A due to broadcasting
+                A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     else:
         for i in range(n):
             # The second term has the same shape as A due to broadcasting
@@ -407,8 +655,23 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
             nodes = list(G) if nodelist is None else nodelist
-            A = np.array([[dist[u][v] for v in nodes] for u in nodes], dtype=A.dtype)
+            A = np.array(
+                [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
+                dtype=A.dtype,
+            )
         else:
+            raise nx.NetworkXUnbounded("Negative cycle detected.")
+    elif (has_neg or has_neg_zero) and _has_inexact_or_large_int_weight(G, weight):
+        nodes = list(G) if nodelist is None else nodelist
+        h_arr = (
+            np.where(np.isnan(A), np.inf, A).min(axis=0)
+            if np.any(np.isnan(A))
+            else A.min(axis=0)
+        )
+        h = dict(zip(nodes, h_arr.tolist()))
+        if _verify_johnson_potential(
+            G._adj, _weight_function(G, weight), h
+        ) and nx.negative_edge_cycle(G, weight=weight):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     return A
 
@@ -643,6 +906,8 @@ def floyd_warshall_predecessor_and_distance(G, weight="weight"):
         return _floyd_warshall_exact(G, edge_w)
     for w in G:
         dist_w = dist[w]  # save recomputation
+        if edge_w is None and dist_w[w] < 0:
+            raise nx.NetworkXUnbounded("Negative cycle detected.")
         for u in G:
             dist_u = dist[u]  # save recomputation
             for v in G:
