@@ -232,6 +232,61 @@ def _capacity_function(G, capacity):
     return lambda u, v, data: data.get(capacity, inf)
 
 
+def _equals_exact_int(val, target):
+    """Return True if `val` equals the Python int `target` without lossy coercion."""
+    t_val = type(val)
+    if t_val is int or t_val is float:
+        return val == target
+    dtype = getattr(val, "dtype", None)
+    if dtype is not None and dtype.kind == "f":
+        try:
+            int_val = int(val)
+        except (OverflowError, ValueError):
+            return False
+        return int_val == target and val == int_val
+    return val == target
+
+
+def _exact_int_pair_as_type(cap_int, template):
+    """Return `(fwd, rev)` equal to `(cap_int, -cap_int)` in `type(template)` if exact.
+
+    Falls back to Python `int` `(cap_int, -cap_int)` when `type(template)` is
+    unsigned or cannot represent `cap_int` and `-cap_int` without precision loss.
+    """
+    neg_cap = -cap_int
+    target_type = type(template)
+    if target_type is int:
+        return cap_int, neg_cap
+    if target_type is float:
+        try:
+            converted = float(cap_int)
+        except OverflowError:
+            return cap_int, neg_cap
+        if converted == cap_int:
+            return converted, converted if cap_int == 0 else -converted
+        return cap_int, neg_cap
+    dtype = getattr(template, "dtype", None)
+    if dtype is not None:
+        if dtype.kind == "u":
+            return cap_int, neg_cap
+        if dtype.kind == "f":
+            # Guard narrow IEEE-754 NumPy floats against RuntimeWarning on overflow cast.
+            if dtype.itemsize == 2 and abs(cap_int) > 65504:
+                return cap_int, neg_cap
+            if dtype.itemsize == 4 and abs(cap_int) > 0xFFFFFF << 104:
+                return cap_int, neg_cap
+    try:
+        converted = target_type(cap_int)
+        neg_converted = converted if cap_int == 0 else -converted
+    except (OverflowError, TypeError, ValueError):
+        return cap_int, neg_cap
+    if _equals_exact_int(converted, cap_int) and _equals_exact_int(
+        neg_converted, neg_cap
+    ):
+        return converted, neg_converted
+    return cap_int, neg_cap
+
+
 def _augment_residual_edge(attr_fwd, attr_rev, flow):
     """Push `flow` along a residual edge pair and clamp saturation on float drift.
 
@@ -239,31 +294,111 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
     """
     cap = attr_fwd["capacity"]
     old_flow = attr_fwd["flow"]
+    old_rev = attr_rev["flow"]
+    t_flow = type(flow)
+    if t_flow is not int and t_flow is not float:
+        dtype = getattr(flow, "dtype", None)
+        if dtype is not None and dtype.kind == "u":
+            flow = int(flow)
+    t_old = type(old_flow)
+    if t_old is not int and t_old is not float:
+        dtype = getattr(old_flow, "dtype", None)
+        if dtype is not None and dtype.kind == "u":
+            old_flow = int(old_flow)
+    t_rev = type(old_rev)
+    if t_rev is not int and t_rev is not float:
+        dtype = getattr(old_rev, "dtype", None)
+        if dtype is not None and dtype.kind == "u":
+            old_rev = int(old_rev)
+    t_cap = type(cap)
+    if t_cap is not int and t_cap is not float:
+        dtype = getattr(cap, "dtype", None)
+        if dtype is not None and dtype.kind == "u":
+            cap = int(cap)
+            t_cap = int
     saturated = cap - old_flow <= flow
     new_flow = old_flow + flow
-    new_rev = attr_rev["flow"] - flow
+    new_rev = old_rev - flow
     if not saturated:
         saturated = new_flow >= cap
     if saturated:
-        if type(cap) is int:
-            if new_flow != cap or new_rev != -cap:
-                cap = type(new_flow)(cap)
-                attr_fwd["flow"] = cap
-                attr_rev["flow"] = cap if cap == 0 else -cap
+        if t_cap is int:
+            t_new = type(new_flow)
+            if t_new is int and type(new_rev) is int:
+                if new_flow != cap or new_rev != -cap:
+                    attr_fwd["flow"] = cap
+                    attr_rev["flow"] = -cap
+                    return True
+            elif t_new is float and type(new_rev) is float:
+                if new_flow != cap or new_rev != -cap:
+                    try:
+                        converted = float(cap)
+                    except OverflowError:
+                        converted = None
+                    if converted is not None and converted == cap:
+                        attr_fwd["flow"] = converted
+                        attr_rev["flow"] = converted if cap == 0 else -converted
+                    else:
+                        attr_fwd["flow"] = cap
+                        attr_rev["flow"] = -cap
+                    return True
+            elif not (
+                _equals_exact_int(new_flow, cap) and _equals_exact_int(new_rev, -cap)
+            ):
+                attr_fwd["flow"], attr_rev["flow"] = _exact_int_pair_as_type(
+                    cap, new_flow
+                )
                 return True
-        elif type(cap) is float:
-            if new_flow != cap or new_rev != -cap:
-                attr_fwd["flow"] = cap
-                attr_rev["flow"] = cap if cap == 0 else -cap
+        elif t_cap is float:
+            t_new = type(new_flow)
+            if (t_new is float and type(new_rev) is float) or (
+                t_new is int and type(new_rev) is int
+            ):
+                if new_flow != cap or new_rev != -cap:
+                    attr_fwd["flow"] = cap
+                    attr_rev["flow"] = cap if cap == 0 else -cap
+                    return True
+            else:
+                fwd_exact = (
+                    cap == int(new_flow)
+                    if isinstance(new_flow, Integral)
+                    else new_flow == cap
+                )
+                neg_cap = cap if cap == 0 else -cap
+                rev_exact = (
+                    neg_cap == int(new_rev)
+                    if isinstance(new_rev, Integral)
+                    else new_rev == neg_cap
+                )
+                if not (fwd_exact and rev_exact):
+                    attr_fwd["flow"] = cap
+                    attr_rev["flow"] = neg_cap
+                    return True
+        elif isinstance(cap, Integral):
+            cap_int = int(cap)
+            if not (
+                _equals_exact_int(new_flow, cap_int)
+                and _equals_exact_int(new_rev, -cap_int)
+            ):
+                attr_fwd["flow"], attr_rev["flow"] = _exact_int_pair_as_type(
+                    cap_int, new_flow
+                )
                 return True
         else:
-            is_integral = isinstance(cap, Integral)
-            neg_cap = -int(cap) if is_integral else -cap
-            if new_flow != cap or new_rev != neg_cap:
-                if is_integral:
-                    cap = type(new_flow)(int(cap))
+            fwd_exact = (
+                _equals_exact_int(cap, int(new_flow))
+                if isinstance(new_flow, Integral)
+                else new_flow == cap
+            )
+            neg_cap = cap if cap == 0 else -cap
+            rev_exact = (
+                _equals_exact_int(neg_cap, int(new_rev))
+                if isinstance(new_rev, Integral)
+                else new_rev == neg_cap
+            )
+            if not (fwd_exact and rev_exact):
                 attr_fwd["flow"] = cap
-                attr_rev["flow"] = cap if cap == 0 else -cap
+                attr_rev["flow"] = neg_cap
                 return True
     attr_fwd["flow"] = new_flow
     attr_rev["flow"] = new_rev

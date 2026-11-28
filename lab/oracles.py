@@ -7,8 +7,10 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from functools import partial
+from numbers import Integral
 from typing import Any
 
 import numpy as np
@@ -81,24 +83,50 @@ def _make_discrepancy(
     )
 
 
-def _is_nan(x: float) -> bool:
-    """Return True if ``x`` is NaN without OverflowError on huge Python ints."""
-    return False if type(x) is int else math.isnan(x)
+_Number = int | float | Decimal | Fraction
 
 
-def _is_inf(x: float) -> bool:
-    """Return True if ``x`` is ±inf without OverflowError on huge Python ints."""
-    return False if type(x) is int else math.isinf(x)
+def _is_nan(x: _Number) -> bool:
+    """Return True if ``x`` is NaN without OverflowError or sNaN ValueError."""
+    if isinstance(x, (int, Fraction)):
+        return False
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return math.isnan(x)
 
 
-def _is_finite(x: float) -> bool:
-    """Return True if ``x`` is finite without OverflowError on huge Python ints."""
-    return True if type(x) is int else math.isfinite(x)
+def _is_inf(x: _Number) -> bool:
+    """Return True if ``x`` is ±inf without OverflowError or Decimal overflow."""
+    if isinstance(x, (int, Fraction)):
+        return False
+    if isinstance(x, Decimal):
+        return x.is_infinite()
+    return math.isinf(x)
+
+
+def _is_finite(x: _Number) -> bool:
+    """Return True if ``x`` is finite without OverflowError or Decimal overflow."""
+    if isinstance(x, (int, Fraction)):
+        return True
+    if isinstance(x, Decimal):
+        return x.is_finite()
+    return math.isfinite(x)
+
+
+def _to_fraction(x: _Number) -> Fraction:
+    """Convert a finite scalar to an exact :class:`fractions.Fraction`."""
+    if isinstance(x, Fraction):
+        return x
+    if isinstance(x, (int, float, Decimal)):
+        return Fraction(x)
+    if isinstance(x, Integral):
+        return Fraction(int(x))
+    return Fraction(float(x))
 
 
 def _num_close(
-    a: float,
-    b: float,
+    a: _Number,
+    b: _Number,
     *,
     tol: float = FLOAT_TOL,
     exact: bool = False,
@@ -112,7 +140,15 @@ def _num_close(
         return a == b
     if a == b:
         return True
-    return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+    if not (isinstance(a, Decimal) or isinstance(b, Decimal)):
+        try:
+            return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+        except OverflowError:
+            pass
+    fa = _to_fraction(a)
+    fb = _to_fraction(b)
+    ftol = Fraction(tol)
+    return abs(fa - fb) <= max(ftol * max(abs(fa), abs(fb)), ftol)
 
 
 def _zero_heuristic(_u: Any, _v: Any) -> int:
