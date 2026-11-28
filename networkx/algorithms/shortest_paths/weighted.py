@@ -176,6 +176,7 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
     inf = float("inf")
     isfinite = math.isfinite
     max_neg_err = {}
+    slacks = {}
     for u in reached:
         du = dist[u]
         if type(du) is float:
@@ -185,9 +186,19 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
             if du > _MAX_EXACT_FLOAT_INT or du < -_MAX_EXACT_FLOAT_INT:
                 return True
             du = float(du)
+        elif isinstance(du, float):
+            du = float(du)
+            if not isfinite(du):
+                return True
+        elif isinstance(du, Integral):
+            du_int = int(du)
+            if du_int > _MAX_EXACT_FLOAT_INT or du_int < -_MAX_EXACT_FLOAT_INT:
+                return True
+            du = float(du_int)
         else:
             return True
         abs_du = -du if du < 0.0 else du
+        u_slacks = [] if max_neg_err else None
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
             if type(w_e) is float:
@@ -198,6 +209,15 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 if w_e > _MAX_EXACT_FLOAT_INT or w_e < -_MAX_EXACT_FLOAT_INT:
                     return True
                 w = float(w_e)
+            elif isinstance(w_e, float):
+                w = float(w_e)
+                if w != w or w == inf:
+                    continue
+            elif isinstance(w_e, Integral):
+                w_int = int(w_e)
+                if w_int > _MAX_EXACT_FLOAT_INT or w_int < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                w = float(w_int)
             else:
                 if _is_nan(w_e) or w_e == inf:
                     continue
@@ -216,6 +236,15 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 if dv > _MAX_EXACT_FLOAT_INT or dv < -_MAX_EXACT_FLOAT_INT:
                     return True
                 dv = float(dv)
+            elif isinstance(dv, float):
+                dv = float(dv)
+                if not isfinite(dv):
+                    return True
+            elif isinstance(dv, Integral):
+                dv_int = int(dv)
+                if dv_int > _MAX_EXACT_FLOAT_INT or dv_int < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                dv = float(dv_int)
             else:
                 return True
             s = du + w
@@ -228,6 +257,12 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                     neg_err = -err
                     if neg_err > max_neg_err.get(u, 0.0):
                         max_neg_err[u] = neg_err
+                if u_slacks is not None and u != v:
+                    u_slacks.append((v, 0.0))
+            elif u_slacks is not None and u != v:
+                u_slacks.append((v, s - dv))
+        if u_slacks is not None:
+            slacks[u] = u_slacks
 
     if not max_neg_err:
         return False
@@ -240,36 +275,78 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
     if not isfinite(bound):
         return True
 
+    def _as_float(x):
+        if type(x) is float:
+            return x
+        if type(x) is int:
+            return float(x)
+        if isinstance(x, Integral):
+            return float(int(x))
+        return float(x)
+
     # Plain 3-color cycle-existence DFS over reached edges with s - d[v] <= bound.
     state = {}
     for start in reached:
         if state.get(start, 0) != 0:
             continue
         state[start] = 1
-        stack_nodes = [start]
-        stack_iters = [iter(G_succ[start].items())]
-        while stack_nodes:
-            u = stack_nodes[-1]
-            try:
-                v, e = next(stack_iters[-1])
-            except StopIteration:
-                done = stack_nodes.pop()
-                stack_iters.pop()
-                state[done] = 2
-                continue
-            if v == u or v not in reached:
-                continue
-            w_e = weight(u, v, e)
-            if _is_nan(w_e) or w_e == inf:
-                continue
-            s = float(dist[u]) + float(w_e)
-            if s - float(dist[v]) > bound:
-                continue
+        u_sl = slacks.get(start)
+        if u_sl is not None:
+            stack = [(start, iter(u_sl), True, 0.0)]
+        else:
+            stack = [
+                (start, iter(G_succ[start].items()), False, _as_float(dist[start]))
+            ]
+        while stack:
+            u, it, cached, du = stack[-1]
+            if cached:
+                try:
+                    v, slack = next(it)
+                except StopIteration:
+                    stack.pop()
+                    state[u] = 2
+                    continue
+                if slack > bound:
+                    continue
+            else:
+                try:
+                    v, e = next(it)
+                except StopIteration:
+                    stack.pop()
+                    state[u] = 2
+                    continue
+                if v == u or v not in reached:
+                    continue
+                w_e = weight(u, v, e)
+                if type(w_e) is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    w = w_e
+                elif type(w_e) is int:
+                    w = float(w_e)
+                elif isinstance(w_e, float):
+                    w = float(w_e)
+                    if w != w or w == inf:
+                        continue
+                elif isinstance(w_e, Integral):
+                    w = float(int(w_e))
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    w = float(w_e)
+                s = du + w
+                if s - _as_float(dist[v]) > bound:
+                    continue
             st = state.get(v, 0)
             if st == 0:
                 state[v] = 1
-                stack_nodes.append(v)
-                stack_iters.append(iter(G_succ[v].items()))
+                v_sl = slacks.get(v)
+                if v_sl is not None:
+                    stack.append((v, iter(v_sl), True, 0.0))
+                else:
+                    stack.append(
+                        (v, iter(G_succ[v].items()), False, _as_float(dist[v]))
+                    )
             elif st == 1:
                 return True
     return False
@@ -1465,19 +1542,9 @@ def bellman_ford_predecessor_and_distance(
     if source not in G:
         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
     weight = _weight_function(G, weight)
-    if G.is_multigraph():
-        if any(
-            not _is_nan(w) and w < 0
-            for u, v, k, d in nx.selfloop_edges(G, keys=True, data=True)
-            for w in (weight(u, v, {k: d}),)
-        ):
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
-    else:
-        if any(
-            not _is_nan(w) and w < 0
-            for u, v, d in nx.selfloop_edges(G, data=True)
-            for w in (weight(u, v, d),)
-        ):
+    for u in nx.nodes_with_selfloops(G):
+        w = weight(u, u, G._adj[u][u])
+        if w is not None and not _is_nan(w) and w < 0:
             raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     dist = {source: 0}
@@ -1485,8 +1552,6 @@ def bellman_ford_predecessor_and_distance(
 
     if len(G) == 1:
         return pred, dist
-
-    weight = _weight_function(G, weight)
 
     dist = _bellman_ford(
         G, [source], weight, pred=pred, dist=dist, target=target, heuristic=heuristic
@@ -1636,8 +1701,9 @@ def _inner_bellman_ford_exact(
     recent_update = {}
     neg_inf_in = defaultdict(set)
 
-    has_decimal = False
-    inexact_types = set()
+    # Type lattice: 0=int/Integral, 1=Fraction, 2=float/subclass, 3=Decimal.
+    node_tag = {}
+    node_ftype = {}
 
     q = deque()
     in_q = set()
@@ -1652,20 +1718,36 @@ def _inner_bellman_ford_exact(
             if d0.is_infinite():
                 if d0 > 0:
                     continue
-                has_decimal = True
                 exact_dist[s] = (-1, 0)
             else:
-                has_decimal = True
                 exact_dist[s] = (0, Fraction(d0))
+            node_tag[s] = 3
         else:
             if d0 != d0 or d0 == inf:
                 continue
             if d0 == -inf:
                 exact_dist[s] = (-1, 0)
+                node_tag[s] = 2
+                node_ftype[s] = type(d0)
             else:
-                if type(d0) is not int and not isinstance(d0, (Integral, Fraction)):
-                    inexact_types.add(type(d0))
-                exact_dist[s] = (0, _to_fraction(d0))
+                td0 = type(d0)
+                if td0 is int:
+                    exact_dist[s] = (0, Fraction(d0))
+                    node_tag[s] = 0
+                elif td0 is float:
+                    exact_dist[s] = (0, Fraction(d0))
+                    node_tag[s] = 2
+                    node_ftype[s] = float
+                elif isinstance(d0, Integral):
+                    exact_dist[s] = (0, Fraction(int(d0)))
+                    node_tag[s] = 0
+                elif isinstance(d0, Fraction):
+                    exact_dist[s] = (0, Fraction(d0))
+                    node_tag[s] = 1
+                else:
+                    exact_dist[s] = (0, _to_fraction(d0))
+                    node_tag[s] = 2
+                    node_ftype[s] = td0
         if s not in in_q:
             q.append(s)
             in_q.add(s)
@@ -1676,7 +1758,6 @@ def _inner_bellman_ford_exact(
         edges = parsed_adj.get(u)
         if edges is not None:
             return edges
-        nonlocal has_decimal
         edges = []
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
@@ -1686,22 +1767,26 @@ def _inner_bellman_ford_exact(
                 if w_e.is_infinite():
                     if w_e > 0:
                         continue
-                    has_decimal = True
-                    edges.append((v, True, None))
+                    edges.append((v, True, None, 3, None))
                 else:
-                    has_decimal = True
-                    edges.append((v, False, Fraction(w_e)))
+                    edges.append((v, False, Fraction(w_e), 3, None))
             else:
                 if w_e != w_e or w_e == inf:
                     continue
                 if w_e == -inf:
-                    edges.append((v, True, None))
+                    edges.append((v, True, None, 2, type(w_e)))
                 else:
-                    if type(w_e) is not int and not isinstance(
-                        w_e, (Integral, Fraction)
-                    ):
-                        inexact_types.add(type(w_e))
-                    edges.append((v, False, _to_fraction(w_e)))
+                    tw = type(w_e)
+                    if tw is int:
+                        edges.append((v, False, Fraction(w_e), 0, None))
+                    elif tw is float:
+                        edges.append((v, False, Fraction(w_e), 2, float))
+                    elif isinstance(w_e, Integral):
+                        edges.append((v, False, Fraction(int(w_e)), 0, None))
+                    elif isinstance(w_e, Fraction):
+                        edges.append((v, False, Fraction(w_e), 1, None))
+                    else:
+                        edges.append((v, False, _to_fraction(w_e), 2, tw))
         parsed_adj[u] = edges
         return edges
 
@@ -1710,7 +1795,8 @@ def _inner_bellman_ford_exact(
         u = q.popleft()
         in_q.remove(u)
         fu, ku = exact_dist[u]
-        for v, w_neg_inf, w_frac in _get_edges(u):
+        tag_u = node_tag[u]
+        for v, w_neg_inf, w_frac, w_tag, w_ftype in _get_edges(u):
             if w_neg_inf:
                 neg_inf_in[v].add(u)
                 cand = (-1, ku + 1 if fu < 0 else 1)
@@ -1755,6 +1841,17 @@ def _inner_bellman_ford_exact(
                 exact_pred[v] = [u]
                 exact_pred_sets.pop(v, None)
                 exact_pred_edge[v] = u
+                cand_tag = tag_u if tag_u >= w_tag else w_tag
+                node_tag[v] = cand_tag
+                if cand_tag == 2:
+                    if tag_u == 2:
+                        ft_u = node_ftype[u]
+                        if w_tag == 2:
+                            node_ftype[v] = ft_u if ft_u is w_ftype else float
+                        else:
+                            node_ftype[v] = ft_u
+                    else:
+                        node_ftype[v] = w_ftype
             elif cand == old:
                 s = exact_pred_sets.get(v)
                 if s is None:
@@ -1780,7 +1877,7 @@ def _inner_bellman_ford_exact(
             found_u = None
             while bfs_q and found_u is None:
                 a = bfs_q.popleft()
-                for b, _, _ in _get_edges(a):
+                for b, _, _, _, _ in _get_edges(a):
                     if b in srcs_u:
                         parent[b] = a
                         found_u = b
@@ -1803,7 +1900,7 @@ def _inner_bellman_ford_exact(
     if neg_inf_nodes:
         has_sub_neg = False
         for u in neg_inf_nodes:
-            for v, w_neg_inf, w_frac in _get_edges(u):
+            for v, w_neg_inf, w_frac, _, _ in _get_edges(u):
                 if v in neg_inf_nodes and not w_neg_inf and w_frac < 0:
                     has_sub_neg = True
                     break
@@ -1820,7 +1917,7 @@ def _inner_bellman_ford_exact(
                 u = sub_q.popleft()
                 sub_in_q.remove(u)
                 du = sub_dist[u]
-                for v, w_neg_inf, w_frac in _get_edges(u):
+                for v, w_neg_inf, w_frac, _, _ in _get_edges(u):
                     if v not in neg_inf_nodes or w_neg_inf:
                         continue
                     cand_d = du + w_frac
@@ -1842,25 +1939,30 @@ def _inner_bellman_ford_exact(
                         sub_dist[v] = cand_d
                         sub_pred_edge[v] = u
 
-    single_float_type = (
-        next(iter(inexact_types))
-        if (not has_decimal and len(inexact_types) == 1)
-        else None
-    )
-    neg_inf_val = Decimal("-Infinity") if has_decimal else -math.inf
-
     out_dist = {}
     for node, (flag, q_val) in exact_dist.items():
         if exact_pred_edge.get(node) is None and node in init_dist:
             out_dist[node] = init_dist[node]
-        elif flag < 0:
-            out_dist[node] = neg_inf_val
-        elif has_decimal:
-            out_dist[node] = Decimal(q_val.numerator) / Decimal(q_val.denominator)
-        elif single_float_type is not None and single_float_type is not float:
-            out_dist[node] = single_float_type(_fraction_to_float(q_val))
         else:
-            out_dist[node] = _fraction_to_float(q_val)
+            tag = node_tag[node]
+            if flag < 0:
+                if tag == 3:
+                    out_dist[node] = Decimal("-Infinity")
+                elif tag == 2:
+                    ft = node_ftype[node]
+                    out_dist[node] = -math.inf if ft is float else ft(-math.inf)
+                else:
+                    out_dist[node] = -math.inf
+            elif tag == 0:
+                out_dist[node] = int(q_val.numerator)
+            elif tag == 1:
+                out_dist[node] = q_val
+            elif tag == 3:
+                out_dist[node] = Decimal(q_val.numerator) / Decimal(q_val.denominator)
+            else:
+                ft = node_ftype[node]
+                val = _fraction_to_float(q_val)
+                out_dist[node] = val if ft is float else ft(val)
 
     for s in sources:
         if s not in out_dist and s in init_dist:
@@ -1975,6 +2077,10 @@ def _inner_bellman_ford(
             has_inexact = True
             if d0 == -inf:
                 has_neg_inf = True
+        elif isinstance(d0, float):
+            has_inexact = True
+            if d0 == -inf:
+                has_neg_inf = True
         elif isinstance(d0, Integral):
             if not has_large_int and abs(int(d0)) > max_safe_int:
                 has_large_int = True
@@ -2023,6 +2129,14 @@ def _inner_bellman_ford(
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
+                elif isinstance(w_e, float):
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
                 elif isinstance(w_e, Integral):
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -2046,10 +2160,17 @@ def _inner_bellman_ford(
                         dist_v = dist_u + w_e
                     except InvalidOperation:
                         continue
+                    except OverflowError:
+                        needs_exact = True
+                        break
                     if isinstance(dist_v, Decimal) and dist_v.is_nan():
                         continue
                 else:
-                    dist_v = dist_u + w_e
+                    try:
+                        dist_v = dist_u + w_e
+                    except OverflowError:
+                        needs_exact = True
+                        break
 
                 if dist_v < dist.get(v, inf):
                     # In this conditional branch we are updating the path with v.
@@ -2121,7 +2242,15 @@ def _inner_bellman_ford(
 
                 elif dist.get(v) is not None and dist_v == dist.get(v):
                     s = pred_sets.get(v)
-                    if prev_dist_u is not None and prev_dist_u + w_e == dist_v:
+                    if prev_dist_u is not None:
+                        try:
+                            prev_same = prev_dist_u + w_e == dist_v
+                        except OverflowError:
+                            needs_exact = True
+                            break
+                    else:
+                        prev_same = False
+                    if prev_same:
                         if s is None:
                             s = set(pred[v])
                             pred_sets[v] = s
@@ -2141,8 +2270,8 @@ def _inner_bellman_ford(
         else:
             skipped.add(u)
 
-    if has_inexact and has_neg:
-        if not needs_exact and (has_large_int or has_non_float_inexact or has_neg_inf):
+    if not needs_exact and has_inexact and has_neg:
+        if has_large_int or has_non_float_inexact or has_neg_inf:
             needs_exact = True
 
         # 1. Check strict-improvement predecessor pointers first: any cycle
@@ -2200,6 +2329,16 @@ def _inner_bellman_ford(
                         stack_nodes.append(p)
                         stack_iters.append(iter(pred.get(p, ())))
                     elif st == 1:
+                        if p == stack_nodes[-1]:
+                            w_self = weight(p, p, G_succ[p][p])
+                            if not _is_nan(w_self):
+                                if w_self < 0:
+                                    pred_edge[p] = p
+                                    return p
+                                if w_self == 0:
+                                    continue
+                            needs_exact = True
+                            break
                         cycle = [p]
                         cycle.extend(reversed(stack_nodes[stack_pos[p] :]))
                         if _cycle_is_negative(G_succ, weight, cycle):
@@ -2216,18 +2355,18 @@ def _inner_bellman_ford(
         if not needs_exact and _needs_exact_float_fallback(G_succ, weight, dist, dist):
             needs_exact = True
 
-        if needs_exact:
-            return _inner_bellman_ford_exact(
-                G,
-                sources,
-                weight,
-                pred,
-                dist,
-                init_dist,
-                init_pred,
-                pred_edge,
-                heuristic,
-            )
+    if needs_exact:
+        return _inner_bellman_ford_exact(
+            G,
+            sources,
+            weight,
+            pred,
+            dist,
+            init_dist,
+            init_pred,
+            pred_edge,
+            heuristic,
+        )
 
     # successfully found shortest_path. No negative cycles found.
     return None
@@ -2764,19 +2903,9 @@ def goldberg_radzik(G, source, weight="weight"):
     if source not in G:
         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
     weight = _weight_function(G, weight)
-    if G.is_multigraph():
-        if any(
-            not _is_nan(w) and w < 0
-            for u, v, k, d in nx.selfloop_edges(G, keys=True, data=True)
-            for w in (weight(u, v, {k: d}),)
-        ):
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
-    else:
-        if any(
-            not _is_nan(w) and w < 0
-            for u, v, d in nx.selfloop_edges(G, data=True)
-            for w in (weight(u, v, d),)
-        ):
+    for u in nx.nodes_with_selfloops(G):
+        w = weight(u, u, G._adj[u][u])
+        if w is not None and not _is_nan(w) and w < 0:
             raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     if len(G) == 1:
@@ -2836,6 +2965,14 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
+                elif isinstance(w_e, float):
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
                 elif isinstance(w_e, Integral):
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -2858,10 +2995,17 @@ def goldberg_radzik(G, source, weight="weight"):
                         t_uv = d_u + w_e
                     except InvalidOperation:
                         continue
+                    except OverflowError:
+                        needs_exact = True
+                        return []
                     if isinstance(t_uv, Decimal) and t_uv.is_nan():
                         continue
                 else:
-                    t_uv = d_u + w_e
+                    try:
+                        t_uv = d_u + w_e
+                    except OverflowError:
+                        needs_exact = True
+                        return []
                 if t_uv < d[v]:
                     has_neg_rc = True
                     break
@@ -2899,6 +3043,14 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
+                elif isinstance(w_e, float):
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
                 elif isinstance(w_e, Integral):
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -2921,10 +3073,17 @@ def goldberg_radzik(G, source, weight="weight"):
                         t = d[u] + w_e
                     except InvalidOperation:
                         continue
+                    except OverflowError:
+                        needs_exact = True
+                        return []
                     if isinstance(t, Decimal) and t.is_nan():
                         continue
                 else:
-                    t = d[u] + w_e
+                    try:
+                        t = d[u] + w_e
+                    except OverflowError:
+                        needs_exact = True
+                        return []
                 d_v = d[v]
                 if t < d_v:
                     d[v] = t
@@ -2953,7 +3112,7 @@ def goldberg_radzik(G, source, weight="weight"):
     def relax(to_scan):
         """Relax out-edges of relabeled nodes."""
         nonlocal has_inexact, has_neg, has_large_int, has_decimal
-        nonlocal has_non_float_inexact, has_neg_inf
+        nonlocal has_non_float_inexact, has_neg_inf, needs_exact
         relabeled = set()
         # Scan nodes in to_scan in topological order and relax incident
         # out-edges. Add the relabeled nodes to labeled.
@@ -2970,6 +3129,14 @@ def goldberg_radzik(G, source, weight="weight"):
                     ):
                         has_large_int = True
                 elif tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
+                elif isinstance(w_e, float):
                     if w_e != w_e or w_e == inf:
                         continue
                     if not has_neg and w_e < 0:
@@ -2999,10 +3166,17 @@ def goldberg_radzik(G, source, weight="weight"):
                         t = d_u + w_e
                     except InvalidOperation:
                         continue
+                    except OverflowError:
+                        needs_exact = True
+                        return set()
                     if isinstance(t, Decimal) and t.is_nan():
                         continue
                 else:
-                    t = d_u + w_e
+                    try:
+                        t = d_u + w_e
+                    except OverflowError:
+                        needs_exact = True
+                        return set()
                 if t < d[v]:
                     d[v] = t
                     pred[v] = u
@@ -3020,6 +3194,8 @@ def goldberg_radzik(G, source, weight="weight"):
         if needs_exact:
             break
         relabeled = relax(to_scan)
+        if needs_exact:
+            break
         rounds += 1
         if has_inexact and rounds > max_rounds:
             needs_exact = True
@@ -3444,25 +3620,40 @@ def johnson(G, weight="weight"):
     # Calculate distance of shortest paths
     dist_bellman = _bellman_ford(G, list(G), weight, pred=pred, dist=dist)
 
+    def _all_pairs_bf_paths():
+        result = {}
+        for v in G:
+            paths = {v: [v]}
+            _bellman_ford(G, [v], weight, paths=paths)
+            result[v] = paths
+        return result
+
+    inf = float("inf")
+    if any(not _is_nan(d) and d == -inf for d in dist_bellman.values()):
+        return _all_pairs_bf_paths()
+
     # Update the weight function to take into account the Bellman--Ford
     # relaxation distances.
-    inf = float("inf")
-
     def new_weight(u, v, d):
         w_e = weight(u, v, d)
-        if isinstance(w_e, Decimal) and w_e.is_nan():
+        if w_e is None or _is_nan(w_e):
             return None
-        if not _is_nan(w_e) and w_e == inf:
+        if w_e == inf:
             return w_e
         try:
             w = w_e + dist_bellman[u] - dist_bellman[v]
         except InvalidOperation:
             return None
-        return 0 if not _is_nan(w) and w < 0 else w
+        if _is_nan(w):
+            return None
+        return 0 if w < 0 else w
 
     def dist_path(v):
         paths = {v: [v]}
         _dijkstra(G, v, new_weight, paths=paths)
         return paths
 
-    return {v: dist_path(v) for v in G}
+    try:
+        return {v: dist_path(v) for v in G}
+    except OverflowError:
+        return _all_pairs_bf_paths()

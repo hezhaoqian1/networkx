@@ -1586,13 +1586,16 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
                 (2, 1, {"weight": 0.0}),
                 (0, 3, {"weight": 0}),
                 (3, 1, {"weight": huge}),
+                (1, 4, {"weight": 0.0}),
             ]
         )
         _, dist_bf = nx.bellman_ford_predecessor_and_distance(G_ss, 0)
-        assert dist_bf[1] == -math.inf
+        assert type(dist_bf[1]) is Fraction and dist_bf[1] == huge
         assert dist_bf[2] == -1.0
+        assert dist_bf[4] == -math.inf
         _, dist_gr = nx.goldberg_radzik(G_ss, 0)
-        assert dist_gr[1] == -math.inf
+        assert type(dist_gr[1]) is Fraction and dist_gr[1] == huge
+        assert dist_gr[4] == -math.inf
         assert not nx.negative_edge_cycle(G_ss, heuristic=True)
         assert not nx.negative_edge_cycle(G_ss, heuristic=False)
 
@@ -1621,6 +1624,153 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
             _, dist_gr = nx.goldberg_radzik(G, 0)
             assert type(dist_gr[1]) is float and dist_gr[1] == 1e-16
             assert type(dist_gr[2]) is float and dist_gr[2] == 1.0
+
+    @pytest.mark.parametrize(
+        "func",
+        [nx.bellman_ford_predecessor_and_distance, nx.goldberg_radzik],
+    )
+    def test_multigraph_callable_weight_selfloop_key_lookup(self, func):
+        G = nx.MultiDiGraph()
+        G.add_edge(0, 0, key="a", w=5)
+        G.add_edge(0, 0, key="b", w=-2)
+        G.add_edge(0, 1, key="a", w=1)
+
+        def wf_key(u, v, d):
+            return d["a"]["w"]
+
+        _, dist = func(G, 0, weight=wf_key)
+        assert dist == {0: 0, 1: 1}
+
+    @pytest.mark.parametrize(
+        "func",
+        [nx.bellman_ford_predecessor_and_distance, nx.goldberg_radzik],
+    )
+    def test_multigraph_callable_weight_selfloop_aggregate(self, func):
+        G = nx.MultiDiGraph()
+        G.add_edge(0, 0, key="a", w=5)
+        G.add_edge(0, 0, key="b", w=-2)
+        G.add_edge(0, 1, key="a", w=1)
+
+        def wf_sum(u, v, d):
+            return sum(a["w"] for a in d.values())
+
+        _, dist = func(G, 0, weight=wf_sum)
+        assert dist == {0: 0, 1: 1}
+
+        G_neg = nx.MultiDiGraph()
+        G_neg.add_edge(0, 0, key="a", w=1)
+        G_neg.add_edge(0, 0, key="b", w=-5)
+        G_neg.add_edge(0, 1, key="a", w=1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            func(G_neg, 0, weight=wf_sum)
+
+    def test_np_float64_goldberg_radzik_fast_path_and_tiebreak(self, monkeypatch):
+        np = pytest.importorskip("numpy")
+        edges_py = [(0, 1, 1.0), (0, 2, 1.0), (1, 3, 0.0), (2, 4, -1.0), (3, 4, -1.0)]
+        G_py = nx.DiGraph()
+        G_py.add_weighted_edges_from(edges_py)
+        G_np = nx.DiGraph()
+        G_np.add_weighted_edges_from((u, v, np.float64(w)) for u, v, w in edges_py)
+
+        weighted_mod = nx.algorithms.shortest_paths.weighted
+        orig_exact = weighted_mod._inner_bellman_ford_exact
+        exact_calls = 0
+
+        def spy_exact(*args, **kwargs):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(weighted_mod, "_inner_bellman_ford_exact", spy_exact)
+
+        pred_py, dist_py = nx.goldberg_radzik(G_py, 0)
+        assert pred_py[4] == 3
+        assert exact_calls == 0
+
+        pred_np, dist_np = nx.goldberg_radzik(G_np, 0)
+        assert pred_np[4] == 3
+        assert pred_np == pred_py
+        assert dist_np == dist_py
+        assert exact_calls == 0
+
+    def test_np_float64_bellman_ford_fast_path(self, monkeypatch):
+        np = pytest.importorskip("numpy")
+        edges_py = [(0, 1, 1.0), (0, 2, 1.0), (1, 3, 0.0), (2, 4, -1.0), (3, 4, -1.0)]
+        G_np = nx.DiGraph()
+        G_np.add_weighted_edges_from((u, v, np.float64(w)) for u, v, w in edges_py)
+
+        weighted_mod = nx.algorithms.shortest_paths.weighted
+        orig_exact = weighted_mod._inner_bellman_ford_exact
+        exact_calls = 0
+
+        def spy_exact(*args, **kwargs):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(weighted_mod, "_inner_bellman_ford_exact", spy_exact)
+
+        pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(G_np, 0)
+        assert pred_bf == {0: [], 1: [0], 2: [0], 3: [1], 4: [2, 3]}
+        assert dist_bf == {0: 0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0.0}
+        assert exact_calls == 0
+
+    @pytest.mark.parametrize(
+        ("exact_weight", "expected_type"),
+        [
+            (2**53 + 1, int),
+            (Fraction(1, 3), Fraction),
+        ],
+    )
+    @pytest.mark.parametrize("algo", ["bellman_ford", "goldberg_radzik"])
+    def test_mixed_exact_and_float_dag_preserves_exact_type(
+        self, exact_weight, expected_type, algo
+    ):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": exact_weight}),
+                (0, 2, {"weight": -1.0}),
+            ]
+        )
+        if algo == "bellman_ford":
+            val = nx.bellman_ford_path_length(G, 0, 1)
+        else:
+            _, gr_dist = nx.goldberg_radzik(G, 0)
+            val = gr_dist[1]
+            assert type(gr_dist[2]) is float and gr_dist[2] == -1.0
+        assert type(val) is expected_type and val == exact_weight
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["bf_heuristic_false", "bf_heuristic_true", "single_source_bf"],
+    )
+    def test_zero_selfloop_does_not_trigger_exact_fallback(self, monkeypatch, mode):
+        G = nx.path_graph(50, create_using=nx.DiGraph)
+        G.add_edge(0, 0, weight=0.0)
+        G.add_edge(0, 1, weight=-1.0)
+
+        weighted_mod = nx.algorithms.shortest_paths.weighted
+        orig_exact = weighted_mod._inner_bellman_ford_exact
+        exact_calls = 0
+
+        def spy_exact(*args, **kwargs):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(weighted_mod, "_inner_bellman_ford_exact", spy_exact)
+
+        if mode == "bf_heuristic_false":
+            _, dist = nx.bellman_ford_predecessor_and_distance(G, 0, heuristic=False)
+        elif mode == "bf_heuristic_true":
+            _, dist = nx.bellman_ford_predecessor_and_distance(G, 0, heuristic=True)
+        else:
+            dist, _ = nx.single_source_bellman_ford(G, 0)
+
+        assert dist[0] == 0
+        assert dist[1] == -1.0
+        assert dist[49] == 47.0
+        assert exact_calls == 0
 
 
 class TestJohnsonAlgorithm(WeightedTestBase):
@@ -1734,4 +1884,87 @@ class TestJohnsonAlgorithm(WeightedTestBase):
                     path_len = sum(
                         G[x][y]["weight"] for x, y in nx.utils.pairwise(path)
                     )
-                    assert path_len == pytest.approx(fw[u][v], abs=1e-12)
+                    assert path_len == pytest.approx(fw[u][v], abs=1e-14)
+
+    def test_johnson_decimal_neg_inf(self):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("-Infinity")}),
+                (1, 2, {"weight": Decimal("1")}),
+            ]
+        )
+        assert nx.johnson(G) == {
+            0: {0: [0], 1: [0, 1], 2: [0, 1, 2]},
+            1: {1: [1], 2: [1, 2]},
+            2: {2: [2]},
+        }
+
+        G_cycle = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("-Infinity")}),
+                (1, 0, {"weight": Decimal("1")}),
+            ]
+        )
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.johnson(G_cycle)
+
+    def test_johnson_float_neg_inf(self):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": -math.inf}),
+                (0, 2, {"weight": 5.0}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        paths = nx.johnson(G)
+        assert paths[0][2] == [0, 1, 2]
+        assert paths == {
+            0: {0: [0], 1: [0, 1], 2: [0, 1, 2]},
+            1: {1: [1], 2: [1, 2]},
+            2: {2: [2]},
+        }
+
+    def test_johnson_nan_weight_ignored(self):
+        for nan_w, unit_w in (
+            (float("nan"), 1.0),
+            (Decimal("NaN"), Decimal("1.0")),
+            (Decimal("sNaN"), Decimal("1.0")),
+        ):
+            G = nx.DiGraph(
+                [
+                    (0, 1, {"weight": nan_w}),
+                    (0, 2, {"weight": unit_w}),
+                    (2, 1, {"weight": unit_w}),
+                ]
+            )
+            assert nx.johnson(G)[0][1] == [0, 2, 1]
+
+    def test_johnson_mixed_huge_fraction_and_int_float_no_overflow(self):
+        # Repro A: huge negative Fraction/int in dist_bellman mixed with float.
+        for huge_neg in (Fraction(-(10**400), 1), -(10**400)):
+            G_a = nx.DiGraph([(0, 1, {"weight": huge_neg}), (2, 1, {"weight": 1.0})])
+            assert nx.johnson(G_a) == {
+                0: {0: [0], 1: [0, 1]},
+                1: {1: [1]},
+                2: {2: [2], 1: [2, 1]},
+            }
+
+        # Repro B: negative float potential with huge positive integer edge.
+        G_b = nx.DiGraph([(0, 1, {"weight": -1.0}), (1, 2, {"weight": 10**400})])
+        assert nx.johnson(G_b) == {
+            0: {0: [0], 1: [0, 1], 2: [0, 1, 2]},
+            1: {1: [1], 2: [1, 2]},
+            2: {2: [2]},
+        }
+
+        # Repro C: all-positive (has_neg=False) mixed float and huge int.
+        G_c = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 2, {"weight": 10**400})])
+        _, dist_bf = nx.bellman_ford_predecessor_and_distance(G_c, 0)
+        assert dist_bf == {0: 0, 1: 1.0, 2: math.inf}
+        _, dist_gr = nx.goldberg_radzik(G_c, 0)
+        assert dist_gr == {0: 0, 1: 1.0, 2: math.inf}
+        assert nx.johnson(G_c) == {
+            0: {0: [0], 1: [0, 1], 2: [0, 1, 2]},
+            1: {1: [1], 2: [1, 2]},
+            2: {2: [2]},
+        }
