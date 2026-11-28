@@ -1,5 +1,6 @@
 import math
 from decimal import Decimal
+from fractions import Fraction
 from itertools import permutations
 
 import pytest
@@ -874,6 +875,95 @@ class TestMaxWeightMatching:
         else:
             assert m_max == set()
             assert edges_equal(m_min, {(1, 2)})
+
+    @pytest.mark.parametrize("nan_val", [Decimal("NaN"), Decimal("sNaN")])
+    def test_decimal_nan_with_finite_decimal_weights_no_crash(self, nan_val):
+        for edges in (
+            [(0, 1, nan_val), (1, 2, Decimal("2.0"))],
+            [(1, 2, Decimal("2.0")), (0, 1, nan_val)],
+        ):
+            G = nx.Graph()
+            G.add_weighted_edges_from(edges)
+            assert edges_equal(nx.max_weight_matching(G), {(1, 2)})
+            assert edges_equal(nx.max_weight_matching(G, maxcardinality=True), {(1, 2)})
+            assert edges_equal(nx.min_weight_matching(G), {(1, 2)})
+
+        G_first = nx.Graph()
+        G_first.add_weighted_edges_from(
+            [(0, 1, nan_val), (2, 3, Decimal("5.0")), (3, 4, Decimal("1.0"))]
+        )
+        G_last = nx.Graph()
+        G_last.add_weighted_edges_from(
+            [(2, 3, Decimal("5.0")), (3, 4, Decimal("1.0")), (0, 1, nan_val)]
+        )
+        m_min_first = nx.min_weight_matching(G_first)
+        m_min_last = nx.min_weight_matching(G_last)
+        for G, m_min in ((G_first, m_min_first), (G_last, m_min_last)):
+            assert edges_equal(nx.max_weight_matching(G), {(2, 3)})
+            m_maxcard = nx.max_weight_matching(G, maxcardinality=True)
+            assert nx.is_matching(G, m_maxcard)
+            maxcard_edges = {frozenset(e) for e in m_maxcard}
+            assert frozenset((2, 3)) in maxcard_edges
+            assert frozenset((3, 4)) not in maxcard_edges
+            assert nx.is_matching(G, m_min)
+            min_edges = {frozenset(e) for e in m_min}
+            assert frozenset((3, 4)) in min_edges
+            assert frozenset((2, 3)) not in min_edges
+        assert edges_equal(m_min_first, m_min_last)
+
+    def test_inf_weight_decimal_and_infinity_comparisons(self):
+        w = _InfWeight(0, Fraction(1, 2))
+        assert (w == Decimal("0.5")) is True
+        assert (w != Decimal("0.6")) is True
+        assert (w == Decimal("0.6")) is False
+        assert (w < Decimal("1.0")) is True
+        assert (w <= Decimal("0.5")) is True
+        assert (w > Decimal("0.25")) is True
+        assert (w >= Decimal("0.5")) is True
+        assert (Decimal("0.5") == w) is True
+        assert (Decimal("1.0") > w) is True
+        assert (Decimal("0.25") < w) is True
+        assert (Decimal("0.5") <= w) is True
+        assert (Decimal("0.5") >= w) is True
+
+        assert (_InfWeight(1, 0) == math.inf) is True
+        assert (_InfWeight(1, 0) == Decimal("Infinity")) is True
+        assert (_InfWeight(-1, 0) == -math.inf) is True
+        assert (_InfWeight(-1, 0) == Decimal("-Infinity")) is True
+        assert (_InfWeight(1, 0) > math.inf) is False
+        assert (_InfWeight(1, 0) >= math.inf) is True
+        assert (_InfWeight(1, 0) <= math.inf) is True
+        assert (_InfWeight(1, 0) < math.inf) is False
+        assert (_InfWeight(2, 0) > math.inf) is True
+        assert (_InfWeight(2, 0) > Decimal("Infinity")) is True
+        assert (_InfWeight(0, 100) < math.inf) is True
+        assert (_InfWeight(0, 100) < Decimal("Infinity")) is True
+        assert (_InfWeight(0, -100) > -math.inf) is True
+        assert (_InfWeight(0, -100) > Decimal("-Infinity")) is True
+        assert (_InfWeight(-2, 0) < -math.inf) is True
+        assert (_InfWeight(-2, 0) < Decimal("-Infinity")) is True
+
+    def test_inf_weight_truediv_preserves_int_inf_when_divisible(self):
+        r = _InfWeight(2, 1.5) / 2.0
+        assert type(r.inf) is int
+        assert r.inf == 1
+        assert type(r.fin) is float
+        assert r.fin == 0.75
+
+        r0 = _InfWeight(0, 3.0) / 2.0
+        assert type(r0.inf) is int
+        assert r0.inf == 0
+        assert type(r0.fin) is float
+        assert r0.fin == 1.5
+
+        r_odd = _InfWeight(1, 1.0) / 2.0
+        assert r_odd.inf == Fraction(1, 2)
+        assert r_odd.fin == 0.5
+
+        r_int_div = _InfWeight(4, 3.0) / 2
+        assert type(r_int_div.inf) is int
+        assert r_int_div.inf == 2
+        assert r_int_div.fin == 1.5
 
 
 class TestIsMatching:

@@ -1,5 +1,6 @@
 """Functions for computing and verifying matchings in a graph."""
 
+import sys
 from decimal import Decimal
 from fractions import Fraction
 from itertools import repeat
@@ -360,10 +361,54 @@ def min_weight_matching(G, weight="weight"):
     return max_weight_matching(InvG, maxcardinality=True, weight=weight)
 
 
+_INF = float("inf")
+_MAX_EXACT_FLOAT_INT = 1 << 53
+
+
 def _is_nan(x):
-    if type(x) is int:
+    t = type(x)
+    if t is int:
         return False
+    if t is float:
+        return x != x
     return x.is_nan() if isinstance(x, Decimal) else bool(x != x)
+
+
+def _coerce_cmp(other):
+    """Coerce a scalar comparison RHS to ``(inf_coeff, fin)``, ``None`` for NaN,
+    or ``NotImplemented`` for unsupported types.
+    """
+    t = type(other)
+    if t is int:
+        return (0, other)
+    if t is float:
+        if other != other:
+            return None
+        if other == _INF:
+            return (1, 0)
+        if other == -_INF:
+            return (-1, 0)
+        return (0, other)
+    if isinstance(other, Fraction):
+        return (0, other)
+    if isinstance(other, Decimal):
+        if other.is_nan():
+            return None
+        if other.is_infinite():
+            return (1, 0) if other > 0 else (-1, 0)
+        return (0, Fraction(other))
+    if isinstance(other, Integral):
+        return (0, int(other))
+    if isinstance(other, Real):
+        f = float(other)
+        if isnan(f):
+            return None
+        if f == _INF:
+            return (1, 0)
+        if f == -_INF:
+            return (-1, 0)
+        return (0, f)
+    return NotImplemented
 
 
 def _fin_add(a, b):
@@ -396,11 +441,25 @@ class _InfWeight:
         return bool(self.inf or self.fin)
 
     def __neg__(self):
-        return _InfWeight(-self.inf, float("nan") if _is_nan(self.fin) else -self.fin)
+        sf = self.fin
+        if type(sf) is float or type(sf) is int:
+            return _InfWeight(-self.inf, -sf)
+        return _InfWeight(-self.inf, float("nan") if _is_nan(sf) else -sf)
 
     def __add__(self, other):
-        if isinstance(other, _InfWeight):
-            return _InfWeight(self.inf + other.inf, _fin_add(self.fin, other.fin))
+        if type(other) is _InfWeight:
+            sf = self.fin
+            of = other.fin
+            if (type(sf) is float and type(of) is float) or (
+                type(sf) is int and type(of) is int
+            ):
+                return _InfWeight(self.inf + other.inf, sf + of)
+            return _InfWeight(self.inf + other.inf, _fin_add(sf, of))
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(self.inf, sf + other)
+            return _InfWeight(self.inf, _fin_add(sf, other))
         if isinstance(other, (int, float, Fraction)):
             return _InfWeight(self.inf, _fin_add(self.fin, other))
         if isinstance(other, Decimal):
@@ -409,6 +468,11 @@ class _InfWeight:
         return NotImplemented
 
     def __radd__(self, other):
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(self.inf, other + sf)
+            return _InfWeight(self.inf, _fin_add(other, sf))
         if isinstance(other, (int, float, Fraction)):
             return _InfWeight(self.inf, _fin_add(other, self.fin))
         if isinstance(other, Decimal):
@@ -417,8 +481,19 @@ class _InfWeight:
         return NotImplemented
 
     def __sub__(self, other):
-        if isinstance(other, _InfWeight):
-            return _InfWeight(self.inf - other.inf, _fin_sub(self.fin, other.fin))
+        if type(other) is _InfWeight:
+            sf = self.fin
+            of = other.fin
+            if (type(sf) is float and type(of) is float) or (
+                type(sf) is int and type(of) is int
+            ):
+                return _InfWeight(self.inf - other.inf, sf - of)
+            return _InfWeight(self.inf - other.inf, _fin_sub(sf, of))
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(self.inf, sf - other)
+            return _InfWeight(self.inf, _fin_sub(sf, other))
         if isinstance(other, (int, float, Fraction)):
             return _InfWeight(self.inf, _fin_sub(self.fin, other))
         if isinstance(other, Decimal):
@@ -427,6 +502,11 @@ class _InfWeight:
         return NotImplemented
 
     def __rsub__(self, other):
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(-self.inf, other - sf)
+            return _InfWeight(-self.inf, _fin_sub(other, sf))
         if isinstance(other, (int, float, Fraction)):
             return _InfWeight(-self.inf, _fin_sub(other, self.fin))
         if isinstance(other, Decimal):
@@ -435,12 +515,24 @@ class _InfWeight:
         return NotImplemented
 
     def __mul__(self, other):
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(self.inf * other, sf * other)
+            fin_mul = float("nan") if _is_nan(sf) else sf * other
+            return _InfWeight(self.inf * other, fin_mul)
         if isinstance(other, int):
             fin_mul = float("nan") if _is_nan(self.fin) else self.fin * other
             return _InfWeight(self.inf * other, fin_mul)
         return NotImplemented
 
     def __rmul__(self, other):
+        if type(other) is int:
+            sf = self.fin
+            if type(sf) is float or type(sf) is int:
+                return _InfWeight(other * self.inf, other * sf)
+            fin_mul = float("nan") if _is_nan(sf) else other * sf
+            return _InfWeight(other * self.inf, fin_mul)
         if isinstance(other, int):
             fin_mul = float("nan") if _is_nan(self.fin) else other * self.fin
             return _InfWeight(other * self.inf, fin_mul)
@@ -460,73 +552,235 @@ class _InfWeight:
         if isinstance(other, (int, float, Fraction)):
             if _is_nan(other):
                 return _InfWeight(0, float("nan"))
-            denom = Fraction(other)
-            fin_div = (
-                float("nan")
-                if _is_nan(self.fin)
-                else (
-                    self.fin / other
-                    if isinstance(self.fin, float)
-                    else Fraction(self.fin) / denom
-                )
-            )
-            return _InfWeight(Fraction(self.inf) / denom, fin_div)
+            si = self.inf
+            if other == 2 and type(si) is int and (si & 1) == 0:
+                inf_div = si >> 1
+            elif type(other) is int and type(si) is int and si % other == 0:
+                inf_div = si // other
+            else:
+                q_inf = Fraction(si) / Fraction(other)
+                inf_div = q_inf.numerator if q_inf.denominator == 1 else q_inf
+            sf = self.fin
+            if type(sf) is float:
+                fin_div = float("nan") if sf != sf else sf / other
+            elif _is_nan(sf):
+                fin_div = float("nan")
+            else:
+                fin_div = Fraction(sf) / Fraction(other)
+            return _InfWeight(inf_div, fin_div)
         return NotImplemented
 
     def __eq__(self, other):
-        if isinstance(other, _InfWeight):
-            if _is_nan(self.fin) or _is_nan(other.fin):
+        sf = self.fin
+        if type(other) is _InfWeight:
+            of = other.fin
+            if type(sf) is float and type(of) is float:
+                if sf != sf or of != of:
+                    return False
+                return self.inf == other.inf and sf == of
+            if type(sf) is int and type(of) is int:
+                return self.inf == other.inf and sf == of
+            if _is_nan(sf) or _is_nan(of):
                 return False
-            return self.inf == other.inf and self.fin == other.fin
-        if isinstance(other, (int, float, Fraction, Decimal, Real)):
-            if _is_nan(self.fin) or _is_nan(other):
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            if isinstance(of, Decimal):
+                of = Fraction(of)
+            return self.inf == other.inf and sf == of
+        if type(other) is int:
+            if type(sf) is float:
+                return False if sf != sf else (self.inf == 0 and sf == other)
+            if type(sf) is int:
+                return self.inf == 0 and sf == other
+            if _is_nan(sf):
                 return False
-            return self.inf == 0 and self.fin == other
-        return NotImplemented
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            return self.inf == 0 and sf == other
+        coerced = _coerce_cmp(other)
+        if coerced is NotImplemented:
+            return NotImplemented
+        if coerced is None or _is_nan(sf):
+            return False
+        if isinstance(sf, Decimal):
+            sf = Fraction(sf)
+        return self.inf == coerced[0] and sf == coerced[1]
 
     def __lt__(self, other):
-        if isinstance(other, _InfWeight):
-            if _is_nan(self.fin) or _is_nan(other.fin):
+        sf = self.fin
+        if type(other) is _InfWeight:
+            of = other.fin
+            if type(sf) is float and type(of) is float:
+                if sf != sf or of != of:
+                    return False
+                si = self.inf
+                oi = other.inf
+                return si < oi or (si == oi and sf < of)
+            if type(sf) is int and type(of) is int:
+                si = self.inf
+                oi = other.inf
+                return si < oi or (si == oi and sf < of)
+            if _is_nan(sf) or _is_nan(of):
                 return False
-            return (self.inf, self.fin) < (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal, Real)):
-            if _is_nan(self.fin) or _is_nan(other):
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            if isinstance(of, Decimal):
+                of = Fraction(of)
+            return (self.inf, sf) < (other.inf, of)
+        if type(other) is int:
+            if type(sf) is float:
+                if sf != sf:
+                    return False
+                si = self.inf
+                return si < 0 or (si == 0 and sf < other)
+            if type(sf) is int:
+                si = self.inf
+                return si < 0 or (si == 0 and sf < other)
+            if _is_nan(sf):
                 return False
-            return (self.inf, self.fin) < (0, other)
-        return NotImplemented
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            return (self.inf, sf) < (0, other)
+        coerced = _coerce_cmp(other)
+        if coerced is NotImplemented:
+            return NotImplemented
+        if coerced is None or _is_nan(sf):
+            return False
+        if isinstance(sf, Decimal):
+            sf = Fraction(sf)
+        return (self.inf, sf) < coerced
 
     def __le__(self, other):
-        if isinstance(other, _InfWeight):
-            if _is_nan(self.fin) or _is_nan(other.fin):
+        sf = self.fin
+        if type(other) is _InfWeight:
+            of = other.fin
+            if type(sf) is float and type(of) is float:
+                if sf != sf or of != of:
+                    return False
+                si = self.inf
+                oi = other.inf
+                return si < oi or (si == oi and sf <= of)
+            if type(sf) is int and type(of) is int:
+                si = self.inf
+                oi = other.inf
+                return si < oi or (si == oi and sf <= of)
+            if _is_nan(sf) or _is_nan(of):
                 return False
-            return (self.inf, self.fin) <= (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal, Real)):
-            if _is_nan(self.fin) or _is_nan(other):
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            if isinstance(of, Decimal):
+                of = Fraction(of)
+            return (self.inf, sf) <= (other.inf, of)
+        if type(other) is int:
+            if type(sf) is float:
+                if sf != sf:
+                    return False
+                si = self.inf
+                return si < 0 or (si == 0 and sf <= other)
+            if type(sf) is int:
+                si = self.inf
+                return si < 0 or (si == 0 and sf <= other)
+            if _is_nan(sf):
                 return False
-            return (self.inf, self.fin) <= (0, other)
-        return NotImplemented
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            return (self.inf, sf) <= (0, other)
+        coerced = _coerce_cmp(other)
+        if coerced is NotImplemented:
+            return NotImplemented
+        if coerced is None or _is_nan(sf):
+            return False
+        if isinstance(sf, Decimal):
+            sf = Fraction(sf)
+        return (self.inf, sf) <= coerced
 
     def __gt__(self, other):
-        if isinstance(other, _InfWeight):
-            if _is_nan(self.fin) or _is_nan(other.fin):
+        sf = self.fin
+        if type(other) is _InfWeight:
+            of = other.fin
+            if type(sf) is float and type(of) is float:
+                if sf != sf or of != of:
+                    return False
+                si = self.inf
+                oi = other.inf
+                return si > oi or (si == oi and sf > of)
+            if type(sf) is int and type(of) is int:
+                si = self.inf
+                oi = other.inf
+                return si > oi or (si == oi and sf > of)
+            if _is_nan(sf) or _is_nan(of):
                 return False
-            return (self.inf, self.fin) > (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal, Real)):
-            if _is_nan(self.fin) or _is_nan(other):
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            if isinstance(of, Decimal):
+                of = Fraction(of)
+            return (self.inf, sf) > (other.inf, of)
+        if type(other) is int:
+            if type(sf) is float:
+                if sf != sf:
+                    return False
+                si = self.inf
+                return si > 0 or (si == 0 and sf > other)
+            if type(sf) is int:
+                si = self.inf
+                return si > 0 or (si == 0 and sf > other)
+            if _is_nan(sf):
                 return False
-            return (self.inf, self.fin) > (0, other)
-        return NotImplemented
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            return (self.inf, sf) > (0, other)
+        coerced = _coerce_cmp(other)
+        if coerced is NotImplemented:
+            return NotImplemented
+        if coerced is None or _is_nan(sf):
+            return False
+        if isinstance(sf, Decimal):
+            sf = Fraction(sf)
+        return (self.inf, sf) > coerced
 
     def __ge__(self, other):
-        if isinstance(other, _InfWeight):
-            if _is_nan(self.fin) or _is_nan(other.fin):
+        sf = self.fin
+        if type(other) is _InfWeight:
+            of = other.fin
+            if type(sf) is float and type(of) is float:
+                if sf != sf or of != of:
+                    return False
+                si = self.inf
+                oi = other.inf
+                return si > oi or (si == oi and sf >= of)
+            if type(sf) is int and type(of) is int:
+                si = self.inf
+                oi = other.inf
+                return si > oi or (si == oi and sf >= of)
+            if _is_nan(sf) or _is_nan(of):
                 return False
-            return (self.inf, self.fin) >= (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal, Real)):
-            if _is_nan(self.fin) or _is_nan(other):
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            if isinstance(of, Decimal):
+                of = Fraction(of)
+            return (self.inf, sf) >= (other.inf, of)
+        if type(other) is int:
+            if type(sf) is float:
+                if sf != sf:
+                    return False
+                si = self.inf
+                return si > 0 or (si == 0 and sf >= other)
+            if type(sf) is int:
+                si = self.inf
+                return si > 0 or (si == 0 and sf >= other)
+            if _is_nan(sf):
                 return False
-            return (self.inf, self.fin) >= (0, other)
-        return NotImplemented
+            if isinstance(sf, Decimal):
+                sf = Fraction(sf)
+            return (self.inf, sf) >= (0, other)
+        coerced = _coerce_cmp(other)
+        if coerced is NotImplemented:
+            return NotImplemented
+        if coerced is None or _is_nan(sf):
+            return False
+        if isinstance(sf, Decimal):
+            sf = Fraction(sf)
+        return (self.inf, sf) >= coerced
 
 
 def _to_exact_fin(wt):
@@ -658,10 +912,15 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     # Pre-extract non-loop edge weights, converting fixed-width Integral types
     # (e.g. numpy ints) to arbitrary-precision Python int and representing
     # +/-inf via exact lexicographic _InfWeight scalars only when present.
-    inf = float("inf")
+    inf = _INF
     wt_adj = {u: {} for u in gnodes}
     allinteger = True
     has_inf = False
+    has_nan = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    max_abs_fin = 0.0
     maxweight = 0
     for i, j, d in G.edges(data=True):
         if i == j:
@@ -670,34 +929,64 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         if type(wt) is int:
             if not has_inf and wt > maxweight:
                 maxweight = wt
+            if not has_large_int and (
+                wt > _MAX_EXACT_FLOAT_INT or wt < -_MAX_EXACT_FLOAT_INT
+            ):
+                has_large_int = True
         elif isinstance(wt, Integral):
             wt = int(wt)
             if not has_inf and wt > maxweight:
                 maxweight = wt
+            if not has_large_int and (
+                wt > _MAX_EXACT_FLOAT_INT or wt < -_MAX_EXACT_FLOAT_INT
+            ):
+                has_large_int = True
         elif _is_nan(wt):
             allinteger = False
+            has_nan = True
             if isinstance(wt, Decimal):
+                has_decimal = True
                 wt = float("nan")
         elif wt == inf or wt == -inf:
             has_inf = True
+            if isinstance(wt, Decimal):
+                has_decimal = True
         else:
             allinteger = False
+            if isinstance(wt, Decimal):
+                has_decimal = True
+            elif isinstance(wt, Fraction):
+                has_fraction = True
+            else:
+                abs_wt = abs(float(wt))
+                if abs_wt > max_abs_fin:
+                    max_abs_fin = abs_wt
             if not has_inf and wt > maxweight:
                 maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
-    if has_inf:
-        maxweight = _InfWeight(0, 0)
+    if has_inf or (has_decimal and has_nan):
+        safe_float_limit = sys.float_info.max / (8 * max(len(gnodes), 1))
+        use_exact_fin = (
+            has_decimal
+            or has_fraction
+            or has_large_int
+            or max_abs_fin > safe_float_limit
+        )
+        zero_fin = 0 if (allinteger or use_exact_fin) else 0.0
+        maxweight = _InfWeight(0, zero_fin)
         for nbrs in wt_adj.values():
             for j, wt in nbrs.items():
                 if wt == inf:
-                    lw = _InfWeight(1, 0)
+                    lw = _InfWeight(1, zero_fin)
                 elif wt == -inf:
-                    lw = _InfWeight(-1, 0)
+                    lw = _InfWeight(-1, zero_fin)
                 elif allinteger:
                     lw = _InfWeight(0, wt)
-                else:
+                elif use_exact_fin:
                     lw = _InfWeight(0, _to_exact_fin(wt))
+                else:
+                    lw = _InfWeight(0, float(wt))
                 nbrs[j] = lw
                 if lw > maxweight:
                     maxweight = lw
