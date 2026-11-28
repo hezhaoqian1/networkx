@@ -1,3 +1,6 @@
+import math
+import time
+from decimal import Decimal
 from random import Random
 
 import pytest
@@ -8,6 +11,24 @@ floyd_fns = [
     nx.floyd_warshall_predecessor_and_distance,
     nx.floyd_warshall_tree,
 ]
+
+
+class _TimedDict(dict):
+    """Dict wrapper raising TimeoutError if lookup spins past a deadline."""
+
+    def __init__(self, data, deadline):
+        super().__init__(data)
+        self._deadline = deadline
+
+    def __getitem__(self, key):
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("reconstruct_path timed out in cycle")
+        return super().__getitem__(key)
+
+
+def _timed_reconstruct_path(source, target, predecessors, timeout=2.0):
+    wrapped = {source: _TimedDict(predecessors[source], time.monotonic() + timeout)}
+    return nx.reconstruct_path(source, target, wrapped)
 
 
 @pytest.mark.parametrize("floyd_fn", floyd_fns)
@@ -277,6 +298,381 @@ class TestFloyd:
         G.add_edge(2, 3, weight=-4.0001)
         # check that negative cycle does raise
         pytest.raises(nx.NetworkXUnbounded, floyd_fn, G)
+
+    def test_zero_cycle_float_absorption_3node_acyclic_predecessors(self, floyd_fn):
+        # 1e-16 + 1.0 == 1.0 in float64, so 1.0 + (-1.0) == 0.0 < 1e-16;
+        # predecessors must stay acyclic so reconstruct_path terminates.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, 1e-16), (1, 2, 1.0), (2, 1, -1.0)])
+        pred, dist = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+        assert dist[0][1] == 1e-16
+        assert dist[0][2] == 1.0
+
+    def test_zero_cycle_float_absorption_4node_order_acyclic(self, floyd_fn):
+        G = nx.DiGraph()
+        G.add_nodes_from([0, 1, 3, 2])
+        G.add_weighted_edges_from(
+            [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, 1.0), (3, 1, -2.0)]
+        )
+        pred, dist = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+        assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+        assert dist[0][1] == 1e-16
+
+    def test_zero_cycle_mixed_equal_tie_acyclic(self, floyd_fn):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 2, 1e-16), (2, 1, 1.0), (0, 3, 0.0), (3, 1, 1.0), (1, 2, -1.0)]
+        )
+        pred, dist = floyd_fn(G)
+        for target, exp_dist in ((1, 1.0), (2, 0.0)):
+            path = _timed_reconstruct_path(0, target, pred)
+            assert path[0] == 0 and path[-1] == target
+            assert len(path) == len(set(path))
+            path_wt = sum(G[u][v]["weight"] for u, v in zip(path, path[1:]))
+            assert path_wt == exp_dist
+            assert dist[0][target] == exp_dist
+
+    def test_positive_near_zero_cycle_not_unbounded(self, floyd_fn):
+        # Exact cycle weight is 1e-16 + 1.0 - 1.0 - 5e-17 = +5e-17 > 0.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, -1.0), (3, 0, -5e-17)]
+        )
+        pred, dist = floyd_fn(G)
+        for u in G:
+            assert dist[u][u] == 0
+        assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+
+    def test_zero_cycle_float32_acyclic(self, floyd_fn):
+        np = pytest.importorskip("numpy")
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, np.float32(1e-8)),
+                (1, 2, np.float32(1.0)),
+                (2, 1, np.float32(-1.0)),
+            ]
+        )
+        pred, _ = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+
+    def test_zero_cycle_decimal_complete_graph_acyclic(self, floyd_fn):
+        G = nx.complete_graph(3, create_using=nx.DiGraph)
+        for u, v in G.edges():
+            G[u][v]["weight"] = Decimal("10.0")
+        G[0][1]["weight"] = Decimal("1e-30")
+        G[1][2]["weight"] = Decimal("1.0")
+        G[2][1]["weight"] = Decimal("-1.0")
+        pred, _ = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+
+    def test_zero_cycle_large_float_1e308_acyclic(self, floyd_fn):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, 1.0), (1, 2, 1e308), (2, 1, -1e308)])
+        pred, _ = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+
+    def test_zero_cycle_callable_weight_single_evaluation(self, floyd_fn):
+        G = nx.DiGraph()
+        G.add_edges_from(
+            [(0, 1, {"w": 1e-16}), (1, 2, {"w": 1.0}), (2, 1, {"w": -1.0})]
+        )
+        calls = 0
+
+        def weight_fn(u, v, d):
+            nonlocal calls
+            calls += 1
+            return d["w"]
+
+        pred, _ = floyd_fn(G, weight=weight_fn)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert calls == G.number_of_edges()
+
+    def test_zero_cycle_multidigraph_selfloops_disconnected(self, floyd_fn):
+        G = nx.MultiDiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1e-16),
+                (0, 1, 5.0),
+                (1, 2, 1.0),
+                (1, 2, 9.0),
+                (2, 1, -1.0),
+                (2, 1, 2.0),
+                (1, 1, 0.0),
+                (0, 0, 3.0),
+                (10, 11, 2.0),
+                (10, 11, 0.5),
+            ]
+        )
+        pred, dist = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+        assert _timed_reconstruct_path(10, 11, pred) == [10, 11]
+        assert dist[10][11] == 0.5
+        assert dist[0][10] == float("inf")
+
+    def test_step2_float_absorbed_strictly_longer_path_not_spliced(self, floyd_fn):
+        # Exact path [0, 2] has weight 2e-17, whereas [0, 3, 1, 2] has exact
+        # weight 1.0 + 5e-17 - 1.0 = 5e-17 (strictly longer, though float64
+        # rounds 5e-17 + (-1.0) to -1.0 and 1.0 + (-1.0) to 0.0 < 2e-17).
+        G = nx.DiGraph()
+        G.add_nodes_from([2, 1, 3, 0])
+        G.add_weighted_edges_from(
+            [(0, 2, 2e-17), (2, 1, 1.0), (0, 3, 1.0), (3, 1, 5e-17), (1, 2, -1.0)]
+        )
+        pred, dist = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 2]
+        assert dist[0][2] == 2e-17
+
+    def test_leaf_maybe_cycle_false_negative_preserves_distance(self, floyd_fn):
+        # Walk 0 -> 1 -> 2 -> 1 -> 3 -> 4 traverses the zero-weight cycle
+        # 1 -> 2 -> 1 whose float64 rounding absorbs the leading 1e-16, so
+        # relaxing leaf nodes 3 and 4 via 2 must not corrupt dist[0][3] or
+        # dist[0][4] from exact 1e-16 down to 0.0.
+        G = nx.DiGraph()
+        G.add_nodes_from([1, 3, 5, 2, 4, 0])
+        G.add_weighted_edges_from(
+            [
+                (0, 5, 1e-16),
+                (5, 1, 0.0),
+                (1, 2, 1.0),
+                (2, 1, -1.0),
+                (1, 3, 0.0),
+                (3, 4, 0.0),
+                (0, 1, 1e-16),
+            ]
+        )
+        pred, dist = floyd_fn(G)
+        assert dist[0][3] == 1e-16
+        assert dist[0][4] == 1e-16
+        for target in (3, 4):
+            path = _timed_reconstruct_path(0, target, pred)
+            assert path[0] == 0 and path[-1] == target
+            assert len(path) == len(set(path))
+            assert sum(G[u][v]["weight"] for u, v in zip(path, path[1:])) == 1e-16
+
+    def test_mixed_large_int_and_float_negative_cycle_raises(self, floyd_fn):
+        # Exact cycle sum is -(2**53 + 1) + 2**53 + 0.0 == -1 < 0, which
+        # math.fsum truncates to 0.0 if large ints are coerced to float64.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, -(2**53 + 1)), (1, 2, 2**53), (2, 0, 0.0)])
+        with pytest.raises(nx.NetworkXUnbounded):
+            floyd_fn(G)
+
+    def test_hidden_selfloop_exact_fallback_no_self_predecessor(self, floyd_fn):
+        # Callable weight hiding a self-loop by returning None must not leak
+        # `0 in pred[0]` when exact fallback runs on a zero-weight float cycle.
+        G = nx.DiGraph(
+            [
+                (0, 0, {"w": 1.0}),
+                (0, 1, {"w": 1e-16}),
+                (1, 2, {"w": 1.0}),
+                (2, 1, {"w": -1.0}),
+            ]
+        )
+        pred, dist = floyd_fn(G, weight=lambda u, v, d: None if u == v else d["w"])
+        assert 0 not in pred[0]
+        assert _timed_reconstruct_path(0, 1, pred) == [0, 1]
+        assert dist[0][1] == 1e-16
+
+    def test_negative_float_dag_omits_sink_and_isolated_from_pred(self, floyd_fn):
+        G = nx.DiGraph([(0, 1, {"weight": -1.0})])
+        G.add_node(2)
+        pred, dist = floyd_fn(G)
+        assert 1 not in pred
+        assert 2 not in pred
+        assert pred == {0: {1: 0}}
+        assert dist[0][1] == -1.0
+
+    def test_exact_fallback_omits_sink_and_isolated_from_pred(self, floyd_fn):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e-16}),
+                (1, 2, {"weight": 1.0}),
+                (2, 1, {"weight": -1.0}),
+                (2, 3, {"weight": 0.5}),
+            ]
+        )
+        G.add_node(4)
+        pred, dist = floyd_fn(G)
+        assert 3 not in pred
+        assert 4 not in pred
+        assert set(pred) == {0, 1, 2}
+        assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+        assert dist[0][3] == 1.5
+
+    def test_exact_fallback_populates_unreachable_inf_in_dist(self, floyd_fn):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e-16}),
+                (1, 2, {"weight": 1.0}),
+                (2, 1, {"weight": -1.0}),
+            ]
+        )
+        pred, dist = floyd_fn(G)
+        assert 0 in dist[1]
+        assert dist[1][0] == float("inf")
+        assert 0 in dist[2]
+        assert dist[2][0] == float("inf")
+        assert dict(dist[1]) == {0: float("inf"), 1: 0, 2: 1.0}
+        assert dict(dist[2]) == {0: float("inf"), 1: -1.0, 2: 0}
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+
+    def test_neg_inf_edge_into_zero_cycle_exact_fallback_acyclic(self, floyd_fn):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 1, -math.inf), (1, 2, 1e-16), (2, 3, 1.0), (3, 2, -1.0)]
+        )
+        pred, dist = floyd_fn(G)
+        assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+        assert _timed_reconstruct_path(1, 2, pred) == [1, 2]
+        assert dist[0][2] == -math.inf
+        assert dist[0][3] == -math.inf
+        assert dist[1][2] == 1e-16
+
+    def test_neg_inf_cycle_exact_fallback_raises(self, floyd_fn):
+        # Directed cycle with -math.inf alongside a float-absorption zero-cycle.
+        G = nx.DiGraph()
+        G.add_nodes_from([2, 3, 4, 0, 1])
+        G.add_weighted_edges_from(
+            [
+                (2, 3, 1e-16),
+                (3, 4, 1.0),
+                (4, 3, -1.0),
+                (0, 1, -math.inf),
+                (1, 0, 1.0),
+            ]
+        )
+        with pytest.raises(nx.NetworkXUnbounded):
+            floyd_fn(G)
+
+        # -math.inf cycle forced onto exact fallback via a large integer weight.
+        G_large = nx.DiGraph()
+        G_large.add_weighted_edges_from([(0, 1, -math.inf), (1, 0, 2**53 + 1)])
+        with pytest.raises(nx.NetworkXUnbounded):
+            floyd_fn(G_large)
+
+        # Complete K_4 Decimal graph with Decimal("-Infinity") forms a negative
+        # cycle with the finite return edge (1, 0).
+        G_dec = nx.complete_graph(4, create_using=nx.DiGraph)
+        for u, v in G_dec.edges():
+            G_dec[u][v]["weight"] = Decimal("10.0")
+        G_dec[0][1]["weight"] = Decimal("-Infinity")
+        G_dec[1][2]["weight"] = Decimal("1e-30")
+        G_dec[2][3]["weight"] = Decimal("1")
+        G_dec[3][2]["weight"] = Decimal("-1")
+        with pytest.raises(nx.NetworkXUnbounded):
+            floyd_fn(G_dec)
+
+
+def test_floyd_warshall_tree_decimal_neg_inf_into_zero_cycle_acyclic():
+    # A complete K_4 Decimal graph with a Decimal("-Infinity") edge would
+    # contain a negative cycle via any finite return edge to 0, while
+    # floyd_warshall_predecessor_and_distance raises TypeError on missing
+    # Decimal edges (float("inf") + Decimal). floyd_warshall_tree skips inf
+    # entries and exercises Decimal("-Infinity") propagation on exact fallback.
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, Decimal("-Infinity")),
+            (1, 2, Decimal("1e-30")),
+            (2, 3, Decimal("1")),
+            (3, 2, Decimal("-1")),
+        ]
+    )
+    pred, dist = nx.floyd_warshall_tree(G)
+    assert _timed_reconstruct_path(0, 3, pred) == [0, 1, 2, 3]
+    assert _timed_reconstruct_path(1, 2, pred) == [1, 2]
+    assert dist[0][2] == Decimal("-Infinity")
+    assert dist[0][3] == Decimal("-Infinity")
+    assert dist[1][2] == Decimal("1e-30")
+
+
+def test_floyd_warshall_positive_near_zero_cycle_not_unbounded():
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, -1.0), (3, 0, -5e-17)]
+    )
+    dist = nx.floyd_warshall(G)
+    for u in G:
+        assert dist[u][u] == 0
+
+
+def test_floyd_warshall_numpy_positive_near_zero_cycle_not_unbounded():
+    np = pytest.importorskip("numpy")
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, -1.0), (3, 0, -5e-17)]
+    )
+    dist = nx.floyd_warshall_numpy(G)
+    assert np.all(np.diag(dist) == 0)
+
+
+def test_floyd_warshall_numpy_int_negative_cycle_no_python_fallback(monkeypatch):
+    pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, 1), (1, 2, 1), (2, 0, -3)])
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError(
+            "floyd_warshall_predecessor_and_distance must not be called for integer negative cycles"
+        )
+
+    monkeypatch.setattr(
+        dense, "floyd_warshall_predecessor_and_distance", _forbid_fallback
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G)
+
+
+def test_floyd_warshall_numpy_large_int_positive_cycle_not_unbounded():
+    # Pure-int cycle with exact sum 2**53 + 1 + 1 - 2**53 - 1 == +1 > 0, where
+    # each individual edge fits in float64 (|w| <= 2**53) but intermediate
+    # float64 sums absorb +1 and produce a spurious negative diagonal.
+    np = pytest.importorskip("numpy")
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 2**53}),
+            (1, 2, {"weight": 1}),
+            (2, 3, {"weight": 1}),
+            (3, 4, {"weight": -(2**53)}),
+            (4, 0, {"weight": -1}),
+        ]
+    )
+    A = nx.floyd_warshall_numpy(G)
+    assert np.all(np.diag(A) == 0)
+
+
+def test_exact_cycle_is_negative_mixed_decimal_and_numpy_float32():
+    np = pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths.dense import _exact_cycle_is_negative
+
+    assert _exact_cycle_is_negative([Decimal("1"), np.float32(-1.0)]) is False
+    assert _exact_cycle_is_negative([Decimal("1"), np.float32(-1.5)]) is True
+    assert (
+        _exact_cycle_is_negative([Decimal("1e-30"), Decimal("1"), Decimal("-1")])
+        is False
+    )
+    assert (
+        _exact_cycle_is_negative([Decimal("-1e-30"), Decimal("1"), Decimal("-1")])
+        is True
+    )
+    assert _exact_cycle_is_negative([np.int64(-(2**53 + 1)), 2**53]) is True
+
+
+def test_reconstruct_path_cyclic_predecessors_raises():
+    cyclic_pred = {0: {1: 2, 2: 1}}
+    with pytest.raises(nx.NetworkXError):
+        _timed_reconstruct_path(0, 1, cyclic_pred)
 
 
 @pytest.mark.parametrize("seed", list(range(10)))
