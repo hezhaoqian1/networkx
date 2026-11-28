@@ -1168,8 +1168,8 @@ def _check_flow_invariants(
     if not _num_close(flow_val, cut_val, exact=exact):
         return f"flow_value={flow_val} != cut_value={cut_val}"
 
-    outflow: dict[Any, float] = {u: 0.0 for u in G.nodes()}
-    inflow: dict[Any, float] = {u: 0.0 for u in G.nodes()}
+    outflow: dict[Any, float] = {u: 0 for u in G.nodes()}
+    inflow: dict[Any, float] = {u: 0 for u in G.nodes()}
 
     for u, nbrs in flow_dict.items():
         for v, f in nbrs.items():
@@ -1212,7 +1212,7 @@ def _check_flow_invariants(
     if s not in S or t not in T or not S.isdisjoint(T) or (S | T) != all_nodes:
         return f"invalid (S, T) cut partition: s in S={s in S}, t in T={t in T}"
 
-    recomputed_cut = 0.0
+    recomputed_cut: float = 0
     if G.is_directed():
         for u, v in G.edges():
             if u in S and v in T:

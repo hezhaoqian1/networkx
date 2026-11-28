@@ -451,9 +451,9 @@ class TestWeightedDistance:
 
         monkeypatch.setattr(nx, "shortest_path_length", guarded_spl)
 
-        for weights, exp_diam, exp_rad, exp_center, exp_periph, exact_periph in [
-            ([0.1, 0.1, 0.1, 0.2], 0.5, 0.3, {2, 3}, {0, 4}, True),
-            ([0.1, 0.1, 0.1, 0.3], 0.6, 0.3, {3}, {0, 4}, False),
+        for weights, exp_diam, exp_rad, exp_center, exp_periph in [
+            ([0.1, 0.1, 0.1, 0.2], 0.5, 0.3, {2, 3}, {0, 4}),
+            ([0.1, 0.1, 0.1, 0.3], 0.6, 0.3, {3}, {0, 4}),
         ]:
             G = nx.Graph([(i, i + 1, {"w": w}) for i, w in enumerate(weights)])
             diam = nx.diameter(G, usebounds=True, weight="w")
@@ -465,11 +465,7 @@ class TestWeightedDistance:
             assert math.isclose(diam, exp_diam, abs_tol=1e-12)
             assert math.isclose(rad, exp_rad, abs_tol=1e-12)
             assert set(ctr) == exp_center
-            assert per
-            if exact_periph:
-                assert set(per) == exp_periph
-            else:
-                assert set(per) <= exp_periph
+            assert set(per) == exp_periph
             for v in per:
                 assert math.isclose(ref_ecc[v], exp_diam, abs_tol=1e-12)
 

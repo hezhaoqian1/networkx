@@ -606,25 +606,31 @@ def test_shortest_augmenting_path_two_phase():
     assert R.graph["flow_value"] == k
 
 
-def _assert_dinitz_float_invariants(G, s, t):
+def _assert_dinitz_float_invariants(G, s, t, expected_value):
     R = dinitz(G, s, t)
     flow_val = R.graph["flow_value"]
     ek_val = nx.maximum_flow_value(G, s, t, flow_func=edmonds_karp)
     pp_val = nx.maximum_flow_value(G, s, t, flow_func=preflow_push)
-    assert flow_val == pytest.approx(ek_val, abs=1e-9)
-    assert flow_val == pytest.approx(pp_val, abs=1e-9)
+    assert flow_val == pytest.approx(expected_value, abs=1e-12)
+    assert flow_val == pytest.approx(ek_val, abs=1e-12)
+    assert flow_val == pytest.approx(pp_val, abs=1e-12)
     for u, v, d in R.edges(data=True):
         assert d["flow"] <= d["capacity"]
         assert R[v][u]["flow"] == -d["flow"]
 
     flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=dinitz)
-    assert flow_val_pub == pytest.approx(flow_val, abs=1e-9)
+    assert flow_val_pub == pytest.approx(expected_value, abs=1e-12)
+    assert flow_val_pub == pytest.approx(flow_val, abs=1e-12)
+    for u, nbrs in flow_dict.items():
+        for v, f in nbrs.items():
+            assert 0 <= f <= G[u][v]["capacity"]
     for node in G:
         if node in (s, t):
             continue
         outflow = sum(flow_dict[node].values())
         inflow = sum(flow_dict[u].get(node, 0) for u in G)
-        assert outflow == pytest.approx(inflow, abs=1e-9)
+        assert outflow == pytest.approx(inflow, abs=1e-12)
+    return R
 
 
 @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
@@ -639,7 +645,8 @@ def test_dinitz_float_capacity_overshoot(graph_cls):
             ("b", "t", {"capacity": 1.0}),
         ]
     )
-    _assert_dinitz_float_invariants(G, "s", "t")
+    R = _assert_dinitz_float_invariants(G, "s", "t", expected_value=0.45)
+    assert R["s"]["a"]["flow"] == R["s"]["a"]["capacity"]
 
 
 def test_dinitz_float_capacity_opposite_sign_overshoot():
@@ -657,7 +664,8 @@ def test_dinitz_float_capacity_opposite_sign_overshoot():
             ("y", "t", {"capacity": 1.0}),
         ]
     )
-    _assert_dinitz_float_invariants(G, "s", "t")
+    R = _assert_dinitz_float_invariants(G, "s", "t", expected_value=0.5)
+    assert R["b"]["a"]["flow"] == R["b"]["a"]["capacity"]
 
 
 def test_dinitz_float_capacity_opposite_sign_undershoot():
@@ -675,7 +683,8 @@ def test_dinitz_float_capacity_opposite_sign_undershoot():
             ("y", "t", {"capacity": 1.0}),
         ]
     )
-    _assert_dinitz_float_invariants(G, "s", "t")
+    R = _assert_dinitz_float_invariants(G, "s", "t", expected_value=1.3)
+    assert R["b"]["a"]["flow"] == R["b"]["a"]["capacity"]
 
 
 def test_dinitz_mixed_int_float_saturation_preserves_float_type():

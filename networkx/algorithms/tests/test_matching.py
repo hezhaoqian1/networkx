@@ -783,7 +783,7 @@ class TestMaxWeightMatching:
 
     def test_inf_weight_nan_comparisons_numpy(self):
         np = pytest.importorskip("numpy")
-        for nan_val in (np.nan, np.float64(np.nan)):
+        for nan_val in (np.nan, np.float64(np.nan), np.float32(np.nan)):
             pairs = [
                 (_InfWeight(0, nan_val), _InfWeight(2, 20)),
                 (_InfWeight(2, 20), _InfWeight(0, nan_val)),

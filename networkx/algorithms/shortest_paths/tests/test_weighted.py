@@ -1011,10 +1011,10 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
                 ("c", "d", {"weight": 1.0}),
             ]
         )
-        assert nx.bellman_ford_path_length(G, "s", "d") == pytest.approx(2.0)
+        assert nx.bellman_ford_path_length(G, "s", "d") == 2.0
         assert nx.bellman_ford_path(G, "s", "d") == ["s", "a", "b", "c", "d"]
         pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
-        assert dist["d"] == pytest.approx(2.0)
+        assert dist["d"] == 2.0
         assert pred["d"] == ["c"]
         assert list(
             nx.all_shortest_paths(G, "s", "d", weight="weight", method="bellman-ford")
@@ -1083,7 +1083,7 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
             ]
         )
         pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
-        assert dist["d"] == pytest.approx(2.0)
+        assert dist["d"] == 2.0
         assert pred["c"] == ["b", "e"]
         assert pred["d"] == ["c"]
         assert list(
@@ -1202,4 +1202,4 @@ class TestJohnsonAlgorithm(WeightedTestBase):
                     path_len = sum(
                         G[x][y]["weight"] for x, y in nx.utils.pairwise(path)
                     )
-                    assert path_len == pytest.approx(fw[u][v], abs=1e-9)
+                    assert path_len == pytest.approx(fw[u][v], abs=1e-12)
