@@ -1,9 +1,11 @@
 import math
+from decimal import Decimal
 from itertools import permutations
 
 import pytest
 
 import networkx as nx
+from networkx.algorithms.matching import _InfWeight
 from networkx.utils import edges_equal
 
 
@@ -713,8 +715,11 @@ class TestMaxWeightMatching:
         )
         m = nx.max_weight_matching(G)
         assert nx.is_matching(G, m)
-        assert frozenset((3, 4)) in {frozenset(e) for e in m}
-        assert len(m) == 2
+        edges = {frozenset(e) for e in m}
+        assert edges in (
+            {frozenset((3, 4)), frozenset((0, 1))},
+            {frozenset((3, 4)), frozenset((1, 2))},
+        )
 
     def test_inf_weights_numpy_float32_and_float16(self):
         np = pytest.importorskip("numpy")
@@ -750,6 +755,125 @@ class TestMaxWeightMatching:
         )
         assert edges_equal(nx.max_weight_matching(G_bool_inf), {(1, 2)})
         assert edges_equal(nx.min_weight_matching(G_bool_inf), {(0, 1), (2, 3)})
+
+    @pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_inf_weight_nan_comparisons(self, nan_val):
+        pairs = [
+            (_InfWeight(0, nan_val), _InfWeight(2, 20)),
+            (_InfWeight(2, 20), _InfWeight(0, nan_val)),
+            (_InfWeight(-1, nan_val), _InfWeight(0, 0)),
+            (_InfWeight(0, 0), _InfWeight(-1, nan_val)),
+            (_InfWeight(0, nan_val), _InfWeight(0, nan_val)),
+            (_InfWeight(-1, nan_val), 0),
+            (0, _InfWeight(-1, nan_val)),
+            (_InfWeight(0, 0), nan_val),
+            (nan_val, _InfWeight(0, 0)),
+            (_InfWeight(2, 20), nan_val),
+            (nan_val, _InfWeight(2, 20)),
+            (_InfWeight(-1, 0), nan_val),
+            (nan_val, _InfWeight(-1, 0)),
+        ]
+        for lhs, rhs in pairs:
+            assert (lhs < rhs) is False
+            assert (lhs <= rhs) is False
+            assert (lhs > rhs) is False
+            assert (lhs >= rhs) is False
+            assert (lhs == rhs) is False
+            assert (lhs != rhs) is True
+
+    def test_inf_weight_nan_comparisons_numpy(self):
+        np = pytest.importorskip("numpy")
+        for nan_val in (np.nan, np.float64(np.nan)):
+            pairs = [
+                (_InfWeight(0, nan_val), _InfWeight(2, 20)),
+                (_InfWeight(2, 20), _InfWeight(0, nan_val)),
+                (_InfWeight(-1, nan_val), 0),
+                (0, _InfWeight(-1, nan_val)),
+                (_InfWeight(0, 0), nan_val),
+                (nan_val, _InfWeight(0, 0)),
+                (_InfWeight(2, 20), nan_val),
+                (nan_val, _InfWeight(2, 20)),
+            ]
+            for lhs, rhs in pairs:
+                assert (lhs < rhs) is False
+                assert (lhs <= rhs) is False
+                assert (lhs > rhs) is False
+                assert (lhs >= rhs) is False
+                assert (lhs == rhs) is False
+                assert (lhs != rhs) is True
+
+    def test_inf_weights_nan_edge_does_not_beat_finite_neg_inf(self):
+        G = nx.Graph()
+        G.add_nodes_from([3, 0, 1, 2, 4])
+        G.add_weighted_edges_from(
+            [
+                (2, 3, 10.0),
+                (0, 3, -math.inf),
+                (1, 2, math.nan),
+                (1, 4, -math.inf),
+            ]
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G, maxcardinality=True), {(2, 3), (1, 4)}
+        )
+        assert edges_equal(nx.max_weight_matching(G, maxcardinality=False), {(2, 3)})
+
+        G_min = nx.Graph()
+        G_min.add_nodes_from([3, 0, 1, 2, 4])
+        G_min.add_weighted_edges_from(
+            [
+                (2, 3, -10.0),
+                (0, 3, math.inf),
+                (1, 2, math.nan),
+                (1, 4, math.inf),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_min), {(2, 3), (1, 4)})
+
+    def test_min_weight_matching_first_edge_nan_no_poisoning(self):
+        G_first = nx.Graph()
+        G_first.add_weighted_edges_from([(0, 1, math.nan), (2, 3, 5.0), (3, 4, 1.0)])
+        G_last = nx.Graph()
+        G_last.add_weighted_edges_from([(2, 3, 5.0), (3, 4, 1.0), (0, 1, math.nan)])
+        m_first = nx.min_weight_matching(G_first)
+        m_last = nx.min_weight_matching(G_last)
+        for G, m in ((G_first, m_first), (G_last, m_last)):
+            assert nx.is_matching(G, m)
+            m_edges = {frozenset(e) for e in m}
+            assert frozenset((3, 4)) in m_edges
+            assert frozenset((2, 3)) not in m_edges
+        assert edges_equal(m_first, m_last)
+
+    @pytest.mark.parametrize(
+        ("edges", "inf_sign"),
+        [
+            ([(0, 1, Decimal("NaN")), (1, 2, math.inf)], 1),
+            ([(1, 2, math.inf), (0, 1, Decimal("NaN"))], 1),
+            ([(0, 1, Decimal("NaN")), (1, 2, Decimal("Infinity"))], 1),
+            ([(1, 2, Decimal("Infinity")), (0, 1, Decimal("NaN"))], 1),
+            ([(0, 1, Decimal("NaN")), (1, 2, -math.inf)], -1),
+            ([(1, 2, -math.inf), (0, 1, Decimal("NaN"))], -1),
+            ([(0, 1, Decimal("NaN")), (1, 2, Decimal("-Infinity"))], -1),
+            ([(1, 2, Decimal("-Infinity")), (0, 1, Decimal("NaN"))], -1),
+        ],
+    )
+    def test_decimal_nan_with_inf_weights_no_crash(self, edges, inf_sign):
+        G = nx.Graph()
+        G.add_weighted_edges_from(edges)
+        m_max = nx.max_weight_matching(G)
+        m_maxcard = nx.max_weight_matching(G, maxcardinality=True)
+        m_min = nx.min_weight_matching(G)
+        assert nx.is_matching(G, m_max)
+        assert nx.is_matching(G, m_maxcard)
+        assert nx.is_matching(G, m_min)
+        assert len(m_maxcard) == 1
+        assert len(m_min) == 1
+        if inf_sign > 0:
+            assert edges_equal(m_max, {(1, 2)})
+            assert edges_equal(m_maxcard, {(1, 2)})
+        else:
+            assert m_max == set()
+            assert edges_equal(m_min, {(1, 2)})
 
 
 class TestIsMatching:

@@ -4,7 +4,7 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import repeat
 from math import isnan
-from numbers import Integral
+from numbers import Integral, Real
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -316,16 +316,30 @@ def min_weight_matching(G, weight="weight"):
     non_loop_edges = []
     finite_max = None
     has_inf = False
+    has_nan = False
     for u, v, w in G.edges(data=weight, default=1):
         if u == v:
             continue
-        if type(w) is not int and isinstance(w, Integral):
+        if type(w) is int:
+            non_loop_edges.append((u, v, w))
+            if finite_max is None or w > finite_max:
+                finite_max = w
+            continue
+        if isinstance(w, Integral):
             w = int(w)
-        non_loop_edges.append((u, v, w))
-        if w == inf or w == -inf:
+            non_loop_edges.append((u, v, w))
+            if finite_max is None or w > finite_max:
+                finite_max = w
+        elif _is_nan(w):
+            has_nan = True
+            non_loop_edges.append((u, v, float("nan") if isinstance(w, Decimal) else w))
+        elif w == inf or w == -inf:
             has_inf = True
-        elif finite_max is None or w > finite_max:
-            finite_max = w
+            non_loop_edges.append((u, v, w))
+        else:
+            non_loop_edges.append((u, v, w))
+            if finite_max is None or w > finite_max:
+                finite_max = w
 
     if not non_loop_edges:
         return set()
@@ -335,19 +349,31 @@ def min_weight_matching(G, weight="weight"):
         edges = ((u, v, -w) for u, v, w in non_loop_edges)
     else:
         max_weight = 1 + finite_max if finite_max is not None else 1
-        edges = ((u, v, max_weight - w) for u, v, w in non_loop_edges)
+        if has_nan:
+            edges = (
+                (u, v, w if _is_nan(w) else max_weight - w)
+                for u, v, w in non_loop_edges
+            )
+        else:
+            edges = ((u, v, max_weight - w) for u, v, w in non_loop_edges)
     InvG.add_weighted_edges_from(edges, weight=weight)
     return max_weight_matching(InvG, maxcardinality=True, weight=weight)
 
 
+def _is_nan(x):
+    if type(x) is int:
+        return False
+    return x.is_nan() if isinstance(x, Decimal) else bool(x != x)
+
+
 def _fin_add(a, b):
-    if (isinstance(a, float) and isnan(a)) or (isinstance(b, float) and isnan(b)):
+    if _is_nan(a) or _is_nan(b):
         return float("nan")
     return a + b
 
 
 def _fin_sub(a, b):
-    if (isinstance(a, float) and isnan(a)) or (isinstance(b, float) and isnan(b)):
+    if _is_nan(a) or _is_nan(b):
         return float("nan")
     return a - b
 
@@ -370,7 +396,7 @@ class _InfWeight:
         return bool(self.inf or self.fin)
 
     def __neg__(self):
-        return _InfWeight(-self.inf, -self.fin)
+        return _InfWeight(-self.inf, float("nan") if _is_nan(self.fin) else -self.fin)
 
     def __add__(self, other):
         if isinstance(other, _InfWeight):
@@ -410,21 +436,13 @@ class _InfWeight:
 
     def __mul__(self, other):
         if isinstance(other, int):
-            fin_mul = (
-                self.fin
-                if isinstance(self.fin, float) and isnan(self.fin)
-                else self.fin * other
-            )
+            fin_mul = float("nan") if _is_nan(self.fin) else self.fin * other
             return _InfWeight(self.inf * other, fin_mul)
         return NotImplemented
 
     def __rmul__(self, other):
         if isinstance(other, int):
-            fin_mul = (
-                self.fin
-                if isinstance(self.fin, float) and isnan(self.fin)
-                else other * self.fin
-            )
+            fin_mul = float("nan") if _is_nan(self.fin) else other * self.fin
             return _InfWeight(other * self.inf, fin_mul)
         return NotImplemented
 
@@ -440,10 +458,12 @@ class _InfWeight:
 
     def __truediv__(self, other):
         if isinstance(other, (int, float, Fraction)):
+            if _is_nan(other):
+                return _InfWeight(0, float("nan"))
             denom = Fraction(other)
             fin_div = (
-                self.fin
-                if isinstance(self.fin, float) and isnan(self.fin)
+                float("nan")
+                if _is_nan(self.fin)
                 else (
                     self.fin / other
                     if isinstance(self.fin, float)
@@ -455,36 +475,56 @@ class _InfWeight:
 
     def __eq__(self, other):
         if isinstance(other, _InfWeight):
+            if _is_nan(self.fin) or _is_nan(other.fin):
+                return False
             return self.inf == other.inf and self.fin == other.fin
-        if isinstance(other, (int, float, Fraction, Decimal)):
+        if isinstance(other, (int, float, Fraction, Decimal, Real)):
+            if _is_nan(self.fin) or _is_nan(other):
+                return False
             return self.inf == 0 and self.fin == other
         return NotImplemented
 
     def __lt__(self, other):
         if isinstance(other, _InfWeight):
+            if _is_nan(self.fin) or _is_nan(other.fin):
+                return False
             return (self.inf, self.fin) < (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal)):
+        if isinstance(other, (int, float, Fraction, Decimal, Real)):
+            if _is_nan(self.fin) or _is_nan(other):
+                return False
             return (self.inf, self.fin) < (0, other)
         return NotImplemented
 
     def __le__(self, other):
         if isinstance(other, _InfWeight):
+            if _is_nan(self.fin) or _is_nan(other.fin):
+                return False
             return (self.inf, self.fin) <= (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal)):
+        if isinstance(other, (int, float, Fraction, Decimal, Real)):
+            if _is_nan(self.fin) or _is_nan(other):
+                return False
             return (self.inf, self.fin) <= (0, other)
         return NotImplemented
 
     def __gt__(self, other):
         if isinstance(other, _InfWeight):
+            if _is_nan(self.fin) or _is_nan(other.fin):
+                return False
             return (self.inf, self.fin) > (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal)):
+        if isinstance(other, (int, float, Fraction, Decimal, Real)):
+            if _is_nan(self.fin) or _is_nan(other):
+                return False
             return (self.inf, self.fin) > (0, other)
         return NotImplemented
 
     def __ge__(self, other):
         if isinstance(other, _InfWeight):
+            if _is_nan(self.fin) or _is_nan(other.fin):
+                return False
             return (self.inf, self.fin) >= (other.inf, other.fin)
-        if isinstance(other, (int, float, Fraction, Decimal)):
+        if isinstance(other, (int, float, Fraction, Decimal, Real)):
+            if _is_nan(self.fin) or _is_nan(other):
+                return False
             return (self.inf, self.fin) >= (0, other)
         return NotImplemented
 
@@ -627,15 +667,23 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         if i == j:
             continue
         wt = d.get(weight, 1)
-        if type(wt) is not int:
-            if isinstance(wt, Integral):
-                wt = int(wt)
-            elif wt == inf or wt == -inf:
-                has_inf = True
-            else:
-                allinteger = False
-        if not has_inf and wt > maxweight:
-            maxweight = wt
+        if type(wt) is int:
+            if not has_inf and wt > maxweight:
+                maxweight = wt
+        elif isinstance(wt, Integral):
+            wt = int(wt)
+            if not has_inf and wt > maxweight:
+                maxweight = wt
+        elif _is_nan(wt):
+            allinteger = False
+            if isinstance(wt, Decimal):
+                wt = float("nan")
+        elif wt == inf or wt == -inf:
+            has_inf = True
+        else:
+            allinteger = False
+            if not has_inf and wt > maxweight:
+                maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
     if has_inf:
