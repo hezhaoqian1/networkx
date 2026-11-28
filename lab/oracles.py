@@ -81,6 +81,21 @@ def _make_discrepancy(
     )
 
 
+def _is_nan(x: float) -> bool:
+    """Return True if ``x`` is NaN without OverflowError on huge Python ints."""
+    return False if type(x) is int else math.isnan(x)
+
+
+def _is_inf(x: float) -> bool:
+    """Return True if ``x`` is ±inf without OverflowError on huge Python ints."""
+    return False if type(x) is int else math.isinf(x)
+
+
+def _is_finite(x: float) -> bool:
+    """Return True if ``x`` is finite without OverflowError on huge Python ints."""
+    return True if type(x) is int else math.isfinite(x)
+
+
 def _num_close(
     a: float,
     b: float,
@@ -89,12 +104,14 @@ def _num_close(
     exact: bool = False,
 ) -> bool:
     """Return True if two numbers (possibly infinite) agree within tolerance."""
-    if math.isnan(a) or math.isnan(b):
+    if _is_nan(a) or _is_nan(b):
         return False
-    if math.isinf(a) or math.isinf(b):
-        return math.isinf(a) and math.isinf(b) and (a > 0) == (b > 0)
+    if _is_inf(a) or _is_inf(b):
+        return _is_inf(a) and _is_inf(b) and (a > 0) == (b > 0)
     if exact:
         return a == b
+    if a == b:
+        return True
     return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
 
 
@@ -195,9 +212,9 @@ def _ref_bellman_ford_single(
     neg_inf_edges: list[tuple[Any, Any]] = []
     for u, nbrs in eff_adj.items():
         for v, w in nbrs.items():
-            if math.isnan(w) or (math.isinf(w) and w > 0):
+            if _is_nan(w) or (_is_inf(w) and w > 0):
                 continue
-            if math.isinf(w):
+            if _is_inf(w):
                 neg_inf_edges.append((u, v))
             else:
                 finite_edges.append((u, v, w))
@@ -389,9 +406,9 @@ def _validate_negative_cycle(
         if v not in eff_adj[u]:
             return f"missing or hidden edge ({u!r}, {v!r}) in cycle {cycle!r}"
         w = eff_adj[u][v]
-        if math.isnan(w):
+        if _is_nan(w):
             return f"NaN edge weight on ({u!r}, {v!r}) in cycle {cycle!r}"
-        if math.isinf(w):
+        if _is_inf(w):
             if w > 0:
                 has_pos_inf = True
             else:
@@ -600,7 +617,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                         continue
                     t = other_targets[0]
                     exp_d = ref_dist[s][t]
-                    if math.isinf(exp_d):
+                    if _is_inf(exp_d):
                         try:
                             out = nx.bellman_ford_path_length(G, s, t, weight=w_algo)
                             diffs.append(
@@ -643,7 +660,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             pass
 
     exact = case.exact_weights
-    tri_tol = 0.0 if exact else FLOAT_TOL
+    tri_tol: float = 0 if exact else FLOAT_TOL
 
     sp_methods = ["BF", "J", "FW"]
     if all_nonneg:
@@ -679,7 +696,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             return diffs
         for u, nbrs in eff_adj.items():
             du = ref_dist[s][u]
-            if math.isinf(du):
+            if _is_inf(du):
                 continue
             for v, w in nbrs.items():
                 if ref_dist[s][v] > du + w + tri_tol:
@@ -726,7 +743,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
         for s in nodes:
             for t in nodes:
                 exp_d = ref_dist[s][t]
-                if math.isinf(exp_d):
+                if _is_inf(exp_d):
                     if t in j_paths[s]:
                         diffs.append(
                             _make_discrepancy(
@@ -761,7 +778,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
         for s in nodes:
             for t in nodes:
                 exp_d = ref_dist[s][t]
-                if math.isinf(exp_d):
+                if _is_inf(exp_d):
                     if t in ap_dijk[s]:
                         diffs.append(
                             _make_discrepancy(
@@ -791,7 +808,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             ss_dist, ss_paths = nx.single_source_dijkstra(G, s, weight=w_algo)
             for t in nodes:
                 exp_d = ref_dist[s][t]
-                if math.isinf(exp_d):
+                if _is_inf(exp_d):
                     if t in ss_dist or t in ss_paths:
                         diffs.append(
                             _make_discrepancy(
@@ -835,7 +852,7 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
 
     for s, t in pairs:
         exp_d = ref_dist[s][t]
-        reachable = not math.isinf(exp_d)
+        reachable = not _is_inf(exp_d)
 
         # Generic shortest_path / shortest_path_length
         methods_to_test: list[tuple[str | Callable[..., Any] | None, str]] = []
@@ -1106,7 +1123,7 @@ def _has_infinite_cap_path(
             if v == u or v in visited:
                 continue
             cap = _effective_cap(G, u, v, cap_arg)
-            if cap is not None and math.isinf(cap) and cap > 0:
+            if cap is not None and _is_inf(cap) and cap > 0:
                 if v == t:
                     return True
                 visited.add(v)
@@ -1162,8 +1179,8 @@ def _check_flow_invariants(
     strict_bounds: bool = False,
 ) -> str | None:
     """Verify capacity bounds, flow conservation, and max-flow == min-cut."""
-    bound_tol = 0.0 if (exact or strict_bounds) else FLOAT_TOL
-    cons_tol = 0.0 if exact else FLOAT_TOL
+    bound_tol: float = 0 if (exact or strict_bounds) else FLOAT_TOL
+    cons_tol: float = 0 if exact else FLOAT_TOL
 
     if not _num_close(flow_val, cut_val, exact=exact):
         return f"flow_value={flow_val} != cut_value={cut_val}"
@@ -1173,7 +1190,7 @@ def _check_flow_invariants(
 
     for u, nbrs in flow_dict.items():
         for v, f in nbrs.items():
-            if not math.isfinite(f):
+            if not _is_finite(f):
                 return f"non-finite flow {f} on edge ({u!r}, {v!r})"
             if f < -bound_tol:
                 return f"negative flow {f} on edge ({u!r}, {v!r})"
@@ -1578,7 +1595,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
 
             tree_wt = _mst_edge_weight_sum(T, "weight")
             exact = case.exact_weights
-            opt_tol = 0.0 if exact else FLOAT_TOL
+            opt_tol: float = 0 if exact else FLOAT_TOL
             if not _num_close(tree_wt, sp_total, exact=exact):
                 diffs.append(
                     _make_discrepancy(
@@ -1701,10 +1718,10 @@ def _ref_matching_bruteforce(
         else:
             adj[iv].append((iu, w))
 
-    opt_max_wt = 0.0
+    opt_max_wt: float = 0
     opt_max_card = 0
-    opt_max_wt_mc = 0.0
-    opt_min_wt_mc = 0.0
+    opt_max_wt_mc: float = 0
+    opt_min_wt_mc: float = 0
 
     def dfs(i: int, used: int, card: int, wt: float) -> None:
         nonlocal opt_max_wt, opt_max_card, opt_max_wt_mc, opt_min_wt_mc
@@ -1733,7 +1750,7 @@ def _ref_matching_bruteforce(
             if not (used & bit_j):
                 dfs(i + 1, used | bit_i | bit_j, card + 1, wt + w)
 
-    dfs(0, 0, 0, 0.0)
+    dfs(0, 0, 0, 0)
     return opt_max_wt, opt_max_card, opt_max_wt_mc, opt_min_wt_mc
 
 
@@ -1742,7 +1759,7 @@ def _matching_weight(
 ) -> float:
     if isinstance(matching, dict):
         seen: set[tuple[Any, Any]] = set()
-        total = 0.0
+        total: float = 0
         for u, v in matching.items():
             if (v, u) in seen or (u, v) in seen:
                 continue

@@ -1,6 +1,7 @@
 """Maximum flow algorithms test suite."""
 
 import math
+import warnings
 from decimal import Decimal
 from fractions import Fraction
 
@@ -16,7 +17,7 @@ from networkx.algorithms.flow import (
     preflow_push,
     shortest_augmenting_path,
 )
-from networkx.algorithms.flow.utils import _capacity_function
+from networkx.algorithms.flow.utils import _augment_residual_edge, _capacity_function
 
 flow_funcs = {
     boykov_kolmogorov,
@@ -827,6 +828,88 @@ def test_dinitz_numpy_scalar_preserves_type_and_precision():
     assert R_f32["a"]["b"]["flow"] == np.float32(0.0)
     assert R_f32["b"]["a"]["flow"] == np.float32(0.0)
     assert math.copysign(1.0, float(R_f32["b"]["a"]["flow"])) > 0
+
+
+def test_augment_residual_edge_numpy_unsigned_int_no_wraparound():
+    np = pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # np.uint8 capacity + float flow with 1-ULP overshoot must clamp to
+        # float +/-1.0 without RuntimeWarning or unsigned wraparound to 255.
+        af = {"capacity": np.uint8(1), "flow": 0.3}
+        ar = {"capacity": 0, "flow": -0.3}
+        assert _augment_residual_edge(af, ar, 0.7000000000000002)
+        assert af["flow"] == 1.0
+        assert ar["flow"] == -1.0
+        assert type(af["flow"]) is float
+        assert type(ar["flow"]) is float
+
+        # np.uint8 capacity + exact float saturation (0.0 + 1.0).
+        af0 = {"capacity": np.uint8(1), "flow": 0.0}
+        ar0 = {"capacity": 0, "flow": 0.0}
+        assert _augment_residual_edge(af0, ar0, 1.0)
+        assert af0["flow"] == 1.0
+        assert ar0["flow"] == -1.0
+        assert type(af0["flow"]) is float
+        assert type(ar0["flow"]) is float
+
+        # np.uint8 capacity + Python int flow must not wrap -cap to 255.
+        af_i = {"capacity": np.uint8(1), "flow": 0}
+        ar_i = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(af_i, ar_i, 1)
+        assert af_i["flow"] == 1
+        assert ar_i["flow"] == -1
+
+        # Exact precision for large np.uint64 > 2**53 with Python int flow.
+        big_u64 = np.uint64((1 << 63) + 1)
+        af_big_u = {"capacity": big_u64, "flow": 0}
+        ar_big_u = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(af_big_u, ar_big_u, int(big_u64))
+        assert af_big_u["flow"] == (1 << 63) + 1
+        assert ar_big_u["flow"] == -((1 << 63) + 1)
+
+
+def test_augment_residual_edge_numpy_signed_int_float_promotion():
+    np = pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # np.int64 capacity + float flow triggering saturation clamp must
+        # promote clamped flow to float (consistent with Python int capacity).
+        af_i64 = {"capacity": np.int64(1), "flow": 0.3}
+        ar_i64 = {"capacity": 0, "flow": -0.3}
+        assert _augment_residual_edge(af_i64, ar_i64, 0.7000000000000002)
+        assert af_i64["flow"] == 1.0
+        assert ar_i64["flow"] == -1.0
+        assert type(af_i64["flow"]) is float
+        assert type(ar_i64["flow"]) is float
+
+        # Exact precision for large np.int64 > 2**53 with Python int flow.
+        big_i64 = np.int64((1 << 55) + 1)
+        af_big_i = {"capacity": big_i64, "flow": 0}
+        ar_big_i = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(af_big_i, ar_big_i, int(big_i64))
+        assert af_big_i["flow"] == (1 << 55) + 1
+        assert ar_big_i["flow"] == -((1 << 55) + 1)
+
+
+def test_dinitz_numpy_uint8_capacity_no_wraparound():
+    np = pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        G = nx.DiGraph(
+            [("s", "a", {"capacity": np.uint8(1)}), ("a", "t", {"capacity": 1.0})]
+        )
+        R = dinitz(G, "s", "t")
+    assert R.graph["flow_value"] == 1.0
+    assert R["s"]["a"]["flow"] == 1.0
+    assert R["a"]["s"]["flow"] == -1.0
+    assert type(R["s"]["a"]["flow"]) is float
+    assert type(R["a"]["s"]["flow"]) is float
 
 
 _AUGMENTING_FLOW_FUNCS = [

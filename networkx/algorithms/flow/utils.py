@@ -3,6 +3,7 @@ Utility classes and functions for network flow algorithms.
 """
 
 from collections import deque
+from numbers import Integral
 
 import networkx as nx
 
@@ -243,12 +244,27 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
     new_rev = attr_rev["flow"] - flow
     if not saturated:
         saturated = new_flow >= cap
-    if saturated and (new_flow != cap or new_rev != -cap):
+    if saturated:
         if type(cap) is int:
-            cap = type(new_flow)(cap)
-        attr_fwd["flow"] = cap
-        attr_rev["flow"] = cap if cap == 0 else -cap
-    else:
-        attr_fwd["flow"] = new_flow
-        attr_rev["flow"] = new_rev
+            if new_flow != cap or new_rev != -cap:
+                cap = type(new_flow)(cap)
+                attr_fwd["flow"] = cap
+                attr_rev["flow"] = cap if cap == 0 else -cap
+                return True
+        elif type(cap) is float:
+            if new_flow != cap or new_rev != -cap:
+                attr_fwd["flow"] = cap
+                attr_rev["flow"] = cap if cap == 0 else -cap
+                return True
+        else:
+            is_integral = isinstance(cap, Integral)
+            neg_cap = -int(cap) if is_integral else -cap
+            if new_flow != cap or new_rev != neg_cap:
+                if is_integral:
+                    cap = type(new_flow)(int(cap))
+                attr_fwd["flow"] = cap
+                attr_rev["flow"] = cap if cap == 0 else -cap
+                return True
+    attr_fwd["flow"] = new_flow
+    attr_rev["flow"] = new_rev
     return saturated
