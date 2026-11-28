@@ -1,5 +1,6 @@
 import math
 import time
+import warnings
 from decimal import Decimal
 from random import Random
 
@@ -571,6 +572,107 @@ class TestFloyd:
         with pytest.raises(nx.NetworkXUnbounded):
             floyd_fn(G_dec)
 
+    def test_non_complete_decimal_negative_cycle_raises(self, floyd_fn):
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("-1")}),
+                (1, 2, {"weight": Decimal("-1")}),
+                (2, 0, {"weight": Decimal("1")}),
+                (0, 3, {"weight": Decimal("5")}),
+            ]
+        )
+        with pytest.raises(nx.NetworkXUnbounded):
+            floyd_fn(G)
+
+    def test_non_complete_decimal_zero_cycle_float_negative_cast(self, floyd_fn):
+        # Exact Decimal sum (-0.1) + (-0.2) + 0.3 == 0, while float64 cast is negative.
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("-0.1")}),
+                (1, 2, {"weight": Decimal("-0.2")}),
+                (2, 0, {"weight": Decimal("0.3")}),
+                (0, 3, {"weight": Decimal("1")}),
+            ]
+        )
+        pred, dist = floyd_fn(G)
+        assert dist[0][0] == 0
+        assert dist[0][1] == Decimal("-0.1")
+        assert dist[0][2] == Decimal("-0.3")
+        assert dist[0][3] == Decimal("1")
+        assert dist[1][0] == Decimal("0.1")
+        assert dist[1][2] == Decimal("-0.2")
+        assert dist[1][3] == Decimal("1.1")
+        assert dist[2][0] == Decimal("0.3")
+        assert dist[2][1] == Decimal("0.2")
+        assert dist[2][3] == Decimal("1.3")
+        assert dist[3][0] == float("inf")
+        assert dist[3][1] == float("inf")
+        assert dist[3][2] == float("inf")
+        assert dist[3][3] == 0
+        assert _timed_reconstruct_path(0, 2, pred) == [0, 1, 2]
+        assert _timed_reconstruct_path(1, 3, pred) == [1, 2, 0, 3]
+        assert _timed_reconstruct_path(2, 1, pred) == [2, 0, 1]
+
+    def test_non_complete_decimal_positive_cycle_and_path(self, floyd_fn):
+        # Non-complete tiny positive Decimal cycle (exact sum +5e-17 > 0) + sink.
+        G_cycle = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1")}),
+                (1, 2, {"weight": Decimal("-1")}),
+                (2, 0, {"weight": Decimal("5e-17")}),
+                (0, 3, {"weight": Decimal("2")}),
+            ]
+        )
+        pred, dist = floyd_fn(G_cycle)
+        for u in G_cycle:
+            assert dist[u][u] == 0
+        assert dist[0][2] == Decimal("0")
+        assert dist[0][3] == Decimal("2")
+        assert dist[1][0] == Decimal("-0.99999999999999995")
+        assert dist[2][0] == Decimal("5e-17")
+        assert dist[3][0] == float("inf")
+        assert _timed_reconstruct_path(1, 3, pred) == [1, 2, 0, 3]
+
+        # Non-complete positive Decimal cycle whose float64 cast is negative.
+        G_pos = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1e-16")}),
+                (1, 2, {"weight": Decimal("1.0")}),
+                (2, 3, {"weight": Decimal("-1.0")}),
+                (3, 0, {"weight": Decimal("-5e-17")}),
+                (0, 4, {"weight": Decimal("2")}),
+            ]
+        )
+        pred_p, dist_p = floyd_fn(G_pos)
+        for u in G_pos:
+            assert dist_p[u][u] == 0
+        assert dist_p[0][3] == Decimal("1e-16")
+        assert dist_p[0][4] == Decimal("2")
+        assert dist_p[4][0] == float("inf")
+        assert _timed_reconstruct_path(0, 3, pred_p) == [0, 1, 2, 3]
+
+        # Non-complete positive Decimal path: exact Decimal("0.3") distance.
+        G_path = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("0.1")}),
+                (1, 2, {"weight": Decimal("0.2")}),
+            ]
+        )
+        pred_path, dist_path = floyd_fn(G_path)
+        assert dist_path[0][2] == Decimal("0.3")
+        assert dist_path[2][0] == float("inf")
+        assert _timed_reconstruct_path(0, 2, pred_path) == [0, 1, 2]
+
+    def test_int_graph_with_positive_decimal_selfloop_preserves_int_type(
+        self, floyd_fn
+    ):
+        G = nx.DiGraph()
+        G.add_edge(0, 0, weight=Decimal("1.0"))
+        G.add_edge(0, 1, weight=2)
+        _, dist = floyd_fn(G)
+        assert type(dist[0][1]) is int
+        assert dist[0][1] == 2
+
 
 def test_floyd_warshall_tree_decimal_neg_inf_into_zero_cycle_acyclic():
     # A complete K_4 Decimal graph with a Decimal("-Infinity") edge would
@@ -650,6 +752,187 @@ def test_floyd_warshall_numpy_large_int_positive_cycle_not_unbounded():
     )
     A = nx.floyd_warshall_numpy(G)
     assert np.all(np.diag(A) == 0)
+
+
+def test_floyd_warshall_non_complete_decimal():
+    G_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("-1")}),
+            (1, 2, {"weight": Decimal("-1")}),
+            (2, 0, {"weight": Decimal("1")}),
+            (0, 3, {"weight": Decimal("5")}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall(G_neg)
+
+    G_zero = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("-0.1")}),
+            (1, 2, {"weight": Decimal("-0.2")}),
+            (2, 0, {"weight": Decimal("0.3")}),
+            (0, 3, {"weight": Decimal("1")}),
+        ]
+    )
+    dist = nx.floyd_warshall(G_zero)
+    assert dist[0][2] == Decimal("-0.3")
+    assert dist[1][3] == Decimal("1.1")
+    assert dist[3][0] == float("inf")
+
+    G_path = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("0.1")}),
+            (1, 2, {"weight": Decimal("0.2")}),
+        ]
+    )
+    dist_path = nx.floyd_warshall(G_path)
+    assert dist_path[0][2] == Decimal("0.3")
+    assert dist_path[2][0] == float("inf")
+
+
+def test_floyd_warshall_numpy_non_complete_decimal():
+    np = pytest.importorskip("numpy")
+
+    G_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("-1")}),
+            (1, 2, {"weight": Decimal("-1")}),
+            (2, 0, {"weight": Decimal("1")}),
+            (0, 3, {"weight": Decimal("5")}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G_neg)
+
+    G_zero = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("-0.1")}),
+            (1, 2, {"weight": Decimal("-0.2")}),
+            (2, 0, {"weight": Decimal("0.3")}),
+            (0, 3, {"weight": Decimal("1")}),
+        ]
+    )
+    A_zero = nx.floyd_warshall_numpy(G_zero)
+    expected_zero = np.array(
+        [
+            [0.0, -0.1, -0.3, 1.0],
+            [0.1, 0.0, -0.2, 1.1],
+            [0.3, 0.2, 0.0, 1.3],
+            [np.inf, np.inf, np.inf, 0.0],
+        ],
+        dtype=float,
+    )
+    assert np.array_equal(A_zero, expected_zero)
+
+    G_tiny = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1")}),
+            (1, 2, {"weight": Decimal("-1")}),
+            (2, 0, {"weight": Decimal("5e-17")}),
+            (0, 3, {"weight": Decimal("2")}),
+        ]
+    )
+    A_tiny = nx.floyd_warshall_numpy(G_tiny)
+    assert np.all(np.diag(A_tiny) == 0)
+    assert A_tiny[0, 3] == 2.0
+    assert A_tiny[3, 0] == np.inf
+
+    G_pos = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1e-16")}),
+            (1, 2, {"weight": Decimal("1.0")}),
+            (2, 3, {"weight": Decimal("-1.0")}),
+            (3, 0, {"weight": Decimal("-5e-17")}),
+            (0, 4, {"weight": Decimal("2")}),
+        ]
+    )
+    A_pos = nx.floyd_warshall_numpy(G_pos)
+    assert np.all(np.diag(A_pos) == 0)
+    assert A_pos[0, 4] == 2.0
+    assert A_pos[4, 0] == np.inf
+
+    G_path = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("0.1")}),
+            (1, 2, {"weight": Decimal("0.2")}),
+        ]
+    )
+    A_path = nx.floyd_warshall_numpy(G_path)
+    assert math.isclose(A_path[0, 2], 0.3, rel_tol=1e-15, abs_tol=0.0)
+    assert A_path[2, 0] == np.inf
+
+
+def test_floyd_warshall_numpy_float_negative_2cycle_no_python_fallback(monkeypatch):
+    pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("unexpected Python FW fallback")
+
+    monkeypatch.setattr(
+        dense, "floyd_warshall_predecessor_and_distance", _forbid_fallback
+    )
+
+    G_undir = nx.Graph(
+        [
+            (0, 1, {"weight": -0.5}),
+            (1, 2, {"weight": 2.0}),
+            (2, 0, {"weight": 3.0}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G_undir)
+
+    G_dir2 = nx.DiGraph(
+        [
+            (0, 1, {"weight": 0.1}),
+            (1, 0, {"weight": -0.2}),
+            (1, 2, {"weight": 1.5}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G_dir2)
+
+
+def test_floyd_warshall_numpy_zero_2cycle_no_false_positive_or_warning():
+    np = pytest.importorskip("numpy")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        G1 = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 0, {"weight": -1.0})])
+        A1 = nx.floyd_warshall_numpy(G1)
+        assert np.array_equal(A1, np.array([[0.0, 1.0], [-1.0, 0.0]]))
+
+        G2 = nx.DiGraph([(0, 1, {"weight": -1e-16}), (1, 0, {"weight": 1e-16})])
+        A2 = nx.floyd_warshall_numpy(G2)
+        assert np.array_equal(A2, np.array([[0.0, -1e-16], [1e-16, 0.0]]))
+
+
+def test_floyd_warshall_numpy_one_way_neg_inf_no_warning_or_nan():
+    np = pytest.importorskip("numpy")
+    G = nx.DiGraph([(0, 1, {"weight": -math.inf})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        A = nx.floyd_warshall_numpy(G)
+    assert A[0, 0] == 0.0
+    assert A[0, 1] == -np.inf
+    assert A[1, 0] == np.inf
+    assert A[1, 1] == 0.0
+
+
+def test_floyd_warshall_numpy_neg_inf_3cycle_with_isolated_node_raises():
+    pytest.importorskip("numpy")
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": -math.inf}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    G.add_node(3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.floyd_warshall_numpy(G)
 
 
 def test_exact_cycle_is_negative_mixed_decimal_and_numpy_float32():

@@ -322,6 +322,7 @@ def _init_pred_dist(G, weight):
     has_neg = False
     has_inexact = False
     has_large_int = False
+    has_decimal = False
     max_safe_int = _MAX_EXACT_FLOAT_INT // max(len(G), 1)
     for u, unbr in G._adj.items():
         du = dist[u]
@@ -330,26 +331,42 @@ def _init_pred_dist(G, weight):
             if cost is not None:  # for hidden edge, weight() returns None
                 du[v] = cost
                 pred[u][v] = u
-                if not has_neg and not _is_nan(cost) and cost < 0:
-                    has_neg = True
-                if type(cost) is int:
-                    if not has_large_int and abs(cost) > max_safe_int:
+                tc = type(cost)
+                if tc is int:
+                    if not has_neg and cost < 0:
+                        has_neg = True
+                    if not has_large_int and (
+                        cost > max_safe_int or cost < -max_safe_int
+                    ):
                         has_large_int = True
+                elif tc is float:
+                    has_inexact = True
+                    if not has_neg and cost < 0:
+                        has_neg = True
                 elif isinstance(cost, Integral):
+                    if not has_neg and cost < 0:
+                        has_neg = True
                     if not has_large_int and abs(int(cost)) > max_safe_int:
                         has_large_int = True
-                elif not isinstance(cost, Fraction):
-                    has_inexact = True
+                else:
+                    if not has_neg and not _is_nan(cost) and cost < 0:
+                        has_neg = True
+                    if not isinstance(cost, Fraction):
+                        has_inexact = True
+                        if u != v and isinstance(cost, Decimal):
+                            has_decimal = True
         if u in du:
             d_uu = du[u]
             if not _is_nan(d_uu) and d_uu < 0:  # negative self loop
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     edge_w = (
-        {u: dict(d) for u, d in dist.items()} if (has_inexact and has_neg) else None
+        {u: dict(d) for u, d in dist.items()}
+        if (has_inexact and has_neg) or has_decimal
+        else None
     )
     for u in G:
         dist[u][u] = 0
-    force_exact = edge_w is not None and has_large_int
+    force_exact = edge_w is not None and (has_large_int or has_decimal)
     return pred, dist, edge_w, force_exact
 
 
@@ -430,10 +447,20 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
     n, m = A.shape
     if np.any(np.diag(A) < 0):
         raise nx.NetworkXUnbounded("Negative cycle detected.")
+    if np.any(A < 0):
+        with np.errstate(invalid="ignore"):
+            if not G.is_directed() or np.any(A + A.T < 0):
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
     np.fill_diagonal(A, 0)  # diagonal elements should be zero
-    for i in range(n):
-        # The second term has the same shape as A due to broadcasting
-        A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
+    if np.any(np.isneginf(A)):
+        with np.errstate(invalid="ignore"):
+            for i in range(n):
+                cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
+                A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
+    else:
+        for i in range(n):
+            # The second term has the same shape as A due to broadcasting
+            A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
