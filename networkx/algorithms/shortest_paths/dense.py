@@ -7,7 +7,15 @@ from fractions import Fraction
 from numbers import Integral
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _weight_function
+from networkx.algorithms.shortest_paths.weighted import (
+    _FRAC_ZERO,
+    _MAX_EXACT_FLOAT_INT,
+    _exact_cycle_is_negative,
+    _fraction_to_float,
+    _is_nan,
+    _to_fraction,
+    _weight_function,
+)
 
 __all__ = [
     "floyd_warshall",
@@ -16,74 +24,6 @@ __all__ = [
     "floyd_warshall_numpy",
     "floyd_warshall_tree",
 ]
-
-
-_MAX_EXACT_FLOAT_INT = 1 << 53
-_FRAC_ZERO = Fraction(0)
-
-
-def _is_nan(x):
-    """Return True if `x` is NaN without raising on Decimal or huge ints."""
-    if isinstance(x, Decimal):
-        return x.is_nan()
-    return x != x
-
-
-def _to_fraction(w):
-    """Convert a finite numeric weight to an exact Fraction."""
-    if isinstance(w, (int, Fraction, Decimal)):
-        return Fraction(w)
-    if isinstance(w, Integral):
-        return Fraction(int(w))
-    return Fraction(float(w))
-
-
-def _fraction_to_float(q):
-    """Convert a Fraction to float, returning +/-inf on float64 overflow."""
-    try:
-        return float(q)
-    except OverflowError:
-        return math.copysign(math.inf, q.numerator)
-
-
-def _exact_cycle_is_negative(weights):
-    """Return True iff the exact mathematical sum of `weights` is strictly negative."""
-    has_pos_inf = False
-    has_neg_inf = False
-    use_fraction = False
-    for w in weights:
-        if isinstance(w, Decimal):
-            if w.is_nan():
-                return False
-            if w.is_infinite():
-                if w < 0:
-                    has_neg_inf = True
-                else:
-                    has_pos_inf = True
-            use_fraction = True
-        else:
-            if w != w:  # NaN
-                return False
-            if w == math.inf:
-                has_pos_inf = True
-            elif w == -math.inf:
-                has_neg_inf = True
-            elif type(w) is int:
-                if abs(w) > _MAX_EXACT_FLOAT_INT:
-                    use_fraction = True
-            elif isinstance(w, Integral):
-                if abs(int(w)) > _MAX_EXACT_FLOAT_INT:
-                    use_fraction = True
-            elif isinstance(w, Fraction):
-                use_fraction = True
-    if has_pos_inf or has_neg_inf:
-        return has_neg_inf and not has_pos_inf
-    if use_fraction:
-        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
-    try:
-        return math.fsum(weights) < 0
-    except (OverflowError, TypeError):
-        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
 
 
 def _cycle_weights_negative(cycle, edge_w):
@@ -463,6 +403,8 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
+            if nx.negative_edge_cycle(G, weight=weight):
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
             nodes = list(G) if nodelist is None else nodelist
             A = np.array([[dist[u][v] for v in nodes] for u in nodes], dtype=A.dtype)

@@ -894,6 +894,29 @@ def test_floyd_warshall_numpy_float_negative_2cycle_no_python_fallback(monkeypat
         nx.floyd_warshall_numpy(G_dir2)
 
 
+def test_floyd_warshall_numpy_float_negative_3cycle_no_python_fallback(monkeypatch):
+    pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("unexpected Python FW fallback")
+
+    monkeypatch.setattr(
+        dense, "floyd_warshall_predecessor_and_distance", _forbid_fallback
+    )
+
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 0.1}),
+            (1, 2, {"weight": 0.1}),
+            (2, 0, {"weight": -0.3}),
+            (0, 3, {"weight": 1.0}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G)
+
+
 def test_floyd_warshall_numpy_zero_2cycle_no_false_positive_or_warning():
     np = pytest.importorskip("numpy")
     with warnings.catch_warnings():

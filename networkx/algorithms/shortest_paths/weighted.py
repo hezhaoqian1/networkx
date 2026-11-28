@@ -2,9 +2,13 @@
 Shortest path algorithms for weighted graphs.
 """
 
-from collections import deque
+import math
+from collections import defaultdict, deque
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import count, islice
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.generic import _build_paths_from_predecessors
@@ -76,6 +80,199 @@ def _weight_function(G, weight):
     if G.is_multigraph():
         return lambda u, v, d: min(attr.get(weight, 1) for attr in d.values())
     return lambda u, v, data: data.get(weight, 1)
+
+
+_MAX_EXACT_FLOAT_INT = 1 << 53
+_FRAC_ZERO = Fraction(0)
+
+
+def _is_nan(x):
+    """Return True if `x` is NaN without raising on Decimal or huge ints."""
+    if type(x) is int:
+        return False
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
+
+
+def _to_fraction(w):
+    """Convert a finite numeric weight to an exact Fraction."""
+    if isinstance(w, (int, Fraction, Decimal)):
+        return Fraction(w)
+    if isinstance(w, Integral):
+        return Fraction(int(w))
+    return Fraction(float(w))
+
+
+def _fraction_to_float(q):
+    """Convert a Fraction to float, returning +/-inf on float64 overflow."""
+    try:
+        return float(q)
+    except OverflowError:
+        return -math.inf if q.numerator < 0 else math.inf
+
+
+def _exact_cycle_is_negative(weights):
+    """Return True iff the exact mathematical sum of `weights` is strictly negative."""
+    has_pos_inf = False
+    has_neg_inf = False
+    use_fraction = False
+    for w in weights:
+        if isinstance(w, Decimal):
+            if w.is_nan():
+                return False
+            if w.is_infinite():
+                if w < 0:
+                    has_neg_inf = True
+                else:
+                    has_pos_inf = True
+            use_fraction = True
+        else:
+            if w != w:  # NaN
+                return False
+            if w == math.inf:
+                has_pos_inf = True
+            elif w == -math.inf:
+                has_neg_inf = True
+            elif type(w) is int:
+                if abs(w) > _MAX_EXACT_FLOAT_INT:
+                    use_fraction = True
+            elif isinstance(w, Integral):
+                if abs(int(w)) > _MAX_EXACT_FLOAT_INT:
+                    use_fraction = True
+            elif isinstance(w, Fraction):
+                use_fraction = True
+    if has_pos_inf or has_neg_inf:
+        return has_neg_inf and not has_pos_inf
+    if use_fraction:
+        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
+    try:
+        return math.fsum(weights) < 0
+    except (OverflowError, TypeError):
+        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
+
+
+def _cycle_is_negative(G_succ, weight, cycle):
+    """Return True iff closed directed cycle `[c_0, ..., c_k]` has exact negative sum."""
+    return _exact_cycle_is_negative(
+        [
+            weight(cycle[i], cycle[i + 1], G_succ[cycle[i]][cycle[i + 1]])
+            for i in range(len(cycle) - 1)
+        ]
+    )
+
+
+def _needs_exact_float_fallback(G_succ, weight, dist, reached):
+    """Return True if float64 distances on `reached` may hide a negative cycle.
+
+    Uses Dekker's exact FastTwoSum error-free transformation on tight edges
+    (``s == d[v]``) to compute an upper bound ``M = fsum(max_neg_err)`` on
+    the negative exact reduced cost of any simple cycle, then checks whether
+    the subgraph of edges with ``s - d[v] <= 4 * M`` contains any cycle.
+    By IEEE-754 monotonic rounding, every excluded edge has exact reduced
+    cost ``> 2 * M``, so an acyclic filtered subgraph proves no negative
+    cycle exists on `reached` in O(V + E) time.
+    """
+    inf = float("inf")
+    isfinite = math.isfinite
+    max_neg_err = {}
+    for u in reached:
+        du = dist[u]
+        if type(du) is float:
+            if not isfinite(du):
+                return True
+        elif type(du) is int:
+            if du > _MAX_EXACT_FLOAT_INT or du < -_MAX_EXACT_FLOAT_INT:
+                return True
+            du = float(du)
+        else:
+            return True
+        abs_du = -du if du < 0.0 else du
+        for v, e in G_succ[u].items():
+            w_e = weight(u, v, e)
+            if type(w_e) is float:
+                if w_e != w_e or w_e == inf:
+                    continue
+                w = w_e
+            elif type(w_e) is int:
+                if w_e > _MAX_EXACT_FLOAT_INT or w_e < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                w = float(w_e)
+            else:
+                if _is_nan(w_e) or w_e == inf:
+                    continue
+                return True
+            if not isfinite(w):
+                return True
+            if u == v and w < 0.0:
+                return True
+            if v not in reached:
+                return True
+            dv = dist[v]
+            if type(dv) is float:
+                if not isfinite(dv):
+                    return True
+            elif type(dv) is int:
+                if dv > _MAX_EXACT_FLOAT_INT or dv < -_MAX_EXACT_FLOAT_INT:
+                    return True
+                dv = float(dv)
+            else:
+                return True
+            s = du + w
+            if not isfinite(s) or s < dv:
+                return True
+            if s == dv:
+                abs_w = -w if w < 0.0 else w
+                err = (du - s) + w if abs_du >= abs_w else (w - s) + du
+                if err < 0.0:
+                    neg_err = -err
+                    if neg_err > max_neg_err.get(u, 0.0):
+                        max_neg_err[u] = neg_err
+
+    if not max_neg_err:
+        return False
+
+    try:
+        m_bound = math.fsum(max_neg_err.values())
+    except OverflowError:
+        return True
+    bound = 4.0 * m_bound
+    if not isfinite(bound):
+        return True
+
+    # Plain 3-color cycle-existence DFS over reached edges with s - d[v] <= bound.
+    state = {}
+    for start in reached:
+        if state.get(start, 0) != 0:
+            continue
+        state[start] = 1
+        stack_nodes = [start]
+        stack_iters = [iter(G_succ[start].items())]
+        while stack_nodes:
+            u = stack_nodes[-1]
+            try:
+                v, e = next(stack_iters[-1])
+            except StopIteration:
+                done = stack_nodes.pop()
+                stack_iters.pop()
+                state[done] = 2
+                continue
+            if v == u or v not in reached:
+                continue
+            w_e = weight(u, v, e)
+            if _is_nan(w_e) or w_e == inf:
+                continue
+            s = float(dist[u]) + float(w_e)
+            if s - float(dist[v]) > bound:
+                continue
+            st = state.get(v, 0)
+            if st == 0:
+                state[v] = 1
+                stack_nodes.append(v)
+                stack_iters.append(iter(G_succ[v].items()))
+            elif st == 1:
+                return True
+    return False
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -1270,12 +1467,17 @@ def bellman_ford_predecessor_and_distance(
     weight = _weight_function(G, weight)
     if G.is_multigraph():
         if any(
-            weight(u, v, {k: d}) < 0
+            not _is_nan(w) and w < 0
             for u, v, k, d in nx.selfloop_edges(G, keys=True, data=True)
+            for w in (weight(u, v, {k: d}),)
         ):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     else:
-        if any(weight(u, v, d) < 0 for u, v, d in nx.selfloop_edges(G, data=True)):
+        if any(
+            not _is_nan(w) and w < 0
+            for u, v, d in nx.selfloop_edges(G, data=True)
+            for w in (weight(u, v, d),)
+        ):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     dist = {source: 0}
@@ -1405,6 +1607,274 @@ def _extract_negative_cycle(pred_edge, u, v):
     return None
 
 
+def _inner_bellman_ford_exact(
+    G,
+    sources,
+    weight,
+    pred,
+    dist,
+    init_dist,
+    init_pred,
+    pred_edge,
+    heuristic,
+):
+    """Exact Fraction SPFA fallback for inexact negative-weight drift.
+
+    Every reachable node stores ``(0, Fraction)`` for finite distances and
+    ``(-1, hops)`` for ``-inf`` distances, mutating ``pred``, ``dist``, and
+    ``pred_edge`` in-place only on the component reachable from ``sources``.
+    """
+    G_succ = G._adj
+    inf = float("inf")
+    n = len(G)
+
+    exact_dist = {}
+    exact_pred = {}
+    exact_pred_sets = {}
+    exact_pred_edge = {}
+    nonexistent_edge = (None, None)
+    recent_update = {}
+    neg_inf_in = defaultdict(set)
+
+    has_decimal = False
+    inexact_types = set()
+
+    q = deque()
+    in_q = set()
+    for s in sources:
+        exact_pred[s] = list(init_pred.get(s, ()))
+        exact_pred_edge[s] = None
+        recent_update[s] = nonexistent_edge
+        d0 = init_dist.get(s, 0)
+        if isinstance(d0, Decimal):
+            if d0.is_nan():
+                continue
+            if d0.is_infinite():
+                if d0 > 0:
+                    continue
+                has_decimal = True
+                exact_dist[s] = (-1, 0)
+            else:
+                has_decimal = True
+                exact_dist[s] = (0, Fraction(d0))
+        else:
+            if d0 != d0 or d0 == inf:
+                continue
+            if d0 == -inf:
+                exact_dist[s] = (-1, 0)
+            else:
+                if type(d0) is not int and not isinstance(d0, (Integral, Fraction)):
+                    inexact_types.add(type(d0))
+                exact_dist[s] = (0, _to_fraction(d0))
+        if s not in in_q:
+            q.append(s)
+            in_q.add(s)
+
+    parsed_adj = {}
+
+    def _get_edges(u):
+        edges = parsed_adj.get(u)
+        if edges is not None:
+            return edges
+        nonlocal has_decimal
+        edges = []
+        for v, e in G_succ[u].items():
+            w_e = weight(u, v, e)
+            if isinstance(w_e, Decimal):
+                if w_e.is_nan():
+                    continue
+                if w_e.is_infinite():
+                    if w_e > 0:
+                        continue
+                    has_decimal = True
+                    edges.append((v, True, None))
+                else:
+                    has_decimal = True
+                    edges.append((v, False, Fraction(w_e)))
+            else:
+                if w_e != w_e or w_e == inf:
+                    continue
+                if w_e == -inf:
+                    edges.append((v, True, None))
+                else:
+                    if type(w_e) is not int and not isinstance(
+                        w_e, (Integral, Fraction)
+                    ):
+                        inexact_types.add(type(w_e))
+                    edges.append((v, False, _to_fraction(w_e)))
+        parsed_adj[u] = edges
+        return edges
+
+    count = {}
+    while q:
+        u = q.popleft()
+        in_q.remove(u)
+        fu, ku = exact_dist[u]
+        for v, w_neg_inf, w_frac in _get_edges(u):
+            if w_neg_inf:
+                neg_inf_in[v].add(u)
+                cand = (-1, ku + 1 if fu < 0 else 1)
+            elif fu < 0:
+                cand = (-1, ku + 1)
+            else:
+                cand = (0, ku + w_frac)
+
+            old = exact_dist.get(v)
+            if old is None or cand < old:
+                if heuristic:
+                    if v in recent_update[u]:
+                        if _extract_negative_cycle(exact_pred_edge, u, v) is not None:
+                            exact_pred.setdefault(v, []).append(u)
+                            exact_pred_edge[v] = u
+                            pred.clear()
+                            pred.update(exact_pred)
+                            pred_edge.clear()
+                            pred_edge.update(exact_pred_edge)
+                            return v
+                    if v in exact_pred_edge and exact_pred_edge[v] == u:
+                        recent_update[v] = recent_update[u]
+                    else:
+                        recent_update[v] = (u, v)
+
+                if v not in in_q:
+                    q.append(v)
+                    in_q.add(v)
+                    count_v = count.get(v, 0) + 1
+                    if count_v % n == 0:
+                        if _extract_negative_cycle(exact_pred_edge, u, v) is not None:
+                            exact_pred[v] = [u]
+                            exact_pred_edge[v] = u
+                            pred.clear()
+                            pred.update(exact_pred)
+                            pred_edge.clear()
+                            pred_edge.update(exact_pred_edge)
+                            return v
+                    count[v] = count_v
+
+                exact_dist[v] = cand
+                exact_pred[v] = [u]
+                exact_pred_sets.pop(v, None)
+                exact_pred_edge[v] = u
+            elif cand == old:
+                s = exact_pred_sets.get(v)
+                if s is None:
+                    s = set(exact_pred[v])
+                    exact_pred_sets[v] = s
+                if u not in s:
+                    s.add(u)
+                    exact_pred[v].append(u)
+
+    # Because (-1, hops) compares by minimum hop count, a -inf cycle does not
+    # loop indefinitely in SPFA. Check at most one BFS per unique target `v`
+    # receiving a reached -inf edge (O(VE)), then check finite negative cycles
+    # within the -inf-reached subgraph.
+    if neg_inf_in:
+        for v, srcs_u in neg_inf_in.items():
+            if v in srcs_u:
+                exact_pred_edge[v] = v
+                pred_edge.clear()
+                pred_edge.update(exact_pred_edge)
+                return v
+            bfs_q = deque([v])
+            parent = {v: None}
+            found_u = None
+            while bfs_q and found_u is None:
+                a = bfs_q.popleft()
+                for b, _, _ in _get_edges(a):
+                    if b in srcs_u:
+                        parent[b] = a
+                        found_u = b
+                        break
+                    if b not in parent:
+                        parent[b] = a
+                        bfs_q.append(b)
+            if found_u is not None:
+                cur = found_u
+                while cur != v:
+                    p = parent[cur]
+                    exact_pred_edge[cur] = p
+                    cur = p
+                exact_pred_edge[v] = found_u
+                pred_edge.clear()
+                pred_edge.update(exact_pred_edge)
+                return v
+
+    neg_inf_nodes = {u for u, (fl, _) in exact_dist.items() if fl < 0}
+    if neg_inf_nodes:
+        has_sub_neg = False
+        for u in neg_inf_nodes:
+            for v, w_neg_inf, w_frac in _get_edges(u):
+                if v in neg_inf_nodes and not w_neg_inf and w_frac < 0:
+                    has_sub_neg = True
+                    break
+            if has_sub_neg:
+                break
+        if has_sub_neg:
+            sub_n = len(neg_inf_nodes)
+            sub_dist = {u: _FRAC_ZERO for u in neg_inf_nodes}
+            sub_pred_edge = {u: None for u in neg_inf_nodes}
+            sub_q = deque(neg_inf_nodes)
+            sub_in_q = set(neg_inf_nodes)
+            sub_count = {}
+            while sub_q:
+                u = sub_q.popleft()
+                sub_in_q.remove(u)
+                du = sub_dist[u]
+                for v, w_neg_inf, w_frac in _get_edges(u):
+                    if v not in neg_inf_nodes or w_neg_inf:
+                        continue
+                    cand_d = du + w_frac
+                    if cand_d < sub_dist[v]:
+                        if v not in sub_in_q:
+                            sub_q.append(v)
+                            sub_in_q.add(v)
+                            cv = sub_count.get(v, 0) + 1
+                            if cv % sub_n == 0:
+                                if (
+                                    _extract_negative_cycle(sub_pred_edge, u, v)
+                                    is not None
+                                ):
+                                    sub_pred_edge[v] = u
+                                    pred_edge.clear()
+                                    pred_edge.update(sub_pred_edge)
+                                    return v
+                            sub_count[v] = cv
+                        sub_dist[v] = cand_d
+                        sub_pred_edge[v] = u
+
+    single_float_type = (
+        next(iter(inexact_types))
+        if (not has_decimal and len(inexact_types) == 1)
+        else None
+    )
+    neg_inf_val = Decimal("-Infinity") if has_decimal else -math.inf
+
+    out_dist = {}
+    for node, (flag, q_val) in exact_dist.items():
+        if exact_pred_edge.get(node) is None and node in init_dist:
+            out_dist[node] = init_dist[node]
+        elif flag < 0:
+            out_dist[node] = neg_inf_val
+        elif has_decimal:
+            out_dist[node] = Decimal(q_val.numerator) / Decimal(q_val.denominator)
+        elif single_float_type is not None and single_float_type is not float:
+            out_dist[node] = single_float_type(_fraction_to_float(q_val))
+        else:
+            out_dist[node] = _fraction_to_float(q_val)
+
+    for s in sources:
+        if s not in out_dist and s in init_dist:
+            out_dist[s] = init_dist[s]
+
+    pred.clear()
+    pred.update(exact_pred)
+    dist.clear()
+    dist.update(out_dist)
+    pred_edge.clear()
+    pred_edge.update(exact_pred_edge)
+    return None
+
+
 def _inner_bellman_ford(
     G,
     sources,
@@ -1471,6 +1941,9 @@ def _inner_bellman_ford(
     if dist is None:
         dist = {v: 0 for v in sources}
 
+    init_dist = dict(dist)
+    init_pred = {v: list(p) for v, p in pred.items()}
+
     # Heuristic Storage setup. Note: use None because nodes cannot be None
     nonexistent_edge = (None, None)
     if pred_edge is None:
@@ -1485,7 +1958,35 @@ def _inner_bellman_ford(
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
     inf = float("inf")
     n = len(G)
+    max_safe_int = _MAX_EXACT_FLOAT_INT // max(n, 1)
 
+    has_inexact = False
+    has_neg = False
+    has_large_int = False
+    has_decimal = False
+    has_non_float_inexact = False
+    has_neg_inf = False
+    for d0 in init_dist.values():
+        td = type(d0)
+        if td is int:
+            if not has_large_int and (d0 > max_safe_int or d0 < -max_safe_int):
+                has_large_int = True
+        elif td is float:
+            has_inexact = True
+            if d0 == -inf:
+                has_neg_inf = True
+        elif isinstance(d0, Integral):
+            if not has_large_int and abs(int(d0)) > max_safe_int:
+                has_large_int = True
+        elif not isinstance(d0, Fraction):
+            has_inexact = True
+            has_non_float_inexact = True
+            if isinstance(d0, Decimal):
+                has_decimal = True
+            if not _is_nan(d0) and d0 == -inf:
+                has_neg_inf = True
+
+    needs_exact = False
     count = {}
     q = deque(sources)
     in_q = set(sources)
@@ -1500,11 +2001,55 @@ def _inner_bellman_ford(
         if all(pred_u not in in_q for pred_u in pred[u]):
             skipped.discard(u)
             dist_u = dist[u]
+            if has_inexact and (_is_nan(dist_u) or dist_u == inf):
+                continue
             prev_dist_u = last_expanded_dist.get(u)
             last_expanded_dist[u] = dist_u
             for v, e in G_succ[u].items():
                 w_e = weight(u, v, e)
-                dist_v = dist_u + w_e
+                tw = type(w_e)
+                if tw is int:
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and (
+                        w_e > max_safe_int or w_e < -max_safe_int
+                    ):
+                        has_large_int = True
+                elif tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
+                elif isinstance(w_e, Integral):
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and abs(int(w_e)) > max_safe_int:
+                        has_large_int = True
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not isinstance(w_e, Fraction):
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        if isinstance(w_e, Decimal):
+                            has_decimal = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+
+                if has_decimal:
+                    try:
+                        dist_v = dist_u + w_e
+                    except InvalidOperation:
+                        continue
+                    if isinstance(dist_v, Decimal) and dist_v.is_nan():
+                        continue
+                else:
+                    dist_v = dist_u + w_e
 
                 if dist_v < dist.get(v, inf):
                     # In this conditional branch we are updating the path with v.
@@ -1515,7 +2060,16 @@ def _inner_bellman_ford(
                     # therefore u is always in the dict recent_update
                     if heuristic:
                         if v in recent_update[u]:
-                            if (
+                            if has_inexact and has_neg:
+                                cycle = _extract_negative_cycle(pred_edge, u, v)
+                                if cycle is not None:
+                                    if _cycle_is_negative(G_succ, weight, cycle):
+                                        pred[v].append(u)
+                                        pred_edge[v] = u
+                                        return v
+                                    needs_exact = True
+                                    break
+                            elif (
                                 not check_cycle
                                 or _extract_negative_cycle(pred_edge, u, v) is not None
                             ):
@@ -1538,7 +2092,19 @@ def _inner_bellman_ford(
                         in_q.add(v)
                         count_v = count.get(v, 0) + 1
                         if count_v % n == 0:
-                            if (
+                            if has_inexact and has_neg:
+                                cycle = _extract_negative_cycle(pred_edge, u, v)
+                                if cycle is not None:
+                                    if _cycle_is_negative(G_succ, weight, cycle):
+                                        pred[v] = [u]
+                                        pred_edge[v] = u
+                                        return v
+                                    needs_exact = True
+                                    break
+                                if count_v >= 2 * n:
+                                    needs_exact = True
+                                    break
+                            elif (
                                 not check_cycle
                                 or _extract_negative_cycle(pred_edge, u, v) is not None
                             ):
@@ -1570,8 +2136,98 @@ def _inner_bellman_ford(
                     if v in skipped and v not in in_q:
                         q.append(v)
                         in_q.add(v)
+            if needs_exact:
+                break
         else:
             skipped.add(u)
+
+    if has_inexact and has_neg:
+        if not needs_exact and (has_large_int or has_non_float_inexact or has_neg_inf):
+            needs_exact = True
+
+        # 1. Check strict-improvement predecessor pointers first: any cycle
+        # with exact negative sum is a genuine negative cycle; any non-negative
+        # cycle in pred_edge indicates float drift and requires exact fallback.
+        if not needs_exact:
+            state = {}
+            for start in pred_edge:
+                if state.get(start, 0) != 0:
+                    continue
+                chain = []
+                pos_map = {}
+                curr = start
+                while curr is not None and state.get(curr, 0) == 0:
+                    state[curr] = 1
+                    pos_map[curr] = len(chain)
+                    chain.append(curr)
+                    curr = pred_edge.get(curr)
+                if curr is not None and state.get(curr) == 1:
+                    cycle = [curr]
+                    cycle.extend(reversed(chain[pos_map[curr] :]))
+                    if _cycle_is_negative(G_succ, weight, cycle):
+                        return curr
+                    needs_exact = True
+                    break
+                for node in chain:
+                    state[node] = 2
+
+        # 2. If pred_edge is acyclic, scan pred for any cycle created by float
+        # absorption ties or 0-weight cycles (which may hide negative chords):
+        # exact negative -> write cycle into pred_edge and return; otherwise
+        # fall back to exact Fraction SPFA.
+        if not needs_exact:
+            state = {}
+            for start in pred:
+                if state.get(start, 0) != 0:
+                    continue
+                state[start] = 1
+                stack_nodes = [start]
+                stack_pos = {start: 0}
+                stack_iters = [iter(pred[start])]
+                while stack_nodes:
+                    try:
+                        p = next(stack_iters[-1])
+                    except StopIteration:
+                        done = stack_nodes.pop()
+                        del stack_pos[done]
+                        stack_iters.pop()
+                        state[done] = 2
+                        continue
+                    st = state.get(p, 0)
+                    if st == 0:
+                        state[p] = 1
+                        stack_pos[p] = len(stack_nodes)
+                        stack_nodes.append(p)
+                        stack_iters.append(iter(pred.get(p, ())))
+                    elif st == 1:
+                        cycle = [p]
+                        cycle.extend(reversed(stack_nodes[stack_pos[p] :]))
+                        if _cycle_is_negative(G_succ, weight, cycle):
+                            for i in range(len(cycle) - 1):
+                                pred_edge[cycle[i + 1]] = cycle[i]
+                            return p
+                        needs_exact = True
+                        break
+                if needs_exact:
+                    break
+
+        # 3. Dekker FastTwoSum certificate: verify no float-absorbed negative
+        # cycle exists even when pred_edge and pred are both acyclic.
+        if not needs_exact and _needs_exact_float_fallback(G_succ, weight, dist, dist):
+            needs_exact = True
+
+        if needs_exact:
+            return _inner_bellman_ford_exact(
+                G,
+                sources,
+                weight,
+                pred,
+                dist,
+                init_dist,
+                init_pred,
+                pred_edge,
+                heuristic,
+            )
 
     # successfully found shortest_path. No negative cycles found.
     return None
@@ -2110,12 +2766,17 @@ def goldberg_radzik(G, source, weight="weight"):
     weight = _weight_function(G, weight)
     if G.is_multigraph():
         if any(
-            weight(u, v, {k: d}) < 0
+            not _is_nan(w) and w < 0
             for u, v, k, d in nx.selfloop_edges(G, keys=True, data=True)
+            for w in (weight(u, v, {k: d}),)
         ):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     else:
-        if any(weight(u, v, d) < 0 for u, v, d in nx.selfloop_edges(G, data=True)):
+        if any(
+            not _is_nan(w) and w < 0
+            for u, v, d in nx.selfloop_edges(G, data=True)
+            for w in (weight(u, v, d),)
+        ):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     if len(G) == 1:
@@ -2128,10 +2789,21 @@ def goldberg_radzik(G, source, weight="weight"):
     d[source] = 0
     pred = {source: None}
 
+    max_safe_int = _MAX_EXACT_FLOAT_INT // max(len(G), 1)
+    has_inexact = False
+    has_neg = False
+    has_large_int = False
+    has_decimal = False
+    has_non_float_inexact = False
+    has_neg_inf = False
+    needs_exact = False
+
     def topo_sort(relabeled):
         """Topologically sort nodes relabeled in the previous round and detect
         negative cycles.
         """
+        nonlocal has_inexact, has_neg, has_large_int, has_decimal
+        nonlocal has_non_float_inexact, has_neg_inf, needs_exact
         # List of nodes to scan in this round. Denoted by A in Goldberg and
         # Radzik's paper.
         to_scan = []
@@ -2145,7 +2817,55 @@ def goldberg_radzik(G, source, weight="weight"):
         for u in relabeled - neg_count.keys():
             d_u = d[u]
             # Skip nodes without out-edges of negative reduced costs.
-            if all(d_u + weight(u, v, e) >= d[v] for v, e in G_succ[u].items()):
+            has_neg_rc = False
+            for v, e in G_succ[u].items():
+                w_e = weight(u, v, e)
+                tw = type(w_e)
+                if tw is int:
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and (
+                        w_e > max_safe_int or w_e < -max_safe_int
+                    ):
+                        has_large_int = True
+                elif tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
+                elif isinstance(w_e, Integral):
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and abs(int(w_e)) > max_safe_int:
+                        has_large_int = True
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not isinstance(w_e, Fraction):
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        if isinstance(w_e, Decimal):
+                            has_decimal = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                if has_decimal:
+                    try:
+                        t_uv = d_u + w_e
+                    except InvalidOperation:
+                        continue
+                    if isinstance(t_uv, Decimal) and t_uv.is_nan():
+                        continue
+                else:
+                    t_uv = d_u + w_e
+                if t_uv < d[v]:
+                    has_neg_rc = True
+                    break
+            if not has_neg_rc:
                 continue
             # Nonrecursive DFS that inserts nodes reachable from u via edges of
             # nonpositive reduced costs into to_scan in (reverse) topological
@@ -2162,7 +2882,49 @@ def goldberg_radzik(G, source, weight="weight"):
                     stack.pop()
                     in_stack.remove(u)
                     continue
-                t = d[u] + weight(u, v, e)
+                w_e = weight(u, v, e)
+                tw = type(w_e)
+                if tw is int:
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and (
+                        w_e > max_safe_int or w_e < -max_safe_int
+                    ):
+                        has_large_int = True
+                elif tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
+                elif isinstance(w_e, Integral):
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and abs(int(w_e)) > max_safe_int:
+                        has_large_int = True
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not isinstance(w_e, Fraction):
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        if isinstance(w_e, Decimal):
+                            has_decimal = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                if has_decimal:
+                    try:
+                        t = d[u] + w_e
+                    except InvalidOperation:
+                        continue
+                    if isinstance(t, Decimal) and t.is_nan():
+                        continue
+                else:
+                    t = d[u] + w_e
                 d_v = d[v]
                 if t < d_v:
                     d[v] = t
@@ -2176,12 +2938,22 @@ def goldberg_radzik(G, source, weight="weight"):
                         # path v to u and (u, v) contains at least one edge of
                         # negative reduced cost. The cycle must be of negative
                         # cost.
+                        if has_inexact:
+                            stack_nodes = [node for node, _ in stack]
+                            cycle = stack_nodes[stack_nodes.index(v) :]
+                            cycle.append(v)
+                            if _cycle_is_negative(G_succ, weight, cycle):
+                                raise nx.NetworkXUnbounded("Negative cycle detected.")
+                            needs_exact = True
+                            return []
                         raise nx.NetworkXUnbounded("Negative cycle detected.")
         to_scan.reverse()
         return to_scan
 
     def relax(to_scan):
         """Relax out-edges of relabeled nodes."""
+        nonlocal has_inexact, has_neg, has_large_int, has_decimal
+        nonlocal has_non_float_inexact, has_neg_inf
         relabeled = set()
         # Scan nodes in to_scan in topological order and relax incident
         # out-edges. Add the relabeled nodes to labeled.
@@ -2189,8 +2961,50 @@ def goldberg_radzik(G, source, weight="weight"):
             d_u = d[u]
             for v, e in G_succ[u].items():
                 w_e = weight(u, v, e)
-                if d_u + w_e < d[v]:
-                    d[v] = d_u + w_e
+                tw = type(w_e)
+                if tw is int:
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and (
+                        w_e > max_safe_int or w_e < -max_safe_int
+                    ):
+                        has_large_int = True
+                elif tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_neg_inf and w_e == -inf:
+                        has_neg_inf = True
+                    has_inexact = True
+                elif isinstance(w_e, Integral):
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not has_large_int and abs(int(w_e)) > max_safe_int:
+                        has_large_int = True
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    if not has_neg and w_e < 0:
+                        has_neg = True
+                    if not isinstance(w_e, Fraction):
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        if isinstance(w_e, Decimal):
+                            has_decimal = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                if has_decimal:
+                    try:
+                        t = d_u + w_e
+                    except InvalidOperation:
+                        continue
+                    if isinstance(t, Decimal) and t.is_nan():
+                        continue
+                else:
+                    t = d_u + w_e
+                if t < d[v]:
+                    d[v] = t
                     pred[v] = u
                     relabeled.add(v)
         return relabeled
@@ -2198,10 +3012,71 @@ def goldberg_radzik(G, source, weight="weight"):
     # Set of nodes relabeled in the last round of scan operations. Denoted by B
     # in Goldberg and Radzik's paper.
     relabeled = {source}
+    rounds = 0
+    max_rounds = len(G)
 
     while relabeled:
         to_scan = topo_sort(relabeled)
+        if needs_exact:
+            break
         relabeled = relax(to_scan)
+        rounds += 1
+        if has_inexact and rounds > max_rounds:
+            needs_exact = True
+            break
+
+    if not needs_exact and has_inexact and has_neg:
+        if has_large_int or has_non_float_inexact or has_neg_inf:
+            needs_exact = True
+
+        # 1. Check strict-improvement predecessor pointers for cycles.
+        if not needs_exact:
+            state = {}
+            for start in pred:
+                if state.get(start, 0) != 0:
+                    continue
+                chain = []
+                pos_map = {}
+                curr = start
+                while curr is not None and state.get(curr, 0) == 0:
+                    state[curr] = 1
+                    pos_map[curr] = len(chain)
+                    chain.append(curr)
+                    curr = pred.get(curr)
+                if curr is not None and state.get(curr) == 1:
+                    cycle = [curr]
+                    cycle.extend(reversed(chain[pos_map[curr] :]))
+                    if _cycle_is_negative(G_succ, weight, cycle):
+                        raise nx.NetworkXUnbounded("Negative cycle detected.")
+                    needs_exact = True
+                    break
+                for node in chain:
+                    state[node] = 2
+
+        # 2. Dekker FastTwoSum certificate over reached nodes only.
+        if not needs_exact and _needs_exact_float_fallback(G_succ, weight, d, pred):
+            needs_exact = True
+
+    if needs_exact:
+        bf_pred = {source: []}
+        bf_dist = {source: 0}
+        bf_pred_edge = {source: None}
+        if (
+            _inner_bellman_ford_exact(
+                G,
+                [source],
+                weight,
+                bf_pred,
+                bf_dist,
+                {source: 0},
+                {source: []},
+                bf_pred_edge,
+                True,
+            )
+            is not None
+        ):
+            raise nx.NetworkXUnbounded("Negative cycle detected.")
+        return bf_pred_edge, bf_dist
 
     d = {u: d[u] for u in pred}
     return pred, d
@@ -2252,29 +3127,24 @@ def negative_edge_cycle(G, weight="weight", heuristic=True):
     Edge weight attributes must be numerical.
     Distances are calculated as sums of weighted edges traversed.
 
-    This algorithm uses bellman_ford_predecessor_and_distance() but finds
-    negative cycles on any component by first adding a new node connected to
-    every node, and starting bellman_ford_predecessor_and_distance on that
-    node.  It then removes that extra node.
+    This algorithm runs multi-source Bellman-Ford starting from every node
+    in `G` with initial distance ``0`` so negative cycles in any component
+    are detected without mutating `G`.
     """
     if G.size() == 0:
         return False
 
-    # find unused node to use temporarily
-    newnode = -1
-    while newnode in G:
-        newnode -= 1
-    # connect it to all nodes
-    G.add_edges_from([(newnode, n) for n in G])
-
     try:
-        bellman_ford_predecessor_and_distance(
-            G, newnode, weight=weight, heuristic=heuristic
+        _bellman_ford(
+            G,
+            list(G),
+            _weight_function(G, weight),
+            pred={v: [] for v in G},
+            dist={v: 0 for v in G},
+            heuristic=heuristic,
         )
     except nx.NetworkXUnbounded:
         return True
-    finally:
-        G.remove_node(newnode)
     return False
 
 
@@ -2576,8 +3446,19 @@ def johnson(G, weight="weight"):
 
     # Update the weight function to take into account the Bellman--Ford
     # relaxation distances.
+    inf = float("inf")
+
     def new_weight(u, v, d):
-        return weight(u, v, d) + dist_bellman[u] - dist_bellman[v]
+        w_e = weight(u, v, d)
+        if isinstance(w_e, Decimal) and w_e.is_nan():
+            return None
+        if not _is_nan(w_e) and w_e == inf:
+            return w_e
+        try:
+            w = w_e + dist_bellman[u] - dist_bellman[v]
+        except InvalidOperation:
+            return None
+        return 0 if not _is_nan(w) and w < 0 else w
 
     def dist_path(v):
         paths = {v: [v]}

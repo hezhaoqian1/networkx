@@ -1,3 +1,8 @@
+import math
+import warnings
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
@@ -1089,6 +1094,533 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
         assert list(
             nx.all_shortest_paths(G, "s", "d", weight="weight", method="bellman-ford")
         ) == [["s", "a", "b", "c", "d"], ["s", "e", "c", "d"]]
+
+    @staticmethod
+    def _assert_exact_negative_cycle(G, cycle, weight="weight"):
+        assert len(cycle) >= 2
+        assert cycle[0] == cycle[-1]
+        assert len(cycle[:-1]) == len(set(cycle[:-1]))
+        weights = []
+        for u, v in nx.utils.pairwise(cycle):
+            assert G.has_edge(u, v)
+            if callable(weight):
+                w = weight(u, v, G[u][v])
+            elif G.is_multigraph():
+                w = min(d.get(weight, 1) for d in G[u][v].values())
+            else:
+                w = G[u][v].get(weight, 1)
+            weights.append(w)
+        has_neg_inf = any(w == -math.inf for w in weights)
+        has_pos_inf = any(w == math.inf for w in weights)
+        if has_neg_inf or has_pos_inf:
+            assert has_neg_inf and not has_pos_inf
+        else:
+            assert sum((Fraction(w) for w in weights), Fraction(0)) < 0
+
+    @staticmethod
+    def _assert_acyclic_primary_pred(pred, source):
+        assert pred[source] == []
+        for node in pred:
+            cur = node
+            seen = set()
+            while cur != source:
+                assert cur not in seen, f"Cycle in predecessors at {cur!r}: {pred}"
+                seen.add(cur)
+                assert pred.get(cur), f"Missing predecessor for {cur!r}: {pred}"
+                cur = pred[cur][0]
+
+    @staticmethod
+    def _assert_acyclic_gr_pred(pred, source):
+        assert pred[source] is None
+        for node in pred:
+            cur = node
+            seen = set()
+            while cur != source:
+                assert cur not in seen, f"Cycle in GR predecessors at {cur!r}: {pred}"
+                seen.add(cur)
+                cur = pred[cur]
+                assert cur is not None
+
+    def test_zero_cycle_float_absorption_3node(self):
+        # 1e-16 + 1.0 == 1.0 in float64, so 1.0 + (-1.0) == 0.0 < 1e-16;
+        # exact cycle weight is 0, so no negative cycle exists.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, 1e-16), (1, 2, 1.0), (2, 1, -1.0)])
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert 0 in pred[1] and 1 in pred[2]
+        assert dist == {0: 0, 1: 1e-16, 2: 1.0}
+
+        ss_dist, ss_paths = nx.single_source_bellman_ford(G, 0)
+        assert ss_dist == {0: 0, 1: 1e-16, 2: 1.0}
+        assert ss_paths == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+        assert nx.bellman_ford_path(G, 0, 1) == [0, 1]
+        assert nx.bellman_ford_path(G, 0, 2) == [0, 1, 2]
+        assert nx.bellman_ford_path_length(G, 0, 1) == 1e-16
+        assert nx.bellman_ford_path_length(G, 0, 2) == 1.0
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_pred == {0: None, 1: 0, 2: 1}
+        assert gr_dist == {0: 0, 1: 1e-16, 2: 1.0}
+
+        j_paths = nx.johnson(G)
+        assert j_paths[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+        assert j_paths[1] == {1: [1], 2: [1, 2]}
+        assert j_paths[2] == {2: [2], 1: [2, 1]}
+
+    def test_zero_cycle_float_absorption_4node_order(self):
+        G = nx.DiGraph()
+        G.add_nodes_from([0, 1, 3, 2])
+        G.add_weighted_edges_from(
+            [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, 1.0), (3, 1, -2.0)]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert 0 in pred[1] and 1 in pred[2] and 2 in pred[3]
+        assert dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 2.0}
+
+        ss_dist, ss_paths = nx.single_source_bellman_ford(G, 0)
+        assert ss_dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 2.0}
+        assert ss_paths == {0: [0], 1: [0, 1], 2: [0, 1, 2], 3: [0, 1, 2, 3]}
+        assert nx.bellman_ford_path(G, 0, 3) == [0, 1, 2, 3]
+        assert nx.bellman_ford_path_length(G, 0, 1) == 1e-16
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_pred == {0: None, 1: 0, 2: 1, 3: 2}
+        assert gr_dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 2.0}
+
+        j_paths = nx.johnson(G)
+        assert j_paths[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2], 3: [0, 1, 2, 3]}
+
+    def test_positive_near_zero_cycle_not_unbounded(self):
+        # Exact cycle weight is 1e-16 + 1.0 - 1.0 - 5e-17 = +5e-17 > 0.
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 1, 1e-16), (1, 2, 1.0), (2, 3, -1.0), (3, 0, -5e-17)]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert pred == {0: [], 1: [0], 2: [1], 3: [2]}
+        assert dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 1e-16}
+
+        ss_dist, ss_paths = nx.single_source_bellman_ford(G, 0)
+        assert ss_dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 1e-16}
+        assert ss_paths[3] == [0, 1, 2, 3]
+        assert nx.bellman_ford_path(G, 0, 3) == [0, 1, 2, 3]
+        assert nx.bellman_ford_path_length(G, 0, 3) == 1e-16
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_pred == {0: None, 1: 0, 2: 1, 3: 2}
+        assert gr_dist == {0: 0, 1: 1e-16, 2: 1.0, 3: 1e-16}
+
+        j_paths = nx.johnson(G)
+        assert j_paths[0][3] == [0, 1, 2, 3]
+        assert j_paths[1][0] == [1, 2, 3, 0]
+        assert j_paths[2][1] == [2, 3, 0, 1]
+        assert j_paths[3][2] == [3, 0, 1, 2]
+
+    def test_zero_cycle_multidigraph_selfloops_disconnected(self):
+        G = nx.MultiDiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1e-16),
+                (0, 1, 5.0),
+                (1, 2, 1.0),
+                (1, 2, 9.0),
+                (2, 1, -1.0),
+                (2, 1, 2.0),
+                (1, 1, 0.0),
+                (0, 0, 3.0),
+                (10, 11, 2.0),
+                (10, 11, 0.5),
+            ]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert dist == {0: 0, 1: 1e-16, 2: 1.0}
+        assert 10 not in dist
+
+        assert nx.bellman_ford_path(G, 0, 2) == [0, 1, 2]
+        assert nx.bellman_ford_path_length(G, 0, 1) == 1e-16
+        assert nx.bellman_ford_path_length(G, 10, 11) == 0.5
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_pred == {0: None, 1: 0, 2: 1}
+        assert gr_dist == {0: 0, 1: 1e-16, 2: 1.0}
+
+        j_paths = nx.johnson(G)
+        assert j_paths[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+        assert j_paths[10] == {10: [10], 11: [10, 11]}
+
+    def test_zero_cycle_float32(self):
+        np = pytest.importorskip("numpy")
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, np.float32(1e-8)),
+                (1, 2, np.float32(1.0)),
+                (2, 1, np.float32(-1.0)),
+            ]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert dist[0] == 0
+        assert dist[1] == np.float32(1e-8)
+        assert dist[2] == np.float32(1.0)
+        assert nx.bellman_ford_path(G, 0, 2) == [0, 1, 2]
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_dist[1] == np.float32(1e-8)
+
+        assert nx.johnson(G)[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+
+    def test_zero_cycle_decimal(self):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, Decimal("1e-30")),
+                (1, 2, Decimal("1.0")),
+                (2, 1, Decimal("-1.0")),
+            ]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert dist[0] == 0
+        assert dist[1] == Decimal("1e-30")
+        assert dist[2] == Decimal("1.0")
+        assert nx.bellman_ford_path(G, 0, 2) == [0, 1, 2]
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_dist[1] == Decimal("1e-30")
+
+        assert nx.johnson(G)[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+
+    def test_zero_cycle_large_float_1e308(self):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, 1.0), (1, 2, 1e308), (2, 1, -1e308)])
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0)
+        assert not nx.negative_edge_cycle(G, heuristic=True)
+        assert not nx.negative_edge_cycle(G, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert dist == {0: 0, 1: 1.0, 2: 1e308}
+        assert nx.bellman_ford_path(G, 0, 2) == [0, 1, 2]
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_dist == {0: 0, 1: 1.0, 2: 1e308}
+
+        assert nx.johnson(G)[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+
+    def test_zero_cycle_callable_weight(self):
+        G = nx.DiGraph([(0, 1, {"w": 1e-16}), (1, 2, {"w": 1.0}), (2, 1, {"w": -1.0})])
+
+        def wf(u, v, d):
+            return d["w"]
+
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0, weight=wf)
+        assert not nx.negative_edge_cycle(G, weight=wf, heuristic=True)
+        assert not nx.negative_edge_cycle(G, weight=wf, heuristic=False)
+
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, 0, weight=wf)
+        self._assert_acyclic_primary_pred(pred, 0)
+        assert dist == {0: 0, 1: 1e-16, 2: 1.0}
+        assert nx.bellman_ford_path(G, 0, 2, weight=wf) == [0, 1, 2]
+
+        gr_pred, gr_dist = nx.goldberg_radzik(G, 0, weight=wf)
+        self._assert_acyclic_gr_pred(gr_pred, 0)
+        assert gr_dist == {0: 0, 1: 1e-16, 2: 1.0}
+
+        assert nx.johnson(G, weight=wf)[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+
+    @pytest.mark.parametrize(
+        ("edges", "source", "target", "cycle_nodes"),
+        [
+            # Exact sum Fraction(-0.1) + Fraction(-0.2) + Fraction(0.3) < 0.
+            ([(0, 1, -0.1), (1, 2, -0.2), (2, 0, 0.3)], 0, 2, {0, 1, 2}),
+            # Same negative cycle shifted by a +1.0 entry edge.
+            (
+                [(99, 0, 1.0), (0, 1, -0.1), (1, 2, -0.2), (2, 0, 0.3)],
+                99,
+                2,
+                {0, 1, 2},
+            ),
+            # Exact sum 1e16 + (-1.0) + (-1e16) == -1.0 < 0 (float64 absorbs -1.0).
+            ([(0, 1, 1e16), (1, 2, -1.0), (2, 0, -1e16)], 0, 2, {0, 1, 2}),
+            # Mixed large int + float: exact sum 0.0 - (2**53 + 1) + 2**53 == -1 < 0.
+            ([(0, 1, 0.0), (1, 2, -(2**53 + 1)), (2, 0, 2**53)], 0, 2, {0, 1, 2}),
+            # Exact-0 cycle 1<->2 with chord 2->3->1 of exact sum -1.0 < 0
+            # (3-color DFS on pred skips cross-edge 3->2 after 2 finishes).
+            (
+                [
+                    (0, 1, 0.0),
+                    (1, 2, 1e16),
+                    (2, 1, -1e16),
+                    (2, 3, -1.0),
+                    (3, 1, -1e16),
+                ],
+                0,
+                3,
+                {1, 2, 3},
+            ),
+            # Exact-0 cycle 1<->2 with chord 1->3->2 of exact sum -1.0 < 0
+            # (3-color tight-edge DFS in goldberg_radzik skips cross-edge 3->2).
+            (
+                [(1, 2, 1e16), (2, 1, -1e16), (1, 3, 1e16), (3, 2, -1.0)],
+                1,
+                3,
+                {1, 2, 3},
+            ),
+            # Negative cycle (exact sum -0.7 < 0) where float64 absorption
+            # leaves pred, pred_edge, and tight edges completely acyclic.
+            (
+                [
+                    (0, 1, 1e16 + 2.0),
+                    (1, 2, -0.9),
+                    (2, 3, -1e16),
+                    (3, 4, -0.9),
+                    (4, 5, -0.9),
+                    (5, 0, 0.0),
+                ],
+                0,
+                5,
+                {0, 1, 2, 3, 4, 5},
+            ),
+            # Single-source entry at 1e16 absorbs negative cycle (exact sum -0.19).
+            (
+                [
+                    ("s", 0, 1e16),
+                    ("s", 1, 1e16),
+                    ("s", 2, 1e16),
+                    (0, 1, 1.01),
+                    (1, 2, -0.6),
+                    (2, 0, -0.6),
+                ],
+                "s",
+                2,
+                {0, 1, 2},
+            ),
+            # Decimal absorption rounding up hides exact sum -2 < 0 with acyclic pred.
+            (
+                [
+                    (0, 1, Decimal("1e28") + Decimal("10")),
+                    (1, 2, Decimal("-4")),
+                    (2, 3, Decimal("-1e28")),
+                    (3, 4, Decimal("-4")),
+                    (4, 5, Decimal("-4")),
+                    (5, 0, Decimal("0")),
+                ],
+                0,
+                5,
+                {0, 1, 2, 3, 4, 5},
+            ),
+        ],
+    )
+    def test_missed_negative_cycle_float_absorption(
+        self, edges, source, target, cycle_nodes
+    ):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(edges)
+
+        assert nx.negative_edge_cycle(G, heuristic=True)
+        assert nx.negative_edge_cycle(G, heuristic=False)
+
+        cycle = nx.find_negative_cycle(G, source)
+        self._assert_exact_negative_cycle(G, cycle)
+        assert set(cycle) == cycle_nodes
+
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_predecessor_and_distance(G, source)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.single_source_bellman_ford(G, source)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_path(G, source, target)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_path_length(G, source, target)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G, source)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.johnson(G)
+
+    def test_neg_inf_cycle_with_float_absorption_zero_cycle(self):
+        # Genuine -math.inf cycle {1, 2} alongside exact 0-weight float cycle {3, 4}:
+        # find_negative_cycle must return {1, 2} (not {3, 4}), and Bellman-Ford /
+        # negative_edge_cycle / Johnson must detect the -inf negative cycle.
+        G_both = nx.DiGraph()
+        G_both.add_weighted_edges_from(
+            [
+                (0, 1, -math.inf),
+                (1, 2, -math.inf),
+                (2, 1, 1.0),
+                (0, 3, 1e-16),
+                (3, 4, 1.0),
+                (4, 3, -1.0),
+            ]
+        )
+        G_only = nx.DiGraph()
+        G_only.add_weighted_edges_from(
+            [(0, 1, -math.inf), (1, 2, -math.inf), (2, 1, 1.0)]
+        )
+        for G, target in ((G_both, 4), (G_only, 2)):
+            assert nx.negative_edge_cycle(G, heuristic=True)
+            assert nx.negative_edge_cycle(G, heuristic=False)
+
+            cycle = nx.find_negative_cycle(G, 0)
+            self._assert_exact_negative_cycle(G, cycle)
+            assert set(cycle) == {1, 2}
+
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(G, 0)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.single_source_bellman_ford(G, 0)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_path(G, 0, target)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_path_length(G, 0, target)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.goldberg_radzik(G, 0)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.johnson(G)
+
+    @pytest.mark.parametrize("heuristic", [True, False])
+    def test_negative_edge_cycle_frozen_and_callable_weight(self, heuristic):
+        G_neg = nx.DiGraph([(0, 1, {"w": -1}), (1, 0, {"w": -1})])
+        G_pos = nx.DiGraph([(0, 1, {"w": 1}), (1, 2, {"w": 2})])
+        nx.freeze(G_neg)
+        nx.freeze(G_pos)
+
+        assert nx.negative_edge_cycle(G_neg, weight="w", heuristic=heuristic)
+        assert not nx.negative_edge_cycle(G_pos, weight="w", heuristic=heuristic)
+
+        def strict_w(u, v, d):
+            return d["w"]
+
+        assert nx.negative_edge_cycle(G_neg, weight=strict_w, heuristic=heuristic)
+        assert not nx.negative_edge_cycle(G_pos, weight=strict_w, heuristic=heuristic)
+
+        G_undir = nx.Graph([(0, 1, {"w": -1})])
+        nx.freeze(G_undir)
+        assert nx.negative_edge_cycle(G_undir, weight=strict_w, heuristic=heuristic)
+
+    def test_neg_inf_plus_pos_inf_decimal_and_float32_no_crash_or_warning(self):
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("-Infinity")}),
+                (1, 2, {"weight": Decimal("Infinity")}),
+            ]
+        )
+        assert not nx.negative_edge_cycle(G_dec, heuristic=True)
+        assert not nx.negative_edge_cycle(G_dec, heuristic=False)
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G_dec, 0)
+        pred_d, dist_d = nx.bellman_ford_predecessor_and_distance(G_dec, 0)
+        assert dist_d == {0: 0, 1: Decimal("-Infinity")}
+        assert 2 not in dist_d
+        assert pred_d == {0: [], 1: [0]}
+        gr_pred_d, gr_dist_d = nx.goldberg_radzik(G_dec, 0)
+        assert gr_dist_d == {0: 0, 1: Decimal("-Infinity")}
+        assert gr_pred_d == {0: None, 1: 0}
+
+        np = pytest.importorskip("numpy")
+        G_f32 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.float32(-np.inf)}),
+                (1, 2, {"weight": np.float32(np.inf)}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert not nx.negative_edge_cycle(G_f32, heuristic=True)
+            assert not nx.negative_edge_cycle(G_f32, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G_f32, 0)
+            _, dist_f = nx.bellman_ford_predecessor_and_distance(G_f32, 0)
+            assert dist_f[1] == -math.inf and 2 not in dist_f
+            _, gr_dist_f = nx.goldberg_radzik(G_f32, 0)
+            assert gr_dist_f[1] == -math.inf and 2 not in gr_dist_f
+
+    def test_mixed_huge_fraction_and_float_no_overflow(self):
+        huge = Fraction(-(10**400), 1)
+        G_ss = nx.DiGraph(
+            [
+                (0, 2, {"weight": -1.0}),
+                (2, 1, {"weight": 0.0}),
+                (0, 3, {"weight": 0}),
+                (3, 1, {"weight": huge}),
+            ]
+        )
+        _, dist_bf = nx.bellman_ford_predecessor_and_distance(G_ss, 0)
+        assert dist_bf[1] == -math.inf
+        assert dist_bf[2] == -1.0
+        _, dist_gr = nx.goldberg_radzik(G_ss, 0)
+        assert dist_gr[1] == -math.inf
+        assert not nx.negative_edge_cycle(G_ss, heuristic=True)
+        assert not nx.negative_edge_cycle(G_ss, heuristic=False)
+
+        G_ms = nx.DiGraph()
+        G_ms.add_nodes_from([1, 0, 2])
+        G_ms.add_edge(0, 1, weight=huge)
+        G_ms.add_edge(0, 2, weight=-1.0)
+        assert not nx.negative_edge_cycle(G_ms, heuristic=True)
+        assert not nx.negative_edge_cycle(G_ms, heuristic=False)
+
+    def test_ignored_decimal_nan_or_pos_inf_does_not_convert_float_distances(self):
+        # Float zero-cycle forces exact fallback; ignored Decimal NaN/+Infinity
+        # edges must not turn finite float distances into Decimal.
+        for ignored_w in (Decimal("NaN"), Decimal("Infinity")):
+            G = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e-16}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 1, {"weight": -1.0}),
+                    (0, 3, {"weight": ignored_w}),
+                ]
+            )
+            _, dist_bf = nx.bellman_ford_predecessor_and_distance(G, 0)
+            assert type(dist_bf[1]) is float and dist_bf[1] == 1e-16
+            assert type(dist_bf[2]) is float and dist_bf[2] == 1.0
+            _, dist_gr = nx.goldberg_radzik(G, 0)
+            assert type(dist_gr[1]) is float and dist_gr[1] == 1e-16
+            assert type(dist_gr[2]) is float and dist_gr[2] == 1.0
 
 
 class TestJohnsonAlgorithm(WeightedTestBase):
