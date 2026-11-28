@@ -921,3 +921,50 @@ class TestWeightedEdgeBetweennessCentrality:
         norm = len(G) * (len(G) - 1) / 2
         for n in sorted(G.edges(keys=True)):
             assert b[n] == pytest.approx(b_answer[n] / norm, abs=1e-7)
+
+    def test_node_label_equals_reversed_edge_tuple(self):
+        """Undirected edge betweenness matches legacy behavior when a node equals (v, u)."""
+        G = nx.Graph()
+        G.add_nodes_from([0, 1, (1, 0)])
+        G.add_edge(0, 1, weight=2.0)
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        expected = nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+        assert expected == {(0, 1): 0.5}
+        assert nx.edge_betweenness_centrality(G, normalized=False) == expected
+        assert (
+            nx.edge_betweenness_centrality(G, normalized=False, weight="weight")
+            == expected
+        )
+        for k in (1, 2):
+            ref_k = nx.edge_betweenness_centrality(
+                G, k=k, normalized=False, weight=wf, seed=42
+            )
+            assert (
+                nx.edge_betweenness_centrality(G, k=k, normalized=False, seed=42)
+                == ref_k
+            )
+            assert (
+                nx.edge_betweenness_centrality(
+                    G, k=k, normalized=False, weight="weight", seed=42
+                )
+                == ref_k
+            )
+
+        MG = nx.MultiGraph()
+        MG.add_nodes_from([0, 1, (1, 0)])
+        MG.add_edge(0, 1, weight=2.0)
+        MG.add_edge(0, 1, weight=2.0)
+
+        def mwf(u, v, d):
+            return min(attr.get("weight", 1) for attr in d.values())
+
+        expected_mg = nx.edge_betweenness_centrality(MG, normalized=False, weight=mwf)
+        assert expected_mg == {(0, 1, 0): 0.25, (0, 1, 1): 0.25}
+        assert nx.edge_betweenness_centrality(MG, normalized=False) == expected_mg
+        assert (
+            nx.edge_betweenness_centrality(MG, normalized=False, weight="weight")
+            == expected_mg
+        )

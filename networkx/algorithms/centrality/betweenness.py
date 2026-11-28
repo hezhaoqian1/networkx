@@ -1,9 +1,7 @@
 """Betweenness centrality measures."""
 
 import math
-from collections import deque
 from heapq import heappop, heappush
-from itertools import count
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.weighted import _weight_function
@@ -213,29 +211,44 @@ def betweenness_centrality(
     >>> nx.betweenness_centrality(G, k=2, normalized=True, endpoints=True, seed=42)
     {0: 0.75, 1: 1.0, 2: 0.75}
     """
-    betweenness = dict.fromkeys(G, 0.0)  # b[v]=0 for v in G
-    if k == len(G):
+    nodes_list = list(G)
+    n = len(nodes_list)
+    if k == n:
         # This is done for performance; the result is the same regardless.
         k = None
     if k is None:
-        nodes = G
+        nodes = nodes_list
     else:
-        nodes = seed.sample(list(G.nodes()), k)
-    for s in nodes:
-        # single source shortest paths
-        if weight is None:  # use BFS
-            S, P, sigma, _ = _single_source_shortest_path_basic(G, s)
-        else:  # use Dijkstra's algorithm
-            S, P, sigma, _ = _single_source_dijkstra_path_basic(G, s, weight)
-        # accumulation
-        if endpoints:
-            betweenness, _ = _accumulate_endpoints(betweenness, S, P, sigma, s)
+        nodes = seed.sample(nodes_list, k)
+
+    if not callable(weight) and len(nodes) > 1:
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        source_indices = range(n) if k is None else [node_to_idx[s] for s in nodes]
+        if weight is None:
+            betweenness = _betweenness_unweighted_flat(
+                G, nodes_list, node_to_idx, source_indices, endpoints
+            )
         else:
-            betweenness, _ = _accumulate_basic(betweenness, S, P, sigma, s)
+            betweenness = _betweenness_weighted_flat(
+                G, nodes_list, node_to_idx, source_indices, weight, endpoints
+            )
+    else:
+        betweenness = dict.fromkeys(nodes_list, 0.0)  # b[v]=0 for v in G
+        for s in nodes:
+            # single source shortest paths
+            if weight is None:  # use BFS
+                S, P, sigma, _ = _single_source_shortest_path_basic(G, s)
+            else:  # use Dijkstra's algorithm
+                S, P, sigma, _ = _single_source_dijkstra_path_basic(G, s, weight)
+            # accumulation
+            if endpoints:
+                betweenness, _ = _accumulate_endpoints(betweenness, S, P, sigma, s)
+            else:
+                betweenness, _ = _accumulate_basic(betweenness, S, P, sigma, s)
     # rescaling
     betweenness = _rescale(
         betweenness,
-        len(G),
+        n,
         normalized=normalized,
         directed=G.is_directed(),
         endpoints=endpoints,
@@ -366,27 +379,61 @@ def edge_betweenness_centrality(G, k=None, normalized=True, weight=None, seed=No
     >>> nx.edge_betweenness_centrality(G, k=2, normalized=True, seed=42)
     {(0, 1): 0.75, (1, 2): 0.75}
     """
-    betweenness = dict.fromkeys(G, 0.0)  # b[v]=0 for v in G
-    # b[e]=0 for e in G.edges()
-    betweenness.update(dict.fromkeys(G.edges(), 0.0))
+    nodes_list = list(G)
+    n = len(nodes_list)
     if k is None:
-        nodes = G
+        nodes = nodes_list
     else:
-        nodes = seed.sample(list(G.nodes()), k)
-    for s in nodes:
-        # single source shortest paths
-        if weight is None:  # use BFS
-            S, P, sigma, _ = _single_source_shortest_path_basic(G, s)
-        else:  # use Dijkstra's algorithm
-            S, P, sigma, _ = _single_source_dijkstra_path_basic(G, s, weight)
-        # accumulation
-        betweenness = _accumulate_edges(betweenness, S, P, sigma, s)
+        nodes = seed.sample(nodes_list, k)
+
+    use_flat = not callable(weight) and len(nodes) > 1
+    if use_flat:
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        # Fall back if any edge tuple collides with a node label (legacy dict key behavior).
+        if not _has_node_edge_collision(G, nodes_list, node_to_idx):
+            edges, edge_map = _build_edge_index(G, nodes_list, node_to_idx)
+            if not edges:
+                betweenness = {}
+            else:
+                source_indices = (
+                    range(n) if k is None else [node_to_idx[s] for s in nodes]
+                )
+                if weight is None:
+                    betweenness = _edge_betweenness_unweighted_flat(
+                        G, nodes_list, node_to_idx, source_indices, edges, edge_map
+                    )
+                else:
+                    betweenness = _edge_betweenness_weighted_flat(
+                        G,
+                        nodes_list,
+                        node_to_idx,
+                        source_indices,
+                        weight,
+                        edges,
+                        edge_map,
+                    )
+        else:
+            use_flat = False
+
+    if not use_flat:
+        betweenness = dict.fromkeys(nodes_list, 0.0)  # b[v]=0 for v in G
+        # b[e]=0 for e in G.edges()
+        betweenness.update(dict.fromkeys(G.edges(), 0.0))
+        for s in nodes:
+            # single source shortest paths
+            if weight is None:  # use BFS
+                S, P, sigma, _ = _single_source_shortest_path_basic(G, s)
+            else:  # use Dijkstra's algorithm
+                S, P, sigma, _ = _single_source_dijkstra_path_basic(G, s, weight)
+            # accumulation
+            betweenness = _accumulate_edges(betweenness, S, P, sigma, s)
+        for node in nodes_list:  # remove nodes to only return edges
+            del betweenness[node]
+
     # rescaling
-    for n in G:  # remove nodes to only return edges
-        del betweenness[n]
     betweenness = _rescale(
         betweenness,
-        len(G),
+        n,
         normalized=normalized,
         directed=G.is_directed(),
         sampled_nodes=None if k is None else nodes,
@@ -399,104 +446,550 @@ def edge_betweenness_centrality(G, k=None, normalized=True, weight=None, seed=No
 # helpers for betweenness centrality
 
 
-def _single_source_shortest_path_basic(G, s):
+def _build_weighted_adj_row(G_adj_v, node_to_idx, weight, is_multigraph):
+    if is_multigraph:
+        row = []
+        for w, d in G_adj_v.items():
+            it = iter(d.values())
+            wt = next(it).get(weight, 1)
+            for attr in it:
+                w_val = attr.get(weight, 1)
+                if w_val < wt:
+                    wt = w_val
+            row.append((node_to_idx[w], wt))
+        return row
+    return [(node_to_idx[w], d.get(weight, 1)) for w, d in G_adj_v.items()]
+
+
+def _has_node_edge_collision(G, nodes_list, node_to_idx):
+    G_adj = G._adj
+    has_custom = False
+    for x in nodes_list:
+        tx = type(x)
+        if tx is int or tx is str or tx is float or tx is bytes or tx is frozenset:
+            continue
+        if tx is tuple:
+            if len(x) == 2 and x[0] in node_to_idx and x[1] in G_adj[x[0]]:
+                return True
+        else:
+            has_custom = True
+    if has_custom:
+        for u in nodes_list:
+            for v in G_adj[u]:
+                if (u, v) in node_to_idx:
+                    return True
+    return False
+
+
+def _build_edge_index(G, nodes_list, node_to_idx):
+    n = len(nodes_list)
+    G_adj = G._adj
+    edges = []
+    edge_map = [{} for _ in range(n)]
+    if G.is_directed():
+        for u_idx, u in enumerate(nodes_list):
+            for v in G_adj[u]:
+                v_idx = node_to_idx[v]
+                e_idx = len(edges)
+                edges.append((u, v))
+                edge_map[v_idx][u_idx] = e_idx
+    else:
+        for u_idx, u in enumerate(nodes_list):
+            em_u = edge_map[u_idx]
+            for v in G_adj[u]:
+                v_idx = node_to_idx[v]
+                if v_idx >= u_idx:
+                    e_idx = len(edges)
+                    edges.append((u, v))
+                    em_u[v_idx] = e_idx
+                    edge_map[v_idx][u_idx] = e_idx
+    return edges, edge_map
+
+
+def _betweenness_unweighted_flat(G, nodes_list, node_to_idx, source_indices, endpoints):
+    n = len(nodes_list)
+    G_adj = G._adj
+    adj = [None] * n
+    unvisited = n + 1
+    D = [unvisited] * n
+    sigma = [0.0] * n
+    P = [[] for _ in range(n)]
+    delta = [0] * n
+    betweenness = [0.0] * n
+
+    for s in source_indices:
+        S = [s]
+        S_append = S.append
+        D[s] = 0
+        sigma[s] = 1.0
+        for v in S:
+            adj_v = adj[v]
+            if adj_v is None:
+                adj_v = [node_to_idx[w] for w in G_adj[nodes_list[v]]]
+                adj[v] = adj_v
+            Dv1 = D[v] + 1
+            sigmav = sigma[v]
+            for w in adj_v:
+                Dw = D[w]
+                if Dw < Dv1:
+                    continue
+                if Dw == unvisited:
+                    S_append(w)
+                    D[w] = Dv1
+                    sigma[w] = sigmav
+                    P[w].append(v)
+                else:
+                    sigma[w] += sigmav
+                    P[w].append(v)
+        if endpoints:
+            betweenness[s] += len(S) - 1
+            for w in reversed(S):
+                Pw = P[w]
+                if Pw:
+                    coeff = (1 + delta[w]) / sigma[w]
+                    for v in Pw:
+                        delta[v] += sigma[v] * coeff
+                    betweenness[w] += delta[w] + 1
+                    Pw.clear()
+                D[w] = unvisited
+                sigma[w] = 0.0
+                delta[w] = 0
+        else:
+            for w in reversed(S):
+                Pw = P[w]
+                if Pw:
+                    coeff = (1 + delta[w]) / sigma[w]
+                    for v in Pw:
+                        delta[v] += sigma[v] * coeff
+                    betweenness[w] += delta[w]
+                    Pw.clear()
+                D[w] = unvisited
+                sigma[w] = 0.0
+                delta[w] = 0
+
+    return dict(zip(nodes_list, betweenness))
+
+
+def _betweenness_weighted_flat(
+    G, nodes_list, node_to_idx, source_indices, weight, endpoints
+):
+    n = len(nodes_list)
+    G_adj = G._adj
+    is_multigraph = G.is_multigraph()
+    adj = [None] * n
+    all_builtin_num = True
+    settled = [False] * n
+    seen = [None] * n
+    sigma = [0.0] * n
+    P = [[] for _ in range(n)]
+    delta = [0] * n
+    betweenness = [0.0] * n
     S = []
-    P = {}
-    for v in G:
-        P[v] = []
+    S_append = S.append
+    push = heappush
+    pop = heappop
+
+    for s in source_indices:
+        sigma[s] = 1.0
+        seen[s] = 0
+        c = 0
+        Q = [(0, 0, s, s)]
+        while Q:
+            dist, _, pred, v = pop(Q)
+            if settled[v]:
+                continue
+            settled[v] = True
+            sigma[v] += sigma[pred]
+            S_append(v)
+            adj_v = adj[v]
+            if adj_v is None:
+                adj_v = _build_weighted_adj_row(
+                    G_adj[nodes_list[v]], node_to_idx, weight, is_multigraph
+                )
+                adj[v] = adj_v
+                if all_builtin_num:
+                    for _, wt in adj_v:
+                        if type(wt) is not int and type(wt) is not float:
+                            all_builtin_num = False
+                            break
+            if all_builtin_num:
+                for w, wt in adj_v:
+                    vw_dist = dist + wt
+                    seen_w = seen[w]
+                    if seen_w is None:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w].append(v)
+                    elif vw_dist > seen_w:
+                        continue
+                    elif vw_dist == seen_w:
+                        sigma[w] += sigma[v]
+                        P[w].append(v)
+                    elif not settled[w] and vw_dist < seen_w:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w] = [v]
+            else:
+                for w, wt in adj_v:
+                    vw_dist = dist + wt
+                    seen_w = seen[w]
+                    if seen_w is None:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w].append(v)
+                    elif not settled[w] and vw_dist < seen_w:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w] = [v]
+                    elif vw_dist == seen_w:
+                        sigma[w] += sigma[v]
+                        P[w].append(v)
+
+        if endpoints:
+            betweenness[s] += len(S) - 1
+            for w in reversed(S):
+                coeff = (1 + delta[w]) / sigma[w]
+                for v in P[w]:
+                    delta[v] += sigma[v] * coeff
+                if w != s:
+                    betweenness[w] += delta[w] + 1
+        else:
+            for w in reversed(S):
+                coeff = (1 + delta[w]) / sigma[w]
+                for v in P[w]:
+                    delta[v] += sigma[v] * coeff
+                if w != s:
+                    betweenness[w] += delta[w]
+
+        for w in S:
+            settled[w] = False
+            seen[w] = None
+            sigma[w] = 0.0
+            delta[w] = 0
+            P[w].clear()
+        S.clear()
+
+    return dict(zip(nodes_list, betweenness))
+
+
+def _edge_betweenness_unweighted_flat(
+    G, nodes_list, node_to_idx, source_indices, edges, edge_map
+):
+    n = len(nodes_list)
+    G_adj = G._adj
+    adj = [None] * n
+    unvisited = n + 1
+    D = [unvisited] * n
+    sigma = [0.0] * n
+    P = [[] for _ in range(n)]
+    delta = [0] * n
+    ebetw = [0.0] * len(edges)
+
+    for s in source_indices:
+        S = [s]
+        S_append = S.append
+        D[s] = 0
+        sigma[s] = 1.0
+        for v in S:
+            adj_v = adj[v]
+            if adj_v is None:
+                adj_v = [node_to_idx[w] for w in G_adj[nodes_list[v]]]
+                adj[v] = adj_v
+            Dv1 = D[v] + 1
+            sigmav = sigma[v]
+            for w in adj_v:
+                Dw = D[w]
+                if Dw < Dv1:
+                    continue
+                if Dw == unvisited:
+                    S_append(w)
+                    D[w] = Dv1
+                    sigma[w] = sigmav
+                    P[w].append(v)
+                else:
+                    sigma[w] += sigmav
+                    P[w].append(v)
+        for w in reversed(S):
+            Pw = P[w]
+            if Pw:
+                coeff = (1 + delta[w]) / sigma[w]
+                em_w = edge_map[w]
+                for v in Pw:
+                    val = sigma[v] * coeff
+                    ebetw[em_w[v]] += val
+                    delta[v] += val
+                Pw.clear()
+            D[w] = unvisited
+            sigma[w] = 0.0
+            delta[w] = 0
+
+    return dict(zip(edges, ebetw))
+
+
+def _edge_betweenness_weighted_flat(
+    G, nodes_list, node_to_idx, source_indices, weight, edges, edge_map
+):
+    n = len(nodes_list)
+    G_adj = G._adj
+    is_multigraph = G.is_multigraph()
+    adj = [None] * n
+    all_builtin_num = True
+    settled = [False] * n
+    seen = [None] * n
+    sigma = [0.0] * n
+    P = [[] for _ in range(n)]
+    delta = [0] * n
+    ebetw = [0.0] * len(edges)
+    S = []
+    S_append = S.append
+    push = heappush
+    pop = heappop
+
+    for s in source_indices:
+        sigma[s] = 1.0
+        seen[s] = 0
+        c = 0
+        Q = [(0, 0, s, s)]
+        while Q:
+            dist, _, pred, v = pop(Q)
+            if settled[v]:
+                continue
+            settled[v] = True
+            sigma[v] += sigma[pred]
+            S_append(v)
+            adj_v = adj[v]
+            if adj_v is None:
+                adj_v = _build_weighted_adj_row(
+                    G_adj[nodes_list[v]], node_to_idx, weight, is_multigraph
+                )
+                adj[v] = adj_v
+                if all_builtin_num:
+                    for _, wt in adj_v:
+                        if type(wt) is not int and type(wt) is not float:
+                            all_builtin_num = False
+                            break
+            if all_builtin_num:
+                for w, wt in adj_v:
+                    vw_dist = dist + wt
+                    seen_w = seen[w]
+                    if seen_w is None:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w].append(v)
+                    elif vw_dist > seen_w:
+                        continue
+                    elif vw_dist == seen_w:
+                        sigma[w] += sigma[v]
+                        P[w].append(v)
+                    elif not settled[w] and vw_dist < seen_w:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w] = [v]
+            else:
+                for w, wt in adj_v:
+                    vw_dist = dist + wt
+                    seen_w = seen[w]
+                    if seen_w is None:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w].append(v)
+                    elif not settled[w] and vw_dist < seen_w:
+                        seen[w] = vw_dist
+                        c += 1
+                        push(Q, (vw_dist, c, v, w))
+                        sigma[w] = 0.0
+                        P[w] = [v]
+                    elif vw_dist == seen_w:
+                        sigma[w] += sigma[v]
+                        P[w].append(v)
+
+        for w in reversed(S):
+            coeff = (1 + delta[w]) / sigma[w]
+            em_w = edge_map[w]
+            for v in P[w]:
+                val = sigma[v] * coeff
+                ebetw[em_w[v]] += val
+                delta[v] += val
+
+        for w in S:
+            settled[w] = False
+            seen[w] = None
+            sigma[w] = 0.0
+            delta[w] = 0
+            P[w].clear()
+        S.clear()
+
+    return dict(zip(edges, ebetw))
+
+
+def _single_source_shortest_path_basic(G, s):
+    S = [s]
+    S_append = S.append
+    P = {v: [] for v in G}
     sigma = dict.fromkeys(G, 0.0)  # sigma[v]=0 for v in G
-    D = {}
+    D = {s: 0}
+    D_get = D.get
     sigma[s] = 1.0
-    D[s] = 0
-    Q = deque([s])
-    while Q:  # use BFS to find shortest paths
-        v = Q.popleft()
-        S.append(v)
-        Dv = D[v]
+    G_adj = G._adj
+    for v in S:  # use BFS to find shortest paths
+        Dv1 = D[v] + 1
         sigmav = sigma[v]
-        for w in G[v]:
-            if w not in D:
-                Q.append(w)
-                D[w] = Dv + 1
-            if D[w] == Dv + 1:  # this is a shortest path, count paths
+        for w in G_adj[v]:
+            Dw = D_get(w)
+            if Dw is None:
+                S_append(w)
+                D[w] = Dv1
+                sigma[w] = sigmav
+                P[w].append(v)  # predecessors
+            elif Dw == Dv1:  # this is a shortest path, count paths
                 sigma[w] += sigmav
                 P[w].append(v)  # predecessors
     return S, P, sigma, D
 
 
 def _single_source_dijkstra_path_basic(G, s, weight):
-    weight = _weight_function(G, weight)
     # modified from Eppstein
     S = []
-    P = {}
-    for v in G:
-        P[v] = []
+    S_append = S.append
+    P = {v: [] for v in G}
     sigma = dict.fromkeys(G, 0.0)  # sigma[v]=0 for v in G
     D = {}
     sigma[s] = 1.0
     seen = {s: 0}
-    c = count()
-    Q = []  # use Q as heap with (distance,node id) tuples
-    heappush(Q, (0, next(c), s, s))
+    seen_get = seen.get
+    c = 0
+    push = heappush
+    pop = heappop
+    G_adj = G._adj
+    Q = [(0, 0, s, s)]  # use Q as heap with (distance, count, pred, node) tuples
+    is_callable = callable(weight)
+    is_multigraph = not is_callable and G.is_multigraph()
     while Q:
-        (dist, _, pred, v) = heappop(Q)
+        (dist, _, pred, v) = pop(Q)
         if v in D:
             continue  # already searched this node.
         sigma[v] += sigma[pred]  # count paths
-        S.append(v)
+        S_append(v)
         D[v] = dist
-        for w, edgedata in G[v].items():
-            vw_dist = dist + weight(v, w, edgedata)
-            if w not in D and (w not in seen or vw_dist < seen[w]):
-                seen[w] = vw_dist
-                heappush(Q, (vw_dist, next(c), v, w))
-                sigma[w] = 0.0
-                P[w] = [v]
-            elif vw_dist == seen[w]:  # handle equal paths
-                sigma[w] += sigma[v]
-                P[w].append(v)
+        if is_callable:
+            for w, edgedata in G_adj[v].items():
+                vw_dist = dist + weight(v, w, edgedata)
+                seen_w = seen_get(w)
+                if seen_w is None:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif w not in D and vw_dist < seen_w:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif vw_dist == seen_w:  # handle equal paths
+                    sigma[w] += sigma[v]
+                    P[w].append(v)
+        elif is_multigraph:
+            for w, edgedata in G_adj[v].items():
+                it = iter(edgedata.values())
+                wt = next(it).get(weight, 1)
+                for attr in it:
+                    w_val = attr.get(weight, 1)
+                    if w_val < wt:
+                        wt = w_val
+                vw_dist = dist + wt
+                seen_w = seen_get(w)
+                if seen_w is None:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif w not in D and vw_dist < seen_w:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif vw_dist == seen_w:  # handle equal paths
+                    sigma[w] += sigma[v]
+                    P[w].append(v)
+        else:
+            for w, edgedata in G_adj[v].items():
+                vw_dist = dist + edgedata.get(weight, 1)
+                seen_w = seen_get(w)
+                if seen_w is None:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif w not in D and vw_dist < seen_w:
+                    seen[w] = vw_dist
+                    c += 1
+                    push(Q, (vw_dist, c, v, w))
+                    sigma[w] = 0.0
+                    P[w] = [v]
+                elif vw_dist == seen_w:  # handle equal paths
+                    sigma[w] += sigma[v]
+                    P[w].append(v)
     return S, P, sigma, D
 
 
 def _accumulate_basic(betweenness, S, P, sigma, s):
     delta = dict.fromkeys(S, 0)
-    while S:
-        w = S.pop()
+    for w in reversed(S):
         coeff = (1 + delta[w]) / sigma[w]
         for v in P[w]:
             delta[v] += sigma[v] * coeff
         if w != s:
             betweenness[w] += delta[w]
+    S.clear()
     return betweenness, delta
 
 
 def _accumulate_endpoints(betweenness, S, P, sigma, s):
     betweenness[s] += len(S) - 1
     delta = dict.fromkeys(S, 0)
-    while S:
-        w = S.pop()
+    for w in reversed(S):
         coeff = (1 + delta[w]) / sigma[w]
         for v in P[w]:
             delta[v] += sigma[v] * coeff
         if w != s:
             betweenness[w] += delta[w] + 1
+    S.clear()
     return betweenness, delta
 
 
 def _accumulate_edges(betweenness, S, P, sigma, s):
     delta = dict.fromkeys(S, 0)
-    while S:
-        w = S.pop()
+    for w in reversed(S):
         coeff = (1 + delta[w]) / sigma[w]
         for v in P[w]:
             c = sigma[v] * coeff
-            if (v, w) not in betweenness:
-                betweenness[(w, v)] += c
-            else:
-                betweenness[(v, w)] += c
+            edge = (v, w)
+            if edge not in betweenness:
+                edge = (w, v)
+            betweenness[edge] += c
             delta[v] += c
         if w != s:
             betweenness[w] += delta[w]
+    S.clear()
     return betweenness
 
 
