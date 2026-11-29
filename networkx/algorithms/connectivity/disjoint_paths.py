@@ -156,6 +156,8 @@ def edge_disjoint_paths(
         raise nx.NetworkXError(f"node {s} not in graph")
     if t not in G:
         raise nx.NetworkXError(f"node {t} not in graph")
+    if s == t:
+        raise nx.NetworkXError("source and sink are the same node")
 
     if flow_func is None:
         flow_func = default_flow_func
@@ -165,8 +167,13 @@ def edge_disjoint_paths(
     else:
         H = auxiliary
 
+    if cutoff is not None and cutoff <= 0:
+        return
+
     # Maximum possible edge disjoint paths
-    possible = min(H.out_degree(s), H.in_degree(t))
+    possible = min(
+        H.out_degree(s, weight="capacity"), H.in_degree(t, weight="capacity")
+    )
     if not possible:
         raise nx.NetworkXNoPath
 
@@ -181,7 +188,6 @@ def edge_disjoint_paths(
         "capacity": "capacity",
         "residual": residual,
         "cutoff": cutoff,
-        "value_only": True,
     }
     if flow_func is preflow_push:
         del kwargs["cutoff"]
@@ -192,38 +198,45 @@ def edge_disjoint_paths(
     if R.graph["flow_value"] == 0:
         raise nx.NetworkXNoPath
 
-    # Saturated edges in the residual network form the edge disjoint paths
-    # between source and target
-    cutset = [
-        (u, v)
-        for u, v, d in R.edges(data=True)
-        if d["capacity"] == d["flow"] and d["flow"] > 0
-    ]
-    # This is equivalent of what flow.utils.build_flow_dict returns, but
-    # only for the nodes with saturated edges and without reporting 0 flows.
-    flow_dict = {n: {} for edge in cutset for n in edge}
-    for u, v in cutset:
-        flow_dict[u][v] = 1
+    # Positive flow edges in the residual network form the edge disjoint paths
+    # between source and target.
+    flow_dict = {}
+    for u, v, d in R.edges(data=True):
+        f = d["flow"]
+        if f > 0:
+            flow_dict.setdefault(u, {})[v] = f
 
     # Rebuild the edge disjoint paths from the flow dictionary.
     paths_found = 0
-    for v in list(flow_dict[s]):
-        if paths_found >= cutoff:
-            # preflow_push does not support cutoff: we have to
-            # keep track of the paths founds and stop at cutoff.
-            break
+    while paths_found < cutoff and flow_dict.get(s):
+        v = next(iter(flow_dict[s]))
+        flow_dict[s][v] -= 1
+        if flow_dict[s][v] == 0:
+            del flow_dict[s][v]
         path = [s]
         if v == t:
             path.append(v)
             yield path
+            paths_found += 1
             continue
         u = v
+        pos = {s: 0}
         while u != t:
+            if u in pos:
+                idx = pos[u]
+                for node in path[idx:]:
+                    del pos[node]
+                del path[idx:]
+            pos[u] = len(path)
             path.append(u)
-            try:
-                u, _ = flow_dict[u].popitem()
-            except KeyError:
+            nbrs = flow_dict.get(u)
+            if not nbrs:
                 break
+            nxt = next(iter(nbrs))
+            nbrs[nxt] -= 1
+            if nbrs[nxt] == 0:
+                del nbrs[nxt]
+            u = nxt
         else:
             path.append(t)
             yield path
@@ -361,6 +374,8 @@ def node_disjoint_paths(
         raise nx.NetworkXError(f"node {s} not in graph")
     if t not in G:
         raise nx.NetworkXError(f"node {t} not in graph")
+    if s == t:
+        raise nx.NetworkXError("source and sink are the same node")
 
     if auxiliary is None:
         H = build_auxiliary_node_connectivity(G)
@@ -370,6 +385,9 @@ def node_disjoint_paths(
     mapping = H.graph.get("mapping", None)
     if mapping is None:
         raise nx.NetworkXError("Invalid auxiliary digraph.")
+
+    if cutoff is not None and cutoff <= 0:
+        return
 
     # Maximum possible edge disjoint paths
     possible = min(H.out_degree(f"{mapping[s]}B"), H.in_degree(f"{mapping[t]}A"))

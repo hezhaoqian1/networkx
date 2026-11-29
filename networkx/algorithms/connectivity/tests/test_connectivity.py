@@ -504,3 +504,91 @@ def test_directed_node_connectivity_both_orders_strongly_connected():
     for flow_func in flow_funcs:
         errmsg = f"Assertion failed in function: {flow_func.__name__}"
         assert nx.node_connectivity(G, flow_func=flow_func) == 1, errmsg
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+def test_edge_connectivity_multigraph_and_multidigraph(flow_func):
+    # (a) 3-parallel MultiGraph
+    G_par = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+    assert local_edge_connectivity(G_par, 0, 1, flow_func=flow_func) == 3
+    assert nx.edge_connectivity(G_par, 0, 1, flow_func=flow_func) == 3
+    assert nx.edge_connectivity(G_par, flow_func=flow_func) == 3
+
+    # (b) MultiDiGraph with asymmetric parallel multiplicities (local & global)
+    D = nx.MultiDiGraph([(0, 1)] * 3 + [(1, 0)] * 2)
+    assert local_edge_connectivity(D, 0, 1, flow_func=flow_func) == 3
+    assert local_edge_connectivity(D, 1, 0, flow_func=flow_func) == 2
+    assert nx.edge_connectivity(D, 0, 1, flow_func=flow_func) == 3
+    assert nx.edge_connectivity(D, 1, 0, flow_func=flow_func) == 2
+    assert nx.edge_connectivity(D, flow_func=flow_func) == 2
+
+    D3 = nx.MultiDiGraph([(0, 1)] * 3 + [(1, 2)] * 2 + [(2, 0)] * 4)
+    assert local_edge_connectivity(D3, 0, 2, flow_func=flow_func) == 2
+    assert local_edge_connectivity(D3, 2, 0, flow_func=flow_func) == 4
+    assert nx.edge_connectivity(D3, flow_func=flow_func) == 2
+
+    # (c) Complete MultiGraph: K_4 with (0,1)x10 and (2,3)x10 -> min cut is 4, not 12
+    K4 = nx.complete_graph(4, create_using=nx.MultiGraph)
+    K4.add_edges_from([(0, 1)] * 9 + [(2, 3)] * 9)
+    assert nx.edge_connectivity(K4, flow_func=flow_func) == 4
+
+    # (d) Non-complete MultiGraph dominating-set counterexample:
+    # S={0,1,2,5} has 10-parallel internal edges, T={3,4} has (3,4)x10,
+    # cut {(0,3), (0,4)} has size 2 (not min-degree 11).
+    # {0, 5} is a dominating set completely inside S.
+    G_dom = nx.MultiGraph()
+    for u, v in [(0, 1), (0, 2), (1, 2), (1, 5), (2, 5), (3, 4)]:
+        G_dom.add_edges_from([(u, v)] * 10)
+    G_dom.add_edges_from([(0, 3), (0, 4)])
+    assert nx.edge_connectivity(G_dom, flow_func=flow_func) == 2
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_edge_connectivity_self_loops(flow_func, graph_cls):
+    for n in (2, 3):
+        G = nx.complete_graph(n, create_using=graph_cls)
+        G.add_edges_from((u, u) for u in G)
+        if G.is_multigraph():
+            G.add_edges_from((u, u) for u in G)
+        assert nx.edge_connectivity(G, flow_func=flow_func) == n - 1
+        assert nx.edge_connectivity(G, 0, 1, flow_func=flow_func) == n - 1
+        assert local_edge_connectivity(G, 0, 1, flow_func=flow_func) == n - 1
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_edge_connectivity_single_node(flow_func, graph_cls):
+    G = graph_cls()
+    G.add_node(0)
+    assert nx.edge_connectivity(G, flow_func=flow_func) == 0
+    G.add_edge(0, 0)
+    assert nx.edge_connectivity(G, flow_func=flow_func) == 0
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_same_source_target_raises(flow_func, graph_cls):
+    G = nx.path_graph(3, create_using=graph_cls)
+    with pytest.raises(nx.NetworkXError):
+        nx.node_connectivity(G, 0, 0, flow_func=flow_func)
+    with pytest.raises(nx.NetworkXError):
+        local_node_connectivity(G, 0, 0, flow_func=flow_func)
+
+    G.add_edge(0, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.node_connectivity(G, 0, 0, flow_func=flow_func)
+    with pytest.raises(nx.NetworkXError):
+        local_node_connectivity(G, 0, 0, flow_func=flow_func)
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_edge_connectivity_nonpositive_cutoff(flow_func, graph_cls):
+    G = nx.complete_graph(4, create_using=graph_cls)
+    assert nx.edge_connectivity(G, cutoff=0, flow_func=flow_func) == 0
+    assert nx.edge_connectivity(G, cutoff=-1, flow_func=flow_func) == 0

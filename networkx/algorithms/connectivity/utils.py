@@ -75,14 +75,18 @@ def build_auxiliary_edge_connectivity(G):
         chapter, look for the reference of the book).
         http://www.cse.msu.edu/~cse835/Papers/Graph_connectivity_revised.pdf
     """
-    if G.is_directed():
-        H = nx.DiGraph()
-        H.add_nodes_from(G.nodes())
-        H.add_edges_from(G.edges(), capacity=1)
-        return H
+    H = nx.DiGraph()
+    H.add_nodes_from(G.nodes())
+    if G.is_multigraph():
+        H.add_edges_from(
+            (u, v, {"capacity": len(keydict)})
+            for u, nbrs in G.adj.items()
+            for v, keydict in nbrs.items()
+            if u != v and keydict
+        )
     else:
-        H = nx.DiGraph()
-        H.add_nodes_from(G.nodes())
-        for source, target in G.edges():
-            H.add_edges_from([(source, target), (target, source)], capacity=1)
-        return H
+        H.add_edges_from(
+            ((u, v) for u, nbrs in G.adj.items() for v in nbrs if u != v),
+            capacity=1,
+        )
+    return H

@@ -305,3 +305,113 @@ def test_minimum_node_cut_self_loops(flow_func):
     D = G.to_directed()
     assert len(nx.minimum_node_cut(G, flow_func=flow_func)) == 4
     assert len(nx.minimum_node_cut(D, flow_func=flow_func)) == 4
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+def test_minimum_edge_cut_multigraph_and_multidigraph(flow_func):
+    # 3-parallel MultiGraph (local and global)
+    G_par = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+    for cut in (
+        minimum_st_edge_cut(G_par, 0, 1, flow_func=flow_func),
+        nx.minimum_edge_cut(G_par, 0, 1, flow_func=flow_func),
+        nx.minimum_edge_cut(G_par, flow_func=flow_func),
+    ):
+        assert len(cut) == 3
+        assert all(len(e) == 3 and G_par.has_edge(*e) for e in cut)
+        H = G_par.copy()
+        H.remove_edges_from(cut)
+        assert not nx.is_connected(H)
+
+    # Complete MultiGraph: K_4 with (0,1)x10 and (2,3)x10 -> min cut size 4
+    K4 = nx.complete_graph(4, create_using=nx.MultiGraph)
+    K4.add_edges_from([(0, 1)] * 9 + [(2, 3)] * 9)
+    cut_k4 = nx.minimum_edge_cut(K4, flow_func=flow_func)
+    assert len(cut_k4) == nx.edge_connectivity(K4) == 4
+    assert all(len(e) == 3 and K4.has_edge(*e) for e in cut_k4)
+    H = K4.copy()
+    H.remove_edges_from(cut_k4)
+    assert not nx.is_connected(H)
+
+    # Non-complete MultiGraph dominating-set counterexample -> min cut size 2
+    G_dom = nx.MultiGraph()
+    for u, v in [(0, 1), (0, 2), (1, 2), (1, 5), (2, 5), (3, 4)]:
+        G_dom.add_edges_from([(u, v)] * 10)
+    G_dom.add_edges_from([(0, 3), (0, 4)])
+    cut_dom = nx.minimum_edge_cut(G_dom, flow_func=flow_func)
+    assert len(cut_dom) == nx.edge_connectivity(G_dom) == 2
+    assert all(len(e) == 3 and G_dom.has_edge(*e) for e in cut_dom)
+    H = G_dom.copy()
+    H.remove_edges_from(cut_dom)
+    assert not nx.is_connected(H)
+
+    # MultiDiGraph asymmetric parallel multiplicities (local & global)
+    D = nx.MultiDiGraph([(0, 1)] * 3 + [(1, 0)] * 2)
+    cut_01 = nx.minimum_edge_cut(D, 0, 1, flow_func=flow_func)
+    assert len(cut_01) == 3
+    assert all(len(e) == 3 and D.has_edge(*e) for e in cut_01)
+    H = D.copy()
+    H.remove_edges_from(cut_01)
+    assert not nx.has_path(H, 0, 1)
+
+    cut_10 = nx.minimum_edge_cut(D, 1, 0, flow_func=flow_func)
+    assert len(cut_10) == 2
+    assert all(len(e) == 3 and D.has_edge(*e) for e in cut_10)
+    H = D.copy()
+    H.remove_edges_from(cut_10)
+    assert not nx.has_path(H, 1, 0)
+
+    cut_d = nx.minimum_edge_cut(D, flow_func=flow_func)
+    assert len(cut_d) == nx.edge_connectivity(D) == 2
+    assert all(len(e) == 3 and D.has_edge(*e) for e in cut_d)
+    H = D.copy()
+    H.remove_edges_from(cut_d)
+    assert not nx.is_strongly_connected(H)
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_minimum_edge_cut_self_loops(flow_func, graph_cls):
+    for n in (2, 3):
+        G = nx.complete_graph(n, create_using=graph_cls)
+        G.add_edges_from((u, u) for u in G)
+        if G.is_multigraph():
+            G.add_edges_from((u, u) for u in G)
+        cut = nx.minimum_edge_cut(G, flow_func=flow_func)
+        assert len(cut) == n - 1
+        assert all(e[0] != e[1] for e in cut)
+        H = G.copy()
+        H.remove_edges_from(cut)
+        if G.is_directed():
+            assert not nx.is_strongly_connected(H)
+        else:
+            assert not nx.is_connected(H)
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_minimum_edge_cut_single_node(flow_func, graph_cls):
+    G = graph_cls()
+    G.add_node(0)
+    assert nx.minimum_edge_cut(G, flow_func=flow_func) == set()
+    G.add_edge(0, 0)
+    assert nx.minimum_edge_cut(G, flow_func=flow_func) == set()
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_minimum_node_cut_same_source_target_raises(flow_func, graph_cls):
+    G = nx.path_graph(3, create_using=graph_cls)
+    with pytest.raises(nx.NetworkXError):
+        nx.minimum_node_cut(G, 0, 0, flow_func=flow_func)
+    with pytest.raises(nx.NetworkXError):
+        minimum_st_node_cut(G, 0, 0, flow_func=flow_func)
+
+    G.add_edge(0, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.minimum_node_cut(G, 0, 0, flow_func=flow_func)
+    with pytest.raises(nx.NetworkXError):
+        minimum_st_node_cut(G, 0, 0, flow_func=flow_func)

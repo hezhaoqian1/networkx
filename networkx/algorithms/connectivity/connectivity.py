@@ -195,6 +195,8 @@ def local_node_connectivity(
     mapping = H.graph.get("mapping", None)
     if mapping is None:
         raise nx.NetworkXError("Invalid auxiliary digraph.")
+    if s == t:
+        raise nx.NetworkXError("source and sink are the same node")
 
     kwargs = {"flow_func": flow_func, "residual": residual}
 
@@ -809,41 +811,62 @@ def edge_connectivity(G, s=None, t=None, flow_func=None, cutoff=None):
         return local_edge_connectivity(G, s, t, flow_func=flow_func, cutoff=cutoff)
 
     # Global edge connectivity
+    if G.is_directed():
+        # Algorithm 8 in [1]
+        if not nx.is_weakly_connected(G):
+            return 0
+    else:
+        # Algorithm 6 in [1] (or Algorithm 5 for multigraphs)
+        if not nx.is_connected(G):
+            return 0
+
+    if len(G) == 1:
+        return 0
+
     # reuse auxiliary digraph and residual network
     H = build_auxiliary_edge_connectivity(G)
     R = build_residual_network(H, "capacity")
     kwargs = {"flow_func": flow_func, "auxiliary": H, "residual": R}
 
     if G.is_directed():
-        # Algorithm 8 in [1]
-        if not nx.is_weakly_connected(G):
+        # initial value for \lambda is minimum of in-degree and out-degree
+        L = min(
+            min(H.in_degree(u, weight="capacity"), H.out_degree(u, weight="capacity"))
+            for u in H
+        )
+        if cutoff is not None:
+            L = min(max(cutoff, 0), L)
+        if L == 0:
             return 0
 
-        # initial value for \lambda is minimum degree
-        L = min(d for n, d in G.degree())
         nodes = list(G)
         n = len(nodes)
-
-        if cutoff is not None:
-            L = min(cutoff, L)
-
         for i in range(n):
             kwargs["cutoff"] = L
-            try:
-                L = min(L, local_edge_connectivity(G, nodes[i], nodes[i + 1], **kwargs))
-            except IndexError:  # last node!
-                L = min(L, local_edge_connectivity(G, nodes[i], nodes[0], **kwargs))
+            L = min(
+                L, local_edge_connectivity(G, nodes[i], nodes[(i + 1) % n], **kwargs)
+            )
+            if L == 0:
+                return 0
         return L
     else:  # undirected
-        # Algorithm 6 in [1]
-        if not nx.is_connected(G):
+        # initial value for \lambda is minimum degree
+        L = min(d for _, d in H.out_degree(weight="capacity"))
+        if cutoff is not None:
+            L = min(max(cutoff, 0), L)
+        if L == 0:
             return 0
 
-        # initial value for \lambda is minimum degree
-        L = min(d for n, d in G.degree())
-
-        if cutoff is not None:
-            L = min(cutoff, L)
+        if G.is_multigraph():
+            # Algorithm 5 in [1]
+            nodes = list(G)
+            v = nodes[0]
+            for w in nodes[1:]:
+                kwargs["cutoff"] = L
+                L = min(L, local_edge_connectivity(G, v, w, **kwargs))
+                if L == 0:
+                    return 0
+            return L
 
         # A dominating set is \lambda-covering
         # We need a dominating set with at least two nodes

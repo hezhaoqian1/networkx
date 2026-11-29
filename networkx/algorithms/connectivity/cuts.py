@@ -156,8 +156,17 @@ def minimum_st_edge_cut(G, s, t, flow_func=None, auxiliary=None, residual=None):
     # Any edge in the original graph linking the two sets in the
     # partition is part of the edge cutset
     cutset = set()
-    for u, nbrs in ((n, G[n]) for n in reachable):
-        cutset.update((u, v) for v in nbrs if v in non_reachable)
+    if G.is_multigraph():
+        for u, nbrs in ((n, G[n]) for n in reachable):
+            cutset.update(
+                (u, v, k)
+                for v, keydict in nbrs.items()
+                if v in non_reachable
+                for k in keydict
+            )
+    else:
+        for u, nbrs in ((n, G[n]) for n in reachable):
+            cutset.update((u, v) for v in nbrs if v in non_reachable)
 
     return cutset
 
@@ -304,6 +313,8 @@ def minimum_st_node_cut(G, s, t, flow_func=None, auxiliary=None, residual=None):
     mapping = H.graph.get("mapping", None)
     if mapping is None:
         raise nx.NetworkXError("Invalid auxiliary digraph.")
+    if s == t:
+        raise nx.NetworkXError("source and sink are the same node")
     # No set of nodes other than s and t can destroy a direct s-t edge. In a
     # digraph an edge from t to s is irrelevant: it is not an s-t path, so s can
     # still be separated from t. The footnote on page 513 of [2] skips the pair
@@ -623,18 +634,13 @@ def minimum_edge_cut(G, s=None, t=None, flow_func=None):
     if (s is not None and t is None) or (s is None and t is not None):
         raise nx.NetworkXError("Both source and target must be specified.")
 
-    # reuse auxiliary digraph and residual network
-    H = build_auxiliary_edge_connectivity(G)
-    R = build_residual_network(H, "capacity")
-    kwargs = {"flow_func": flow_func, "residual": R, "auxiliary": H}
-
     # Local minimum edge cut if s and t are not None
     if s is not None and t is not None:
         if s not in G:
             raise nx.NetworkXError(f"node {s} not in graph")
         if t not in G:
             raise nx.NetworkXError(f"node {t} not in graph")
-        return minimum_st_edge_cut(H, s, t, **kwargs)
+        return minimum_st_edge_cut(G, s, t, flow_func=flow_func)
 
     # Global minimum edge cut
     # Analog to the algorithm for global edge connectivity
@@ -642,32 +648,48 @@ def minimum_edge_cut(G, s=None, t=None, flow_func=None):
         # Based on algorithm 8 in [1]
         if not nx.is_weakly_connected(G):
             raise nx.NetworkXError("Input graph is not connected")
-
-        # Initial cutset is all edges of a node with minimum degree
-        node = min(G, key=G.degree)
-        min_cut = set(G.edges(node))
-        nodes = list(G)
-        n = len(nodes)
-        for i in range(n):
-            try:
-                this_cut = minimum_st_edge_cut(H, nodes[i], nodes[i + 1], **kwargs)
-                if len(this_cut) <= len(min_cut):
-                    min_cut = this_cut
-            except IndexError:  # Last node!
-                this_cut = minimum_st_edge_cut(H, nodes[i], nodes[0], **kwargs)
-                if len(this_cut) <= len(min_cut):
-                    min_cut = this_cut
-
-        return min_cut
-
-    else:  # undirected
-        # Based on algorithm 6 in [1]
+    else:
+        # Based on algorithm 6 in [1] (or algorithm 5 for multigraphs)
         if not nx.is_connected(G):
             raise nx.NetworkXError("Input graph is not connected")
 
+    if len(G) == 1:
+        return set()
+
+    # reuse auxiliary digraph and residual network
+    H = build_auxiliary_edge_connectivity(G)
+    R = build_residual_network(H, "capacity")
+    kwargs = {"flow_func": flow_func, "residual": R, "auxiliary": H}
+
+    if G.is_directed():
+        nodes = list(G)
+        n = len(nodes)
+        min_cut = minimum_st_edge_cut(G, nodes[0], nodes[1], **kwargs)
+        if not min_cut:
+            return min_cut
+        for i in range(1, n):
+            this_cut = minimum_st_edge_cut(G, nodes[i], nodes[(i + 1) % n], **kwargs)
+            if len(this_cut) < len(min_cut):
+                min_cut = this_cut
+                if not min_cut:
+                    return min_cut
+        return min_cut
+
+    else:  # undirected
+        if G.is_multigraph():
+            # Based on algorithm 5 in [1]
+            nodes = list(G)
+            v = nodes[0]
+            min_cut = minimum_st_edge_cut(G, v, nodes[1], **kwargs)
+            for w in nodes[2:]:
+                this_cut = minimum_st_edge_cut(G, v, w, **kwargs)
+                if len(this_cut) < len(min_cut):
+                    min_cut = this_cut
+            return min_cut
+
         # Initial cutset is all edges of a node with minimum degree
-        node = min(G, key=G.degree)
-        min_cut = set(G.edges(node))
+        node = min(G, key=lambda n: len(G[n].keys() - {n}))
+        min_cut = {(node, nbr) for nbr in G[node] if nbr != node}
         # A dominating set is \lambda-covering
         # We need a dominating set with at least two nodes
         for node in G:
@@ -681,7 +703,7 @@ def minimum_edge_cut(G, s=None, t=None, flow_func=None):
             # with minimum degree
             return min_cut
         for w in D:
-            this_cut = minimum_st_edge_cut(H, v, w, **kwargs)
+            this_cut = minimum_st_edge_cut(G, v, w, **kwargs)
             if len(this_cut) <= len(min_cut):
                 min_cut = this_cut
 

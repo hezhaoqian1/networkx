@@ -247,3 +247,61 @@ def test_invalid_auxiliary():
     with pytest.raises(nx.NetworkXError):
         G = nx.complete_graph(5)
         list(nx.node_disjoint_paths(G, 0, 3, auxiliary=G))
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+def test_edge_disjoint_paths_multigraph(flow_func):
+    G_par = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+    paths = list(nx.edge_disjoint_paths(G_par, 0, 1, flow_func=flow_func))
+    assert paths == [[0, 1], [0, 1], [0, 1]]
+
+    for graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+        G = graph_cls([(0, 1)] * 3 + [(1, 2)] * 2)
+        paths = list(nx.edge_disjoint_paths(G, 0, 2, flow_func=flow_func))
+        assert paths == [[0, 1, 2], [0, 1, 2]]
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize("cutoff", [1, 2])
+def test_disjoint_paths_direct_edge_cutoff(flow_func, cutoff):
+    G = nx.Graph([(0, 1), (0, 2), (2, 1), (0, 3), (3, 1)])
+    edge_paths = list(
+        nx.edge_disjoint_paths(G, 0, 1, flow_func=flow_func, cutoff=cutoff)
+    )
+    assert len(edge_paths) == cutoff
+    assert are_edge_disjoint_paths(G, edge_paths)
+
+    node_paths = list(
+        nx.node_disjoint_paths(G, 0, 1, flow_func=flow_func, cutoff=cutoff)
+    )
+    assert len(node_paths) == cutoff
+    assert are_node_disjoint_paths(G, node_paths)
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize("cutoff", [0, -1])
+def test_disjoint_paths_nonpositive_cutoff(flow_func, cutoff):
+    G = nx.Graph([(0, 1), (0, 2), (2, 1)])
+    edge_paths = list(
+        nx.edge_disjoint_paths(G, 0, 1, flow_func=flow_func, cutoff=cutoff)
+    )
+    assert edge_paths == []
+    node_paths = list(
+        nx.node_disjoint_paths(G, 0, 1, flow_func=flow_func, cutoff=cutoff)
+    )
+    assert node_paths == []
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+def test_disjoint_paths_same_source_target_raises(flow_func):
+    for G in (nx.path_graph(3), nx.empty_graph(1)):
+        with pytest.raises(nx.NetworkXError):
+            list(nx.edge_disjoint_paths(G, 0, 0, flow_func=flow_func))
+        with pytest.raises(nx.NetworkXError):
+            list(nx.node_disjoint_paths(G, 0, 0, flow_func=flow_func))
+    G_loop = nx.path_graph(3)
+    G_loop.add_edge(0, 0)
+    with pytest.raises(nx.NetworkXError):
+        list(nx.edge_disjoint_paths(G_loop, 0, 0, flow_func=flow_func))
+    with pytest.raises(nx.NetworkXError):
+        list(nx.node_disjoint_paths(G_loop, 0, 0, flow_func=flow_func))
