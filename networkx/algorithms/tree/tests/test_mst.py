@@ -1344,16 +1344,31 @@ def test_random_spanning_tree_disconnected_and_invalid_weights():
             with pytest.raises(nx.NetworkXError):
                 nx.random_spanning_tree(G, multiplicative=multiplicative, seed=0)
 
-    # {"weight": None} -> TypeError
+    # {"weight": None} and string/bytes/buffer weights -> TypeError
+    np = pytest.importorskip("numpy")
     for cls in (nx.Graph, nx.MultiGraph):
-        G_none = cls()
-        G_none.add_edge(0, 1, weight=None)
-        G_none.add_edge(1, 2, weight=1.0)
-        for multiplicative in (True, False):
-            with pytest.raises(TypeError):
-                nx.random_spanning_tree(
-                    G_none, weight="weight", multiplicative=multiplicative, seed=0
-                )
+        for bad_type_w in (
+            None,
+            "2.5",
+            "1",
+            b"2.5",
+            bytearray(b"2.5"),
+            memoryview(b"2.5"),
+            np.str_("2.5"),
+            np.bytes_(b"2.5"),
+            "abc",
+        ):
+            G_bad_type = cls()
+            G_bad_type.add_edge(0, 1, weight=bad_type_w)
+            G_bad_type.add_edge(1, 2, weight=1.0)
+            for multiplicative in (True, False):
+                with pytest.raises(TypeError):
+                    nx.random_spanning_tree(
+                        G_bad_type,
+                        weight="weight",
+                        multiplicative=multiplicative,
+                        seed=0,
+                    )
 
     # Negative, NaN, sNaN, +inf, -inf -> ValueError
     for bad_w in (-1, -0.5, math.nan, Decimal("sNaN"), math.inf, -math.inf):
@@ -1416,6 +1431,49 @@ def test_random_spanning_tree_disconnected_and_invalid_weights():
     )
     assert nx.is_tree(t_zero_rng)
     assert edges_equal(t_zero_rng.edges, [(0, 1), (1, 2)])
+
+
+def test_random_spanning_tree_numeric_weight_promotion_and_overflow():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    valid_weights = [
+        np.uint8(200),
+        np.int8(100),
+        np.float16(2.0),
+        Decimal("2.5"),
+        Fraction(3, 2),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for w in valid_weights:
+            G = nx.Graph()
+            G.add_weighted_edges_from([(0, 1, w), (1, 2, w), (0, 2, w)])
+            for multiplicative in (True, False):
+                t = nx.random_spanning_tree(
+                    G, weight="weight", multiplicative=multiplicative, seed=0
+                )
+                assert nx.is_tree(t)
+                assert nodes_equal(t.nodes, G.nodes)
+                assert len(t.edges) == 2
+
+    for big_w in (10**400, Fraction(10**400, 1)):
+        G_big = nx.Graph([(0, 1, {"weight": big_w}), (1, 2, {"weight": 1.0})])
+        for multiplicative in (True, False):
+            with pytest.raises(ValueError):
+                nx.random_spanning_tree(
+                    G_big, weight="weight", multiplicative=multiplicative, seed=0
+                )
+
+    # Overflowing Decimal must preserve original value in ValueError message
+    G_big_dec = nx.Graph(
+        [(0, 1, {"weight": Decimal("1e400")}), (1, 2, {"weight": 1.0})]
+    )
+    for multiplicative in (True, False):
+        with pytest.raises(ValueError, match=r"Decimal\('1E\+400'\)"):
+            nx.random_spanning_tree(
+                G_big_dec, weight="weight", multiplicative=multiplicative, seed=0
+            )
 
 
 def test_spanning_tree_iterator_disconnected_empty_and_directed():

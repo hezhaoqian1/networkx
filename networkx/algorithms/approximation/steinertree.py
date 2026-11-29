@@ -1,3 +1,4 @@
+from decimal import Decimal
 from itertools import chain
 
 import networkx as nx
@@ -6,11 +7,17 @@ from networkx.utils import not_implemented_for, pairwise
 __all__ = ["metric_closure", "steiner_tree"]
 
 
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
+
+
 def _edge_weight_for_min_key(data, weight):
     if weight is None:
         return (0, 1)
     w = data.get(weight, 1)
-    return (1, 0) if w is None else (0, w)
+    return (1, 0) if w is None or _is_nan(w) else (0, w)
 
 
 def _min_edge_weight(G, u, v, weight):
@@ -19,13 +26,14 @@ def _min_edge_weight(G, u, v, weight):
     if G.is_multigraph():
         return min(
             (
-                d.get(weight, 1)
+                w
                 for d in G[u][v].values()
-                if d.get(weight, 1) is not None
+                if (w := d.get(weight, 1)) is not None and not _is_nan(w)
             ),
             default=None,
         )
-    return G[u][v].get(weight, 1)
+    w = G[u][v].get(weight, 1)
+    return None if w is None or _is_nan(w) else w
 
 
 @not_implemented_for("directed")
@@ -98,7 +106,7 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
     # iterate over all edges to complete d1
     for u, v, data in G.edges(data=True):
         w = 1 if weight is None else data.get(weight, 1)
-        if w is None:
+        if w is None or _is_nan(w):
             continue
         su, sv = s[u], s[v]
         weight_here = d_1[(u, su)] + w + d_1[(v, sv)]
@@ -141,22 +149,21 @@ def _kou_steiner_tree(G, terminal_nodes, weight):
     # Compute the metric closure only for terminal nodes
     # Create a complete graph H from the metric edges
     H = nx.Graph()
-    unvisited_terminals = set(terminal_nodes)
+    unvisited_terminals = list(terminal_nodes)
 
     # check for connected graph while processing first node
-    u = unvisited_terminals.pop()
+    u = unvisited_terminals[0]
     distances, paths = nx.single_source_dijkstra(G, source=u, weight=weight)
     if len(G) != len(distances):
         msg = "G is not a connected graph."
         raise nx.NetworkXError(msg)
-    for v in unvisited_terminals:
+    for v in unvisited_terminals[1:]:
         H.add_edge(u, v, distance=distances[v], path=paths[v])
 
     # first node done -- now process the rest
-    for u in unvisited_terminals.copy():
+    for idx, u in enumerate(unvisited_terminals[1:], start=1):
         distances, paths = nx.single_source_dijkstra(G, source=u, weight=weight)
-        unvisited_terminals.remove(u)
-        for v in unvisited_terminals:
+        for v in unvisited_terminals[idx + 1 :]:
             H.add_edge(u, v, distance=distances[v], path=paths[v])
 
     # Use the 'distance' attribute of each edge provided by H.
@@ -306,8 +313,8 @@ def steiner_tree(G, terminal_nodes, weight="weight", method=None):
     except KeyError as e:
         raise ValueError(f"{method} is not a valid choice for an algorithm.") from e
 
-    terminal_nodes = set(terminal_nodes)
-    missing = terminal_nodes - G.nodes
+    terminal_nodes = list(dict.fromkeys(terminal_nodes))
+    missing = set(terminal_nodes) - G.nodes
     if missing:
         raise nx.NodeNotFound(f"Terminal node(s) {missing} not in G")
 

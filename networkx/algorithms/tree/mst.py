@@ -1058,12 +1058,26 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
     for raw in raw_edges:
         edge = raw[:-1]
         d = raw[-1]
-        w = 1 if weight is None else d.get(weight, 1)
-        if w is None:
+        raw_w = 1 if weight is None else d.get(weight, 1)
+        if raw_w is None:
             raise TypeError(f"None found as an edge weight. Edge {edge}")
-        if _is_nan(w) or not math.isfinite(w) or w < 0:
+        if isinstance(raw_w, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"Edge weight must be a real number, got {type(raw_w).__name__} on edge {edge}."
+            )
+        if _is_nan(raw_w):
             raise ValueError(
-                f"Edge weight must be a non-negative finite number, got {w!r}."
+                f"Edge weight must be a non-negative finite number, got {raw_w!r}."
+            )
+        try:
+            w = float(raw_w)
+        except OverflowError as err:
+            raise ValueError(
+                f"Edge weight must be a non-negative finite number, got {raw_w!r}."
+            ) from err
+        if not math.isfinite(w) or w < 0:
+            raise ValueError(
+                f"Edge weight must be a non-negative finite number, got {raw_w!r}."
             )
         if w == 0:
             has_zero_weight = True

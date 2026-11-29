@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -412,3 +414,42 @@ def test_steiner_tree_hidden_none_weight_edge(method):
     MG.add_edge(1, 2, key=0, weight=2)
     SM = steiner_tree(MG, [0, 2], method=method)
     assert edges_equal(SM.edges(keys=True), [(0, 1, 1), (1, 2, 0)])
+
+
+def test_steiner_tree_terminal_nodes_order_deterministic():
+    G = nx.Graph(
+        [
+            (-1, 10, {"weight": 1}),
+            (0, 10, {"weight": 1}),
+            (10, 2, {"weight": 5}),
+            (-1, 2, {"weight": 7}),
+            (0, 2, {"weight": 7}),
+            (-1, 0, {"weight": 2}),
+        ]
+    )
+    S1 = steiner_tree(G, [-1, 0, 2], method="mehlhorn")
+    assert edges_equal(S1.edges(), [(-1, 0), (-1, 10), (10, 2)])
+
+    S1_dup = steiner_tree(G, [-1, 0, -1, 2], method="mehlhorn")
+    assert edges_equal(S1_dup.edges(), [(-1, 0), (-1, 10), (10, 2)])
+
+    S2 = steiner_tree(G, [0, -1, 2], method="mehlhorn")
+    assert edges_equal(S2.edges(), [(-1, 0), (0, 10), (10, 2)])
+
+
+@pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+def test_steiner_tree_multigraph_nan_parallel_edge(method, nan_val):
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key=0, weight=nan_val)
+    MG.add_edge(0, 1, key=1, weight=2)
+    MG.add_edge(1, 2, key=0, weight=2)
+    SM = steiner_tree(MG, [0, 2], method=method)
+    assert edges_equal(SM.edges(keys=True), [(0, 1, 1), (1, 2, 0)])
+
+    # Reversed key order: finite parallel edge first, NaN/sNaN parallel edge second
+    MG_rev = nx.MultiGraph()
+    MG_rev.add_edge(0, 1, key=0, weight=2)
+    MG_rev.add_edge(0, 1, key=1, weight=nan_val)
+    MG_rev.add_edge(1, 2, key=0, weight=2)
+    SM_rev = steiner_tree(MG_rev, [0, 2], method=method)
+    assert edges_equal(SM_rev.edges(keys=True), [(0, 1, 0), (1, 2, 0)])

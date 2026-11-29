@@ -1,6 +1,10 @@
 """Unit tests for the traveling_salesman module."""
 
+import decimal
+import math
 import random
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -1178,27 +1182,64 @@ def test_held_karp_ascent_four_node_no_nonetype_crash():
     pytest.importorskip("numpy")
     pytest.importorskip("scipy")
 
+    # Non-Hamiltonian infeasible LP graphs (every 1-arborescence has out_deg(1) >= 2)
+    # must raise NetworkXError rather than crashing or returning a bogus finite bound.
     G = nx.DiGraph()
     G.add_weighted_edges_from(
         [(0, 1, 1), (1, 0, 1), (1, 2, 1), (1, 3, 1), (2, 0, 1), (3, 0, 1)]
     )
     orig_edges = {(u, v): dict(d) for u, v, d in G.edges(data=True)}
-    opt_hk, z_star = tsp.held_karp_ascent(G)
-    assert opt_hk == pytest.approx(4.0)
-    assert isinstance(z_star, dict)
+    with pytest.raises(nx.NetworkXError):
+        tsp.held_karp_ascent(G)
     assert {(u, v): dict(d) for u, v, d in G.edges(data=True)} == orig_edges
 
-    # Complete 4-node graph with infinite weights on non-cycle edges
+    # Complete 4-node graph with infinite weights on non-cycle edges (also LP-infeasible)
     C = nx.complete_graph(4, create_using=nx.DiGraph)
     for u, v in C.edges():
         C[u][v]["weight"] = float("inf")
     for u, v in [(0, 1), (1, 2), (1, 3), (2, 0), (3, 0)]:
         C[u][v]["weight"] = 1.0
     orig_c = {(u, v): dict(d) for u, v, d in C.edges(data=True)}
-    opt_c, z_c = tsp.held_karp_ascent(C)
-    assert opt_c == pytest.approx(4.0)
-    assert isinstance(z_c, dict)
+    with pytest.raises(nx.NetworkXError):
+        tsp.held_karp_ascent(C)
     assert {(u, v): dict(d) for u, v, d in C.edges(data=True)} == orig_c
+
+    # Strongly connected 5-node graph with a cycle cover whose Held-Karp LP is
+    # still infeasible (subtour cut {0, 4} = 0) must terminate and raise NetworkXError.
+    S = nx.DiGraph()
+    S.add_weighted_edges_from(
+        [
+            (0, 1, 10.0),
+            (0, 2, 10.0),
+            (0, 4, 2.0),
+            (1, 2, 20.0),
+            (2, 1, 10.0),
+            (2, 3, 20.0),
+            (2, 4, 5.0),
+            (3, 0, 2.0),
+            (3, 1, 1.0),
+            (3, 2, 1.0),
+            (4, 0, 10.0),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError):
+        tsp.held_karp_ascent(S)
+
+    # Valid Hamiltonian 4-node graph with infinite weights on unused edges returns
+    # the exact optimal tour without crashing or mutating input.
+    H = nx.complete_graph(4, create_using=nx.DiGraph)
+    for u, v in H.edges():
+        H[u][v]["weight"] = float("inf")
+    for u, v, w in [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 0, 1.0), (1, 3, 2.0)]:
+        H[u][v]["weight"] = w
+    orig_h = {(u, v): dict(d) for u, v, d in H.edges(data=True)}
+    opt_h, z_h = tsp.held_karp_ascent(H)
+    assert opt_h == pytest.approx(4.0)
+    assert isinstance(z_h, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_h.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+    )
+    assert {(u, v): dict(d) for u, v, d in H.edges(data=True)} == orig_h
 
 
 def test_held_karp_ascent_pruning_exact_lower_bound():
@@ -1436,8 +1477,584 @@ def test_held_karp_ascent_two_node_nonfinite_weights():
     pytest.importorskip("numpy")
     pytest.importorskip("scipy")
 
-    for bad_weight in (float("inf"), float("-inf"), float("nan")):
+    for bad_weight in (
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+    ):
         G = nx.DiGraph()
         G.add_weighted_edges_from([(0, 1, bad_weight), (1, 0, 1.0)])
         with pytest.raises(nx.NetworkXError, match="No minimum 1-arborescence"):
             tsp.held_karp_ascent(G)
+
+
+def test_held_karp_ascent_four_node_hamiltonian_deterministic():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    edges = [
+        (0, 1, 10),
+        (0, 3, 1),
+        (1, 0, 1),
+        (1, 2, 10),
+        (2, 3, 10),
+        (3, 0, 10),
+        (3, 1, 1),
+        (3, 2, 1),
+    ]
+    G_complete = nx.complete_graph(4, create_using=nx.DiGraph)
+    for u, v in G_complete.edges():
+        G_complete[u][v]["weight"] = math.inf
+    for u, v, w in edges:
+        G_complete[u][v]["weight"] = w
+
+    G_incomplete = nx.DiGraph()
+    G_incomplete.add_weighted_edges_from(edges)
+
+    expected_tour = [(0, 1), (1, 2), (2, 3), (3, 0)]
+    for graph in (G_complete, G_incomplete):
+        for _ in range(10):
+            opt_hk, z_star = tsp.held_karp_ascent(graph)
+            assert opt_hk == pytest.approx(40.0)
+            assert isinstance(z_star, nx.DiGraph)
+            assert nx.utils.edges_equal(z_star.edges, expected_tour, directed=True)
+
+    tour = nx_app.asadpour_atsp(G_complete, source=0, seed=0)
+    assert tour == [0, 1, 2, 3, 0]
+    assert sum(G_complete[u][v]["weight"] for u, v in pairwise(tour)) == pytest.approx(
+        40.0
+    )
+
+    # Non-comparable mixed node labels must also be handled deterministically.
+    mapping = {0: 0, 1: "a", 2: 2, 3: "b"}
+    G_mixed = nx.relabel_nodes(G_complete, mapping)
+    opt_m, z_m = tsp.held_karp_ascent(G_mixed)
+    assert opt_m == pytest.approx(40.0)
+    assert isinstance(z_m, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_m.edges,
+        [(mapping[u], mapping[v]) for u, v in expected_tour],
+        directed=True,
+    )
+
+
+@pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+def test_held_karp_ascent_unused_nan_edges(nan_val):
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # Add unused NaN/sNaN edge FIRST so min(out_weights) would hit it first if unfiltered.
+    G = nx.DiGraph()
+    G.add_edge(0, 2, weight=nan_val)
+    G.add_edge(2, 0, weight=nan_val)
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 1.0),
+            (1, 2, 1.0),
+            (2, 3, 1.0),
+            (3, 0, 1.0),
+            (0, 3, 5.0),
+            (1, 0, 5.0),
+            (1, 3, 5.0),
+            (2, 1, 5.0),
+            (3, 1, 5.0),
+            (3, 2, 5.0),
+        ]
+    )
+    opt_hk, z_star = tsp.held_karp_ascent(G)
+    assert opt_hk == pytest.approx(4.0)
+    assert isinstance(z_star, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_star.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+    )
+
+    tour = nx_app.asadpour_atsp(G, source=0, seed=0)
+    assert tour == [0, 1, 2, 3, 0]
+
+    # Fractional Asadpour graph with an unused NaN/sNaN edge must also succeed
+    # cleanly through _edge_weight and flow_G without ValueError/InvalidOperation.
+    F = _asymmetric_fractional_metric_graph()
+    F[0][2]["weight"] = nan_val
+    ftour = nx_app.asadpour_atsp(F, source=0, seed=19)
+    assert ftour[0] == 0 and ftour[-1] == 0
+    assert len(ftour) == len(F) + 1
+    assert set(ftour) == set(F)
+    assert (0, 2) not in list(pairwise(ftour))
+
+
+def test_held_karp_ascent_decimal_and_fraction_weights():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    raw_edges = [
+        (0, 1, 10),
+        (0, 3, 1),
+        (1, 0, 1),
+        (1, 2, 10),
+        (2, 3, 10),
+        (3, 0, 10),
+        (3, 1, 1),
+        (3, 2, 1),
+    ]
+    expected_tour = [(0, 1), (1, 2), (2, 3), (3, 0)]
+
+    for wrap, inf_val in (
+        (lambda x: Decimal(str(x)), Decimal("Infinity")),
+        (lambda x: Fraction(x, 1), math.inf),
+    ):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(u, v, wrap(w)) for u, v, w in raw_edges])
+        orig_g = {(u, v): dict(d) for u, v, d in G.edges(data=True)}
+        opt_hk, z_star = tsp.held_karp_ascent(G)
+        assert opt_hk == pytest.approx(40.0)
+        assert isinstance(z_star, nx.DiGraph)
+        assert nx.utils.edges_equal(z_star.edges, expected_tour, directed=True)
+        assert {(u, v): dict(d) for u, v, d in G.edges(data=True)} == orig_g
+
+        C = nx.complete_graph(4, create_using=nx.DiGraph)
+        for u, v in C.edges():
+            C[u][v]["weight"] = inf_val
+        for u, v, w in raw_edges:
+            C[u][v]["weight"] = wrap(w)
+        opt_c, z_c = tsp.held_karp_ascent(C)
+        assert opt_c == pytest.approx(40.0)
+        assert isinstance(z_c, nx.DiGraph)
+        assert nx.utils.edges_equal(z_c.edges, expected_tour, directed=True)
+
+    # Fractional asymmetric graph exercising non-terminating (1/3) dual steps
+    base = _asymmetric_fractional_metric_graph()
+    for wrap in (lambda x: Decimal(str(x)), lambda x: Fraction(x, 1)):
+        F = nx.DiGraph()
+        for u, v, d in base.edges(data=True):
+            F.add_edge(u, v, weight=wrap(d["weight"]))
+        opt_f, z_f = tsp.held_karp_ascent(F)
+        assert opt_f == pytest.approx(304.0, rel=1e-9)
+        assert isinstance(z_f, dict)
+
+
+def test_held_karp_ascent_huge_unused_edges_feasible():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # 7-node feasible Hamiltonian graph where min_slope <= 0 arborescence
+    # picks two 1e308 unused edges (summing to inf) when candidate_t == inf.
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [
+            (0, 4, 1.0),
+            (4, 1, 1.0),
+            (1, 2, 1.0),
+            (2, 6, 1.0),
+            (6, 3, 1.0),
+            (4, 5, 1.0),
+            (5, 0, 1.0),
+            (0, 3, 10.0),
+            (3, 1, 1e308),
+            (3, 2, 1e308),
+            (1, 4, 10.0),
+            (3, 6, 10.0),
+            (6, 2, 10.0),
+            (2, 1, 10.0),
+        ]
+    )
+    opt_hk, z_star = tsp.held_karp_ascent(G)
+    assert math.isfinite(opt_hk)
+    assert opt_hk == pytest.approx(52.0)
+    assert isinstance(z_star, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_star.edges,
+        [(0, 3), (3, 6), (6, 2), (2, 1), (1, 4), (4, 5), (5, 0)],
+        directed=True,
+    )
+
+    # Also test when both predecessor-max and successor-max sums overflow to inf
+    G2 = G.copy()
+    G2.add_edge(6, 5, weight=1e308)
+    opt_hk2, z_star2 = tsp.held_karp_ascent(G2)
+    assert math.isfinite(opt_hk2)
+    assert opt_hk2 == pytest.approx(52.0)
+    assert isinstance(z_star2, nx.DiGraph)
+
+
+def test_held_karp_ascent_low_precision_numpy_floats():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # Low-precision np.float32 / np.float16 must be promoted to Python float so
+    # NEP 50 arithmetic does not stall or lose precision during dual ascent.
+    raw_edges = [
+        (0, 1, 10),
+        (0, 3, 1),
+        (1, 0, 1),
+        (1, 2, 10),
+        (2, 3, 10),
+        (3, 0, 10),
+        (3, 1, 1),
+        (3, 2, 1),
+    ]
+    for dtype in (np.float32, np.float16):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(u, v, dtype(w)) for u, v, w in raw_edges])
+        opt_hk, z_star = tsp.held_karp_ascent(G)
+        assert opt_hk == pytest.approx(40.0)
+        assert isinstance(z_star, nx.DiGraph)
+        assert nx.utils.edges_equal(
+            z_star.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+        )
+
+    # Non-terminating fractional step with np.float16 weights
+    base = _asymmetric_fractional_metric_graph()
+    F16 = nx.DiGraph()
+    for u, v, d in base.edges(data=True):
+        F16.add_edge(u, v, weight=np.float16(d["weight"]))
+    opt_16, z_16 = tsp.held_karp_ascent(F16)
+    assert opt_16 == pytest.approx(304.0, rel=1e-3)
+    assert isinstance(z_16, dict)
+
+    # Large np.float16 weights where NEP 50 float16 rounding would stall ascent
+    H16 = nx.complete_graph(4, create_using=nx.DiGraph)
+    for u, v in H16.edges():
+        H16[u][v]["weight"] = np.float16(1024.0)
+    for u, v in [(0, 1), (1, 2), (2, 3), (3, 0)]:
+        H16[u][v]["weight"] = np.float16(1022.0)
+    H16[0][2]["weight"] = np.float16(1000.0)
+    H16[0][3]["weight"] = np.float16(1000.0)
+    opt_h16, _ = tsp.held_karp_ascent(H16)
+    assert opt_h16 == pytest.approx(4069.0)
+
+
+def test_held_karp_ascent_tolerance_slack_step_distance():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # Near-tied arborescences with large opposing weights into/out of node 1 so
+    # every tour cancels +1e6 / -1e6 (true optimum 3.0) while edge scales differ.
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 1e6),
+            (2, 1, 1e6),
+            (3, 1, 1e6),
+            (1, 2, -1e6 + 1.0 + 5e-7),
+            (1, 3, -1e6 + 1.0),
+            (1, 0, -1e6 + 1.0),
+            (2, 0, 1.0),
+            (3, 0, 1.0),
+            (0, 3, 1.0),
+            (3, 2, 1.0 + 1e-13),
+            (2, 3, 1.0),
+            (0, 2, 1.0),
+        ]
+    )
+    opt_hk, _ = tsp.held_karp_ascent(G)
+    assert math.isfinite(opt_hk)
+    assert opt_hk == pytest.approx(3.0, abs=2e-6)
+
+
+@pytest.mark.parametrize("neg_inf", [-math.inf, Decimal("-Infinity")])
+def test_held_karp_ascent_negative_inf_rejected(neg_inf):
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # -inf on an edge NOT incident to n_root (node 0) must raise NetworkXError.
+    G = nx.complete_graph(4, create_using=nx.DiGraph)
+    for u, v in G.edges():
+        G[u][v]["weight"] = Decimal("1") if isinstance(neg_inf, Decimal) else 1.0
+    G[2][3]["weight"] = neg_inf
+    with pytest.raises(nx.NetworkXError):
+        tsp.held_karp_ascent(G)
+
+
+def test_held_karp_ascent_mixed_decimal_and_fraction_with_int():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # Mixed Decimal + int + missing default weight (1) requiring dual ascent
+    G_dec = nx.DiGraph()
+    G_dec.add_weighted_edges_from(
+        [
+            (0, 1, Decimal("10")),
+            (0, 3, 1),
+            (1, 2, Decimal("10")),
+            (2, 3, 10),
+            (3, 0, Decimal("10")),
+            (3, 1, 1),
+        ]
+    )
+    # Missing weight attributes default to int 1
+    G_dec.add_edge(1, 0)
+    G_dec.add_edge(3, 2)
+    orig_dec = {(u, v): dict(d) for u, v, d in G_dec.edges(data=True)}
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        opt_d, z_d = tsp.held_karp_ascent(G_dec)
+    assert opt_d == pytest.approx(40.0)
+    assert isinstance(z_d, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_d.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+    )
+    assert {(u, v): dict(d) for u, v, d in G_dec.edges(data=True)} == orig_dec
+
+    # Mixed Fraction + int + missing default weight must remain exact Fraction
+    # (no float degradation when taking rational steps)
+    G_fr = nx.DiGraph()
+    G_fr.add_weighted_edges_from(
+        [
+            (0, 1, Fraction(1) + Fraction(1, 10**13)),
+            (1, 3, 1),
+            (3, 2, 1),
+            (2, 0, Fraction(1)),
+            (0, 2, Fraction(1)),
+            (2, 3, 1),
+            (3, 1, Fraction(1)),
+            (1, 2, 10),
+            (2, 1, 10),
+            (0, 3, 10),
+            (3, 0, 10),
+        ]
+    )
+    G_fr.add_edge(1, 0)  # default int 1
+    opt_f, z_f = tsp.held_karp_ascent(G_fr)
+    assert opt_f == 4.0
+    assert isinstance(z_f, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_f.edges, [(0, 2), (2, 3), (3, 1), (1, 0)], directed=True
+    )
+
+
+def test_held_karp_ascent_exact_fraction_and_high_prec_decimal():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # 1e-13 difference on pure Fraction: lexicographically earlier tour costs
+    # 4 + 1e-13 while true optimal tour costs exact 4.
+    G_eps = nx.DiGraph()
+    G_eps.add_weighted_edges_from(
+        [
+            (0, 1, Fraction(1) + Fraction(1, 10**13)),
+            (1, 3, Fraction(1)),
+            (3, 2, Fraction(1)),
+            (2, 0, Fraction(1)),
+            (0, 2, Fraction(1)),
+            (2, 3, Fraction(1)),
+            (3, 1, Fraction(1)),
+            (1, 0, Fraction(1)),
+            (1, 2, Fraction(10)),
+            (2, 1, Fraction(10)),
+            (0, 3, Fraction(10)),
+            (3, 0, Fraction(10)),
+        ]
+    )
+    opt_eps, z_eps = tsp.held_karp_ascent(G_eps)
+    assert opt_eps == 4.0
+    assert isinstance(z_eps, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        z_eps.edges, [(0, 2), (2, 3), (3, 1), (1, 0)], directed=True
+    )
+
+    # 10**15 cancellation on both Fraction and default-precision (28-digit) Decimal:
+    # lexicographically earlier tour costs 200 while optimal tour costs 2.
+    big = 10**15
+    for wrap in (lambda x: Fraction(x, 1), lambda x: Decimal(str(x))):
+        G_cancel = nx.DiGraph()
+        G_cancel.add_weighted_edges_from(
+            [
+                (0, 1, wrap(big)),
+                (0, 2, wrap(big)),
+                (0, 3, wrap(big)),
+                (2, 0, wrap(-big)),
+                (2, 1, wrap(-big)),
+                (2, 3, wrap(-big)),
+                (1, 3, wrap(100)),
+                (3, 2, wrap(100)),
+                (3, 1, wrap(1)),
+                (1, 0, wrap(1)),
+                (1, 2, wrap(1000)),
+                (3, 0, wrap(1000)),
+            ]
+        )
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            opt_c, z_c = tsp.held_karp_ascent(G_cancel)
+        assert opt_c == 2.0
+        assert isinstance(z_c, nx.DiGraph)
+        assert nx.utils.edges_equal(
+            z_c.edges, [(0, 2), (2, 3), (3, 1), (1, 0)], directed=True
+        )
+
+    # Decimal with FloatOperation trap on fractional polytope + Decimal("Infinity")
+    base = _asymmetric_fractional_metric_graph()
+    F_dec = nx.DiGraph()
+    for u, v, d in base.edges(data=True):
+        F_dec.add_edge(u, v, weight=Decimal(str(d["weight"])))
+    F_dec[0][2]["weight"] = Decimal("Infinity")
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        opt_fd, z_fd = tsp.held_karp_ascent(F_dec)
+    assert opt_fd == pytest.approx(304.0, rel=1e-9)
+    assert isinstance(z_fd, dict)
+
+    # Exact Fraction ridge zig-zag graph must terminate with exact optimum 271/14
+    rng = random.Random(42)
+    for _ in range(3):
+        n = rng.choice([4, 5, 6, 7])
+        G_zz = nx.DiGraph()
+        perm = list(range(n))
+        rng.shuffle(perm)
+        for i in range(n):
+            G_zz.add_edge(
+                perm[i],
+                perm[(i + 1) % n],
+                weight=Fraction(rng.randint(-50, 100), rng.choice([1, 2, 3, 7])),
+            )
+        for u in range(n):
+            for v in range(n):
+                if u != v and not G_zz.has_edge(u, v) and rng.random() < 0.7:
+                    G_zz.add_edge(
+                        u,
+                        v,
+                        weight=Fraction(
+                            rng.randint(-50, 100), rng.choice([1, 2, 3, 7])
+                        ),
+                    )
+    opt_zz, z_zz = tsp.held_karp_ascent(G_zz)
+    assert opt_zz == pytest.approx(271 / 14, rel=1e-12, abs=0)
+    assert isinstance(z_zz, nx.DiGraph)
+
+
+def test_held_karp_ascent_extreme_cancelling_floats():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    G = nx.DiGraph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 1e308),
+            (0, 2, 1e308),
+            (0, 3, 1e308 - 1e295),
+            (1, 2, 1.0),
+            (1, 3, 1.0),
+            (1, 0, 1.0),
+            (2, 3, -1e308),
+            (2, 0, -1e308),
+            (2, 1, -1e308),
+            (3, 0, 1.0),
+            (3, 1, 1.0),
+            (3, 2, 1.0),
+        ]
+    )
+    opt_hk, z_star = tsp.held_karp_ascent(G)
+    assert math.isfinite(opt_hk)
+    expected = (1e308 - 1e295) - 1e308
+    assert opt_hk == pytest.approx(expected, rel=1e-12, abs=0)
+    assert opt_hk == pytest.approx(-1e295, rel=1e-3, abs=0)
+    assert isinstance(z_star, nx.DiGraph)
+
+
+def test_held_karp_ascent_rank_deficient_raw86():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    raw86_edges = [
+        (0, 5, Fraction(41, 1)),
+        (0, 3, Fraction(47, 3)),
+        (5, 2, Fraction(98, 1)),
+        (5, 1, Fraction(-37, 7)),
+        (5, 3, Fraction(-52, 3)),
+        (2, 3, Fraction(76, 3)),
+        (2, 0, Fraction(49, 1)),
+        (3, 1, Fraction(89, 3)),
+        (3, 2, Fraction(19, 1)),
+        (1, 4, Fraction(20, 1)),
+        (1, 0, Fraction(-50, 1)),
+        (1, 2, Fraction(-7, 1)),
+        (1, 3, Fraction(-57, 7)),
+        (1, 5, Fraction(-44, 1)),
+        (4, 0, Fraction(40, 1)),
+    ]
+    expected_tour = [(0, 5), (5, 2), (2, 3), (3, 1), (1, 4), (4, 0)]
+
+    # Unscaled exact Fraction (triggers uncentered d_ray false infeasible bug)
+    G_fr = nx.DiGraph()
+    G_fr.add_weighted_edges_from(raw86_edges)
+    opt_fr, z_fr = tsp.held_karp_ascent(G_fr)
+    assert opt_fr == pytest.approx(254.0, rel=1e-12, abs=0)
+    assert isinstance(z_fr, nx.DiGraph)
+    assert nx.utils.edges_equal(z_fr.edges, expected_tour, directed=True)
+
+    # Scaled by 21 across Fraction, int, float, Decimal (FloatOperation trap & prec=10)
+    scaled_edges = [(u, v, int(21 * w)) for u, v, w in raw86_edges]
+    for wrap in (
+        lambda x: Fraction(x, 1),
+        int,
+        float,
+    ):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(u, v, wrap(w)) for u, v, w in scaled_edges])
+        opt_hk, z_star = tsp.held_karp_ascent(G)
+        assert opt_hk == pytest.approx(5334.0, rel=1e-12, abs=0)
+        assert isinstance(z_star, nx.DiGraph)
+        assert nx.utils.edges_equal(z_star.edges, expected_tour, directed=True)
+
+    for prec in (28, 10):
+        G_dec = nx.DiGraph()
+        G_dec.add_weighted_edges_from([(u, v, Decimal(w)) for u, v, w in scaled_edges])
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            ctx.traps[decimal.FloatOperation] = True
+            opt_dec, z_dec = tsp.held_karp_ascent(G_dec)
+        assert opt_dec == pytest.approx(5334.0, rel=1e-9, abs=0)
+        assert isinstance(z_dec, nx.DiGraph)
+        assert nx.utils.edges_equal(z_dec.edges, expected_tour, directed=True)
+
+
+def test_held_karp_ascent_rejects_string_and_buffer_weights():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    bad_weights = [
+        "2.5",
+        b"2.5",
+        bytearray(b"2.5"),
+        memoryview(b"2.5"),
+        np.str_("2.5"),
+        np.bytes_(b"2.5"),
+    ]
+    for bad_w in bad_weights:
+        G4 = nx.complete_graph(4, create_using=nx.DiGraph)
+        for u, v in G4.edges():
+            G4[u][v]["weight"] = 1.0
+        G4[0][1]["weight"] = bad_w
+        with pytest.raises(TypeError):
+            tsp.held_karp_ascent(G4)
+
+        G2 = nx.DiGraph()
+        G2.add_weighted_edges_from([(0, 1, bad_w), (1, 0, 1.0)])
+        with pytest.raises(TypeError):
+            tsp.held_karp_ascent(G2)

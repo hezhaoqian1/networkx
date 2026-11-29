@@ -34,7 +34,12 @@ important in operations research and theoretical computer science.
 http://en.wikipedia.org/wiki/Travelling_salesman_problem
 """
 
+import decimal
 import math
+import sys
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.tree.mst import random_spanning_tree
@@ -48,6 +53,40 @@ __all__ = [
     "simulated_annealing_tsp",
     "threshold_accepting_tsp",
 ]
+
+
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
+
+
+def _is_finite(x):
+    if isinstance(x, (int, Fraction)):
+        return True
+    if isinstance(x, Decimal):
+        return x.is_finite()
+    return math.isfinite(x)
+
+
+def _normalize_weight(w):
+    if isinstance(w, (str, bytes, bytearray, memoryview)):
+        return w
+    if isinstance(w, bool):
+        return int(w)
+    if isinstance(w, (int, Fraction, Decimal)):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    if hasattr(w, "item") and callable(w.item):
+        item = w.item()
+        if isinstance(item, bool):
+            return int(item)
+        if isinstance(item, (int, float)):
+            return item
+    if isinstance(w, float) or hasattr(w, "__float__"):
+        return float(w)
+    return w
 
 
 def swap_two_nodes(soln, seed):
@@ -467,7 +506,7 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
         if weight is None:
             return 1
         w = G[u][v].get(weight, 1)
-        return math.inf if w is None else w
+        return math.inf if w is None or _is_nan(w) else w
 
     # Create the undirected support of z_star
     z_support = nx.MultiGraph()
@@ -537,7 +576,7 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
     for u, v, d in G.edges(data=True):
         if u != v:
             w = 1 if weight is None else d.get(weight, 1)
-            if w is not None and math.isfinite(w):
+            if w is not None and not _is_nan(w) and math.isfinite(w):
                 flow_G.add_edge(u, v, weight=w)
 
     # Find the min_cost_flow
@@ -616,7 +655,9 @@ def held_karp_ascent(G, weight="weight"):
         if (
             w_uv is None
             or w_vu is None
-            or not (math.isfinite(w_uv) and math.isfinite(w_vu))
+            or _is_nan(w_uv)
+            or _is_nan(w_vu)
+            or not (_is_finite(w_uv) and _is_finite(w_vu))
         ):
             raise nx.NetworkXError("No minimum 1-arborescence found in G.")
         tour = nx.DiGraph()
@@ -626,12 +667,12 @@ def held_karp_ascent(G, weight="weight"):
         else:
             tour.add_edge(u, v, **{weight: w_uv})
             tour.add_edge(v, u, **{weight: w_vu})
-        return float(w_uv + w_vu), tour
+        return float(_normalize_weight(w_uv) + _normalize_weight(w_vu)), tour
 
     w_key = weight if weight is not None else "_held_karp_weight"
 
-    # Build a working copy without self-loops or hidden (weight=None) edges
-    # so the input graph G is never mutated.
+    # Build a working copy without self-loops, hidden (weight=None / NaN), or
+    # unreachable (+inf) edges so the input graph G is never mutated.
     H = nx.DiGraph()
     H.add_nodes_from(G)
     original_edge_weights = {}
@@ -639,19 +680,210 @@ def held_karp_ascent(G, weight="weight"):
         if u == v:
             continue
         w = 1 if weight is None else d.get(weight, 1)
-        if w is None:
+        if w is None or _is_nan(w):
+            continue
+        w = _normalize_weight(w)
+        if not _is_finite(w):
+            if w < 0:
+                raise nx.NetworkXError(
+                    "Held-Karp LP is unbounded (negative infinite edge weight)."
+                )
             continue
         original_edge_weights[(u, v)] = w
         H.add_edge(u, v, **{w_key: w})
 
-    # Map each node to its dual variable pi[n], even for non-integer node labels.
-    pi_dict = {n: 0 for n in H}
+    # Promote mixed Decimal+int or Fraction+int edge weights consistently so
+    # rational/decimal dual steps never degrade to float or raise TypeError.
+    has_float = any(isinstance(w, float) for w in original_edge_weights.values())
+    has_decimal = any(isinstance(w, Decimal) for w in original_edge_weights.values())
+    has_fraction = any(isinstance(w, Fraction) for w in original_edge_weights.values())
+    use_decimal = has_decimal and not has_float and not has_fraction
+    use_fraction = has_fraction and not has_float and not has_decimal
+    if use_decimal:
+        for (u, v), w in original_edge_weights.items():
+            if isinstance(w, int):
+                dw = Decimal(w)
+                original_edge_weights[(u, v)] = dw
+                H[u][v][w_key] = dw
+        pi_dict = {n: Decimal(0) for n in H}
+    elif use_fraction:
+        for (u, v), w in original_edge_weights.items():
+            if isinstance(w, int):
+                fw = Fraction(w)
+                original_edge_weights[(u, v)] = fw
+                H[u][v][w_key] = fw
+        pi_dict = {n: Fraction(0) for n in H}
+    else:
+        pi_dict = {n: 0 for n in H}
+
+    # For extreme float weights near sys.float_info.max (e.g. +/-1e308), apply
+    # an exact power-of-2 exponent shift so intermediate sums, dual variables,
+    # and arborescence weights never overflow float64 without mantissa loss.
+    unscaled_edge_weights = original_edge_weights
+    exp_shift = 0
+    if has_float and not use_decimal and not use_fraction:
+        max_abs_w = max(
+            (abs(w) for w in original_edge_weights.values() if isinstance(w, float)),
+            default=0.0,
+        )
+        if max_abs_w > sys.float_info.max / (64 * len(H)):
+            exp_shift = max(16, int(math.ceil(math.log2(len(H)))) + 8)
+            unscaled_edge_weights = dict(original_edge_weights)
+            for (u, v), w in unscaled_edge_weights.items():
+                sw = math.ldexp(float(w), -exp_shift)
+                original_edge_weights[(u, v)] = sw
+                H[u][v][w_key] = sw
+
+    # Map each node to its index, even for non-integer node labels.
+    nodes_list = list(H)
+    node_pos = {u: i for i, u in enumerate(nodes_list)}
+    n_root = nodes_list[0]
+    finite_edges = list(H.edges())
+
+    # Any feasible Held-Karp LP solution must traverse every proper cut in both
+    # directions, so the finite-weight subgraph must be strongly connected.
+    if not nx.is_strongly_connected(H):
+        raise nx.NetworkXError("Held-Karp LP is infeasible (no valid tour).")
+
+    def _sum_weights(vals):
+        if use_decimal or use_fraction:
+            return sum(vals)
+        items = list(vals)
+        if not items:
+            return 0
+        if any(isinstance(x, float) for x in items):
+            try:
+                return math.fsum(items)
+            except OverflowError:
+                if all(math.isfinite(x) for x in items):
+                    exact = sum((Fraction(x) for x in items), Fraction(0))
+                    try:
+                        return float(exact)
+                    except OverflowError:
+                        return math.inf if exact > 0 else -math.inf
+                return sum(items)
+            except ValueError:
+                return math.nan
+        return sum(items)
+
+    pred_bound = _sum_weights(
+        max(original_edge_weights[(u, v)] for u in H.predecessors(v)) for v in H
+    )
+    succ_bound = _sum_weights(
+        max(original_edge_weights[(u, v)] for v in H.successors(u)) for u in H
+    )
+    if pred_bound <= succ_bound:
+        dual_upper_bound = pred_bound
+        dual_upper_scale = sum(
+            max(abs(original_edge_weights[(u, v)]) for u in H.predecessors(v))
+            for v in H
+        )
+    else:
+        dual_upper_bound = succ_bound
+        dual_upper_scale = sum(
+            max(abs(original_edge_weights[(u, v)]) for v in H.successors(u)) for u in H
+        )
+
+    def _has_float_state(extra=None):
+        return (
+            isinstance(extra, float)
+            or any(isinstance(w, float) for w in original_edge_weights.values())
+            or any(isinstance(p, float) for p in pi_dict.values())
+        )
+
+    def _has_decimal_state(extra=None):
+        return (
+            isinstance(extra, Decimal)
+            or any(isinstance(w, Decimal) for w in original_edge_weights.values())
+            or any(isinstance(p, Decimal) for p in pi_dict.values())
+        )
+
+    def _has_fraction_state(extra=None):
+        return (
+            isinstance(extra, Fraction)
+            or any(isinstance(w, Fraction) for w in original_edge_weights.values())
+            or any(isinstance(p, Fraction) for p in pi_dict.values())
+        )
+
+    def _tol_value(scale, rel_tol, extra=None):
+        if _is_nan(scale):
+            return 0
+        if _has_float_state(extra):
+            if not _is_finite(scale):
+                return rel_tol * sys.float_info.max
+            return rel_tol * scale
+        if _has_decimal_state(extra):
+            ctx = decimal.getcontext()
+            guard = 4 if rel_tol <= 1e-11 else 7
+            exp = max(1, ctx.prec - guard)
+            if not _is_finite(scale):
+                return Decimal(1).scaleb(ctx.Emax - exp)
+            return Decimal(1).scaleb(-exp) * scale
+        if _has_fraction_state(extra):
+            return 0
+        return 0
+
+    def _arb_key(arb):
+        return tuple(sorted((node_pos[u], node_pos[v]) for u, v in arb.edges()))
+
+    def _min_1_arborescence(weight_fn):
+        """Find a single minimum-weight finite 1-arborescence of H under weight_fn."""
+        in_to_root = [(u, n_root) for u, v in finite_edges if v == n_root]
+        if not in_to_root:
+            return None, None
+        other_nodes = [u for u in H if u != n_root]
+        inner_edges = [(u, v) for u, v in finite_edges if u != n_root and v != n_root]
+        best_weight = None
+        best_key = None
+        best_arb = None
+        for _, r in ((u, v) for u, v in finite_edges if u == n_root):
+            in_candidates = [u for u, _ in in_to_root if u != r]
+            if not in_candidates:
+                continue
+            out_w = weight_fn(n_root, r)
+            if not _is_finite(out_w):
+                continue
+            in_scored = []
+            for u_in in in_candidates:
+                w_in = weight_fn(u_in, n_root)
+                if _is_finite(w_in):
+                    in_scored.append((w_in, node_pos[u_in], u_in))
+            if not in_scored:
+                continue
+            in_w, _, u_in_best = min(in_scored)
+
+            G_r = nx.DiGraph()
+            G_r.add_nodes_from(other_nodes)
+            for u, v in inner_edges:
+                if v == r:
+                    continue
+                w_e = weight_fn(u, v)
+                if _is_finite(w_e):
+                    G_r.add_edge(u, v, _w=w_e)
+            if len(nx.descendants(G_r, r)) != len(other_nodes) - 1:
+                continue
+            arb = nx.minimum_spanning_arborescence(G_r, attr="_w")
+            arb.add_edge(n_root, r, _w=out_w)
+            arb.add_edge(u_in_best, n_root, _w=in_w)
+            total = _sum_weights(weight_fn(u, v) for u, v in arb.edges())
+            if not _is_finite(total):
+                continue
+            key = _arb_key(arb)
+            if (
+                best_arb is None
+                or total < best_weight
+                or (total == best_weight and key < best_key)
+            ):
+                best_weight = total
+                best_key = key
+                best_arb = arb
+        return best_weight, best_arb
 
     def _edge_scale(u, v):
         orig = original_edge_weights[(u, v)]
         p = pi_dict[u]
-        if not (math.isfinite(orig) and math.isfinite(p)):
-            return 0.0
+        if not (_is_finite(orig) and _is_finite(p)):
+            return 0
         return abs(orig) + abs(p)
 
     def k_pi():
@@ -660,117 +892,161 @@ def held_karp_ascent(G, weight="weight"):
 
         Returns
         -------
-        Set
-            The set of minimum 1-Arborescences
+        list
+            The canonically ordered list of minimum 1-Arborescences
         """
-        # Create a copy of H without vertex 1.
-        G_1 = H.copy()
         candidates = []
-        minimum_1_arborescence_weight = math.inf
-        minimum_1_arborescence_scale = 0.0
+        minimum_1_arborescence_weight = None
+        minimum_1_arborescence_scale = 0
 
-        # node is node '1' in the Held and Karp paper
-        n = next(iter(H))
-        G_1.remove_node(n)
+        # n_root is node '1' in the Held and Karp paper
+        n = n_root
+        other_nodes = [u for u in nodes_list if u != n]
+        out_candidates = [
+            (v, d[w_key], _edge_scale(n, v))
+            for _, v, d in H.edges(n, data=True)
+            if _is_finite(d[w_key])
+        ]
+        in_all = [
+            (u, n, d[w_key], _edge_scale(u, n))
+            for u, _, d in H.in_edges(n, data=True)
+            if _is_finite(d[w_key])
+        ]
+        if not out_candidates or not in_all:
+            return []
 
-        out_weights = [d[w_key] for _, _, d in H.edges(n, data=True)]
-        in_weights = [d[w_key] for _, _, d in H.in_edges(n, data=True)]
-        if not out_weights or not in_weights:
-            return set()
-        min_out_w = min(out_weights)
-        min_in_w = min(in_weights)
-        if not (math.isfinite(min_out_w) and math.isfinite(min_in_w)):
-            return set()
-
-        has_float = any(
-            isinstance(w, (float, np.floating)) for _, _, w in H.edges(data=w_key)
-        )
         pi_scale = max((abs(p) for p in pi_dict.values()), default=0)
 
         def _tol(scale):
-            if not has_float or not math.isfinite(scale):
-                return 0
-            return 1e-12 * scale
+            return _tol_value(scale, 1e-12)
 
-        for arb in nx.ArborescenceIterator(G_1, weight=w_key):
-            arb_weight = arb.size(w_key)
-            if math.isnan(arb_weight):
-                continue
-            if arb_weight == math.inf:
-                break
-            arb_scale = sum(_edge_scale(u, v) for u, v in arb.edges())
-            if math.isfinite(minimum_1_arborescence_weight):
-                break_scale = max(
-                    minimum_1_arborescence_scale,
-                    arb_scale + abs(min_out_w) + abs(min_in_w) + 4 * pi_scale,
-                )
-                if arb_weight + min_out_w + min_in_w > (
-                    minimum_1_arborescence_weight + _tol(break_scale)
-                ):
-                    break
-            # We have to pick the root node of the arborescence for the out
-            # edge of the first vertex as that is the only node without an
-            # edge directed into it.
-            root = None
-            for N, deg in arb.in_degree:
-                if deg == 0:
-                    root = N
-                    break
-            if root is None or not H.has_edge(n, root):
-                continue
-            out_w = H[n][root][w_key]
-            if not math.isfinite(out_w):
-                continue
-            arb.add_edge(n, root, **{w_key: out_w})
-            arb_weight += out_w
-            arb_scale += _edge_scale(n, root)
-
-            # Pick the minimum weight in-edge for n, excluding (root, n).
-            in_edges = [
-                (u, v, d[w_key], _edge_scale(u, v))
-                for u, v, d in H.in_edges(n, data=True)
-                if u != root and math.isfinite(d[w_key])
-            ]
+        # Evaluate roots ordered by their (out_w + min_in_w) lower bound so
+        # minimum_1_arborescence_weight is tight immediately.
+        root_entries = []
+        for root, out_w, out_scale in out_candidates:
+            in_edges = [e for e in in_all if e[0] != root]
             if not in_edges:
                 continue
-            _, _, min_weight, min_in_scale = min(in_edges, key=lambda x: x[2])
+            _, _, min_in_w, min_in_scale = min(in_edges, key=lambda x: x[2])
             min_edges = [
                 (u, v, w, e_scale)
                 for u, v, w, e_scale in in_edges
-                if w <= min_weight + _tol(max(min_in_scale, e_scale))
+                if w <= min_in_w + _tol(max(min_in_scale, e_scale))
             ]
-            for u, v, w, e_scale in min_edges:
-                new_arb = arb.copy()
-                new_arb.add_edge(u, v, **{w_key: w})
-                new_arb_weight = arb_weight + w
-                new_arb_scale = arb_scale + e_scale
-                if not math.isfinite(new_arb_weight):
+            max_min_in_scale = max(e_scale for _, _, _, e_scale in min_edges)
+            root_entries.append(
+                (
+                    _sum_weights([out_w, min_in_w]),
+                    node_pos[root],
+                    root,
+                    out_w,
+                    out_scale,
+                    min_in_w,
+                    max_min_in_scale,
+                    min_edges,
+                )
+            )
+        root_entries.sort(key=lambda x: (x[0], x[1]))
+
+        inner_edges = [
+            (u, v, d[w_key])
+            for u, v, d in H.edges(data=True)
+            if u != n and v != n and _is_finite(d[w_key])
+        ]
+
+        for (
+            _,
+            _,
+            root,
+            out_w,
+            out_scale,
+            min_in_w,
+            max_min_in_scale,
+            min_edges,
+        ) in root_entries:
+            G_r = nx.DiGraph()
+            G_r.add_nodes_from(other_nodes)
+            for u, v, w in inner_edges:
+                if v != root:
+                    G_r.add_edge(u, v, **{w_key: w})
+            if len(nx.descendants(G_r, root)) != len(other_nodes) - 1:
+                continue
+            if minimum_1_arborescence_weight is not None:
+                try:
+                    mst_arb = nx.minimum_spanning_arborescence(G_r, attr=w_key)
+                except nx.NetworkXException:
                     continue
-                if not math.isfinite(minimum_1_arborescence_weight):
-                    candidates = [(new_arb_weight, new_arb_scale, new_arb)]
-                    minimum_1_arborescence_weight = new_arb_weight
-                    minimum_1_arborescence_scale = new_arb_scale
-                else:
-                    cur_tol = _tol(max(minimum_1_arborescence_scale, new_arb_scale))
-                    if new_arb_weight < minimum_1_arborescence_weight - cur_tol:
+                mst_w = _sum_weights(w for _, _, w in mst_arb.edges(data=w_key))
+                if _is_finite(mst_w):
+                    mst_scale = sum(_edge_scale(u, v) for u, v in mst_arb.edges())
+                    mst_break_scale = max(
+                        minimum_1_arborescence_scale,
+                        mst_scale + out_scale + max_min_in_scale + 4 * pi_scale,
+                    )
+                    if _sum_weights([mst_w, out_w, min_in_w]) > (
+                        minimum_1_arborescence_weight + _tol(mst_break_scale)
+                    ):
+                        continue
+            try:
+                arb_iter = iter(nx.ArborescenceIterator(G_r, weight=w_key))
+            except nx.NetworkXException:
+                continue
+
+            for arb in arb_iter:
+                arb_weight = _sum_weights(w for _, _, w in arb.edges(data=w_key))
+                if _is_nan(arb_weight):
+                    continue
+                if not _is_finite(arb_weight) and arb_weight > 0:
+                    break
+                arb_scale = sum(_edge_scale(u, v) for u, v in arb.edges())
+                if minimum_1_arborescence_weight is not None and _is_finite(arb_weight):
+                    break_scale = max(
+                        minimum_1_arborescence_scale,
+                        arb_scale + out_scale + max_min_in_scale + 4 * pi_scale,
+                    )
+                    if _sum_weights([arb_weight, out_w, min_in_w]) > (
+                        minimum_1_arborescence_weight + _tol(break_scale)
+                    ):
+                        break
+                arb.add_edge(n, root, **{w_key: out_w})
+                arb_scale_with_out = arb_scale + out_scale
+
+                for u, v, w, e_scale in min_edges:
+                    new_arb = arb.copy()
+                    new_arb.add_edge(u, v, **{w_key: w})
+                    new_arb_weight = _sum_weights(
+                        ew for _, _, ew in new_arb.edges(data=w_key)
+                    )
+                    new_arb_scale = arb_scale_with_out + e_scale
+                    if not _is_finite(new_arb_weight):
+                        continue
+                    if minimum_1_arborescence_weight is None:
                         candidates = [(new_arb_weight, new_arb_scale, new_arb)]
                         minimum_1_arborescence_weight = new_arb_weight
                         minimum_1_arborescence_scale = new_arb_scale
-                    elif new_arb_weight <= minimum_1_arborescence_weight + cur_tol:
-                        candidates.append((new_arb_weight, new_arb_scale, new_arb))
-                        if new_arb_weight < minimum_1_arborescence_weight:
+                    else:
+                        cur_tol = _tol(max(minimum_1_arborescence_scale, new_arb_scale))
+                        if new_arb_weight < minimum_1_arborescence_weight - cur_tol:
+                            candidates = [(new_arb_weight, new_arb_scale, new_arb)]
                             minimum_1_arborescence_weight = new_arb_weight
                             minimum_1_arborescence_scale = new_arb_scale
+                        elif new_arb_weight <= minimum_1_arborescence_weight + cur_tol:
+                            candidates.append((new_arb_weight, new_arb_scale, new_arb))
+                            if new_arb_weight < minimum_1_arborescence_weight:
+                                minimum_1_arborescence_weight = new_arb_weight
+                                minimum_1_arborescence_scale = new_arb_scale
 
         if not candidates:
-            return set()
-        return {
-            arb
-            for arb_w, cand_scale, arb in candidates
-            if arb_w
-            <= minimum_1_arborescence_weight
-            + _tol(max(minimum_1_arborescence_scale, cand_scale))
-        }
+            return []
+        best = {}
+        for arb_w, cand_scale, arb in candidates:
+            if arb_w <= minimum_1_arborescence_weight + _tol(
+                max(minimum_1_arborescence_scale, cand_scale)
+            ):
+                key = _arb_key(arb)
+                if key not in best:
+                    best[key] = arb
+        return [best[key] for key in sorted(best)]
 
     def direction_of_ascent():
         """
@@ -798,26 +1074,26 @@ def held_karp_ascent(G, weight="weight"):
             raise nx.NetworkXError("No minimum 1-arborescence found in G.")
         while True:
             # Reduce K(pi) to K(pi, d)
-            # Find the arborescence in K(pi) which increases the lest in
+            # Find the arborescences in K(pi) which increase the least in
             # direction d
-            min_k_d_weight = math.inf
-            min_k_d = None
+            min_k_d_weight = None
+            min_k_ds = []
             for arborescence in minimum_1_arborescences:
-                weighted_cost = 0
-                for n, deg in arborescence.degree:
-                    weighted_cost += d[n] * (deg - 2)
-                if weighted_cost < min_k_d_weight:
+                weighted_cost = sum(d[n] * (deg - 2) for n, deg in arborescence.degree)
+                if min_k_d_weight is None or weighted_cost < min_k_d_weight:
                     min_k_d_weight = weighted_cost
-                    min_k_d = arborescence
+                    min_k_ds = [arborescence]
+                elif weighted_cost == min_k_d_weight:
+                    min_k_ds.append(arborescence)
 
-            if min_k_d is None:
+            if not min_k_ds:
                 raise nx.NetworkXError("No minimum 1-arborescence found in G.")
 
             # 3. If sum of d_i * v_{i, k} is greater than zero, terminate
             if min_k_d_weight > 0:
-                return d, min_k_d
+                return d, min_k_ds
             # 4. d_i = d_i + v_{i, k}
-            for n, deg in min_k_d.degree:
+            for n, deg in min_k_ds[0].degree:
                 d[n] += deg - 2
             # Check that we do not need to terminate because the direction
             # of ascent does not exist. This is done with linear
@@ -827,13 +1103,11 @@ def held_karp_ascent(G, weight="weight"):
             b_eq = np.zeros(len(H) + 1, dtype=int)
             b_eq[len(H)] = 1
             for arb_count, arborescence in enumerate(minimum_1_arborescences):
-                n_count = len(H) - 1
                 for n, deg in arborescence.degree:
-                    a_eq[n_count][arb_count] = deg - 2
-                    n_count -= 1
+                    a_eq[node_pos[n]][arb_count] = deg - 2
                 a_eq[len(H)][arb_count] = 1
             program_result = sp.optimize.linprog(
-                c, A_eq=a_eq, b_eq=b_eq, method="highs-ipm"
+                c, A_eq=a_eq, b_eq=b_eq, method="highs-ds"
             )
             # If the constants exist, then the direction of ascent doesn't
             if program_result.success:
@@ -858,15 +1132,13 @@ def held_karp_ascent(G, weight="weight"):
 
         Returns
         -------
-        float
-            The distance we can travel in direction `d`
+        float or None
+            The distance we can travel in direction `d`, or None if unbounded
+            by single-edge exchanges.
         """
-        min_epsilon = math.inf
-        has_float = any(
-            isinstance(w, (float, np.floating)) for _, _, w in H.edges(data=w_key)
-        )
+        min_epsilon = None
         for e_u, e_v, e_w in H.edges(data=w_key):
-            if (e_u, e_v) in k.edges or not math.isfinite(e_w):
+            if (e_u, e_v) in k.edges or not _is_finite(e_w):
                 continue
             # Now, I have found a condition which MUST be true for the edges to
             # be a valid substitute. The edge in the graph which is the
@@ -882,9 +1154,7 @@ def held_karp_ascent(G, weight="weight"):
             if d[e_u] >= d[sub_u]:
                 continue
             edge_scale = _edge_scale(e_u, e_v) + _edge_scale(sub_u, sub_v)
-            edge_tol = (
-                1e-12 * edge_scale if has_float and math.isfinite(edge_scale) else 0
-            )
+            edge_tol = _tol_value(edge_scale, 1e-12)
             if e_w <= sub_w + edge_tol:
                 continue
             k.add_edge(e_u, e_v, **{w_key: e_w})
@@ -896,7 +1166,7 @@ def held_karp_ascent(G, weight="weight"):
             ):
                 # Ascent method calculation
                 epsilon = (sub_w - e_w) / (d[e_u] - d[sub_u])
-                if 0 < epsilon < min_epsilon:
+                if epsilon > 0 and (min_epsilon is None or epsilon < min_epsilon):
                     min_epsilon = epsilon
             # Revert to the original graph
             k.remove_edge(e_u, e_v)
@@ -904,16 +1174,531 @@ def held_karp_ascent(G, weight="weight"):
 
         return min_epsilon
 
+    seen_arbs = {}
+
+    def _record_arb(arb):
+        key = _arb_key(arb)
+        if key not in seen_arbs:
+            seen_arbs[key] = tuple(arb.degree(u) - 2 for u in nodes_list)
+            return True
+        return False
+
+    def _exact_rref_solve(rows, n_vars, free_vals=None):
+        pivots = []
+        for coeffs, rhs in rows:
+            c = list(coeffs)
+            r = rhs
+            for pcol, pc, pr in pivots:
+                factor = c[pcol]
+                if factor != 0:
+                    for j in range(pcol, n_vars):
+                        c[j] -= factor * pc[j]
+                    r -= factor * pr
+            pcol = next((j for j in range(n_vars) if c[j] != 0), None)
+            if pcol is None:
+                continue
+            inv = Fraction(1) / c[pcol]
+            for j in range(pcol, n_vars):
+                c[j] *= inv
+            r *= inv
+            for i in range(len(pivots)):
+                opcol, opc, opr = pivots[i]
+                factor = opc[pcol]
+                if factor != 0:
+                    for j in range(pcol, n_vars):
+                        opc[j] -= factor * c[j]
+                    opr -= factor * r
+                    pivots[i] = (opcol, opc, opr)
+            pivots.append((pcol, c, r))
+            if len(pivots) == n_vars:
+                break
+        sol = [Fraction(0)] * n_vars
+        pivot_cols = {pcol for pcol, _, _ in pivots}
+        if free_vals is not None:
+            for j in range(n_vars):
+                if j not in pivot_cols:
+                    sol[j] = free_vals[j]
+        for pcol, pc, pr in pivots:
+            val = pr
+            for j in range(pcol + 1, n_vars):
+                if j not in pivot_cols and pc[j] != 0:
+                    val -= pc[j] * sol[j]
+            sol[pcol] = val
+        return sol
+
+    def _k_pi_exact(w_fr, pi_fr, L_exact):
+        """Enumerate all exact minimum 1-arborescences at exact optimal dual pi_fr."""
+        other_nodes = [u for u in nodes_list if u != n_root]
+        inner_edges = [
+            (u, v, w_fr[(u, v)] + pi_fr[u])
+            for u, v in finite_edges
+            if u != n_root and v != n_root
+        ]
+        out_edges = [
+            (v, w_fr[(n_root, v)] + pi_fr[n_root])
+            for u, v in finite_edges
+            if u == n_root
+        ]
+        in_edges_all = [
+            (u, w_fr[(u, n_root)] + pi_fr[u]) for u, v in finite_edges if v == n_root
+        ]
+        if not out_edges or not in_edges_all:
+            return []
+        best = {}
+        for root, out_w in out_edges:
+            in_cands = [(u, w) for u, w in in_edges_all if u != root]
+            if not in_cands:
+                continue
+            min_in_w = min(w for _, w in in_cands)
+            max_arb_w = L_exact - out_w - min_in_w
+            G_r = nx.DiGraph()
+            G_r.add_nodes_from(other_nodes)
+            for u, v, w in inner_edges:
+                if v != root:
+                    G_r.add_edge(u, v, _w=w)
+            if len(nx.descendants(G_r, root)) != len(other_nodes) - 1:
+                continue
+            try:
+                mst_arb = nx.minimum_spanning_arborescence(G_r, attr="_w")
+            except nx.NetworkXException:
+                continue
+            mst_w = sum((d["_w"] for _, _, d in mst_arb.edges(data=True)), Fraction(0))
+            if mst_w > max_arb_w:
+                continue
+            try:
+                arb_iter = iter(nx.ArborescenceIterator(G_r, weight="_w"))
+            except nx.NetworkXException:
+                continue
+            for arb in arb_iter:
+                arb_weight = sum(
+                    (d["_w"] for _, _, d in arb.edges(data=True)), Fraction(0)
+                )
+                if arb_weight > max_arb_w:
+                    break
+                needed_in = L_exact - arb_weight - out_w
+                for u_in, in_w in in_cands:
+                    if in_w != needed_in:
+                        continue
+                    new_arb = nx.DiGraph()
+                    new_arb.add_nodes_from(nodes_list)
+                    for eu, ev in arb.edges():
+                        new_arb.add_edge(eu, ev, **{w_key: w_fr[(eu, ev)] + pi_fr[eu]})
+                    new_arb.add_edge(n_root, root, **{w_key: out_w})
+                    new_arb.add_edge(u_in, n_root, **{w_key: in_w})
+                    key = _arb_key(new_arb)
+                    if key not in best:
+                        best[key] = new_arb
+        return [best[key] for key in sorted(best)]
+
+    def _exact_cutting_plane():
+        """Resolve exact rational Held-Karp optimum via cutting planes when
+        subgradient ascent zig-zags on a ridge or ill-conditioned corridor.
+
+        Returns exact optimal k_max list on certified optimality, or None if
+        exact resolution cannot proceed.
+        """
+        n = len(nodes_list)
+        try:
+            w_fr = {(u, v): Fraction(w) for (u, v), w in original_edge_weights.items()}
+            pi_fr = {u: Fraction(pi_dict[u]) for u in nodes_list}
+        except (TypeError, ValueError, OverflowError):
+            return None
+        avg_init = sum(pi_fr.values(), Fraction(0)) / n
+        pi_fr = {u: pi_fr[u] - avg_init for u in nodes_list}
+
+        def _arb_weight_fr(key):
+            return sum(
+                (w_fr[(nodes_list[i], nodes_list[j])] for i, j in key), Fraction(0)
+            )
+
+        def _is_zero_in_conv(tight_vs):
+            if not tight_vs:
+                return False
+            if any(all(v == 0 for v in v_a) for v_a in tight_vs):
+                return True
+            k_cnt = len(tight_vs)
+            c_feas = np.zeros(k_cnt)
+            a_eq = np.empty((n + 1, k_cnt))
+            b_eq = np.zeros(n + 1)
+            b_eq[n] = 1.0
+            for col, v_a in enumerate(tight_vs):
+                for row_i in range(n):
+                    a_eq[row_i, col] = float(v_a[row_i])
+                a_eq[n, col] = 1.0
+            res_feas = sp.optimize.linprog(
+                c_feas, A_eq=a_eq, b_eq=b_eq, method="highs-ds"
+            )
+            return bool(
+                res_feas.success and np.max(np.abs(a_eq @ res_feas.x - b_eq)) <= 1e-9
+            )
+
+        for _ in range(300):
+            L_cur, a_cur = _min_1_arborescence(lambda u, v: w_fr[(u, v)] + pi_fr[u])
+            if a_cur is None:
+                raise nx.NetworkXError("No minimum 1-arborescence found in G.")
+            _record_arb(a_cur)
+            keys = list(seen_arbs)
+            items = [(key, _arb_weight_fr(key), seen_arbs[key]) for key in keys]
+            rhs_exact = [
+                w_a + sum(pi_fr[nodes_list[i]] * v_a[i] for i in range(n)) - L_cur
+                for _, w_a, v_a in items
+            ]
+            nz = [abs(r) for r in rhs_exact if r != 0]
+            scale = max(nz) if nz else Fraction(1)
+            c = np.zeros(n)
+            c[0] = -1.0
+            A_ub = np.zeros((len(items), n))
+            b_ub = np.zeros(len(items))
+            for idx, ((_, _, v_a), r) in enumerate(zip(items, rhs_exact)):
+                A_ub[idx, 0] = 1.0
+                for j in range(1, n):
+                    A_ub[idx, j] = -float(v_a[j])
+                b_ub[idx] = float(r / scale)
+            res = sp.optimize.linprog(
+                c, A_ub=A_ub, b_ub=b_ub, bounds=[(None, None)] * n, method="highs-ds"
+            )
+            if res.status == 3:
+                res_ray = sp.optimize.linprog(
+                    c,
+                    A_ub=A_ub,
+                    b_ub=np.zeros(len(items)),
+                    bounds=[(None, None)] + [(-1.0, 1.0)] * (n - 1),
+                    method="highs-ds",
+                )
+                if not res_ray.success or res_ray.x[0] <= 1e-12:
+                    res_ray = sp.optimize.linprog(
+                        c,
+                        A_ub=A_ub,
+                        b_ub=b_ub,
+                        bounds=[(None, None)] + [(-1.0, 1.0)] * (n - 1),
+                        method="highs-ds",
+                    )
+                if not res_ray.success:
+                    return None
+                d_ray = {nodes_list[0]: Fraction(0)}
+                for j in range(1, n):
+                    d_ray[nodes_list[j]] = Fraction(
+                        float(res_ray.x[j])
+                    ).limit_denominator(10**6)
+                avg_ray = sum(d_ray.values(), Fraction(0)) / n
+                d_ray = {u: d_ray[u] - avg_ray for u in nodes_list}
+                if (
+                    min(
+                        sum(d_ray[nodes_list[i]] * v_a[i] for i in range(n))
+                        for _, _, v_a in items
+                    )
+                    <= 0
+                ):
+                    d_ray = {nodes_list[0]: Fraction(0)}
+                    for j in range(1, n):
+                        d_ray[nodes_list[j]] = Fraction(float(res_ray.x[j]))
+                    avg_ray = sum(d_ray.values(), Fraction(0)) / n
+                    d_ray = {u: d_ray[u] - avg_ray for u in nodes_list}
+                min_slope, a_ray = _min_1_arborescence(lambda u, v: d_ray[u])
+                if a_ray is None or min_slope > 0:
+                    raise nx.NetworkXError(
+                        "Held-Karp LP is infeasible (no valid tour)."
+                    )
+                if not _record_arb(a_ray):
+                    return None
+                continue
+            if not res.success:
+                return None
+
+            def _master_eval(pi_vec):
+                min_val = None
+                min_idx = None
+                for idx, (_, w_a, v_a) in enumerate(items):
+                    val = w_a + sum(pi_vec[nodes_list[i]] * v_a[i] for i in range(n))
+                    if min_val is None or val < min_val:
+                        min_val = val
+                        min_idx = idx
+                return min_val, min_idx
+
+            def _build_pi_from_sol(sol):
+                pi_c = {nodes_list[0]: pi_fr[nodes_list[0]]}
+                for j in range(1, n):
+                    pi_c[nodes_list[j]] = pi_fr[nodes_list[j]] + sol[j]
+                avg_c = sum(pi_c.values(), Fraction(0)) / n
+                for u in nodes_list:
+                    pi_c[u] -= avg_c
+                return pi_c, L_cur + sol[0]
+
+            margs = np.abs(res.ineqlin.marginals)
+            resids = np.abs(res.ineqlin.residual)
+            order = sorted(
+                range(len(items)),
+                key=lambda i: (-margs[i], resids[i]),
+            )
+            pos_marg_indices = [idx for idx in order if margs[idx] > 1e-12]
+            tight_indices = [
+                idx for idx in order if margs[idx] > 1e-12 or resids[idx] < 1e-9
+            ]
+
+            def _rows_for(indices):
+                out = []
+                for idx in indices:
+                    _, _, v_a = items[idx]
+                    coeffs = [Fraction(1)] + [Fraction(-v_a[j]) for j in range(1, n)]
+                    out.append((coeffs, rhs_exact[idx]))
+                return out
+
+            free_vals_ld = [
+                Fraction(float(res.x[j])).limit_denominator(10**9) * scale
+                for j in range(n)
+            ]
+            free_vals_exact = [Fraction(float(res.x[j])) * scale for j in range(n)]
+
+            pi_cand = None
+            L_cand = None
+            exact_master_opt = False
+
+            for base_indices in (tight_indices, pos_marg_indices):
+                if not base_indices:
+                    continue
+                for fvals in (free_vals_ld, free_vals_exact):
+                    row_indices = list(base_indices)
+                    for _ in range(n):
+                        sol = _exact_rref_solve(
+                            _rows_for(row_indices), n, free_vals=fvals
+                        )
+                        cand_pi, cand_L = _build_pi_from_sol(sol)
+                        m_val, m_idx = _master_eval(cand_pi)
+                        if m_val >= cand_L:
+                            is_exact = bool(pos_marg_indices) and all(
+                                items[idx][1]
+                                + sum(
+                                    cand_pi[nodes_list[i]] * items[idx][2][i]
+                                    for i in range(n)
+                                )
+                                == cand_L
+                                for idx in pos_marg_indices
+                            )
+                            if is_exact:
+                                pi_cand = cand_pi
+                                L_cand = cand_L
+                                exact_master_opt = True
+                                break
+                            if pi_cand is None or m_val > L_cand:
+                                pi_cand = cand_pi
+                                L_cand = m_val
+                            break
+                        if m_idx in row_indices:
+                            break
+                        row_indices.append(m_idx)
+                    if exact_master_opt:
+                        break
+                if exact_master_opt:
+                    break
+
+            pi_lp, _ = _build_pi_from_sol(free_vals_exact)
+            L_lp, _ = _master_eval(pi_lp)
+            if pi_cand is None or (not exact_master_opt and L_lp > L_cand):
+                pi_cand = pi_lp
+                L_cand = L_lp
+
+            L_min, a_new = _min_1_arborescence(lambda u, v: w_fr[(u, v)] + pi_cand[u])
+            if a_new is None:
+                return None
+            if L_min == L_cand:
+                if exact_master_opt or _is_zero_in_conv(
+                    [
+                        v_a
+                        for _, w_a, v_a in items
+                        if w_a + sum(pi_cand[nodes_list[i]] * v_a[i] for i in range(n))
+                        == L_min
+                    ]
+                ):
+                    k_exact = _k_pi_exact(w_fr, pi_cand, L_min)
+                    if k_exact:
+                        return k_exact
+                    return None
+                if L_min > L_cur:
+                    pi_fr = pi_cand
+                    continue
+                return None
+            added = _record_arb(a_new)
+            if L_min > L_cur:
+                pi_fr = pi_cand
+            elif not added:
+                return None
+        return None
+
+    def _exact_step_distance(k_ref, d, candidate_t):
+        """Resolve exact ascent step size along d using convex duality."""
+        L_0 = _sum_weights(
+            original_edge_weights[(u, v)] + pi_dict[u] for u, v in k_ref.edges()
+        )
+        m = sum(d[u] for u, _ in k_ref.edges())
+        max_abs_d = max((abs(v) for v in d.values()), default=0)
+        float_cap = (
+            sys.float_info.max / (4 * max_abs_d * len(H))
+            if max_abs_d > 0
+            else sys.float_info.max
+        )
+        if use_decimal:
+            fallback_cap = Decimal(str(float_cap))
+        elif use_fraction:
+            fallback_cap = Fraction(float_cap)
+        else:
+            fallback_cap = float_cap
+        t = candidate_t
+        if t is None or not _is_finite(t):
+            min_slope, k_min_d = _min_1_arborescence(lambda u, v: d[u])
+            if k_min_d is None or min_slope > 0:
+                raise nx.NetworkXError("Held-Karp LP is infeasible (no valid tour).")
+            w_pi_min = _sum_weights(
+                original_edge_weights[(u, v)] + pi_dict[u] for u, v in k_min_d.edges()
+            )
+            if _is_finite(w_pi_min):
+                if w_pi_min > L_0:
+                    t = (w_pi_min - L_0) / (m - min_slope)
+                else:
+                    scale_0 = sum(_edge_scale(u, v) for u, v in k_ref.edges()) + sum(
+                        abs(p) for p in pi_dict.values()
+                    )
+                    tol_0 = _tol_value(scale_0, 1e-12)
+                    t = (2 * tol_0) / (m - min_slope) if tol_0 > 0 else 0
+            else:
+                t = None
+
+            if (
+                t is None
+                or not _is_finite(t)
+                or (isinstance(t, float) and t > float_cap)
+            ):
+                if _is_finite(dual_upper_bound) and dual_upper_bound > L_0:
+                    t_ub = 2 * (dual_upper_bound - L_0) / m
+                    if _is_finite(t_ub) and t_ub > 0:
+                        t = min(t_ub, float_cap) if isinstance(t_ub, float) else t_ub
+                    else:
+                        t = fallback_cap
+                else:
+                    t = fallback_cap
+        elif isinstance(t, float) and t > float_cap:
+            t = float_cap
+
+        if t <= 0:
+            return t
+
+        halvings = 0
+        while True:
+            L_t, k_t = _min_1_arborescence(
+                lambda u, v: original_edge_weights[(u, v)] + pi_dict[u] + t * d[u]
+            )
+            L_ref_t = _sum_weights(
+                original_edge_weights[(u, v)] + pi_dict[u] + t * d[u]
+                for u, v in k_ref.edges()
+            )
+            if (
+                k_t is None
+                or L_t is None
+                or not (_is_finite(L_t) and _is_finite(L_ref_t))
+            ):
+                t_half = t / 2
+                if t_half == t or t_half <= 0 or halvings >= 2200:
+                    return t_half if t_half > 0 else 0
+                t = t_half
+                halvings += 1
+                continue
+            _record_arb(k_t)
+            pi_t_scale = sum(abs(pi_dict[u] + t * d[u]) for u in H)
+            scale_ref_t = (
+                sum(
+                    abs(original_edge_weights[(u, v)]) + abs(pi_dict[u] + t * d[u])
+                    for u, v in k_ref.edges()
+                )
+                + pi_t_scale
+            )
+            scale_t = (
+                sum(
+                    abs(original_edge_weights[(u, v)]) + abs(pi_dict[u] + t * d[u])
+                    for u, v in k_t.edges()
+                )
+                + pi_t_scale
+            )
+            tol_t = _tol_value(max(scale_ref_t, scale_t), 1e-12, extra=t)
+            if L_t >= L_ref_t - tol_t:
+                break
+            slope_t = sum(d[u] for u, _ in k_t.edges())
+            if slope_t >= m:
+                break
+            w_pi_kt = _sum_weights(
+                original_edge_weights[(u, v)] + pi_dict[u] for u, v in k_t.edges()
+            )
+            t_next = (w_pi_kt - L_0) / (m - slope_t) if _is_finite(w_pi_kt) else None
+            if t_next is not None and _is_finite(t_next) and 0 < t_next < t:
+                t = t_next
+            else:
+                t_cand = t / 2
+                if t_next is not None and _is_finite(t_next) and t_next <= 0:
+                    scale_0 = sum(_edge_scale(u, v) for u, v in k_ref.edges()) + sum(
+                        abs(p) for p in pi_dict.values()
+                    )
+                    tol_0 = _tol_value(scale_0, 1e-12, extra=t)
+                    if tol_0 > 0:
+                        t_bound = (2 * tol_0) / (m - slope_t)
+                        if 0 < t_bound < t_cand:
+                            t_cand = t_bound
+                if (
+                    t_cand == t
+                    or t_cand <= 0
+                    or halvings >= 2200
+                    or all(pi_dict[u] + t_cand * d[u] == pi_dict[u] for u in H)
+                ):
+                    return t_cand if t_cand > 0 else 0
+                t = t_cand
+                halvings += 1
+        return t
+
     dir_ascent, k_d = direction_of_ascent()
+    ascent_iters = 0
     while dir_ascent is not None:
-        max_distance = find_epsilon(k_d, dir_ascent)
-        if not math.isfinite(max_distance):
-            k_d = {k_d}
-            break
+        for k in k_d:
+            _record_arb(k)
+        if ascent_iters >= 8 and ascent_iters % 8 == 0:
+            k_exact = _exact_cutting_plane()
+            if k_exact is not None:
+                k_d = k_exact
+                break
+        ascent_iters += 1
+        k_ref = min(
+            k_d,
+            key=lambda k: _sum_weights(
+                original_edge_weights[(u, v)] + pi_dict[u] for u, v in k.edges()
+            ),
+        )
+        epsilons = [
+            eps for k in k_d if (eps := find_epsilon(k, dir_ascent)) is not None
+        ]
+        max_distance = min(epsilons) if epsilons else None
+        max_distance = _exact_step_distance(k_ref, dir_ascent, max_distance)
         for n, v in dir_ascent.items():
             pi_dict[n] += max_distance * v
+        L_after = _sum_weights(
+            original_edge_weights[(u, v)] + pi_dict[u] for u, v in k_ref.edges()
+        )
+        scale_after = sum(
+            abs(original_edge_weights[(u, v)]) + abs(pi_dict[u])
+            for u, v in k_ref.edges()
+        ) + sum(abs(p) for p in pi_dict.values())
+        if (
+            _is_finite(dual_upper_bound)
+            and _is_finite(dual_upper_scale)
+            and L_after
+            > dual_upper_bound + _tol_value(max(dual_upper_scale, scale_after), 1e-9)
+        ):
+            raise nx.NetworkXError("Held-Karp LP is infeasible (no valid tour).")
+        changed = False
         for u, v, d in H.edges(data=True):
-            d[w_key] = original_edge_weights[(u, v)] + pi_dict[u]
+            new_w = original_edge_weights[(u, v)] + pi_dict[u]
+            if new_w != d[w_key]:
+                changed = True
+                d[w_key] = new_w
+        if not changed:
+            k_exact = _exact_cutting_plane()
+            k_d = k_exact if k_exact is not None else k_pi()
+            break
         dir_ascent, k_d = direction_of_ascent()
 
     # k_d is no longer an individual 1-arborescence but rather a set of
@@ -921,21 +1706,41 @@ def held_karp_ascent(G, weight="weight"):
     # be reflected as such
     k_max = k_d
 
-    # Search for a cycle within k_max. If a cycle exists, return it as the
-    # solution
+    # Search for a cycle within k_max. If multiple tours exist (e.g. tied within
+    # floating-point tolerance), pick the minimum unscaled-weight tour, breaking
+    # exact ties deterministically by k_max canonical order.
+    best_tour = None
+    best_tour_weight = None
     for k in k_max:
         if len([n for n in k if k.degree(n) == 2]) == H.order():
-            # Tour found: restore original edge weights on k before returning
-            for u, v, d in k.edges(data=True):
-                if weight is None:
-                    d.pop(w_key, None)
-                else:
-                    d[weight] = original_edge_weights[(u, v)]
-            return float(k.size(weight)), k
+            tour_weight = _sum_weights(
+                1 if weight is None else unscaled_edge_weights[(u, v)]
+                for u, v in k.edges()
+            )
+            if best_tour is None or tour_weight < best_tour_weight:
+                best_tour = k
+                best_tour_weight = tour_weight
+    if best_tour is not None:
+        # Tour found: restore original edge weights on best_tour before returning
+        for u, v, d in best_tour.edges(data=True):
+            if weight is None:
+                d.pop(w_key, None)
+            else:
+                d[weight] = unscaled_edge_weights[(u, v)]
+        return float(best_tour_weight), best_tour
 
     # Capture the Held-Karp dual bound at pi before overwriting edge weights
     # on k_max with the unshifted original weights.
-    opt_hk = float(next(iter(k_max)).size(w_key))
+    opt_hk_raw = _sum_weights(w for _, _, w in next(iter(k_max)).edges(data=w_key))
+    try:
+        opt_hk = float(opt_hk_raw)
+    except OverflowError:
+        opt_hk = math.inf if opt_hk_raw > 0 else -math.inf
+    if exp_shift:
+        try:
+            opt_hk = math.ldexp(opt_hk, exp_shift)
+        except OverflowError:
+            opt_hk = math.inf if opt_hk > 0 else -math.inf
 
     # Restore original edge weights on every member of k_max at the maximum
     # point. Also average the number of times each edge appears in the set
@@ -950,7 +1755,7 @@ def held_karp_ascent(G, weight="weight"):
                 if weight is None:
                     k[u][v].pop(w_key, None)
                 else:
-                    k[u][v][weight] = original_edge_weights[(u, v)]
+                    k[u][v][weight] = unscaled_edge_weights[(u, v)]
         x_star[(u, v)] = edge_count / size_k_max
     # Now symmetrize the edges in x_star and scale them according to (5) in
     # reference [1]
