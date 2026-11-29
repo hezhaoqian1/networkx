@@ -279,3 +279,55 @@ def test_from_scipy_sparse_array_formats(sparse_format):
     )
     A = sp.sparse.coo_array([[0, 3, 2], [3, 0, 1], [2, 1, 0]]).asformat(sparse_format)
     assert graphs_equal(expected, nx.from_scipy_sparse_array(A))
+
+
+@pytest.mark.parametrize("sparse_format", ("csr", "csc", "coo"))
+def test_to_scipy_sparse_array_undirected_selfloop_no_overflow(sparse_format):
+    G_single = nx.Graph([(0, 0, {"weight": 1e308})])
+    A_single = nx.to_scipy_sparse_array(G_single, dtype=float, format=sparse_format)
+    np.testing.assert_array_equal(A_single.toarray(), np.array([[1e308]]))
+    if sparse_format == "coo":
+        assert A_single.nnz == 1
+
+    G_mixed = nx.Graph(
+        [
+            (0, 0, {"weight": -1e308}),
+            (0, 1, {"weight": 1e308}),
+            (1, 1, {"weight": 1e308}),
+        ]
+    )
+    A_mixed = nx.to_scipy_sparse_array(G_mixed, dtype=float, format=sparse_format)
+    np.testing.assert_array_equal(
+        A_mixed.toarray(), np.array([[-1e308, 1e308], [1e308, 1e308]])
+    )
+
+    MG = nx.MultiGraph(
+        [
+            (0, 0, {"weight": 6e307}),
+            (0, 0, {"weight": 6e307}),
+            (0, 1, {"weight": 5e307}),
+            (0, 1, {"weight": 5e307}),
+        ]
+    )
+    A_mg = nx.to_scipy_sparse_array(MG, dtype=float, format=sparse_format)
+    np.testing.assert_array_equal(
+        A_mg.toarray(), np.array([[1.2e308, 1.0e308], [1.0e308, 0.0]])
+    )
+
+
+@pytest.mark.parametrize("dtype", (int, float, bool, np.uint8))
+def test_to_scipy_sparse_array_undirected_selfloop_dtypes(dtype):
+    G = nx.Graph([(0, 0), (0, 1)])
+    A = nx.to_scipy_sparse_array(G, dtype=dtype)
+    expected = np.array([[1, 1], [1, 0]], dtype=dtype)
+    assert A.dtype == expected.dtype
+    np.testing.assert_array_equal(A.toarray(), expected)
+
+    G_weighted = nx.Graph([(0, 0, {"weight": 5}), (0, 1, {"weight": 3})])
+    A_unweighted = nx.to_scipy_sparse_array(G_weighted, weight=None, dtype=dtype)
+    np.testing.assert_array_equal(A_unweighted.toarray(), expected)
+
+    G_empty = nx.Graph()
+    G_empty.add_nodes_from([0, 1])
+    A_empty = nx.to_scipy_sparse_array(G_empty, dtype=dtype)
+    np.testing.assert_array_equal(A_empty.toarray(), np.zeros((2, 2), dtype=dtype))

@@ -9,6 +9,10 @@ __all__ = ["pagerank", "google_matrix"]
 _UNWEIGHTED = object()
 
 
+def _sum_multigraph_weights(weights):
+    return sum(map(float, weights))
+
+
 def _raise_nonfinite_weight_error(G, weight):
     if weight is not None:
         for _, _, wt in G.edges(data=weight, default=1):
@@ -19,20 +23,29 @@ def _raise_nonfinite_weight_error(G, weight):
 
 def _normalize_vector_py(vec, nodes, name):
     raw = {}
+    has_nonfinite = False
     for n in nodes:
         val = vec.get(n, 0)
         if val is None:
             raise TypeError(f"{name} values must be numeric, not None")
         fval = float(val)
         if not math.isfinite(fval):
-            raise ValueError(f"{name} values must be finite numbers")
+            has_nonfinite = True
         raw[n] = fval
+    if has_nonfinite:
+        raise ValueError(f"{name} values must be finite numbers")
     s = sum(raw.values())
     if not math.isfinite(s):
         raise ValueError(f"{name} values must sum to a finite number")
     if s == 0:
         raise ZeroDivisionError
-    return {k: v / s for k, v in raw.items()}
+    normalized = {}
+    for k, v in raw.items():
+        nv = v / s
+        if not math.isfinite(nv):
+            raise ValueError(f"{name} values must normalize to finite numbers")
+        normalized[k] = nv
+    return normalized
 
 
 def _normalize_vector_np(vec, nodelist, name):
@@ -43,13 +56,16 @@ def _normalize_vector_np(vec, nodelist, name):
         if any(vec.get(n, 0) is None for n in nodelist):
             raise TypeError(f"{name} values must be numeric, not None")
         raise ValueError(f"{name} values must be finite numbers")
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
         s = v.sum()
     if not np.isfinite(s):
         raise ValueError(f"{name} values must sum to a finite number")
     if s == 0:
         raise ZeroDivisionError
-    v /= s
+    with np.errstate(over="ignore", invalid="ignore"):
+        v /= s
+    if not np.all(np.isfinite(v)):
+        raise ValueError(f"{name} values must normalize to finite numbers")
     return v
 
 
@@ -179,79 +195,135 @@ def _pagerank_python(
     if not math.isfinite(alpha):
         raise ValueError("alpha must be a finite number")
 
-    if len(G) == 0:
+    N = len(G)
+    if N == 0:
         return {}
 
-    D = G.to_directed()
-    if weight is not None:
-        if D.is_multigraph():
-            for nbrs in D.adj.values():
-                row_sum = 0.0
-                for keydict in nbrs.values():
-                    pair_sum = 0.0
-                    for data in keydict.values():
-                        wt = data.get(weight, 1)
-                        if wt is None:
-                            raise TypeError("Edge weights must be numeric, not None")
-                        fwt = float(wt)
-                        if not math.isfinite(fwt):
-                            raise ValueError("Edge weights must be finite numbers")
-                        pair_sum += fwt
-                    if not math.isfinite(pair_sum):
-                        raise ValueError("Edge weights must be finite numbers")
-                    row_sum += pair_sum
-                if not math.isfinite(row_sum):
-                    raise ValueError("Edge weights must sum to a finite number")
+    nodelist = list(G)
+    stochastic_adj = {}
+    dangling_nodes = []
+    has_nonfinite = False
+    is_multigraph = G.is_multigraph()
+
+    if weight is None:
+        if is_multigraph:
+            for n in nodelist:
+                nbrs = G[n]
+                if not nbrs:
+                    stochastic_adj[n] = []
+                    dangling_nodes.append(n)
+                    continue
+                edges = [(nbr, float(len(keydict))) for nbr, keydict in nbrs.items()]
+                row_sum = sum(wt for _, wt in edges)
+                if row_sum == 0.0:
+                    stochastic_adj[n] = []
+                    dangling_nodes.append(n)
+                else:
+                    stochastic_adj[n] = [(nbr, wt / row_sum) for nbr, wt in edges]
         else:
-            for nbrs in D.adj.values():
-                row_sum = 0.0
-                for data in nbrs.values():
+            for n in nodelist:
+                nbrs = G[n]
+                deg = len(nbrs)
+                if deg == 0:
+                    stochastic_adj[n] = []
+                    dangling_nodes.append(n)
+                else:
+                    inv = 1.0 / deg
+                    stochastic_adj[n] = [(nbr, inv) for nbr in nbrs]
+    elif is_multigraph:
+        for n in nodelist:
+            row_edges = []
+            for nbr, keydict in G[n].items():
+                pair_sum = 0.0
+                for data in keydict.values():
                     wt = data.get(weight, 1)
                     if wt is None:
                         raise TypeError("Edge weights must be numeric, not None")
                     fwt = float(wt)
                     if not math.isfinite(fwt):
-                        raise ValueError("Edge weights must be finite numbers")
-                    row_sum += fwt
-                if not math.isfinite(row_sum):
-                    raise ValueError("Edge weights must sum to a finite number")
+                        has_nonfinite = True
+                    pair_sum += fwt
+                if not math.isfinite(pair_sum):
+                    has_nonfinite = True
+                elif pair_sum != 0.0:
+                    row_edges.append((nbr, pair_sum))
+            row_sum = sum(wt for _, wt in row_edges)
+            if not math.isfinite(row_sum):
+                has_nonfinite = True
+            elif row_sum == 0.0:
+                stochastic_adj[n] = []
+                dangling_nodes.append(n)
+            elif not has_nonfinite:
+                norm_edges = []
+                for nbr, pair_sum in row_edges:
+                    nwt = pair_sum / row_sum
+                    if not math.isfinite(nwt):
+                        has_nonfinite = True
+                        break
+                    norm_edges.append((nbr, nwt))
+                stochastic_adj[n] = norm_edges
+    else:
+        for n in nodelist:
+            row_edges = []
+            for nbr, data in G[n].items():
+                wt = data.get(weight, 1)
+                if wt is None:
+                    raise TypeError("Edge weights must be numeric, not None")
+                fwt = float(wt)
+                if not math.isfinite(fwt):
+                    has_nonfinite = True
+                elif fwt != 0.0:
+                    row_edges.append((nbr, fwt))
+            row_sum = sum(wt for _, wt in row_edges)
+            if not math.isfinite(row_sum):
+                has_nonfinite = True
+            elif row_sum == 0.0:
+                stochastic_adj[n] = []
+                dangling_nodes.append(n)
+            elif not has_nonfinite:
+                norm_edges = []
+                for nbr, fwt in row_edges:
+                    nwt = fwt / row_sum
+                    if not math.isfinite(nwt):
+                        has_nonfinite = True
+                        break
+                    norm_edges.append((nbr, nwt))
+                stochastic_adj[n] = norm_edges
 
-    wkey = _UNWEIGHTED if weight is None else weight
-    # Create a copy in (right) stochastic form
-    W = nx.stochastic_graph(D, weight=wkey)
-    N = W.number_of_nodes()
+    if has_nonfinite:
+        raise ValueError("Edge weights must be finite numbers")
 
     # Choose fixed starting vector if not given
     if nstart is None:
-        x = dict.fromkeys(W, 1.0 / N)
+        x = dict.fromkeys(nodelist, 1.0 / N)
     else:
         # Normalized nstart vector
-        x = _normalize_vector_py(nstart, W, "nstart")
+        x = _normalize_vector_py(nstart, nodelist, "nstart")
 
     if personalization is None:
         # Assign uniform personalization vector if not given
-        p = dict.fromkeys(W, 1.0 / N)
+        p = dict.fromkeys(nodelist, 1.0 / N)
     else:
-        p = _normalize_vector_py(personalization, W, "personalization")
+        p = _normalize_vector_py(personalization, nodelist, "personalization")
 
     if dangling is None:
         # Use personalization vector if dangling vector not specified
         dangling_weights = p
     else:
-        dangling_weights = _normalize_vector_py(dangling, W, "dangling")
-    dangling_nodes = [n for n in W if W.out_degree(n, weight=wkey) == 0.0]
+        dangling_weights = _normalize_vector_py(dangling, nodelist, "dangling")
 
     # power iteration: make up to max_iter iterations
     for _ in range(max_iter):
         xlast = x
-        x = dict.fromkeys(xlast.keys(), 0)
+        x = dict.fromkeys(xlast.keys(), 0.0)
         danglesum = alpha * sum(xlast[n] for n in dangling_nodes)
         for n in x:
             # this matrix multiply looks odd because it is
             # doing a left multiply x^T=xlast^T*W
-            for _, nbr, wt in W.edges(n, data=wkey):
-                x[nbr] += alpha * xlast[n] * float(wt)
-            x[n] += danglesum * dangling_weights.get(n, 0) + (1.0 - alpha) * p.get(n, 0)
+            axn = alpha * xlast[n]
+            for nbr, wt in stochastic_adj[n]:
+                x[nbr] += axn * wt
+            x[n] += danglesum * dangling_weights[n] + (1.0 - alpha) * p[n]
         # check convergence, l1 norm
         err = sum(abs(x[n] - xlast[n]) for n in x)
         if err < N * tol:
@@ -329,7 +401,12 @@ def google_matrix(
 
     wkey = _UNWEIGHTED if weight is None else weight
     try:
-        A = nx.to_numpy_array(G, nodelist=nodelist, weight=wkey)
+        A = nx.to_numpy_array(
+            G,
+            nodelist=nodelist,
+            weight=wkey,
+            multigraph_weight=_sum_multigraph_weights,
+        )
     except ArithmeticError as exc:
         from decimal import InvalidOperation
 
@@ -342,7 +419,7 @@ def google_matrix(
     if not np.all(np.isfinite(A)):
         _raise_nonfinite_weight_error(G.subgraph(nodelist), weight)
 
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
         S = A.sum(axis=1)
     if not np.all(np.isfinite(S)):
         raise ValueError("Edge weights must sum to a finite number")
@@ -363,10 +440,18 @@ def google_matrix(
 
     # Assign dangling_weights to any dangling nodes (nodes with no out links)
     A[dangling_nodes] = dangling_weights
+    S[dangling_nodes] = 1.0
 
-    A /= A.sum(axis=1)[:, np.newaxis]  # Normalize rows to sum to 1
+    with np.errstate(over="ignore", invalid="ignore"):
+        A /= S[:, np.newaxis]  # Normalize rows to sum to 1
+    if not np.all(np.isfinite(A)):
+        raise ValueError("Edge weights must normalize to finite numbers")
 
-    return alpha * A + (1 - alpha) * p
+    with np.errstate(over="ignore", invalid="ignore"):
+        M = alpha * A + (1 - alpha) * p
+    if not np.all(np.isfinite(M)):
+        raise ValueError("Google matrix entries must be finite numbers")
+    return M
 
 
 def _pagerank_numpy(
@@ -554,7 +639,6 @@ def _pagerank_scipy(
        http://dbpubs.stanford.edu:8090/pub/showDoc.Fulltext?lang=en&doc=1999-66&format=pdf
     """
     import numpy as np
-    import scipy as sp
 
     if not math.isfinite(alpha):
         raise ValueError("alpha must be a finite number")
@@ -575,14 +659,19 @@ def _pagerank_scipy(
         raise
     if not np.all(np.isfinite(A.data)):
         _raise_nonfinite_weight_error(G, weight)
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
         S = A.sum(axis=1)
     if not np.all(np.isfinite(S)):
         raise ValueError("Edge weights must sum to a finite number")
     dangling_nodes = S == 0
-    S[~dangling_nodes] = 1.0 / S[~dangling_nodes]
-    Q = sp.sparse.dia_array((S, 0), shape=A.shape).tocsr()
-    A = Q @ A
+    row_sums = np.repeat(S, np.diff(A.indptr))
+    dangling_entries = row_sums == 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        A.data = np.where(
+            dangling_entries, 0.0, A.data / np.where(dangling_entries, 1.0, row_sums)
+        )
+    if not np.all(np.isfinite(A.data)):
+        raise ValueError("Edge weights must normalize to finite numbers")
 
     # initial vector
     if nstart is None:

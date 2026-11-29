@@ -552,3 +552,347 @@ def test_pagerank_overflow_vectors_and_weights(alg):
         for G_row_over in (G_di_over, G_undir_over):
             with pytest.raises(ValueError):
                 alg(G_row_over)
+
+
+def test_pagerank_narrow_numpy_mixed_decimal_and_extreme_weights():
+    all_pr_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python, _pagerank_numpy)
+    all_algs = (*all_pr_algs, nx.google_matrix)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Narrow NumPy scalars and mixed Decimal/float weights on simple DiGraph
+        cases = [
+            (
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": np.float32(3e38)}),
+                        (0, 2, {"weight": np.float32(3e38)}),
+                        (1, 0, {"weight": 1.0}),
+                        (2, 0, {"weight": 1.0}),
+                    ]
+                ),
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": float(np.float32(3e38))}),
+                        (0, 2, {"weight": float(np.float32(3e38))}),
+                        (1, 0, {"weight": 1.0}),
+                        (2, 0, {"weight": 1.0}),
+                    ]
+                ),
+            ),
+            (
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": np.int8(100)}),
+                        (0, 2, {"weight": np.int8(100)}),
+                        (1, 0, {"weight": 1}),
+                        (2, 0, {"weight": 1}),
+                    ]
+                ),
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": 100.0}),
+                        (0, 2, {"weight": 100.0}),
+                        (1, 0, {"weight": 1.0}),
+                        (2, 0, {"weight": 1.0}),
+                    ]
+                ),
+            ),
+            (
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": Decimal("1.5")}),
+                        (0, 2, {"weight": 0.5}),
+                        (1, 0, {"weight": 1.0}),
+                        (2, 0, {"weight": 1.0}),
+                    ]
+                ),
+                nx.DiGraph(
+                    [
+                        (0, 1, {"weight": 1.5}),
+                        (0, 2, {"weight": 0.5}),
+                        (1, 0, {"weight": 1.0}),
+                        (2, 0, {"weight": 1.0}),
+                    ]
+                ),
+            ),
+        ]
+
+        # Narrow NumPy scalars and mixed Decimal/float parallel edges on Multi(Di)Graph
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            cases.extend(
+                [
+                    (
+                        cls(
+                            [
+                                (0, 1, {"weight": np.float32(3e38)}),
+                                (0, 1, {"weight": np.float32(3e38)}),
+                                (1, 0, {"weight": 1.0}),
+                                (1, 2, {"weight": 1.0}),
+                                (2, 0, {"weight": 1.0}),
+                            ]
+                        ),
+                        cls(
+                            [
+                                (0, 1, {"weight": float(np.float32(3e38))}),
+                                (0, 1, {"weight": float(np.float32(3e38))}),
+                                (1, 0, {"weight": 1.0}),
+                                (1, 2, {"weight": 1.0}),
+                                (2, 0, {"weight": 1.0}),
+                            ]
+                        ),
+                    ),
+                    (
+                        cls(
+                            [
+                                (0, 1, {"weight": np.int8(100)}),
+                                (0, 1, {"weight": np.int8(100)}),
+                                (1, 0, {"weight": 1}),
+                                (1, 2, {"weight": 1}),
+                                (2, 0, {"weight": 1}),
+                            ]
+                        ),
+                        cls(
+                            [
+                                (0, 1, {"weight": 100.0}),
+                                (0, 1, {"weight": 100.0}),
+                                (1, 0, {"weight": 1.0}),
+                                (1, 2, {"weight": 1.0}),
+                                (2, 0, {"weight": 1.0}),
+                            ]
+                        ),
+                    ),
+                    (
+                        cls(
+                            [
+                                (0, 1, {"weight": Decimal("1.5")}),
+                                (0, 1, {"weight": 0.5}),
+                                (1, 0, {"weight": 1.0}),
+                                (1, 2, {"weight": 1.0}),
+                                (2, 0, {"weight": 1.0}),
+                            ]
+                        ),
+                        cls(
+                            [
+                                (0, 1, {"weight": 1.5}),
+                                (0, 1, {"weight": 0.5}),
+                                (1, 0, {"weight": 1.0}),
+                                (1, 2, {"weight": 1.0}),
+                                (2, 0, {"weight": 1.0}),
+                            ]
+                        ),
+                    ),
+                ]
+            )
+
+        for G_case, G_ref in cases:
+            M_ref = nx.google_matrix(G_ref)
+            np.testing.assert_allclose(nx.google_matrix(G_case), M_ref)
+            pr_ref = nx.pagerank(G_ref, max_iter=200, tol=1e-9)
+            for alg in all_pr_algs:
+                pr = (
+                    alg(G_case)
+                    if alg is _pagerank_numpy
+                    else alg(G_case, max_iter=200, tol=1e-9)
+                )
+                for n in G_case:
+                    assert pr[n] == pytest.approx(pr_ref[n], abs=1e-6)
+
+        # Parallel np.float64(1e308) overflow must raise ValueError warning-free
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            G_over64 = cls(
+                [
+                    (0, 1, {"weight": np.float64(1e308)}),
+                    (0, 1, {"weight": np.float64(1e308)}),
+                    (1, 0, {"weight": 1.0}),
+                ]
+            )
+            for alg in all_algs:
+                with pytest.raises(ValueError):
+                    alg(G_over64)
+
+        # Undirected large self-loop (> sys.float_info.max / 2) must not overflow
+        G_sl = nx.Graph([(0, 0, {"weight": 1e308})])
+        np.testing.assert_allclose(nx.google_matrix(G_sl), np.array([[1.0]]))
+        for alg in all_pr_algs:
+            pr = alg(G_sl)
+            assert pr[0] == pytest.approx(1.0, abs=1e-9)
+
+        # Subnormal row sum must not overflow during row normalization
+        G_sub = nx.DiGraph([(0, 1, {"weight": 1e-320}), (1, 0, {"weight": 1.0})])
+        np.testing.assert_allclose(
+            nx.google_matrix(G_sub),
+            nx.google_matrix(nx.DiGraph([(0, 1), (1, 0)])),
+        )
+        for alg in all_pr_algs:
+            pr = alg(G_sub)
+            assert pr[0] == pytest.approx(0.5, abs=1e-6)
+            assert pr[1] == pytest.approx(0.5, abs=1e-6)
+
+
+def test_pagerank_signed_cancellation_overflow():
+    all_algs = (
+        nx.pagerank,
+        _pagerank_scipy,
+        _pagerank_python,
+        _pagerank_numpy,
+        nx.google_matrix,
+    )
+    iter_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python)
+
+    G_ok = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+    vec_cancel = {0: 1e308, 1: -1e308, 2: 1e-300}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for alg in all_algs:
+            with pytest.raises(ValueError):
+                alg(G_ok, personalization=vec_cancel)
+            with pytest.raises(ValueError):
+                alg(G_ok, dangling=vec_cancel)
+        for alg in iter_algs:
+            with pytest.raises(ValueError):
+                alg(G_ok, nstart=vec_cancel)
+
+        # Row-sum signed cancellation across all backends
+        G_rc4 = nx.DiGraph(
+            [
+                (0, 0, {"weight": 1e-300}),
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": -1e308}),
+                (0, 3, {"weight": 1e-300}),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+            ]
+        )
+        G_rc4_multi = nx.MultiDiGraph(G_rc4.edges(data=True))
+        for G_rc in (G_rc4, G_rc4_multi):
+            for alg in all_algs:
+                with pytest.raises(ValueError):
+                    alg(G_rc)
+
+        G_rc_py_np = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": -1e308}),
+                (0, 3, {"weight": 1e-300}),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+            ]
+        )
+        for alg in (_pagerank_python, _pagerank_numpy, nx.google_matrix):
+            with pytest.raises(ValueError):
+                alg(G_rc_py_np)
+
+        G_rc_sp = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e-300}),
+                (0, 2, {"weight": 1e308}),
+                (0, 3, {"weight": -1e308}),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+            ]
+        )
+        for alg in (nx.pagerank, _pagerank_scipy):
+            with pytest.raises(ValueError):
+                alg(G_rc_sp)
+
+
+def test_pagerank_invalid_errstate_warning_free():
+    all_algs = (
+        nx.pagerank,
+        _pagerank_scipy,
+        _pagerank_python,
+        _pagerank_numpy,
+        nx.google_matrix,
+    )
+    iter_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # (+inf) + (-inf) in google_matrix (alpha * A + (1 - alpha) * p)
+        G_gm = nx.DiGraph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (0, 2, {"weight": -1.0}),
+                (1, 0),
+                (2, 0),
+            ]
+        )
+        p_gm = {0: 2.0, 1: 2.0, 2: -3.0}
+        for alg in (nx.google_matrix, _pagerank_numpy):
+            with pytest.raises(ValueError):
+                alg(G_gm, alpha=1e308, personalization=p_gm)
+
+        # N >= 256 pairwise-reduction cancellation: (+inf) + (-inf) -> nan
+        G_256 = nx.DiGraph([(i, (i + 1) % 256) for i in range(256)])
+        vec_256 = {i: 1e308 if i < 128 else -1e308 for i in range(256)}
+        for alg in all_algs:
+            with pytest.raises(ValueError):
+                alg(G_256, personalization=vec_256)
+            with pytest.raises(ValueError):
+                alg(G_256, dangling=vec_256)
+        for alg in iter_algs:
+            with pytest.raises(ValueError):
+                alg(G_256, nstart=vec_256)
+
+        G_row256 = nx.DiGraph(
+            [(0, i, {"weight": 1e308 if i < 128 else -1e308}) for i in range(256)]
+            + [(i, 0) for i in range(1, 256)]
+        )
+        for alg in all_algs:
+            with pytest.raises(ValueError):
+                alg(G_row256)
+
+
+def test_pagerank_none_precedence_over_nonfinite():
+    all_algs = (
+        nx.pagerank,
+        _pagerank_scipy,
+        _pagerank_python,
+        _pagerank_numpy,
+        nx.google_matrix,
+    )
+    iter_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for bad_w in (float("nan"), float("inf"), float("-inf")):
+            for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+                G = cls()
+                G.add_edge(0, 1, weight=bad_w)
+                G.add_edge(1, 2, weight=None)
+                G.add_edge(2, 0, weight=1.0)
+                for alg in all_algs:
+                    with pytest.raises(TypeError):
+                        alg(G)
+
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            G_over_none = cls(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (1, 0, {"weight": None}),
+                ]
+            )
+            for alg in all_algs:
+                with pytest.raises(TypeError):
+                    alg(G_over_none)
+
+        G_ok = nx.DiGraph([(0, 1), (1, 0)])
+        bad_vec = {0: float("nan"), 1: None}
+        for alg in all_algs:
+            with pytest.raises(TypeError):
+                alg(G_ok, personalization=bad_vec)
+            with pytest.raises(TypeError):
+                alg(G_ok, dangling=bad_vec)
+        for alg in iter_algs:
+            with pytest.raises(TypeError):
+                alg(G_ok, nstart=bad_vec)

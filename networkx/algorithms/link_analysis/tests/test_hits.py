@@ -322,3 +322,171 @@ def test_hits_negative_nonfinite_and_none_weights():
         for alg in all_algs:
             with pytest.raises(TypeError):
                 alg(G_loop_none)
+
+
+def test_hits_multigraph_narrow_numpy_and_float64_overflow():
+    all_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python, _hits_numpy)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            cases = [
+                (
+                    cls(
+                        [
+                            (0, 1, {"weight": np.float32(3e38)}),
+                            (0, 1, {"weight": np.float32(3e38)}),
+                            (1, 2, {"weight": np.float32(1e38)}),
+                            (2, 0, {"weight": np.float32(2e38)}),
+                            (0, 0, {"weight": np.float32(2e38)}),
+                        ]
+                    ),
+                    cls(
+                        [
+                            (0, 1, {"weight": float(np.float32(3e38))}),
+                            (0, 1, {"weight": float(np.float32(3e38))}),
+                            (1, 2, {"weight": float(np.float32(1e38))}),
+                            (2, 0, {"weight": float(np.float32(2e38))}),
+                            (0, 0, {"weight": float(np.float32(2e38))}),
+                        ]
+                    ),
+                ),
+                (
+                    cls(
+                        [
+                            (0, 1, {"weight": np.int8(100)}),
+                            (0, 1, {"weight": np.int8(100)}),
+                            (1, 2, {"weight": np.int8(50)}),
+                            (2, 0, {"weight": np.int8(75)}),
+                            (0, 0, {"weight": np.int8(50)}),
+                        ]
+                    ),
+                    cls(
+                        [
+                            (0, 1, {"weight": 100.0}),
+                            (0, 1, {"weight": 100.0}),
+                            (1, 2, {"weight": 50.0}),
+                            (2, 0, {"weight": 75.0}),
+                            (0, 0, {"weight": 50.0}),
+                        ]
+                    ),
+                ),
+                (
+                    cls(
+                        [
+                            (0, 1, {"weight": Decimal("1.5")}),
+                            (0, 1, {"weight": 0.5}),
+                            (1, 2, {"weight": 0.5}),
+                            (2, 0, {"weight": 1.0}),
+                            (0, 0, {"weight": 1.0}),
+                        ]
+                    ),
+                    cls(
+                        [
+                            (0, 1, {"weight": 1.5}),
+                            (0, 1, {"weight": 0.5}),
+                            (1, 2, {"weight": 0.5}),
+                            (2, 0, {"weight": 1.0}),
+                            (0, 0, {"weight": 1.0}),
+                        ]
+                    ),
+                ),
+            ]
+            for G_case, G_ref in cases:
+                h_ref, a_ref = nx.hits(G_ref, tol=1e-10)
+                for alg in all_algs:
+                    h, a = alg(G_case)
+                    for n in G_case:
+                        assert h[n] == pytest.approx(h_ref[n], abs=1e-5)
+                        assert a[n] == pytest.approx(a_ref[n], abs=1e-5)
+
+            G_over64 = cls(
+                [
+                    (0, 1, {"weight": np.float64(1e308)}),
+                    (0, 1, {"weight": np.float64(1e308)}),
+                    (1, 0, {"weight": 1.0}),
+                ]
+            )
+            for alg in all_algs:
+                with pytest.raises(ValueError):
+                    alg(G_over64)
+
+        # Undirected large self-loop (> sys.float_info.max / 2) in _hits_svd
+        G_sl = nx.Graph([(0, 0, {"weight": 1e308})])
+        assert nx.hits(G_sl, method="svd") == ({0: 1.0}, {0: 1.0})
+
+
+def test_hits_nstart_signed_cancellation_overflow():
+    iter_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python)
+    G = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+    nstart_cancel = {0: 1e308, 1: -1e308, 2: 1e-300}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for alg in iter_algs:
+            with pytest.raises(ValueError):
+                alg(G, nstart=nstart_cancel)
+            with pytest.raises(TypeError):
+                alg(G, nstart={0: float("nan"), 1: None, 2: 1.0})
+
+
+def test_hits_svd_single_node_negative_and_zero_selfloop():
+    iter_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python)
+    all_algs = (*iter_algs, _hits_numpy)
+
+    G_neg_di = nx.DiGraph([("a", "a", {"weight": -2.0})])
+    G_neg_undir = nx.Graph([("a", "a", {"weight": -2.0})])
+    G_neg_multi = nx.MultiDiGraph(
+        [("a", "a", {"weight": -3.0}), ("a", "a", {"weight": 1.0})]
+    )
+    G_zero_di = nx.DiGraph([("a", "a", {"weight": 0.0})])
+    G_zero_multi = nx.MultiDiGraph(
+        [("a", "a", {"weight": 2.0}), ("a", "a", {"weight": -2.0})]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for G_neg in (G_neg_di, G_neg_undir, G_neg_multi):
+            for alg in iter_algs:
+                assert alg(G_neg, normalized=True) == ({"a": 1.0}, {"a": 1.0})
+                assert alg(G_neg, normalized=False) == ({"a": 1.0}, {"a": -1.0})
+
+        for G_zero in (G_zero_di, G_zero_multi):
+            for alg in all_algs:
+                for normalized in (True, False):
+                    assert alg(G_zero, normalized=normalized) == (
+                        {"a": 0.0},
+                        {"a": 0.0},
+                    )
+
+
+def test_hits_none_precedence_over_nonfinite():
+    all_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python, _hits_numpy)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for bad_w in (float("nan"), float("inf"), float("-inf")):
+            for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+                G = cls()
+                G.add_edge(0, 1, weight=bad_w)
+                G.add_edge(1, 2, weight=None)
+                G.add_edge(2, 0, weight=1.0)
+                for alg in all_algs:
+                    with pytest.raises(TypeError):
+                        alg(G)
+
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            G_over_none = cls(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (1, 0, {"weight": None}),
+                ]
+            )
+            for alg in all_algs:
+                with pytest.raises(TypeError):
+                    alg(G_over_none)

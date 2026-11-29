@@ -7,6 +7,10 @@ import networkx as nx
 __all__ = ["hits"]
 
 
+def _sum_multigraph_weights(weights):
+    return sum(map(float, weights))
+
+
 def _raise_nonfinite_weight_error(G):
     for _, _, wt in G.edges(data="weight", default=1):
         if wt is None:
@@ -21,20 +25,26 @@ def _validate_nstart(G, nodelist, nstart):
             f"nstart must have a value for every node; missing: {missing}"
         )
     vals = []
+    has_nonfinite = False
     for node in nodelist:
         val = nstart[node]
         if val is None:
             raise TypeError("nstart values must be numeric, not None")
         fval = float(val)
         if not math.isfinite(fval):
-            raise ValueError("nstart values must be finite numbers")
+            has_nonfinite = True
         vals.append(fval)
+    if has_nonfinite:
+        raise ValueError("nstart values must be finite numbers")
     s = sum(vals)
     if not math.isfinite(s):
         raise ValueError("nstart values must sum to a finite number")
     if s == 0:
         raise nx.NetworkXError("nstart values must not sum to zero")
-    return [v / s for v in vals]
+    normalized = [v / s for v in vals]
+    if not all(math.isfinite(v) for v in normalized):
+        raise ValueError("nstart values must normalize to finite numbers")
+    return normalized
 
 
 @nx._dispatchable(preserve_edge_attrs={"G": {"weight": 1}})
@@ -175,8 +185,11 @@ def _hits_power_iteration(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=T
         a_sum = a.sum()
         if h_sum == 0 or a_sum == 0:
             raise ZeroDivisionError
-        h /= h_sum
-        a /= a_sum
+        with np.errstate(over="ignore", invalid="ignore"):
+            h /= h_sum
+            a /= a_sum
+        if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+            raise ValueError("HITS values must normalize to finite numbers")
     else:
         a_max = np.max(np.abs(a))
         if a_max != 0:
@@ -214,7 +227,10 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
     if N == 1:
         n = nodelist[0]
-        return {n: 1.0}, {n: 1.0}
+        if normalized:
+            return {n: 1.0}, {n: 1.0}
+        w = float(A[0, 0])
+        return {n: 1.0}, {n: -1.0 if w < 0 else 1.0}
     try:
         _, _, vt = sp.sparse.linalg.svds(A, k=1, v0=nstart, maxiter=max_iter, tol=tol)
     except sp.sparse.linalg.ArpackNoConvergence as exc:
@@ -227,8 +243,11 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         a_sum = a.sum()
         if h_sum == 0 or a_sum == 0:
             raise ZeroDivisionError
-        h /= h_sum
-        a /= a_sum
+        with np.errstate(over="ignore", invalid="ignore"):
+            h /= h_sum
+            a /= a_sum
+        if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+            raise ValueError("HITS values must normalize to finite numbers")
     hubs = dict(zip(nodelist, map(float, h)))
     authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
@@ -242,6 +261,7 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
 
     adj = {}
     has_nonzero = False
+    has_nonfinite = False
     if G.is_multigraph():
         for n in nodelist:
             nbrs = []
@@ -253,11 +273,11 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
                         raise TypeError("Edge weights must be numeric, not None")
                     fwt = float(wt)
                     if not math.isfinite(fwt):
-                        raise ValueError("Edge weights must be finite numbers")
+                        has_nonfinite = True
                     wt_sum += fwt
                 if not math.isfinite(wt_sum):
-                    raise ValueError("Edge weights must be finite numbers")
-                if wt_sum != 0.0:
+                    has_nonfinite = True
+                elif wt_sum != 0.0:
                     has_nonzero = True
                     nbrs.append((nbr, wt_sum))
             adj[n] = nbrs
@@ -270,11 +290,13 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
                     raise TypeError("Edge weights must be numeric, not None")
                 fwt = float(wt)
                 if not math.isfinite(fwt):
-                    raise ValueError("Edge weights must be finite numbers")
-                if fwt != 0.0:
+                    has_nonfinite = True
+                elif fwt != 0.0:
                     has_nonzero = True
                     nbrs.append((nbr, fwt))
             adj[n] = nbrs
+    if has_nonfinite:
+        raise ValueError("Edge weights must be finite numbers")
 
     # choose fixed starting vector if not given
     if nstart is None:
@@ -308,16 +330,14 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         h_max = max(abs(v) for v in h.values())
         if h_max == 0:
             raise nx.PowerIterationFailedConvergence(max_iter)
-        s = 1.0 / h_max
         for n in h:
-            h[n] *= s
+            h[n] /= h_max
         # normalize vector
         a_max = max(abs(v) for v in a.values())
         if a_max == 0:
             raise nx.PowerIterationFailedConvergence(max_iter)
-        s = 1.0 / a_max
         for n in a:
-            a[n] *= s
+            a[n] /= a_max
         # check convergence, l1 norm
         err = sum(abs(h[n] - hlast[n]) for n in h)
         if err < tol:
@@ -329,12 +349,15 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         h_sum = sum(h.values())
         if a_sum == 0 or h_sum == 0:
             raise ZeroDivisionError
-        s = 1.0 / a_sum
         for n in a:
-            a[n] *= s
-        s = 1.0 / h_sum
+            a[n] /= a_sum
         for n in h:
-            h[n] *= s
+            h[n] /= h_sum
+        if not (
+            all(math.isfinite(v) for v in a.values())
+            and all(math.isfinite(v) for v in h.values())
+        ):
+            raise ValueError("HITS values must normalize to finite numbers")
     return h, a
 
 
@@ -404,7 +427,9 @@ def _hits_numpy(G, normalized=True):
         return {}, {}
     nodelist = list(G)
     try:
-        adj_ary = nx.to_numpy_array(G, nodelist=nodelist)
+        adj_ary = nx.to_numpy_array(
+            G, nodelist=nodelist, multigraph_weight=_sum_multigraph_weights
+        )
     except ArithmeticError as exc:
         from decimal import InvalidOperation
 

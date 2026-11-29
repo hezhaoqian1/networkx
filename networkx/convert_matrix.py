@@ -687,31 +687,30 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
             G = G.subgraph(nodelist)
 
     index = dict(zip(nodelist, range(nlen)))
-    coefficients = zip(
-        *((index[u], index[v], wt) for u, v, wt in G.edges(data=weight, default=1))
-    )
-    try:
-        row, col, data = coefficients
-    except ValueError:
-        # there is no edge in the subgraph
-        row, col, data = [], [], []
-
     if G.is_directed():
+        coefficients = zip(
+            *((index[u], index[v], wt) for u, v, wt in G.edges(data=weight, default=1))
+        )
+        try:
+            row, col, data = coefficients
+        except ValueError:
+            # there is no edge in the subgraph
+            row, col, data = [], [], []
         A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
     else:
-        # symmetrize matrix
-        d = data + data
-        r = row + col
-        c = col + row
-        # selfloop entries get double counted when symmetrizing
-        # so we subtract the data on the diagonal
-        selfloops = list(nx.selfloop_edges(G, data=weight, default=1))
-        if selfloops:
-            diag_index, diag_data = zip(*((index[u], -wt) for u, v, wt in selfloops))
-            d += diag_data
-            r += diag_index
-            c += diag_index
-        A = sp.sparse.coo_array((d, (r, c)), shape=(nlen, nlen), dtype=dtype)
+        # symmetrize matrix, duplicating only off-diagonal entries
+        row, col, data = [], [], []
+        for u, v, wt in G.edges(data=weight, default=1):
+            iu = index[u]
+            iv = index[v]
+            row.append(iu)
+            col.append(iv)
+            data.append(wt)
+            if iu != iv:
+                row.append(iv)
+                col.append(iu)
+                data.append(wt)
+        A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
     try:
         return A.asformat(format)
     except ValueError as err:
