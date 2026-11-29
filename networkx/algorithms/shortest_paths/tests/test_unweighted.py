@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -147,3 +149,40 @@ class TestUnweightedPath:
         source = 8
         with pytest.raises(nx.NodeNotFound, match=f"Source {source} not in G"):
             nx.predecessor(self.cycle, source)
+
+    def test_predecessor_cutoff_zero(self):
+        G = nx.path_graph(4)
+        assert nx.predecessor(G, 0, cutoff=0) == {0: []}
+        assert nx.predecessor(G, 0, cutoff=0, return_seen=True) == ({0: []}, {0: 0})
+        assert nx.predecessor(G, 0, target=1, cutoff=0) == []
+        assert nx.predecessor(G, 0, target=1, cutoff=0, return_seen=True) == ([], -1)
+        assert nx.predecessor(G, 0, target=0, cutoff=0) == []
+        assert nx.predecessor(G, 0, target=0, cutoff=0, return_seen=True) == ([], 0)
+        # Backward compatibility: cutoff=False means no cutoff (used by edge_load_centrality)
+        assert nx.predecessor(G, 0, cutoff=False) == nx.predecessor(G, 0)
+
+    def test_predecessor_cutoff_fractional(self):
+        G = nx.path_graph(4)
+        assert nx.predecessor(G, 0, cutoff=0.5) == {0: []}
+        assert nx.predecessor(G, 0, cutoff=0.5, return_seen=True) == ({0: []}, {0: 0})
+        assert nx.predecessor(G, 0, cutoff=1) == {0: [], 1: [0]}
+        assert nx.predecessor(G, 0, cutoff=1.5) == {0: [], 1: [0]}
+
+    def test_predecessor_cutoff_negative(self):
+        G = nx.path_graph(4)
+        assert nx.predecessor(G, 0, cutoff=-1) == {}
+        assert nx.predecessor(G, 0, cutoff=-1, return_seen=True) == ({}, {})
+        assert nx.predecessor(G, 0, target=0, cutoff=-1) == []
+        assert nx.predecessor(G, 0, target=0, cutoff=-1, return_seen=True) == ([], -1)
+        assert nx.predecessor(G, 0, target=1, cutoff=-1, return_seen=True) == ([], -1)
+
+    @pytest.mark.parametrize("cutoff", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_predecessor_cutoff_nan(self, cutoff):
+        G = nx.path_graph(4)
+        assert nx.predecessor(G, 0, cutoff=cutoff) == {}
+        assert nx.predecessor(G, 0, cutoff=cutoff, return_seen=True) == ({}, {})
+        assert nx.predecessor(G, 0, target=0, cutoff=cutoff) == []
+        res = nx.predecessor(G, 0, target=0, cutoff=cutoff, return_seen=True)
+        assert res == ([], -1)
+        res = nx.predecessor(G, 0, target=1, cutoff=cutoff, return_seen=True)
+        assert res == ([], -1)

@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -252,3 +254,134 @@ class TestAStar:
         G = nx.gnp_random_graph(10, 0.2, seed=10)
         with pytest.raises(nx.NodeNotFound):
             nx.astar_path_length(G, 11, 9)
+
+    def test_astar_cutoff_zero(self):
+        G = nx.DiGraph([(0, 1, {"weight": 1}), (0, 2, {"weight": 0})])
+        assert nx.astar_path(G, 0, 2, cutoff=0) == [0, 2]
+        assert nx.astar_path_length(G, 0, 2, cutoff=0) == 0
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 1, cutoff=0)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path_length(G, 0, 1, cutoff=0)
+
+    def test_astar_cutoff_source_equals_target_and_negative(self):
+        G = nx.DiGraph([(0, 1, {"weight": 1})])
+        assert nx.astar_path(G, 0, 0, cutoff=0) == [0]
+        assert nx.astar_path_length(G, 0, 0, cutoff=0) == 0
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 0, cutoff=-1)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path_length(G, 0, 0, cutoff=-1)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 0, heuristic=lambda u, v: 5, cutoff=2)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path_length(G, 0, 0, heuristic=lambda u, v: 5, cutoff=2)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 1, cutoff=float("nan"))
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 1, cutoff=Decimal("sNaN"))
+
+    def test_astar_negative_weight_raises(self):
+        # Acyclic single-edge graph with default string weight
+        G = nx.DiGraph([(0, 1, {"weight": -1})])
+        with pytest.raises(ValueError, match="Negative edge weight"):
+            nx.astar_path(G, 0, 1)
+        with pytest.raises(ValueError, match="Negative edge weight"):
+            nx.astar_path_length(G, 0, 1)
+
+        # Negative cycle with call-counter guard so unpatched code cannot hang
+        C = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": -1}),
+                (2, 1, {"weight": -1}),
+            ]
+        )
+        C.add_node(3)
+        calls = 0
+
+        def guarded_weight(u, v, d):
+            nonlocal calls
+            calls += 1
+            if calls > 200:
+                raise RuntimeError("did not terminate")
+            return d["weight"]
+
+        with pytest.raises(ValueError, match="Negative edge weight"):
+            nx.astar_path(C, 0, 3, weight=guarded_weight)
+
+    def test_astar_nan_weight_skipped_and_terminates(self):
+        # Acyclic graphs with default string weight (float NaN, Decimal NaN, sNaN)
+        for nan_val in (float("nan"), Decimal("NaN"), Decimal("sNaN")):
+            one = Decimal("1") if isinstance(nan_val, Decimal) else 1
+            two = Decimal("2") if isinstance(nan_val, Decimal) else 2
+            G = nx.DiGraph(
+                [
+                    (0, 1, {"weight": nan_val}),
+                    (0, 2, {"weight": one}),
+                    (2, 1, {"weight": two}),
+                ]
+            )
+            assert nx.astar_path(G, 0, 1) == [0, 2, 1]
+            assert nx.astar_path_length(G, 0, 1) == 3
+
+            G_only = nx.DiGraph([(0, 1, {"weight": nan_val})])
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(G_only, 0, 1)
+
+        # NaN cycle with call-counter guard so unpatched code cannot hang
+        C = nx.DiGraph(
+            [
+                (0, 1, {"weight": float("nan")}),
+                (1, 2, {"weight": float("nan")}),
+                (2, 1, {"weight": float("nan")}),
+            ]
+        )
+        C.add_node(3)
+        calls = 0
+
+        def guarded_weight(u, v, d):
+            nonlocal calls
+            calls += 1
+            if calls > 200:
+                raise RuntimeError("did not terminate")
+            return d["weight"]
+
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(C, 0, 3, weight=guarded_weight)
+
+        # NaN heuristic must raise ValueError
+        G_h = nx.DiGraph([(0, 1, {"weight": 1})])
+        for nan_val in (float("nan"), Decimal("NaN"), Decimal("sNaN")):
+            with pytest.raises(ValueError, match="Heuristic"):
+                nx.astar_path(G_h, 0, 1, heuristic=lambda u, v, val=nan_val: val)
+
+    def test_astar_multigraph_special_weights(self):
+        for special in (None, float("nan"), Decimal("sNaN")):
+            G = nx.MultiDiGraph()
+            five = Decimal("5") if isinstance(special, Decimal) else 5
+            G.add_edge(0, 1, weight=special)
+            G.add_edge(0, 1, weight=five)
+            assert nx.astar_path(G, 0, 1) == [0, 1]
+            assert nx.astar_path_length(G, 0, 1) == five
+
+        G_hidden = nx.MultiDiGraph()
+        G_hidden.add_edge(0, 1, weight=None)
+        G_hidden.add_edge(0, 1, weight=float("nan"))
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G_hidden, 0, 1)
+
+    def test_astar_inf_minus_inf_heuristic(self):
+        for pos_inf, neg_inf, one, zero in (
+            (float("inf"), float("-inf"), 1, 0),
+            (Decimal("Infinity"), Decimal("-Infinity"), Decimal("1"), Decimal("0")),
+        ):
+            G = nx.DiGraph()
+            G.add_edge(0, 1, weight=pos_inf)
+            G.add_edge(1, 2, weight=one)
+
+            def heuristic(u, v, neg=neg_inf, z=zero):
+                return neg if u == 1 else z
+
+            with pytest.raises(ValueError, match="Heuristic value cannot be NaN"):
+                nx.astar_path(G, 0, 2, heuristic=heuristic)

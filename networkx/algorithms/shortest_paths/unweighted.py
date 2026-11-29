@@ -3,6 +3,7 @@ Shortest path algorithms for unweighted graphs.
 """
 
 import operator
+from decimal import Decimal
 
 import networkx as nx
 
@@ -590,12 +591,24 @@ def predecessor(G, source, target=None, cutoff=None, return_seen=None):
     if source not in G:
         raise nx.NodeNotFound(f"Source {source} not in G")
 
+    if cutoff is False:
+        cutoff = None
+
     level = 0  # the current level
-    nextlevel = [source]  # list of nodes to check at next level
-    seen = {source: level}  # level (number of hops) when seen in BFS
-    pred = {source: []}  # predecessor dictionary
+    if cutoff is not None and (
+        (isinstance(cutoff, Decimal) and cutoff.is_nan()) or not (0 <= cutoff)
+    ):
+        nextlevel = []
+        seen = {}
+        pred = {}
+    else:
+        nextlevel = [source]  # list of nodes to check at next level
+        seen = {source: level}  # level (number of hops) when seen in BFS
+        pred = {source: []}  # predecessor dictionary
     while nextlevel:
         level = level + 1
+        if cutoff is not None and level > cutoff:
+            break
         thislevel = nextlevel
         nextlevel = []
         for v in thislevel:
@@ -606,8 +619,6 @@ def predecessor(G, source, target=None, cutoff=None, return_seen=None):
                     nextlevel.append(w)
                 elif seen[w] == level:  # add v to predecessor list if it
                     pred[w].append(v)  # is at the correct level
-        if cutoff and cutoff <= level:
-            break
 
     if target is not None:
         if return_seen:

@@ -5,6 +5,8 @@ These algorithms work with undirected and directed graphs.
 
 """
 
+from decimal import Decimal
+
 import networkx as nx
 
 __all__ = [
@@ -16,6 +18,65 @@ __all__ = [
     "average_shortest_path_length",
     "has_path",
 ]
+
+
+def _is_nan(x):
+    if type(x) is int:
+        return False
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
+
+
+def _reversed_weight(weight):
+    def _weight(u, v, d):
+        return weight(v, u, d)
+
+    return _weight
+
+
+def _effective_edge_weight(G, u, v, data, weight):
+    """Return effective finite weight for edge (u, v), or None if blocked."""
+    if callable(weight):
+        w = weight(u, v, data)
+        if w is None or _is_nan(w) or w == float("inf"):
+            return None
+        return w
+    if G.is_multigraph():
+        best = None
+        for attr in data.values():
+            w = attr.get(weight, 1)
+            if w is None or _is_nan(w) or w == float("inf"):
+                continue
+            if best is None or w < best:
+                best = w
+        return best
+    w = data.get(weight, 1)
+    if w is None or _is_nan(w) or w == float("inf"):
+        return None
+    return w
+
+
+def _has_special_weight(G, weight):
+    """Return True if any edge in G has weight None, NaN, or +inf."""
+    if G.is_multigraph():
+        for nbrs in G._adj.values():
+            for keydict in nbrs.values():
+                for attr in keydict.values():
+                    w = attr.get(weight, 1)
+                    if type(w) is int:
+                        continue
+                    if w is None or _is_nan(w) or w == float("inf"):
+                        return True
+        return False
+    for nbrs in G._adj.values():
+        for attr in nbrs.values():
+            w = attr.get(weight, 1)
+            if type(w) is int:
+                continue
+            if w is None or _is_nan(w) or w == float("inf"):
+                return True
+    return False
 
 
 @nx._dispatchable
@@ -149,6 +210,8 @@ def shortest_path(G, source=None, target=None, weight=None, method="dijkstra"):
             # Find paths from all nodes co-accessible to the target.
             if G.is_directed():
                 G = G.reverse(copy=False)
+                if callable(weight):
+                    weight = _reversed_weight(weight)
             if method == "unweighted":
                 paths = nx.single_source_shortest_path(G, target)
             elif method == "dijkstra":
@@ -290,6 +353,8 @@ def shortest_path_length(G, source=None, target=None, weight=None, method="dijks
             # Find paths from all nodes co-accessible to the target.
             if G.is_directed():
                 G = G.reverse(copy=False)
+                if callable(weight):
+                    weight = _reversed_weight(weight)
             if method == "unweighted":
                 path_length = nx.single_source_shortest_path_length
                 paths = path_length(G, target)
@@ -396,8 +461,10 @@ def average_shortest_path_length(G, weight=None, method=None):
 
     if method is None:
         method = "unweighted" if weight is None else "dijkstra"
-    if method not in supported_methods:
+    elif method not in supported_methods:
         raise ValueError(f"method not supported: {method}")
+    if weight is None:
+        method = "unweighted"
 
     n = len(G)
     # For the special case of the null graph, raise an exception, since
@@ -407,8 +474,19 @@ def average_shortest_path_length(G, weight=None, method=None):
             "the null graph has no paths, thus there is no average shortest path length"
         )
         raise nx.NetworkXPointlessConcept(msg)
-    # For the special case of the trivial graph, return zero immediately.
+    # For the special case of the trivial graph, return zero immediately
+    # unless a weighted negative self-loop makes shortest paths unbounded.
     if n == 1:
+        if method != "unweighted":
+            u = next(iter(G))
+            if u in G._adj[u]:
+                w = _effective_edge_weight(G, u, u, G._adj[u][u], weight)
+                if w is not None and w < 0:
+                    if method == "dijkstra":
+                        raise ValueError(
+                            "Contradictory paths found:", "negative weights?"
+                        )
+                    raise nx.NetworkXUnbounded("Negative cycle detected.")
         return 0
     # Shortest path length is undefined if the graph is not strongly connected.
     if G.is_directed() and not nx.is_strongly_connected(G):
@@ -416,6 +494,38 @@ def average_shortest_path_length(G, weight=None, method=None):
     # Shortest path length is undefined if the graph is not connected.
     if not G.is_directed() and not nx.is_connected(G):
         raise nx.NetworkXError("Graph is not connected.")
+
+    if method != "unweighted" and (callable(weight) or _has_special_weight(G, weight)):
+        if G.is_directed() or callable(weight):
+            H = nx.DiGraph()
+            H.add_nodes_from(G)
+            for u, nbrs in G._adj.items():
+                for v, data in nbrs.items():
+                    w = _effective_edge_weight(G, u, v, data, weight)
+                    if w is not None:
+                        H.add_edge(u, v, weight=w)
+            if not nx.is_strongly_connected(H):
+                raise nx.NetworkXError(
+                    "Graph is not strongly connected."
+                    if G.is_directed()
+                    else "Graph is not connected."
+                )
+        else:
+            H = nx.Graph()
+            H.add_nodes_from(G)
+            seen = set()
+            for u, nbrs in G._adj.items():
+                for v, data in nbrs.items():
+                    if v in seen:
+                        continue
+                    w = _effective_edge_weight(G, u, v, data, weight)
+                    if w is not None:
+                        H.add_edge(u, v, weight=w)
+                seen.add(u)
+            if not nx.is_connected(H):
+                raise nx.NetworkXError("Graph is not connected.")
+        G = H
+        weight = "weight"
 
     # Compute all-pairs shortest paths.
     def path_length(v):

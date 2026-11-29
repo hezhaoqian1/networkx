@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -482,6 +484,53 @@ class TestGenericPath:
         }
         assert got == {0: [[0]], 1: [[0, 1]], 2: [[0, 1, 2], [0, 2]]}
 
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    def test_shortest_path_target_directed_callable_weight(self, graph_cls, method):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=10)
+        G.add_edge(0, 2, weight=1)
+        G.add_edge(2, 1, weight=1)
+
+        seen_edges = []
+
+        def asymmetric_weight(u, v, d):
+            seen_edges.append((u, v))
+            if (u, v) == (0, 2):
+                return 100
+            if G.is_multigraph():
+                return min(attr["weight"] for attr in d.values())
+            return d["weight"]
+
+        paths = nx.shortest_path(G, target=1, weight=asymmetric_weight, method=method)
+        assert paths == {0: [0, 1], 1: [1], 2: [2, 1]}
+        assert seen_edges and all(G.has_edge(u, v) for u, v in seen_edges)
+
+        seen_edges.clear()
+        lengths = nx.shortest_path_length(
+            G, target=1, weight=asymmetric_weight, method=method
+        )
+        assert lengths == {0: 10, 1: 0, 2: 1}
+        assert seen_edges and all(G.has_edge(u, v) for u, v in seen_edges)
+
+        if method == "dijkstra":
+
+            def hide_edge(u, v, d):
+                if (u, v) == (0, 2):
+                    return None
+                if G.is_multigraph():
+                    return min(attr["weight"] for attr in d.values())
+                return d["weight"]
+
+            assert nx.shortest_path(G, target=1, weight=hide_edge, method=method) == {
+                0: [0, 1],
+                1: [1],
+                2: [2, 1],
+            }
+            assert nx.shortest_path_length(
+                G, target=1, weight=hide_edge, method=method
+            ) == {0: 10, 1: 0, 2: 1}
+
 
 class TestAverageShortestPathLength:
     def test_cycle_graph(self):
@@ -556,6 +605,162 @@ class TestAverageShortestPathLength:
             G = nx.path_graph(2)
             nx.average_shortest_path_length(G, weight="weight", method="SPAM")
 
+    def test_weight_none_explicit_method(self):
+        G = nx.path_graph(3)
+        G[0][1][None] = 100
+        G[1][2][None] = 100
+        for method in ("dijkstra", "bellman-ford", "floyd-warshall"):
+            ans = nx.average_shortest_path_length(G, weight=None, method=method)
+            assert ans == pytest.approx(4 / 3)
+        with pytest.raises(ValueError, match="method not supported"):
+            nx.average_shortest_path_length(G, weight=None, method="SPAM")
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph, nx.MultiDiGraph])
+    def test_single_node_negative_self_loop(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 0, weight=-1)
+        if G.is_multigraph():
+            G.add_edge(0, 0, weight=5)
+        for method in ("bellman-ford", "floyd-warshall", "floyd-warshall-numpy"):
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.average_shortest_path_length(G, weight="weight", method=method)
+        with pytest.raises(ValueError):
+            nx.average_shortest_path_length(G, weight="weight", method="dijkstra")
+        assert (
+            nx.average_shortest_path_length(G, weight=None, method="floyd-warshall")
+            == 0
+        )
+        assert (
+            nx.average_shortest_path_length(G, weight="weight", method="unweighted")
+            == 0
+        )
+
+        # Callable weight returning -1 vs None on 1-node self-loop
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.average_shortest_path_length(
+                G, weight=lambda u, v, d: -1, method="bellman-ford"
+            )
+        assert (
+            nx.average_shortest_path_length(
+                G, weight=lambda u, v, d: None, method="bellman-ford"
+            )
+            == 0
+        )
+
+        # Non-negative self-loop returns 0
+        G_pos = graph_cls()
+        G_pos.add_edge(0, 0, weight=2)
+        assert (
+            nx.average_shortest_path_length(
+                G_pos, weight="weight", method="bellman-ford"
+            )
+            == 0
+        )
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_callable_weight_and_hidden_disconnect(self, method):
+        G = nx.path_graph(3)
+
+        def hide_bridge(u, v, d):
+            return None if {u, v} == {0, 1} else 1
+
+        with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+            nx.average_shortest_path_length(G, weight=hide_bridge, method=method)
+
+        D = nx.cycle_graph(3, create_using=nx.DiGraph)
+
+        def hide_arc(u, v, d):
+            return None if (u, v) == (0, 1) else 1
+
+        with pytest.raises(nx.NetworkXError, match="Graph is not strongly connected"):
+            nx.average_shortest_path_length(D, weight=hide_arc, method=method)
+
+        C = nx.cycle_graph(4)
+        ans = nx.average_shortest_path_length(
+            C, weight=lambda u, v, d: 2 * d.get("weight", 1), method=method
+        )
+        assert ans == pytest.approx(8 / 3)
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    @pytest.mark.parametrize(
+        "special", [None, float("nan"), Decimal("sNaN"), float("inf")]
+    )
+    def test_special_edge_weights(self, method, special):
+        # Disconnecting edge with special weight raises NetworkXError
+        G = nx.path_graph(3)
+        G[0][1]["weight"] = special
+        G[1][2]["weight"] = 1
+        with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+            nx.average_shortest_path_length(G, weight="weight", method=method)
+
+        # Non-bridge chord with special weight is skipped cleanly
+        D = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+                (0, 2, {"weight": special}),
+            ]
+        )
+        assert nx.average_shortest_path_length(D, weight="weight", method=method) == (
+            pytest.approx(1.5)
+        )
+
+        # MultiGraph with one special parallel edge and one finite parallel edge
+        M = nx.MultiGraph()
+        M.add_edge(0, 1, weight=special)
+        M.add_edge(0, 1, weight=5)
+        M.add_edge(1, 2, weight=2)
+        assert nx.average_shortest_path_length(M, weight="weight", method=method) == (
+            pytest.approx(28 / 6)
+        )
+
+        # MultiGraph where all parallel edges on a bridge are special disconnects graph
+        M_disc = nx.MultiGraph()
+        M_disc.add_edge(0, 1, weight=special)
+        M_disc.add_edge(0, 1, weight=None)
+        M_disc.add_edge(1, 2, weight=2)
+        with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+            nx.average_shortest_path_length(M_disc, weight="weight", method=method)
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_undirected_asymmetric_callable_weight(self, method):
+        G = nx.path_graph(3)
+        M = nx.MultiGraph()
+        M.add_edge(0, 1, w=1)
+        M.add_edge(0, 1, w=10)
+        M.add_edge(1, 2, w=1)
+        M.add_edge(1, 2, w=10)
+
+        def asym_weight(u, v, d):
+            return 1 if u < v else 10
+
+        def multi_weight(u, v, d):
+            vals = [a["w"] for a in d.values()]
+            return min(vals) if u < v else max(vals)
+
+        ans = nx.average_shortest_path_length(G, weight=asym_weight, method=method)
+        assert ans == pytest.approx(44 / 6)
+        ans = nx.average_shortest_path_length(M, weight=multi_weight, method=method)
+        assert ans == pytest.approx(44 / 6)
+
+        def one_way(u, v, d):
+            return 1 if u < v else None
+
+        for graph in (G, M):
+            with pytest.raises(nx.NetworkXError, match="Graph is not connected."):
+                nx.average_shortest_path_length(graph, weight=one_way, method=method)
+
+    def test_undirected_asymmetric_callable_negative_cycle(self):
+        def neg_weight(u, v, d):
+            return 5 if u < v else -10
+
+        for graph in (nx.Graph([(0, 1)]), nx.MultiGraph([(0, 1)])):
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.average_shortest_path_length(
+                    graph, weight=neg_weight, method="bellman-ford"
+                )
+
 
 class TestAverageShortestPathLengthNumpy:
     @classmethod
@@ -579,3 +784,48 @@ class TestAverageShortestPathLengthNumpy:
             G, weight="weight", method="floyd-warshall-numpy"
         )
         np.testing.assert_almost_equal(ans, 4)
+
+    def test_numpy_callable_and_special_weights(self):
+        G = nx.path_graph(3)
+        G[0][1][None] = 100
+        G[1][2][None] = 100
+        ans = nx.average_shortest_path_length(
+            G, weight=None, method="floyd-warshall-numpy"
+        )
+        np.testing.assert_almost_equal(ans, 4 / 3)
+
+        C = nx.cycle_graph(4)
+        ans = nx.average_shortest_path_length(
+            C, weight=lambda u, v, d: 2, method="floyd-warshall-numpy"
+        )
+        np.testing.assert_almost_equal(ans, 8 / 3)
+
+        with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+            nx.average_shortest_path_length(
+                G,
+                weight=lambda u, v, d: None if {u, v} == {0, 1} else 1,
+                method="floyd-warshall-numpy",
+            )
+
+        for special in (None, float("nan"), float("inf")):
+            H = nx.path_graph(3)
+            H[0][1]["weight"] = special
+            H[1][2]["weight"] = 1
+            with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+                nx.average_shortest_path_length(
+                    H, weight="weight", method="floyd-warshall-numpy"
+                )
+
+        ans = nx.average_shortest_path_length(
+            G,
+            weight=lambda u, v, d: 1 if u < v else 10,
+            method="floyd-warshall-numpy",
+        )
+        np.testing.assert_almost_equal(ans, 44 / 6)
+
+        with pytest.raises(nx.NetworkXError, match="Graph is not connected."):
+            nx.average_shortest_path_length(
+                G,
+                weight=lambda u, v, d: 1 if u < v else None,
+                method="floyd-warshall-numpy",
+            )

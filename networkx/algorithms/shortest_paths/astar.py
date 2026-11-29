@@ -1,10 +1,11 @@
 """Shortest paths and path lengths using the A* ("A star") algorithm."""
 
+from decimal import InvalidOperation
 from heapq import heappop, heappush
 from itertools import count
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _weight_function
+from networkx.algorithms.shortest_paths.weighted import _is_nan, _weight_function
 
 __all__ = ["astar_path", "astar_path_length"]
 
@@ -102,6 +103,16 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
         def heuristic(u, v):
             return 0
 
+    if cutoff is not None:
+        if _is_nan(cutoff) or cutoff < 0:
+            raise nx.NetworkXNoPath(f"Node {target} not reachable from {source}")
+        if source == target:
+            h0 = heuristic(source, target)
+            if _is_nan(h0):
+                raise ValueError("Heuristic value cannot be NaN")
+            if h0 > cutoff:
+                raise nx.NetworkXNoPath(f"Node {target} not reachable from {source}")
+
     weight = _weight_function(G, weight)
 
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
@@ -148,8 +159,13 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
 
         for neighbor, w in G_succ[curnode].items():
             cost = weight(curnode, neighbor, w)
-            if cost is None:
+            if cost is None or _is_nan(cost):
                 continue
+            if cost < 0:
+                raise ValueError(
+                    f"Negative edge weight {cost} found; "
+                    "A* does not support negative edge weights."
+                )
             ncost = dist + cost
             if neighbor in enqueued:
                 qcost, h = enqueued[neighbor]
@@ -161,12 +177,21 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
                     continue
             else:
                 h = heuristic(neighbor, target)
+                if _is_nan(h):
+                    raise ValueError("Heuristic value cannot be NaN")
 
-            if cutoff and ncost + h > cutoff:
+            try:
+                fcost = ncost + h
+            except InvalidOperation:
+                raise ValueError("Heuristic value cannot be NaN") from None
+            if _is_nan(fcost):
+                raise ValueError("Heuristic value cannot be NaN")
+
+            if cutoff is not None and (ncost > cutoff or fcost > cutoff):
                 continue
 
             enqueued[neighbor] = ncost, h
-            heappush(queue, (ncost + h, next(c), neighbor, ncost, curnode))
+            heappush(queue, (fcost, next(c), neighbor, ncost, curnode))
 
     raise nx.NetworkXNoPath(f"Node {target} not reachable from {source}")
 
