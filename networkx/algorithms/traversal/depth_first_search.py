@@ -83,6 +83,10 @@ def dfs_edges(G, source=None, depth_limit=None, *, sort_neighbors=None):
         nodes = [source]
     if depth_limit is None:
         depth_limit = len(G)
+    if depth_limit <= 0:
+        if source is not None and source not in G:
+            raise nx.NetworkXError(f"The node {source} is not in the graph.")
+        return
 
     get_children = (
         G.neighbors
@@ -488,10 +492,14 @@ def dfs_labeled_edges(G, source=None, depth_limit=None, *, sort_neighbors=None):
         # edges for all components
         nodes = G
     else:
+        if source not in G:
+            raise nx.NetworkXError(f"The node {source} is not in the graph.")
         # edges for components with source
         nodes = [source]
     if depth_limit is None:
         depth_limit = len(G)
+    if depth_limit < 0:
+        return
 
     get_children = (
         G.neighbors
@@ -505,25 +513,26 @@ def dfs_labeled_edges(G, source=None, depth_limit=None, *, sort_neighbors=None):
             continue
         yield start, start, "forward"
         visited.add(start)
-        stack = [(start, get_children(start))]
-        depth_now = 1
-        while stack:
-            parent, children = stack[-1]
-            for child in children:
-                if child in visited:
-                    yield parent, child, "nontree"
-                else:
-                    yield parent, child, "forward"
-                    visited.add(child)
-                    if depth_now < depth_limit:
-                        stack.append((child, iter(get_children(child))))
-                        depth_now += 1
-                        break
+        if depth_limit > 0:
+            stack = [(start, get_children(start))]
+            depth_now = 1
+            while stack:
+                parent, children = stack[-1]
+                for child in children:
+                    if child in visited:
+                        yield parent, child, "nontree"
                     else:
-                        yield parent, child, "reverse-depth_limit"
-            else:
-                stack.pop()
-                depth_now -= 1
-                if stack:
-                    yield stack[-1][0], parent, "reverse"
+                        yield parent, child, "forward"
+                        visited.add(child)
+                        if depth_now < depth_limit:
+                            stack.append((child, iter(get_children(child))))
+                            depth_now += 1
+                            break
+                        else:
+                            yield parent, child, "reverse-depth_limit"
+                else:
+                    stack.pop()
+                    depth_now -= 1
+                    if stack:
+                        yield stack[-1][0], parent, "reverse"
         yield start, start, "reverse"

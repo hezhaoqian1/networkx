@@ -145,3 +145,39 @@ class TestEdgeBFS:
             (3, 1, 0, REVERSE),
         ]
         assert x == x_
+
+    @pytest.mark.parametrize(
+        "G, source",
+        [
+            (nx.Graph([(0, 1), (1, 2)]), None),
+            (nx.Graph(), None),
+            (nx.DiGraph(), None),
+            (nx.DiGraph([(0, 1)]), []),
+        ],
+    )
+    def test_orientation_invalid_undirected_and_empty(self, G, source):
+        with pytest.raises(nx.NetworkXError, match="invalid orientation"):
+            list(nx.edge_bfs(G, source, orientation="invalid"))
+
+    def test_source_none_bfs_order(self):
+        # Node insertion order differs from BFS distance order from node 0
+        G = nx.Graph()
+        G.add_nodes_from([0, 3, 1, 2, 4, 5])
+        nx.add_path(G, [0, 1, 2, 3])
+        G.add_edge(4, 5)
+        assert list(nx.edge_bfs(G)) == [(0, 1), (1, 2), (2, 3), (4, 5)]
+
+        D = nx.DiGraph()
+        D.add_nodes_from([0, 3, 1, 2])
+        nx.add_path(D, [0, 1, 2, 3])
+        assert list(nx.edge_bfs(D)) == [(0, 1), (1, 2), (2, 3)]
+
+        # Reverse orientation with source=None traverses in reverse-BFS order
+        D_rev = nx.DiGraph()
+        D_rev.add_nodes_from([3, 1, 2, 0])
+        nx.add_path(D_rev, [0, 1, 2, 3])
+        assert list(nx.edge_bfs(D_rev, orientation="reverse")) == [
+            (2, 3, REVERSE),
+            (1, 2, REVERSE),
+            (0, 1, REVERSE),
+        ]

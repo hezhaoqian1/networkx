@@ -98,6 +98,9 @@ def edge_dfs(G, source=None, orientation=None):
     :func:`~networkx.algorithms.traversal.depth_first_search.dfs_edges`
 
     """
+    if orientation not in (None, "original", "reverse", "ignore"):
+        raise nx.NetworkXError("invalid orientation argument.")
+
     nodes = list(G.nbunch_iter(source))
     if not nodes:
         return

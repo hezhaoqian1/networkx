@@ -112,6 +112,9 @@ def edge_bfs(G, source=None, orientation=None):
     edge_dfs
 
     """
+    if orientation not in (None, "original", "reverse", "ignore"):
+        raise nx.NetworkXError("invalid orientation argument.")
+
     nodes = list(G.nbunch_iter(source))
     if not nodes:
         return
@@ -166,20 +169,30 @@ def edge_bfs(G, source=None, orientation=None):
     check_reverse = directed and orientation in ("reverse", "ignore")
 
     # start BFS
-    visited_nodes = set(nodes)
     visited_edges = set()
-    queue = deque([(n, edges_from(n)) for n in nodes])
-    while queue:
-        parent, children_edges = queue.popleft()
-        for edge in children_edges:
-            if check_reverse and edge[-1] == REVERSE:
-                child = edge[0]
-            else:
-                child = edge[1]
-            if child not in visited_nodes:
-                visited_nodes.add(child)
-                queue.append((child, edges_from(child)))
-            edgeid = edge_id(edge)
-            if edgeid not in visited_edges:
-                visited_edges.add(edgeid)
-                yield edge
+    visited_nodes = set() if source is None else set(nodes)
+
+    def _bfs(queue):
+        while queue:
+            parent, children_edges = queue.popleft()
+            for edge in children_edges:
+                if check_reverse and edge[-1] == REVERSE:
+                    child = edge[0]
+                else:
+                    child = edge[1]
+                if child not in visited_nodes:
+                    visited_nodes.add(child)
+                    queue.append((child, edges_from(child)))
+                edgeid = edge_id(edge)
+                if edgeid not in visited_edges:
+                    visited_edges.add(edgeid)
+                    yield edge
+
+    if source is None:
+        for start in nodes:
+            if start in visited_nodes:
+                continue
+            visited_nodes.add(start)
+            yield from _bfs(deque([(start, edges_from(start))]))
+    else:
+        yield from _bfs(deque([(n, edges_from(n)) for n in nodes]))

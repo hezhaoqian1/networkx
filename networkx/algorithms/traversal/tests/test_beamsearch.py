@@ -23,3 +23,11 @@ def test_wide(width):
     G = nx.cycle_graph(4)
     edges = nx.bfs_beam_edges(G, source=0, value=lambda n: n, width=width)
     assert list(edges) == [(0, 3), (0, 1), (3, 2)]
+
+
+def test_width_zero_and_negative():
+    G = nx.cycle_graph(4)
+    assert list(nx.bfs_beam_edges(G, source=0, value=lambda n: n, width=0)) == []
+    for width in (-1, -5):
+        with pytest.raises(ValueError, match="non-negative"):
+            list(nx.bfs_beam_edges(G, source=0, value=lambda n: n, width=width))

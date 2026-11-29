@@ -129,3 +129,16 @@ class TestEdgeDFS:
             (3, 1, 0, REVERSE),
         ]
         assert x == x_
+
+    @pytest.mark.parametrize(
+        "G, source",
+        [
+            (nx.Graph([(0, 1), (1, 2)]), None),
+            (nx.Graph(), None),
+            (nx.DiGraph(), None),
+            (nx.DiGraph([(0, 1)]), []),
+        ],
+    )
+    def test_orientation_invalid_undirected_and_empty(self, G, source):
+        with pytest.raises(nx.NetworkXError, match="invalid orientation"):
+            list(edge_dfs(G, source, orientation="invalid"))

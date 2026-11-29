@@ -131,6 +131,40 @@ class TestBFS:
         answer = list(nx.bfs_labeled_edges(G, 0))
         assert expected == answer
 
+    @pytest.mark.parametrize("sources", [99, None])
+    def test_bfs_layers_missing_non_iterable_source(self, sources):
+        with pytest.raises(nx.NetworkXError):
+            next(nx.bfs_layers(self.G, sources=sources))
+
+    @pytest.mark.parametrize("sources", [99, None, "abc", ["abc"], [0, 99]])
+    def test_bfs_labeled_edges_missing_source(self, sources):
+        with pytest.raises(nx.NetworkXError):
+            next(nx.bfs_labeled_edges(self.G, sources=sources))
+
+    def test_bfs_labeled_edges_multigraph(self):
+        MG = nx.MultiGraph()
+        MG.add_edges_from([(0, 1), (0, 1), (0, 2), (1, 2), (1, 2), (2, 2), (2, 2)])
+        assert list(nx.bfs_labeled_edges(MG, 0)) == [
+            (0, 1, "tree"),
+            (0, 1, "forward"),
+            (0, 2, "tree"),
+            (1, 2, "level"),
+            (1, 2, "level"),
+            (2, 2, "level"),
+            (2, 2, "level"),
+        ]
+
+        MDG = nx.MultiDiGraph()
+        MDG.add_edges_from([(0, 1), (0, 1), (1, 0), (1, 0), (1, 1), (1, 1)])
+        assert list(nx.bfs_labeled_edges(MDG, 0)) == [
+            (0, 1, "tree"),
+            (0, 1, "forward"),
+            (1, 0, "reverse"),
+            (1, 0, "reverse"),
+            (1, 1, "level"),
+            (1, 1, "level"),
+        ]
+
 
 class TestBreadthLimitedSearch:
     @classmethod

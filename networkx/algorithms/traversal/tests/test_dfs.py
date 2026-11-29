@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 
 
@@ -305,3 +307,32 @@ class TestDepthLimitedSearch:
             (2, 7, "reverse"),
             (2, 2, "reverse"),
         ]
+
+    def test_dls_depth_limit_zero(self):
+        assert list(nx.dfs_edges(self.G, source=0, depth_limit=0)) == []
+        assert list(nx.dfs_edges(self.D, depth_limit=0)) == []
+        assert list(nx.dfs_labeled_edges(self.G, source=0, depth_limit=0)) == [
+            (0, 0, "forward"),
+            (0, 0, "reverse"),
+        ]
+        assert list(nx.dfs_labeled_edges(self.D, depth_limit=0)) == [
+            (n, n, d) for n in self.D for d in ("forward", "reverse")
+        ]
+        assert list(nx.dfs_preorder_nodes(self.G, source=0, depth_limit=0)) == [0]
+        assert list(nx.dfs_postorder_nodes(self.G, source=0, depth_limit=0)) == [0]
+        assert list(nx.dfs_tree(self.G, source=0, depth_limit=0).edges()) == []
+
+    def test_dls_depth_limit_negative(self):
+        assert list(nx.dfs_edges(self.G, source=0, depth_limit=-1)) == []
+        assert list(nx.dfs_edges(self.D, depth_limit=-1)) == []
+        assert list(nx.dfs_labeled_edges(self.G, source=0, depth_limit=-1)) == []
+        assert list(nx.dfs_labeled_edges(self.D, depth_limit=-1)) == []
+        assert list(nx.dfs_preorder_nodes(self.G, source=0, depth_limit=-1)) == []
+        assert list(nx.dfs_postorder_nodes(self.G, source=0, depth_limit=-1)) == []
+
+    @pytest.mark.parametrize("depth_limit", [None, 0, -1])
+    def test_dls_missing_source(self, depth_limit):
+        with pytest.raises(nx.NetworkXError):
+            next(nx.dfs_edges(self.G, source=999, depth_limit=depth_limit))
+        with pytest.raises(nx.NetworkXError):
+            next(nx.dfs_labeled_edges(self.G, source=999, depth_limit=depth_limit))

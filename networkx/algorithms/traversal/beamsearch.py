@@ -64,6 +64,8 @@ def bfs_beam_edges(G, source, value, width=None):
 
     if width is None:
         width = len(G)
+    elif width < 0:
+        raise ValueError(f"width must be non-negative, got {width}")
 
     def successors(v):
         """Returns a list of the best neighbors of a node.

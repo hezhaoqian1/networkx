@@ -458,13 +458,17 @@ def bfs_layers(G, sources):
     """
     if sources in G:
         sources = [sources]
+    else:
+        try:
+            sources = list(sources)
+        except TypeError as err:
+            raise nx.NetworkXError(f"The node {sources} is not in the graph.") from err
+        for source in sources:
+            if source not in G:
+                raise nx.NetworkXError(f"The node {source} is not in the graph.")
 
     visited = set(sources)
     current_layer = list(visited)
-
-    for source in current_layer:
-        if source not in G:
-            raise nx.NetworkXError(f"The node {source} is not in the graph.")
 
     # this is basically BFS, except that the current layer only stores the nodes at
     # same distance from sources at each iteration
@@ -528,8 +532,26 @@ def bfs_labeled_edges(G, sources):
     """
     if sources in G:
         sources = [sources]
+    else:
+        try:
+            sources = list(sources)
+        except TypeError as err:
+            raise nx.NetworkXError(f"The node {sources} is not in the graph.") from err
+        for source in sources:
+            if source not in G:
+                raise nx.NetworkXError(f"The node {source} is not in the graph.")
 
     neighbors = G._adj
+    if G.is_multigraph():
+
+        def _multigraph_neighbors(u):
+            for v, keydict in neighbors[u].items():
+                for _ in keydict:
+                    yield v
+
+        adj_iter = _multigraph_neighbors
+    else:
+        adj_iter = neighbors.__getitem__
     directed = G.is_directed()
     visited = set()
     visit = visited.discard if directed else visited.add
@@ -543,7 +565,7 @@ def bfs_labeled_edges(G, sources):
     pop = queue.popleft
     while queue:
         u, du = pop()
-        for v in neighbors[u]:
+        for v in adj_iter(u):
             if v not in depth:
                 depth[v] = dv = du + 1
                 push((v, dv))
