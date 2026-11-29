@@ -5,6 +5,8 @@ from networkx.algorithms.centrality.flow_matrix import (
     CGInverseLaplacian,
     FullInverseLaplacian,
     SuperLUInverseLaplacian,
+    _edge_weight,
+    _laplacian_matrix,
     flow_matrix_row,
 )
 from networkx.utils import (
@@ -141,11 +143,13 @@ def approximate_current_flow_betweenness_centrality(
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
     H = nx.relabel_nodes(G, dict(zip(ordering, range(n))))
-    L = nx.laplacian_matrix(H, nodelist=range(n), weight=weight).asformat("csc")
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
+    L = _laplacian_matrix(H, nodelist=range(n), weight=weight)
     L = L.astype(dtype)
     C = solvername[solver](L, dtype=dtype)  # initialize solver
     betweenness = dict.fromkeys(H, 0.0)
     cstar2k = cstar / (2 * k)
+    is_multigraph = H.is_multigraph()
     for _ in range(k):
         s, t = pair = seed.sample(range(n), 2)
         b = np.zeros(n, dtype=dtype)
@@ -155,8 +159,10 @@ def approximate_current_flow_betweenness_centrality(
         for v in H:
             if v in pair:
                 continue
-            for nbr in H[v]:
-                w = H[v][nbr].get(weight, 1.0)
+            for nbr, ed in H[v].items():
+                if nbr == v:
+                    continue
+                w = _edge_weight(ed, weight, is_multigraph)
                 betweenness[v] += float(w * np.abs(p[v] - p[nbr]) * cstar2k)
     if normalized:
         factor = 1.0
@@ -244,10 +250,13 @@ def current_flow_betweenness_centrality(
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
     N = G.number_of_nodes()
+    if N < 3:
+        return dict.fromkeys(G, 0.0)
     ordering = list(reverse_cuthill_mckee_ordering(G))
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
     H = nx.relabel_nodes(G, dict(zip(ordering, range(N))))
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
     betweenness = dict.fromkeys(H, 0.0)  # b[n]=0 for n in H
     for row, (s, t) in flow_matrix_row(H, weight=weight, dtype=dtype, solver=solver):
         pos = dict(zip(row.argsort()[::-1], range(N)))
@@ -282,7 +291,8 @@ def edge_current_flow_betweenness_centrality(
 
     normalized : bool, optional (default=True)
       If True the betweenness values are normalized by 2/[(n-1)(n-2)] where
-      n is the number of nodes in G.
+      n is the number of nodes in G (for ``n == 2``, normalized betweenness is
+      1.0 for the edge between the two nodes).
 
     weight : string or None, optional (default=None)
       Key for edge data used as the edge weight.
@@ -345,14 +355,17 @@ def edge_current_flow_betweenness_centrality(
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
     N = G.number_of_nodes()
+    if N == 1:
+        return {(u, v): 0.0 for u, v in G.edges()}
     ordering = list(reverse_cuthill_mckee_ordering(G))
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
     H = nx.relabel_nodes(G, dict(zip(ordering, range(N))))
     edges = (tuple(sorted((u, v))) for u, v in H.edges())
     betweenness = dict.fromkeys(edges, 0.0)
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
     if normalized:
-        nb = (N - 1.0) * (N - 2.0)  # normalization factor
+        nb = (N - 1.0) * (N - 2.0) if N > 2 else 1.0  # normalization factor
     else:
         nb = 2.0
     for row, (e) in flow_matrix_row(H, weight=weight, dtype=dtype, solver=solver):

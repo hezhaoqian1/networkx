@@ -342,3 +342,37 @@ class TestLoadCentrality:
         }
         for n in G.edges():
             assert c[n] == pytest.approx(d[n], abs=1e-3)
+
+    def test_load_centrality_non_comparable_nodes(self):
+        G = nx.Graph([(0, 1), (0, "a"), (1, 2), ("a", 2)])
+        got_unnorm = nx.load_centrality(G, normalized=False)
+        expected_unnorm = {0: 1.0, 1: 1.0, "a": 1.0, 2: 1.0}
+        assert got_unnorm == pytest.approx(expected_unnorm, abs=1e-7)
+
+        got_norm = nx.load_centrality(G, normalized=True)
+        expected_norm = {n: 1.0 / 6.0 for n in G}
+        assert got_norm == pytest.approx(expected_norm, abs=1e-7)
+
+        assert nx.load_centrality(G, v="a", normalized=False) == pytest.approx(
+            1.0, abs=1e-7
+        )
+
+    def test_load_centrality_weighted_direct_and_multihop_tie(self):
+        G = nx.Graph()
+        G.add_edge(0, 2, weight=2)
+        G.add_edge(0, 1, weight=1)
+        G.add_edge(1, 2, weight=1)
+
+        got_unnorm = nx.load_centrality(G, weight="weight", normalized=False)
+        expected_unnorm = {0: 0.0, 1: 1.0, 2: 0.0}
+        assert got_unnorm == pytest.approx(expected_unnorm, abs=1e-7)
+
+        bc_unnorm = nx.betweenness_centrality(G, weight="weight", normalized=False)
+        assert got_unnorm == pytest.approx(
+            {n: 2.0 * v for n, v in bc_unnorm.items()}, abs=1e-7
+        )
+
+        got_norm = nx.load_centrality(G, weight="weight", normalized=True)
+        bc_norm = nx.betweenness_centrality(G, weight="weight", normalized=True)
+        assert got_norm == pytest.approx({0: 0.0, 1: 0.5, 2: 0.0}, abs=1e-7)
+        assert got_norm == pytest.approx(bc_norm, abs=1e-7)

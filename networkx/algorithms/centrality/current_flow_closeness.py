@@ -5,6 +5,7 @@ from networkx.algorithms.centrality.flow_matrix import (
     CGInverseLaplacian,
     FullInverseLaplacian,
     SuperLUInverseLaplacian,
+    _laplacian_matrix,
 )
 from networkx.utils import not_implemented_for, reverse_cuthill_mckee_ordering
 
@@ -82,8 +83,9 @@ def current_flow_closeness_centrality(G, weight=None, dtype=float, solver="lu"):
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
     H = nx.relabel_nodes(G, dict(zip(ordering, range(N))))
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
     betweenness = dict.fromkeys(H, 0.0)  # b[n]=0 for n in H
-    L = nx.laplacian_matrix(H, nodelist=range(N), weight=weight).asformat("csc")
+    L = _laplacian_matrix(H, nodelist=range(N), weight=weight)
     L = L.astype(dtype)
     C2 = solvername[solver](L, width=1, dtype=dtype)  # initialize solver
     for v in H:

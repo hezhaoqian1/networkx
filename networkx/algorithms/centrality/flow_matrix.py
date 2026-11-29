@@ -3,6 +3,23 @@
 import networkx as nx
 
 
+def _edge_weight(ed, weight, is_multigraph):
+    if is_multigraph:
+        if weight is None:
+            return float(len(ed))
+        return sum(d.get(weight, 1.0) for d in ed.values())
+    return 1.0 if weight is None else ed.get(weight, 1.0)
+
+
+def _laplacian_matrix(G, nodelist, weight):
+    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+        U = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
+        U.add_nodes_from(G)
+        U.add_edges_from(G.edges())
+        G = U
+    return nx.laplacian_matrix(G, nodelist=nodelist, weight=weight).asformat("csc")
+
+
 @nx._dispatchable(edge_attrs="weight")
 def flow_matrix_row(G, weight=None, dtype=float, solver="lu"):
     # Generate a row of the current-flow matrix
@@ -13,15 +30,19 @@ def flow_matrix_row(G, weight=None, dtype=float, solver="lu"):
         "lu": SuperLUInverseLaplacian,
         "cg": CGInverseLaplacian,
     }
+    if nx.number_of_selfloops(G):
+        G = G.copy()
+        G.remove_edges_from(list(nx.selfloop_edges(G)))
     n = G.number_of_nodes()
-    L = nx.laplacian_matrix(G, nodelist=range(n), weight=weight).asformat("csc")
+    L = _laplacian_matrix(G, nodelist=range(n), weight=weight)
     L = L.astype(dtype)
     C = solvername[solver](L, dtype=dtype)  # initialize solver
     w = C.w  # w is the Laplacian matrix width
     # row-by-row flow matrix
-    for u, v in sorted(sorted((u, v)) for u, v in G.edges()):
+    is_multigraph = G.is_multigraph()
+    for u, v in sorted((u, v) for u, nbrs in G.adj.items() for v in nbrs if u < v):
         B = np.zeros(w, dtype=dtype)
-        c = G[u][v].get(weight, 1.0)
+        c = _edge_weight(G.adj[u][v], weight, is_multigraph)
         B[u % w] = c
         B[v % w] = -c
         # get only the rows needed in the inverse laplacian

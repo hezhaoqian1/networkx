@@ -51,6 +51,95 @@ class TestFlowClosenessCentrality:
         b = nx.current_flow_closeness_centrality(G)
         assert b == pytest.approx(answer, abs=1e-7)
 
+    def test_cfc_selfloop_inf_nan_and_none_key(self):
+        # P3 with inf/nan weighted self-loops should match loopless P3
+        base_p3 = nx.path_graph(3)
+        expected_p3 = nx.current_flow_closeness_centrality(base_p3)
+        for bad_w in (float("inf"), float("nan")):
+            G = nx.path_graph(3)
+            G.add_edge(1, 1, weight=bad_w)
+            for weight in (None, "weight"):
+                for solver in ("full", "lu", "cg"):
+                    got = nx.current_flow_closeness_centrality(
+                        G, weight=weight, solver=solver
+                    )
+                    assert got == pytest.approx(expected_p3, abs=1e-7)
+
+        # C4 with None-keyed edge attribute must ignore it when weight=None
+        base_c4 = nx.cycle_graph(4)
+        expected_c4 = nx.current_flow_closeness_centrality(base_c4, weight=None)
+        G_none = nx.cycle_graph(4)
+        G_none[0][1][None] = 5.0
+        for solver in ("full", "lu", "cg"):
+            got = nx.current_flow_closeness_centrality(
+                G_none, weight=None, solver=solver
+            )
+            assert got == pytest.approx(expected_c4, abs=1e-7)
+
+        # MultiGraph parallel weights should match summed simple Graph
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, weight=2.0)
+        MG.add_edge(0, 1, weight=3.0)
+        MG.add_edge(1, 2, weight=4.0)
+        MG.add_edge(2, 0, weight=1.0)
+        MG.add_edge(1, 1, weight=float("inf"))
+        S_w = nx.Graph(
+            [(0, 1, {"weight": 5.0}), (1, 2, {"weight": 4.0}), (2, 0, {"weight": 1.0})]
+        )
+        S_u = nx.Graph(
+            [(0, 1, {"weight": 2.0}), (1, 2, {"weight": 1.0}), (2, 0, {"weight": 1.0})]
+        )
+        assert nx.current_flow_closeness_centrality(
+            MG, weight="weight"
+        ) == pytest.approx(
+            nx.current_flow_closeness_centrality(S_w, weight="weight"), abs=1e-7
+        )
+        assert nx.current_flow_closeness_centrality(MG, weight=None) == pytest.approx(
+            nx.current_flow_closeness_centrality(S_u, weight="weight"), abs=1e-7
+        )
+
+    def test_cfc_weight_none_passes_genuine_none_to_laplacian(self, monkeypatch):
+        orig = nx.laplacian_matrix
+        seen_weights = []
+
+        def spy(G, nodelist=None, weight="weight"):
+            seen_weights.append(weight)
+            return orig(G, nodelist=nodelist, weight=weight)
+
+        monkeypatch.setattr(nx, "laplacian_matrix", spy)
+
+        base = nx.cycle_graph(4)
+        expected = nx.current_flow_closeness_centrality(base, weight=None)
+        seen_weights.clear()
+
+        G = nx.cycle_graph(4)
+        G[0][1]["weight"] = 100.0
+        got_w = nx.current_flow_closeness_centrality(G, weight=None)
+        assert got_w == pytest.approx(expected, abs=1e-7)
+        assert seen_weights == [None]
+
+        seen_weights.clear()
+        G[0][1][None] = 100.0
+        got = nx.current_flow_closeness_centrality(G, weight=None)
+        assert got == pytest.approx(expected, abs=1e-7)
+        assert seen_weights == [None]
+
+        seen_weights.clear()
+        MG_clean = nx.MultiGraph([(0, 1), (0, 1), (1, 2), (2, 3), (3, 0)])
+        expected_mg = nx.current_flow_closeness_centrality(MG_clean, weight=None)
+        seen_weights.clear()
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, weight=100.0)
+        MG[0][1][0][None] = 100.0
+        MG.add_edge(0, 1, weight=50.0)
+        MG.add_edge(1, 2, weight=100.0)
+        MG.add_edge(2, 3, weight=100.0)
+        MG.add_edge(3, 0, weight=100.0)
+        got_mg = nx.current_flow_closeness_centrality(MG, weight=None)
+        assert got_mg == pytest.approx(expected_mg, abs=1e-7)
+        assert seen_weights == [None]
+
 
 class TestWeightedFlowClosenessCentrality:
     pass

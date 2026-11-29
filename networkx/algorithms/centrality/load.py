@@ -105,9 +105,7 @@ def _node_betweenness(G, source, cutoff=False, normalized=True, weight=None):
         (pred, length) = nx.dijkstra_predecessor_and_distance(G, source, cutoff, weight)
 
     # order the nodes by path length
-    onodes = [(l, vert) for (vert, l) in length.items()]
-    onodes.sort()
-    onodes[:] = [vert for (l, vert) in onodes if l > 0]
+    onodes = [vert for vert, l in sorted(length.items(), key=itemgetter(1)) if l > 0]
 
     # initialize betweenness
     between = {}.fromkeys(length, 1.0)
@@ -117,8 +115,8 @@ def _node_betweenness(G, source, cutoff=False, normalized=True, weight=None):
         if v in pred:
             num_paths = len(pred[v])  # Discount betweenness if more than
             for x in pred[v]:  # one shortest path.
-                if x == source:  # stop if hit source because all remaining v
-                    break  # also have pred[v]==[source]
+                if x == source:  # do not add load to source
+                    continue
                 between[x] += between[v] / num_paths
     #  remove source
     for v in between:

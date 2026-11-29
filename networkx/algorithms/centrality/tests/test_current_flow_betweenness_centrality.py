@@ -257,3 +257,237 @@ def test_unconnected_graphs_betweenness_centrality(centrality_func):
     G.add_node(5)
     with pytest.raises(nx.NetworkXError, match="Graph not connected"):
         centrality_func(G)
+
+
+def test_cfbc_selfloops():
+    base = nx.path_graph(4)
+    expected_node = nx.current_flow_betweenness_centrality(base, normalized=True)
+    expected_edge = edge_current_flow(base, normalized=True)
+
+    for weight_arg, loop_attrs in [
+        (None, {}),
+        ("weight", {"weight": 10.0}),
+        ("weight", {"weight": float("inf")}),
+        ("weight", {"weight": float("nan")}),
+    ]:
+        G = nx.path_graph(4)
+        G.add_edge(1, 1, **loop_attrs)
+
+        got_node = nx.current_flow_betweenness_centrality(
+            G, normalized=True, weight=weight_arg
+        )
+        assert got_node == pytest.approx(expected_node, abs=1e-7)
+
+        got_approx = approximate_cfbc(
+            G, normalized=True, weight=weight_arg, epsilon=0.05, seed=42
+        )
+        for n in G:
+            assert got_approx[n] == pytest.approx(expected_node[n], abs=0.1)
+
+        got_edge = edge_current_flow(G, normalized=True, weight=weight_arg)
+        assert got_edge[(1, 1)] == 0.0
+        assert len(got_edge) == len(expected_edge) + 1
+        for (u, v), val in expected_edge.items():
+            assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+                val, abs=1e-7
+            )
+
+    # Single node with self-loop must not raise ZeroDivisionError
+    G_loop = nx.Graph([(0, 0)])
+    assert nx.current_flow_betweenness_centrality(G_loop, normalized=True) == {0: 0.0}
+    assert nx.current_flow_betweenness_centrality(G_loop, normalized=False) == {0: 0.0}
+    assert approximate_cfbc(G_loop, normalized=True, seed=42) == {0: 0.0}
+    assert edge_current_flow(G_loop, normalized=True) == {(0, 0): 0.0}
+    assert edge_current_flow(G_loop, normalized=False) == {(0, 0): 0.0}
+
+
+def test_cfbc_multigraph():
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key="weight", weight=2.0)
+    MG.add_edge(0, 1, key="second", weight=3.0)
+    MG.add_edge(1, 2, weight=4.0)
+    MG.add_edge(2, 3)
+    MG.add_edge(2, 3, weight=2.0)
+    MG.add_edge(3, 0, weight=1.5)
+    MG.add_edge(0, 2, weight=2.5)
+
+    S_weighted = nx.Graph(
+        [
+            (0, 1, {"weight": 5.0}),
+            (1, 2, {"weight": 4.0}),
+            (2, 3, {"weight": 3.0}),
+            (3, 0, {"weight": 1.5}),
+            (0, 2, {"weight": 2.5}),
+        ]
+    )
+    S_unweighted = nx.Graph(
+        [
+            (0, 1, {"weight": 2.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 3, {"weight": 2.0}),
+            (3, 0, {"weight": 1.0}),
+            (0, 2, {"weight": 1.0}),
+        ]
+    )
+
+    for mg_weight, simple_G in (("weight", S_weighted), (None, S_unweighted)):
+        expected_node = nx.current_flow_betweenness_centrality(
+            simple_G, normalized=True, weight="weight"
+        )
+        expected_edge = edge_current_flow(simple_G, normalized=True, weight="weight")
+        for solver in ("full", "lu", "cg"):
+            got_node = nx.current_flow_betweenness_centrality(
+                MG, normalized=True, weight=mg_weight, solver=solver
+            )
+            assert got_node == pytest.approx(expected_node, abs=1e-7)
+
+            got_edge = edge_current_flow(
+                MG, normalized=True, weight=mg_weight, solver=solver
+            )
+            assert len(got_edge) == len(expected_edge)
+            for (u, v), val in expected_edge.items():
+                assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+                    val, abs=1e-7
+                )
+
+            got_approx = approximate_cfbc(
+                MG,
+                normalized=True,
+                weight=mg_weight,
+                solver=solver,
+                epsilon=0.05,
+                seed=42,
+            )
+            for n in MG:
+                assert got_approx[n] == pytest.approx(expected_node[n], abs=0.1)
+
+
+def test_cfbc_none_key_attr_weight_none():
+    base = nx.cycle_graph(4)
+    G = nx.cycle_graph(4)
+    G[0][1][None] = 5.0
+
+    expected_node = nx.current_flow_betweenness_centrality(base, weight=None)
+    expected_edge = edge_current_flow(base, weight=None)
+    expected_approx = approximate_cfbc(base, weight=None, epsilon=0.05, seed=42)
+
+    assert nx.current_flow_betweenness_centrality(G, weight=None) == pytest.approx(
+        expected_node, abs=1e-7
+    )
+    got_edge = edge_current_flow(G, weight=None)
+    for (u, v), val in expected_edge.items():
+        assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+            val, abs=1e-7
+        )
+    assert approximate_cfbc(G, weight=None, epsilon=0.05, seed=42) == pytest.approx(
+        expected_approx, abs=1e-7
+    )
+
+
+def test_cfbc_small_graphs():
+    G1 = nx.empty_graph(1)
+    G1_loop = nx.Graph([(0, 0)])
+    G2 = nx.path_graph(2)
+
+    for solver in ("full", "lu", "cg"):
+        for normalized in (True, False):
+            assert nx.current_flow_betweenness_centrality(
+                G1, normalized=normalized, solver=solver
+            ) == {0: 0.0}
+            assert nx.current_flow_betweenness_centrality(
+                G1_loop, normalized=normalized, solver=solver
+            ) == {0: 0.0}
+            assert nx.current_flow_betweenness_centrality(
+                G2, normalized=normalized, solver=solver
+            ) == {0: 0.0, 1: 0.0}
+
+            assert edge_current_flow(G1, normalized=normalized, solver=solver) == {}
+            assert edge_current_flow(G1_loop, normalized=normalized, solver=solver) == {
+                (0, 0): 0.0
+            }
+
+            got_e2 = edge_current_flow(G2, normalized=normalized, solver=solver)
+            expected_e2 = 1.0 if normalized else 0.5
+            assert len(got_e2) == 1
+            assert got_e2.get((0, 1), got_e2.get((1, 0))) == pytest.approx(
+                expected_e2, abs=1e-7
+            )
+
+
+def test_cfbc_weight_none_passes_genuine_none_to_laplacian(monkeypatch):
+    from networkx.algorithms.centrality.flow_matrix import flow_matrix_row
+
+    orig = nx.laplacian_matrix
+    seen_weights = []
+
+    def spy(G, nodelist=None, weight="weight"):
+        seen_weights.append(weight)
+        return orig(G, nodelist=nodelist, weight=weight)
+
+    monkeypatch.setattr(nx, "laplacian_matrix", spy)
+
+    # Simple graph with both "weight" and None-keyed edge attributes
+    base = nx.cycle_graph(4)
+    expected_rows = list(flow_matrix_row(base, weight=None))
+    expected_node = nx.current_flow_betweenness_centrality(base, weight=None)
+    expected_edge = edge_current_flow(base, weight=None)
+    expected_approx = approximate_cfbc(base, weight=None, epsilon=0.05, seed=42)
+
+    G = nx.cycle_graph(4)
+    G[0][1]["weight"] = 100.0
+    G[1][2]["weight"] = 50.0
+
+    for add_none_key in (False, True):
+        if add_none_key:
+            G[0][1][None] = 100.0
+
+        seen_weights.clear()
+        got_rows = list(flow_matrix_row(G, weight=None))
+        got_node = nx.current_flow_betweenness_centrality(G, weight=None)
+        got_edge = edge_current_flow(G, weight=None)
+        got_approx = approximate_cfbc(G, weight=None, epsilon=0.05, seed=42)
+
+        assert len(seen_weights) == 4
+        assert all(w is None for w in seen_weights)
+        for (r_got, e_got), (r_exp, e_exp) in zip(got_rows, expected_rows):
+            assert e_got == e_exp
+            assert r_got == pytest.approx(r_exp, abs=1e-7)
+        assert got_node == pytest.approx(expected_node, abs=1e-7)
+        for (u, v), val in expected_edge.items():
+            assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+                val, abs=1e-7
+            )
+        assert got_approx == pytest.approx(expected_approx, abs=1e-7)
+
+    # MultiGraph with parallel edges carrying both "weight" and None-keyed attributes
+    MG_clean = nx.MultiGraph([(0, 1), (0, 1), (1, 2), (2, 3), (3, 0)])
+    exp_mg_rows = list(flow_matrix_row(MG_clean, weight=None))
+    exp_mg_node = nx.current_flow_betweenness_centrality(MG_clean, weight=None)
+    exp_mg_edge = edge_current_flow(MG_clean, weight=None)
+    exp_mg_approx = approximate_cfbc(MG_clean, weight=None, epsilon=0.05, seed=42)
+
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, weight=100.0)
+    MG[0][1][0][None] = 100.0
+    MG.add_edge(0, 1, weight=50.0)
+    MG.add_edge(1, 2, weight=100.0)
+    MG.add_edge(2, 3, weight=100.0)
+    MG.add_edge(3, 0, weight=100.0)
+
+    seen_weights.clear()
+    got_mg_rows = list(flow_matrix_row(MG, weight=None))
+    got_mg_node = nx.current_flow_betweenness_centrality(MG, weight=None)
+    got_mg_edge = edge_current_flow(MG, weight=None)
+    got_mg_approx = approximate_cfbc(MG, weight=None, epsilon=0.05, seed=42)
+
+    assert len(seen_weights) == 4
+    assert all(w is None for w in seen_weights)
+    for (r_got, e_got), (r_exp, e_exp) in zip(got_mg_rows, exp_mg_rows):
+        assert e_got == e_exp
+        assert r_got == pytest.approx(r_exp, abs=1e-7)
+    assert got_mg_node == pytest.approx(exp_mg_node, abs=1e-7)
+    for (u, v), val in exp_mg_edge.items():
+        assert got_mg_edge.get((u, v), got_mg_edge.get((v, u))) == pytest.approx(
+            val, abs=1e-7
+        )
+    assert got_mg_approx == pytest.approx(exp_mg_approx, abs=1e-7)
