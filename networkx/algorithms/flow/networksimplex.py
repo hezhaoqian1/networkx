@@ -4,11 +4,31 @@ Minimum cost flow algorithms on directed connected graphs.
 
 __all__ = ["network_simplex"]
 
+from decimal import Decimal
 from itertools import chain, islice, repeat
 from math import ceil, sqrt
+from numbers import Integral, Rational, Real
 
 import networkx as nx
 from networkx.utils import not_implemented_for
+
+
+def _normalize_number(x):
+    """Normalize numeric scalars to native Python int/float when appropriate."""
+    if type(x) is int or type(x) is float:
+        return x
+    if isinstance(x, Integral):
+        return int(x)
+    if isinstance(x, Real) and not isinstance(x, Rational):
+        return float(x)
+    return x
+
+
+def _is_nan(x):
+    """Return True if x is NaN (including Decimal signaling/quiet NaN)."""
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return x != x
 
 
 class _DataEssentialsAndFunctions:
@@ -19,7 +39,7 @@ class _DataEssentialsAndFunctions:
         self.node_list = list(G)  # nodes
         self.node_indices = {u: i for i, u in enumerate(self.node_list)}  # node indices
         self.node_demands = [
-            G.nodes[u].get(demand, 0) for u in self.node_list
+            _normalize_number(G.nodes[u].get(demand, 0)) for u in self.node_list
         ]  # node demands
 
         self.edge_sources = []  # edge sources
@@ -36,15 +56,21 @@ class _DataEssentialsAndFunctions:
             edges = G.edges(data=True, keys=True)
 
         inf = float("inf")
-        edges = (e for e in edges if e[0] != e[1] and e[-1].get(capacity, inf) != 0)
-        for i, e in enumerate(edges):
+        i = 0
+        for e in edges:
+            if e[0] == e[1]:
+                continue
+            c = _normalize_number(e[-1].get(capacity, inf))
+            if not _is_nan(c) and c == 0:
+                continue
             self.edge_sources.append(self.node_indices[e[0]])
             self.edge_targets.append(self.node_indices[e[1]])
             if multigraph:
                 self.edge_keys.append(e[2])
             self.edge_indices[e[:-1]] = i
-            self.edge_capacities.append(e[-1].get(capacity, inf))
-            self.edge_weights.append(e[-1].get(weight, 0))
+            self.edge_capacities.append(c)
+            self.edge_weights.append(_normalize_number(e[-1].get(weight, 0)))
+            i += 1
 
         # spanning tree specific data to be initialized
 
@@ -289,10 +315,7 @@ class _DataEssentialsAndFunctions:
             # Find the first edge with the lowest reduced cost.
             i = min(edges, key=self.reduced_cost)
             c = self.reduced_cost(i)
-            if c >= 0:
-                # No entering edge found in the current block.
-                m += 1
-            else:
+            if c < 0:
                 # Entering edge found.
                 if self.edge_flow[i] == 0:
                     p = self.edge_sources[i]
@@ -302,6 +325,11 @@ class _DataEssentialsAndFunctions:
                     q = self.edge_sources[i]
                 yield i, p, q
                 m = 0
+            elif c != c:
+                raise nx.NetworkXError("NaN reduced cost encountered")
+            else:
+                # No entering edge found in the current block.
+                m += 1
         # All edges have nonnegative reduced costs. The current flow is
         # optimal.
 
@@ -511,18 +539,31 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
 
     inf = float("inf")
     for u, d in zip(DEAF.node_list, DEAF.node_demands):
+        if _is_nan(d):
+            raise nx.NetworkXError(f"node {u!r} has NaN demand")
         if abs(d) == inf:
             raise nx.NetworkXError(f"node {u!r} has infinite demand")
     for e, w in zip(DEAF.edge_indices, DEAF.edge_weights):
+        if _is_nan(w):
+            raise nx.NetworkXError(f"edge {e!r} has NaN weight")
         if abs(w) == inf:
             raise nx.NetworkXError(f"edge {e!r} has infinite weight")
+    for e, c in zip(DEAF.edge_indices, DEAF.edge_capacities):
+        if _is_nan(c):
+            raise nx.NetworkXError(f"edge {e!r} has NaN capacity")
     if not multigraph:
         edges = nx.selfloop_edges(G, data=True)
     else:
         edges = nx.selfloop_edges(G, data=True, keys=True)
     for e in edges:
-        if abs(e[-1].get(weight, 0)) == inf:
+        w = _normalize_number(e[-1].get(weight, 0))
+        if _is_nan(w):
+            raise nx.NetworkXError(f"edge {e[:-1]!r} has NaN weight")
+        if abs(w) == inf:
             raise nx.NetworkXError(f"edge {e[:-1]!r} has infinite weight")
+        c = _normalize_number(e[-1].get(capacity, inf))
+        if _is_nan(c):
+            raise nx.NetworkXError(f"edge {e[:-1]!r} has NaN capacity")
 
     ###########################################################################
     # Quick Infeasibility Detection
@@ -538,7 +579,7 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
     else:
         edges = nx.selfloop_edges(G, data=True, keys=True)
     for e in edges:
-        if e[-1].get(capacity, inf) < 0:
+        if _normalize_number(e[-1].get(capacity, inf)) < 0:
             raise nx.NetworkXUnfeasible(f"edge {e[:-1]!r} has negative capacity")
 
     ###########################################################################
@@ -559,15 +600,13 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
         else:
             DEAF.edge_sources.append(i)
             DEAF.edge_targets.append(-1)
-    faux_inf = (
-        3
-        * max(
-            sum(c for c in DEAF.edge_capacities if c < inf),
-            sum(abs(w) for w in DEAF.edge_weights),
-            sum(abs(d) for d in DEAF.node_demands),
-        )
-        or 1
-    )
+    sum_cap = sum(c for c in DEAF.edge_capacities if c < inf)
+    sum_weight = sum(abs(w) for w in DEAF.edge_weights)
+    sum_demand = sum(abs(d) for d in DEAF.node_demands)
+    faux_inf = 3 * max(sum_cap + sum_demand, sum_weight) or 1
+    if not (faux_inf * 6 < inf):
+        raise nx.NetworkXError("values too large for floating-point arithmetic")
+    DEAF.edge_capacities = [faux_inf if c == inf else c for c in DEAF.edge_capacities]
 
     n = len(DEAF.node_list)  # number of nodes
     DEAF.edge_weights.extend(repeat(faux_inf, n))
@@ -605,7 +644,8 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
         raise nx.NetworkXUnfeasible("no flow satisfies all node demands")
 
     if any(DEAF.edge_flow[i] * 2 >= faux_inf for i in range(DEAF.edge_count)) or any(
-        e[-1].get(capacity, inf) == inf and e[-1].get(weight, 0) < 0
+        _normalize_number(e[-1].get(capacity, inf)) == inf
+        and _normalize_number(e[-1].get(weight, 0)) < 0
         for e in nx.selfloop_edges(G, data=True)
     ):
         raise nx.NetworkXUnbounded("negative cycle with infinite capacity found")
@@ -648,14 +688,14 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
         edges = G.edges(data=True, keys=True)
     for e in edges:
         if e[0] != e[1]:
-            if e[-1].get(capacity, inf) == 0:
+            if _normalize_number(e[-1].get(capacity, inf)) == 0:
                 add_entry(e[:-1] + (0,))
         else:
-            w = e[-1].get(weight, 0)
+            w = _normalize_number(e[-1].get(weight, 0))
             if w >= 0:
                 add_entry(e[:-1] + (0,))
             else:
-                c = e[-1][capacity]
+                c = _normalize_number(e[-1][capacity])
                 flow_cost += w * c
                 add_entry(e[:-1] + (c,))
 

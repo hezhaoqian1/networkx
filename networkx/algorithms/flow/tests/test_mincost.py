@@ -1,6 +1,7 @@
 import bz2
 import importlib.resources
 import pickle
+from decimal import Decimal
 
 import pytest
 
@@ -495,3 +496,192 @@ class TestMinCostFlow:
         flowCost, flowDict = nx.capacity_scaling(G)
         assert 6749969302 == flowCost
         assert 6749969302 == nx.cost_of_flow(G, flowDict)
+
+    @staticmethod
+    def _cap_pivots(monkeypatch, limit=200):
+        from networkx.algorithms.flow.networksimplex import (
+            _DataEssentialsAndFunctions,
+        )
+
+        orig = _DataEssentialsAndFunctions.find_entering_edges
+
+        def guarded(self):
+            for count, item in enumerate(orig(self), 1):
+                if count > limit:
+                    raise AssertionError("network_simplex exceeded pivot limit")
+                yield item
+
+        monkeypatch.setattr(_DataEssentialsAndFunctions, "find_entering_edges", guarded)
+
+    @pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "demand",
+            "edge_weight",
+            "selfloop_weight",
+            "selfloop_weight_capped",
+            "edge_capacity",
+            "selfloop_capacity",
+        ],
+    )
+    def test_network_simplex_nan_rejected(self, monkeypatch, case, nan_val):
+        self._cap_pivots(monkeypatch)
+
+        G = nx.DiGraph()
+        if case == "demand":
+            G.add_node(0, demand=nan_val)
+            G.add_node(1, demand=0)
+            G.add_edge(0, 1, capacity=1, weight=1)
+        elif case == "edge_weight":
+            G.add_edge(0, 1, capacity=1, weight=nan_val)
+        elif case == "selfloop_weight":
+            G.add_edge(0, 0, weight=nan_val)
+        elif case == "selfloop_weight_capped":
+            G.add_edge(0, 0, capacity=2, weight=nan_val)
+        elif case == "edge_capacity":
+            G.add_edge(0, 1, capacity=nan_val, weight=1)
+        elif case == "selfloop_capacity":
+            G.add_edge(0, 0, capacity=nan_val, weight=-1)
+
+        with pytest.raises(nx.NetworkXError):
+            nx.network_simplex(G)
+
+    def test_network_simplex_intersecting_inf_neg_cycles(self, monkeypatch):
+        self._cap_pivots(monkeypatch)
+
+        # Edge-sharing intersecting negative cycles with infinite capacity
+        # previously caused inf - inf = nan and an infinite pivot loop.
+        G = nx.DiGraph()
+        G.add_edge(0, 1, weight=-1)
+        G.add_edge(1, 0, weight=-1)
+        G.add_edge(1, 2, weight=-1)
+        G.add_edge(2, 0, weight=-1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.network_simplex(G)
+
+        # Vertex-sharing intersecting negative cycles with infinite capacity
+        G2 = nx.DiGraph()
+        G2.add_edge(0, 1, weight=-1)
+        G2.add_edge(1, 0, weight=-1)
+        G2.add_edge(1, 2, weight=-1)
+        G2.add_edge(2, 1, weight=-1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.network_simplex(G2)
+
+        # Combined with infeasible demands, infeasibility takes precedence.
+        G.add_node(0, demand=-1)
+        G.add_node(3, demand=1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.network_simplex(G)
+
+    @pytest.mark.parametrize(
+        "attr,val",
+        [
+            ("weight", 1e308),
+            ("capacity", 1e308),
+        ],
+    )
+    def test_network_simplex_huge_float_rejected(self, monkeypatch, attr, val):
+        self._cap_pivots(monkeypatch)
+
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1)
+        G.add_node(1, demand=1)
+        G.add_edge(0, 1, **{attr: val})
+        with pytest.raises(nx.NetworkXError):
+            nx.network_simplex(G)
+
+    def test_network_simplex_numpy_integer_no_wraparound(self):
+        np = pytest.importorskip("numpy")
+
+        # np.uint8 capacities & weights whose products/sums exceed 255
+        G = nx.DiGraph()
+        G.add_node(0, demand=-200)
+        G.add_node(1, demand=200)
+        G.add_edge(0, 1, capacity=np.uint8(200), weight=np.uint8(200))
+        G.add_edge(1, 0, capacity=np.uint8(200), weight=np.uint8(1))
+        flow_cost, flow_dict = nx.network_simplex(G)
+        assert flow_cost == 40000
+        assert type(flow_cost) is int
+        assert flow_dict == {0: {1: 200}, 1: {0: 0}}
+        assert type(flow_dict[0][1]) is int
+
+        # np.int8(-128) (where abs(np.int8(-128)) overflows in NumPy)
+        G_np = nx.DiGraph()
+        G_np.add_node(0, demand=np.int8(-128))
+        G_np.add_node(1, demand=np.int16(128))
+        G_np.add_edge(0, 1, capacity=np.uint8(200), weight=np.int8(-128))
+        G_np.add_edge(0, 0, capacity=np.uint8(200), weight=np.int8(-128))
+
+        G_py = nx.DiGraph()
+        G_py.add_node(0, demand=-128)
+        G_py.add_node(1, demand=128)
+        G_py.add_edge(0, 1, capacity=200, weight=-128)
+        G_py.add_edge(0, 0, capacity=200, weight=-128)
+
+        cost_np, flow_np = nx.network_simplex(G_np)
+        cost_py, flow_py = nx.network_simplex(G_py)
+        assert cost_np == cost_py == -41984
+        assert type(cost_np) is int
+        assert flow_np == flow_py
+        assert type(flow_np[0][1]) is int
+        assert type(flow_np[0][0]) is int
+
+    def test_cost_of_flow_multidigraph(self):
+        G = nx.MultiDiGraph()
+        G.add_node("s", demand=-5)
+        G.add_node("t", demand=5)
+        G.add_edge("s", "t", key="cheap", capacity=3, weight=2)
+        G.add_edge("s", "t", key="expensive", capacity=4, weight=5)
+        G.add_edge("s", "s", key="loop", capacity=2, weight=-3)
+
+        for solver in (nx.network_simplex, nx.capacity_scaling):
+            flow_cost, flow_dict = solver(G)
+            assert flow_cost == 10
+            assert nx.cost_of_flow(G, flow_dict) == flow_cost
+
+    def test_max_flow_min_cost_ignores_preexisting_demand(self):
+        G_clean = nx.DiGraph()
+        G_clean.add_edges_from(
+            [
+                ("s", "a", {"capacity": 4, "weight": 1}),
+                ("s", "b", {"capacity": 4, "weight": 3}),
+                ("a", "b", {"capacity": 2, "weight": 1}),
+                ("a", "t", {"capacity": 3, "weight": 1}),
+                ("b", "t", {"capacity": 5, "weight": 1}),
+            ]
+        )
+        flow_clean = nx.max_flow_min_cost(G_clean, "s", "t")
+        cost_clean = nx.cost_of_flow(G_clean, flow_clean)
+
+        # Unbalanced pre-existing demand on an intermediate node
+        G_unbal = G_clean.copy()
+        G_unbal.nodes["a"]["demand"] = 5
+        flow_unbal = nx.max_flow_min_cost(G_unbal, "s", "t")
+        assert flow_unbal == flow_clean
+        assert nx.cost_of_flow(G_unbal, flow_unbal) == cost_clean
+        assert G_unbal.nodes["a"]["demand"] == 5
+        assert "demand" not in G_unbal.nodes["s"]
+        assert "demand" not in G_unbal.nodes["t"]
+
+        # Balanced pre-existing demands on intermediate nodes
+        G_bal = G_clean.copy()
+        G_bal.nodes["a"]["demand"] = 2
+        G_bal.nodes["b"]["demand"] = -2
+        flow_bal = nx.max_flow_min_cost(G_bal, "s", "t")
+        assert flow_bal == flow_clean
+        assert nx.cost_of_flow(G_bal, flow_bal) == cost_clean
+        for node in ("a", "b"):
+            in_flow = sum(flow_bal[u][node] for u in G_bal.predecessors(node))
+            out_flow = sum(flow_bal[node][v] for v in G_bal.successors(node))
+            assert in_flow == out_flow
+        assert G_bal.nodes["a"]["demand"] == 2
+        assert G_bal.nodes["b"]["demand"] == -2
+
+    @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+    def test_max_flow_min_cost_undirected_not_implemented(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 1, capacity=2, weight=1)
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.max_flow_min_cost(G, 0, 1)

@@ -5,6 +5,7 @@ Minimum cost flow algorithms on directed connected graphs.
 __all__ = ["min_cost_flow_cost", "min_cost_flow", "cost_of_flow", "max_flow_min_cost"]
 
 import networkx as nx
+from networkx.utils import not_implemented_for
 
 
 @nx._dispatchable(
@@ -249,9 +250,15 @@ def cost_of_flow(G, flowDict, weight="weight"):
     >>> nx.cost_of_flow(G, flowDict)
     24
     """
-    return sum((flowDict[u][v] * d.get(weight, 0) for u, v, d in G.edges(data=True)))
+    if G.is_multigraph():
+        return sum(
+            flowDict[u][v][k] * d.get(weight, 0)
+            for u, v, k, d in G.edges(keys=True, data=True)
+        )
+    return sum(flowDict[u][v] * d.get(weight, 0) for u, v, d in G.edges(data=True))
 
 
+@not_implemented_for("undirected")
 @nx._dispatchable(edge_attrs={"capacity": float("inf"), "weight": 0})
 def max_flow_min_cost(G, s, t, capacity="capacity", weight="weight"):
     """Returns a maximum (s, t)-flow of minimum cost.
@@ -350,7 +357,9 @@ def max_flow_min_cost(G, s, t, capacity="capacity", weight="weight"):
 
     """
     maxFlow = nx.maximum_flow_value(G, s, t, capacity=capacity)
-    H = nx.DiGraph(G)
+    H = nx.DiGraph()
+    H.add_nodes_from(G)
+    H.add_edges_from(G.edges(data=True))
     H.add_node(s, demand=-maxFlow)
     H.add_node(t, demand=maxFlow)
     return min_cost_flow(H, capacity=capacity, weight=weight)
