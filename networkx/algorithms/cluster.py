@@ -139,45 +139,230 @@ def _validate_weight(w):
     return w
 
 
+def _gt_weight(a, b):
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a > Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) > b
+    return a > b
+
+
 def _max_abs_edge_weight(G, weight):
     """Validate non-self-loop edge weights and return max(abs(w)), or None."""
     max_weight = None
     for u, v, d in G.edges(data=True):
         if u == v:
             continue
-        aw = abs(_validate_weight(d.get(weight, 1)))
-        if max_weight is None or aw > max_weight:
+        w = _validate_weight(d.get(weight, 1))
+        aw = w.copy_abs() if isinstance(w, Decimal) else abs(w)
+        if max_weight is None or _gt_weight(aw, max_weight):
             max_weight = aw
     return max_weight
 
 
-def _normalize_weight(w, max_weight):
-    w = _unwrap_weight(w)
-    if (isinstance(w, Fraction) and isinstance(max_weight, float)) or (
-        isinstance(w, float) and isinstance(max_weight, Fraction)
-    ):
-        return float(Fraction(w) / Fraction(max_weight))
-    try:
-        return float(w / max_weight)
-    except (TypeError, OverflowError):
-        if isinstance(w, Decimal) and isinstance(max_weight, float):
-            return float(w / Decimal.from_float(max_weight))
-        if isinstance(w, float) and isinstance(max_weight, Decimal):
-            return float(Decimal.from_float(w) / max_weight)
-        try:
-            return float(Fraction(w) / Fraction(max_weight))
-        except TypeError:
-            return float(w) / float(max_weight)
-
-
 _FLOAT_MIN = sys.float_info.min
+_CBRT_MIN_LOG2 = -3226
+_CBRT_MIN_LOG10 = -980
 
 
-def _cbrt_prod(a, b, c):
-    p = a * b * c
-    if abs(p) < _FLOAT_MIN and a != 0.0 and b != 0.0 and c != 0.0:
-        return math.cbrt(a) * math.cbrt(b) * math.cbrt(c)
-    return math.cbrt(p)
+def _cbrt_float_ratio(w, max_weight):
+    r = w / max_weight
+    if abs(r) >= _FLOAT_MIN:
+        return math.cbrt(r)
+    mw, ew = math.frexp(w)
+    mm, em = math.frexp(max_weight)
+    q, rem = divmod(ew - em, 3)
+    res = math.ldexp(math.cbrt(math.ldexp(mw / mm, rem)), q)
+    return 0.0 if res == 0.0 else res
+
+
+def _cbrt_int_ratio(num, den):
+    anum = abs(num)
+    shift = anum.bit_length() - den.bit_length()
+    if shift < _CBRT_MIN_LOG2:
+        return 0.0
+    q = shift // 3
+    if q < 0:
+        m = (anum << (-3 * q)) / den
+    elif q > 0:
+        m = anum / (den << (3 * q))
+    else:
+        m = anum / den
+    c = math.cbrt(m)
+    if q <= -1022:
+        res = math.ldexp(c, q + 1022) * _FLOAT_MIN
+    else:
+        res = math.ldexp(c, q)
+    if res == 0.0:
+        return 0.0
+    return -res if num < 0 else res
+
+
+def _decimal_parts(d):
+    sign, digits, exp = d.as_tuple()
+    if not isinstance(exp, int):
+        raise nx.NetworkXError("Edge weight must be finite.")
+    n = len(digits)
+    if n > 25:
+        exp += n - 25
+        digits = digits[:25]
+    sig = 0
+    for digit in digits:
+        sig = sig * 10 + digit
+    return (-sig if sign else sig), exp, len(digits)
+
+
+def _log2_10_bounds(exp10):
+    if exp10 >= 0:
+        return (exp10 * 3321) // 1000, (exp10 * 3322) // 1000 + 1
+    return (exp10 * 3322) // 1000, (exp10 * 3321) // 1000 + 1
+
+
+def _cbrt_decimal_and_rational_ratio(d, num, den, *, decimal_is_num):
+    sig, exp, ndigits = _decimal_parts(d)
+    nb = abs(num).bit_length()
+    db = den.bit_length()
+    if decimal_is_num:
+        _, dec_hi = _log2_10_bounds(exp + ndigits)
+        if dec_hi - (nb - db - 1) < _CBRT_MIN_LOG2:
+            return 0.0
+        if exp >= 0:
+            return _cbrt_int_ratio(sig * den * (10**exp), num)
+        return _cbrt_int_ratio(sig * den, num * (10 ** (-exp)))
+    dec_lo, _ = _log2_10_bounds(exp + ndigits - 1)
+    if (nb - db + 1) - dec_lo < _CBRT_MIN_LOG2:
+        return 0.0
+    if exp >= 0:
+        return _cbrt_int_ratio(num, den * sig * (10**exp))
+    return _cbrt_int_ratio(num * (10 ** (-exp)), den * sig)
+
+
+def _cbrt_fallback_ratio(w, max_weight):
+    if isinstance(w, Decimal):
+        try:
+            fm_frac = Fraction(max_weight)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if fm_frac != 0:
+                return _cbrt_decimal_and_rational_ratio(
+                    w, fm_frac.numerator, fm_frac.denominator, decimal_is_num=True
+                )
+    elif isinstance(max_weight, Decimal):
+        try:
+            fw_frac = Fraction(w)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            return _cbrt_decimal_and_rational_ratio(
+                max_weight,
+                fw_frac.numerator,
+                fw_frac.denominator,
+                decimal_is_num=False,
+            )
+    else:
+        try:
+            fw_frac = Fraction(w)
+            fm_frac = Fraction(max_weight)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if fm_frac != 0:
+                return _cbrt_int_ratio(
+                    fw_frac.numerator * fm_frac.denominator,
+                    fw_frac.denominator * fm_frac.numerator,
+                )
+
+    try:
+        fw = float(w)
+    except OverflowError:
+        fw = math.inf if w > 0 else -math.inf
+    try:
+        fm = float(max_weight)
+    except OverflowError:
+        fm = math.inf
+
+    if fw == 0.0:
+        return 0.0
+    if not math.isfinite(fm):
+        if math.isfinite(fw) and isinstance(max_weight, (int, Fraction, Decimal)):
+            return _cbrt_normalized_weight(fw, max_weight)
+        return 0.0
+    if fm == 0.0:
+        aw = w.copy_abs() if isinstance(w, Decimal) else abs(w)
+        if aw == max_weight:
+            return 1.0 if fw > 0 else -1.0
+        return 0.0 if aw < max_weight else (1.0 if fw > 0 else -1.0)
+    if not math.isfinite(fw):
+        return 1.0 if fw > 0 else -1.0
+    return _cbrt_float_ratio(fw, fm)
+
+
+def _cbrt_normalized_weight(w, max_weight):
+    w = _unwrap_weight(w)
+    if w == 0:
+        return 0.0
+    if w == max_weight:
+        return 1.0
+    neg_max = (
+        max_weight.copy_negate() if isinstance(max_weight, Decimal) else -max_weight
+    )
+    if w == neg_max:
+        return -1.0
+    if isinstance(w, float) and isinstance(max_weight, float):
+        return _cbrt_float_ratio(w, max_weight)
+    if isinstance(w, int) and isinstance(max_weight, int):
+        r = w / max_weight
+        if abs(r) >= _FLOAT_MIN:
+            return math.cbrt(r)
+        return _cbrt_int_ratio(w, max_weight)
+    if isinstance(w, Decimal) or isinstance(max_weight, Decimal):
+        if isinstance(w, (Decimal, float)) and isinstance(max_weight, (Decimal, float)):
+            dw = w if isinstance(w, Decimal) else Decimal.from_float(w)
+            dm = (
+                max_weight
+                if isinstance(max_weight, Decimal)
+                else Decimal.from_float(max_weight)
+            )
+            sw, ew, lw = _decimal_parts(dw)
+            sm, em, lm = _decimal_parts(dm)
+            if (ew + lw) - (em + lm) < _CBRT_MIN_LOG10:
+                return 0.0
+            p10 = ew - em
+            if p10 >= 0:
+                return _cbrt_int_ratio(sw * (10**p10), sm)
+            return _cbrt_int_ratio(sw, sm * (10 ** (-p10)))
+        if isinstance(w, Decimal) and isinstance(max_weight, (int, Fraction)):
+            return _cbrt_decimal_and_rational_ratio(
+                w, max_weight.numerator, max_weight.denominator, decimal_is_num=True
+            )
+        if isinstance(w, (int, Fraction)) and isinstance(max_weight, Decimal):
+            return _cbrt_decimal_and_rational_ratio(
+                max_weight, w.numerator, w.denominator, decimal_is_num=False
+            )
+    if isinstance(w, (int, Fraction, float)) and isinstance(
+        max_weight, (int, Fraction, float)
+    ):
+        wn, wd = w.as_integer_ratio()
+        mn, md = max_weight.as_integer_ratio()
+        return _cbrt_int_ratio(wn * md, wd * mn)
+    try:
+        q = w / max_weight
+        r = float(q)
+    except (TypeError, OverflowError):
+        return _cbrt_fallback_ratio(w, max_weight)
+    if abs(r) < _FLOAT_MIN:
+        if isinstance(q, (int, Fraction)):
+            return _cbrt_int_ratio(q.numerator, q.denominator)
+        if isinstance(q, Decimal):
+            return _cbrt_decimal_and_rational_ratio(q, 1, 1, decimal_is_num=True)
+        try:
+            fw, fm = float(w), float(max_weight)
+        except OverflowError:
+            return _cbrt_fallback_ratio(w, max_weight)
+        if fw != 0.0 and fm != 0.0 and math.isfinite(fw) and math.isfinite(fm):
+            return _cbrt_float_ratio(fw, fm)
+    return math.cbrt(r)
 
 
 @not_implemented_for("multigraph")
@@ -227,7 +412,7 @@ def _weighted_triangles_and_degree_iter(G, nodes=None, weight="weight"):
     def wt(u, v):
         if weight is None:
             return 1.0
-        return _normalize_weight(G[u][v].get(weight, 1), max_weight)
+        return _cbrt_normalized_weight(G[u][v].get(weight, 1), max_weight)
 
     for i, nbrs in nodes_nbrs:
         inbrs = set(nbrs) - {i}
@@ -240,9 +425,7 @@ def _weighted_triangles_and_degree_iter(G, nodes=None, weight="weight"):
             # Only compute the edge weight once, before the inner inner
             # loop.
             wij = wt(i, j)
-            weighted_triangles += sum(
-                _cbrt_prod(wij, wt(j, k), wt(k, i)) for k in inbrs & jnbrs
-            )
+            weighted_triangles += sum(wij * wt(j, k) * wt(k, i) for k in inbrs & jnbrs)
         yield (i, len(inbrs), 2 * weighted_triangles)
 
 
@@ -306,7 +489,7 @@ def _directed_weighted_triangles_and_degree_iter(G, nodes=None, weight="weight")
     def wt(u, v):
         if weight is None:
             return 1.0
-        return _normalize_weight(G[u][v].get(weight, 1), max_weight)
+        return _cbrt_normalized_weight(G[u][v].get(weight, 1), max_weight)
 
     for i, preds, succs in nodes_nbrs:
         ipreds = set(preds) - {i}
@@ -318,16 +501,16 @@ def _directed_weighted_triangles_and_degree_iter(G, nodes=None, weight="weight")
             jsuccs = set(G._succ[j]) - {j}
             wji = wt(j, i)
             directed_triangles += sum(
-                _cbrt_prod(wji, wt(k, i), wt(k, j)) for k in ipreds & jpreds
+                wji * wt(k, i) * wt(k, j) for k in ipreds & jpreds
             )
             directed_triangles += sum(
-                _cbrt_prod(wji, wt(k, i), wt(j, k)) for k in ipreds & jsuccs
+                wji * wt(k, i) * wt(j, k) for k in ipreds & jsuccs
             )
             directed_triangles += sum(
-                _cbrt_prod(wji, wt(i, k), wt(k, j)) for k in isuccs & jpreds
+                wji * wt(i, k) * wt(k, j) for k in isuccs & jpreds
             )
             directed_triangles += sum(
-                _cbrt_prod(wji, wt(i, k), wt(j, k)) for k in isuccs & jsuccs
+                wji * wt(i, k) * wt(j, k) for k in isuccs & jsuccs
             )
 
         for j in isuccs:
@@ -335,16 +518,16 @@ def _directed_weighted_triangles_and_degree_iter(G, nodes=None, weight="weight")
             jsuccs = set(G._succ[j]) - {j}
             wij = wt(i, j)
             directed_triangles += sum(
-                _cbrt_prod(wij, wt(k, i), wt(k, j)) for k in ipreds & jpreds
+                wij * wt(k, i) * wt(k, j) for k in ipreds & jpreds
             )
             directed_triangles += sum(
-                _cbrt_prod(wij, wt(k, i), wt(j, k)) for k in ipreds & jsuccs
+                wij * wt(k, i) * wt(j, k) for k in ipreds & jsuccs
             )
             directed_triangles += sum(
-                _cbrt_prod(wij, wt(i, k), wt(k, j)) for k in isuccs & jpreds
+                wij * wt(i, k) * wt(k, j) for k in isuccs & jpreds
             )
             directed_triangles += sum(
-                _cbrt_prod(wij, wt(i, k), wt(j, k)) for k in isuccs & jsuccs
+                wij * wt(i, k) * wt(j, k) for k in isuccs & jsuccs
             )
 
         dtotal = len(ipreds) + len(isuccs)

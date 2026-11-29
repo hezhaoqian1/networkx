@@ -1,6 +1,6 @@
 import math
 import warnings
-from decimal import Decimal
+from decimal import Decimal, FloatOperation, localcontext
 from fractions import Fraction
 
 import pytest
@@ -949,6 +949,184 @@ def test_weighted_clustering_mixed_fraction_float_precision(graph_cls):
     assert nx.clustering(G_frac_max, 0, weight="weight") == pytest.approx(
         expected_frac_max, rel=1e-12, abs=0
     )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize(
+    ("small", "big", "expected"),
+    [
+        # int ratios that underflow float64 before cube root
+        pytest.param(1, 10**350, 10.0 ** (-350 / 3), id="int-1e-350"),
+        pytest.param(-1, 10**350, -(10.0 ** (-350 / 3)), id="int-neg-1e-350"),
+        pytest.param(1, 10**800, 10.0 ** (-800 / 3), id="int-1e-800"),
+        pytest.param(1, 10**5000, 0.0, id="int-1e-5000"),
+        # Decimal ratios that underflow float64 before cube root
+        pytest.param(
+            Decimal("1e-350"), Decimal("1"), 10.0 ** (-350 / 3), id="dec-1e-350"
+        ),
+        pytest.param(
+            Decimal("-1e-800"), Decimal("1"), -(10.0 ** (-800 / 3)), id="dec-neg-1e-800"
+        ),
+        pytest.param(Decimal("1e-999999"), Decimal("1"), 0.0, id="dec-1e-999999"),
+        pytest.param(Decimal("1e-400"), 1.0, 10.0 ** (-400 / 3), id="dec-float-1e-400"),
+        # Fraction ratios that underflow float64 before cube root
+        pytest.param(
+            Fraction(1, 10**350), Fraction(1), 10.0 ** (-350 / 3), id="frac-1e-350"
+        ),
+        pytest.param(
+            Fraction(-1, 10**800),
+            Fraction(1),
+            -(10.0 ** (-800 / 3)),
+            id="frac-neg-1e-800",
+        ),
+        pytest.param(
+            Fraction(1, 10**400), 1.0, 10.0 ** (-400 / 3), id="frac-float-1e-400"
+        ),
+        # Mixed Decimal/Fraction and extreme float/float ratios
+        pytest.param(
+            Decimal("1e-400"), Fraction(1), 10.0 ** (-400 / 3), id="dec-frac-1e-400"
+        ),
+        pytest.param(
+            Fraction(1, 10**400),
+            Decimal("1"),
+            10.0 ** (-400 / 3),
+            id="frac-dec-1e-400",
+        ),
+        pytest.param(Decimal("1e-999999"), Fraction(1), 0.0, id="dec-frac-1e-999999"),
+        pytest.param(1e-300, 1e300, 1e-200, id="float-1e-600"),
+        pytest.param(-1e-300, 1e300, -1e-200, id="float-neg-1e-600"),
+    ],
+)
+def test_weighted_clustering_ratio_underflow_before_cbrt(
+    graph_cls, small, big, expected
+):
+    G = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G.edges(data=True):
+        d["weight"] = big
+    G[0][2]["weight"] = small
+    if graph_cls is nx.DiGraph:
+        G[2][0]["weight"] = small
+    res = nx.clustering(G, weight="weight")
+    for n in (0, 1, 2):
+        assert res[n] == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_multi_tiny_edges_underflow(graph_cls):
+    # Two tiny edges + one max edge: (1e-400 * 1e-400 * 1)**(1/3) = 10**(-800/3)
+    G_two = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_two.edges(data=True):
+        d["weight"] = 10**400
+    for u, v in [(0, 1), (1, 2)]:
+        G_two[u][v]["weight"] = 1
+        if graph_cls is nx.DiGraph:
+            G_two[v][u]["weight"] = 1
+    assert nx.clustering(G_two, 0, weight="weight") == pytest.approx(
+        10.0 ** (-800 / 3), rel=1e-12, abs=0
+    )
+
+    # All three edges tiny (1 vs 10**600 on disconnected edge): genuinely underflows to 0.0
+    G_all = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_all.edges(data=True):
+        d["weight"] = 1
+    G_all.add_edge(3, 4, weight=10**600)
+    assert nx.clustering(G_all, 0, weight="weight") == 0.0
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize(
+    ("small", "big", "expected"),
+    [
+        pytest.param(3, 2**3226, 5e-324, id="int-3-div-2p3226"),
+        pytest.param(-3, 2**3226, -5e-324, id="int-neg3-div-2p3226"),
+        pytest.param(Decimal("1e-970"), Decimal("1"), 5e-324, id="dec-1e-970"),
+        pytest.param(Decimal("-1e-970"), Decimal("1"), -5e-324, id="dec-neg-1e-970"),
+        pytest.param(Decimal("1e-970"), Fraction(1), 5e-324, id="dec-frac-1e-970"),
+        pytest.param(Decimal("2e-971"), Decimal("1"), 5e-324, id="dec-2e-971"),
+    ],
+)
+def test_weighted_clustering_subnormal_cbrt_no_flush(graph_cls, small, big, expected):
+    G = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G.edges(data=True):
+        d["weight"] = big
+    G[0][2]["weight"] = small
+    if graph_cls is nx.DiGraph:
+        G[2][0]["weight"] = small
+    res = nx.clustering(G, weight="weight")
+    for n in (0, 1, 2):
+        assert res[n] == expected
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_custom_numeric_extreme_weights(graph_cls):
+    class _CustomNum:
+        def __init__(self, value):
+            self.value = value
+
+        def __abs__(self):
+            return _CustomNum(abs(self.value))
+
+        def __neg__(self):
+            return _CustomNum(-self.value)
+
+        def __float__(self):
+            return float(self.value)
+
+        def __eq__(self, other):
+            rhs = other.value if isinstance(other, _CustomNum) else other
+            return self.value == rhs
+
+        def __lt__(self, other):
+            rhs = other.value if isinstance(other, _CustomNum) else other
+            return self.value < rhs
+
+        def __gt__(self, other):
+            rhs = other.value if isinstance(other, _CustomNum) else other
+            return self.value > rhs
+
+    G_overflow = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_overflow.edges(data=True):
+        d["weight"] = 10**400
+    G_overflow[0][2]["weight"] = _CustomNum(1.0)
+    if graph_cls is nx.DiGraph:
+        G_overflow[2][0]["weight"] = _CustomNum(1.0)
+    res_overflow = nx.clustering(G_overflow, weight="weight")
+    for n in (0, 1, 2):
+        assert math.isfinite(res_overflow[n])
+        assert res_overflow[n] == pytest.approx(10.0 ** (-400 / 3), rel=1e-12, abs=0)
+
+    G_zero = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_zero.edges(data=True):
+        d["weight"] = Decimal("1e-350")
+    G_zero[0][2]["weight"] = _CustomNum(Fraction(1, 10**400))
+    if graph_cls is nx.DiGraph:
+        G_zero[2][0]["weight"] = _CustomNum(Fraction(1, 10**400))
+    assert nx.clustering(G_zero, weight="weight") == {0: 0.0, 1: 0.0, 2: 0.0}
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_mixed_decimal_float_with_float_operation_trap(graph_cls):
+    cases = [
+        (Decimal("2.0"), 1.0, math.cbrt(0.5)),
+        (1.0, Decimal("2.0"), math.cbrt(0.25)),
+        (Decimal("1.0"), 2.0, math.cbrt(0.25)),
+        (2.0, Decimal("1.0"), math.cbrt(0.5)),
+        (Decimal("2.0"), -2.0, -1.0),
+        (-2.0, Decimal("2.0"), 1.0),
+    ]
+    with localcontext() as ctx:
+        ctx.traps[FloatOperation] = True
+        for first, other, expected in cases:
+            G = graph_cls()
+            G.add_edge(0, 1, weight=first)
+            G.add_edge(1, 2, weight=other)
+            G.add_edge(2, 0, weight=first)
+            if graph_cls is nx.DiGraph:
+                G.add_edge(1, 0, weight=first)
+                G.add_edge(2, 1, weight=other)
+                G.add_edge(0, 2, weight=first)
+            res = nx.clustering(G, 0, weight="weight")
+            assert res == pytest.approx(expected, rel=1e-12, abs=0)
 
 
 @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
