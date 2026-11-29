@@ -1078,6 +1078,10 @@ def multi_source_dijkstra(G, sources, target=None, cutoff=None, weight="weight")
     for s in sources:
         if s not in G:
             raise nx.NodeNotFound(f"Node {s} not found in graph")
+    if cutoff is not None and _is_nan(cutoff):
+        if target is not None:
+            raise nx.NetworkXNoPath(f"No path to {target}.")
+        return ({}, {})
     if target in sources:
         return (0, [target])
     weight = _weight_function(G, weight)
@@ -1160,6 +1164,13 @@ def _dijkstra_multisource(
     as arguments. No need to explicitly return pred or paths.
 
     """
+    if cutoff is not None and _is_nan(cutoff):
+        if pred is not None:
+            pred.clear()
+        if paths is not None:
+            paths.clear()
+        return {}
+
     # If `paths` is specified, we use a temporary internal dictionary (`pred_dict`) to
     # store predecessors, used to reconstruct paths. However, if the caller
     # passed in a `pred` dictionary, we must compute *all* predecessors, since the caller
@@ -1187,7 +1198,10 @@ def _dijkstra_multisource(
             break
         for u, e in G_succ[v].items():
             cost = weight(v, u, e)
-            if cost is None:
+            if cost is None or (
+                type(cost) is not int
+                and (cost != cost if type(cost) is float else _is_nan(cost))
+            ):
                 continue
             vu_dist = dist_v + cost
             if cutoff is not None and vu_dist > cutoff:
@@ -3534,7 +3548,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
         for w, d in neighbors[direction][v].items():
             # weight(v, w, d) for forward and weight(w, v, d) for back direction
             cost = weight(v, w, d) if direction == 0 else weight(w, v, d)
-            if cost is None:
+            if cost is None or (
+                type(cost) is not int
+                and (cost != cost if type(cost) is float else _is_nan(cost))
+            ):
                 continue
             vwLength = dist + cost
             if w in dists[direction]:

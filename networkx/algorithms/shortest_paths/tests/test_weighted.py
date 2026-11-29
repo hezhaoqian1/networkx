@@ -2500,3 +2500,148 @@ class TestWeightedEdgeCasesAndFallback:
                 G, 0, weight=w, heuristic=heuristic
             ) == ({0: []}, {0: 0})
         assert nx.goldberg_radzik(G, 0, weight=w) == ({0: None}, {0: 0})
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("nan_w", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_dijkstra_nan_edge_weights_skipped(self, graph_cls, nan_w):
+        w1 = Decimal("1") if isinstance(nan_w, Decimal) else 1
+        w2 = Decimal("2") if isinstance(nan_w, Decimal) else 2
+        w4 = Decimal("4") if isinstance(nan_w, Decimal) else 4
+        expected_dist = {0: 0, 1: w1, 2: w1 + w2, 3: w1 + w2 + w4}
+        expected_pred = {0: [], 1: [0], 2: [1], 3: [2]}
+
+        # Chord NaN (or all-NaN parallel bundle) skipped in favor of 2-hop finite
+        # detour 0 -> 1 -> 2, and downstream node 3 stays finite.
+        G = graph_cls()
+        G.add_edge(0, 2, weight=nan_w)
+        if G.is_multigraph():
+            G.add_edge(0, 2, weight=nan_w)
+        G.add_edge(0, 1, weight=w1)
+        G.add_edge(1, 2, weight=w2)
+        G.add_edge(2, 3, weight=w4)
+        if G.is_multigraph():
+            G.add_edge(2, 3, weight=nan_w)
+
+        dist, paths = nx.single_source_dijkstra(G, 0)
+        assert dist == expected_dist
+        assert paths[2] == [0, 1, 2]
+        assert paths[3] == [0, 1, 2, 3]
+        assert nx.dijkstra_path(G, 0, 2) == [0, 1, 2]
+        assert nx.dijkstra_path(G, 0, 3) == [0, 1, 2, 3]
+        assert nx.dijkstra_path_length(G, 0, 2) == w1 + w2
+        assert nx.dijkstra_path_length(G, 0, 3) == w1 + w2 + w4
+        assert nx.dijkstra_predecessor_and_distance(G, 0) == (
+            expected_pred,
+            expected_dist,
+        )
+        assert nx.bidirectional_dijkstra(G, 0, 2) == (w1 + w2, [0, 1, 2])
+        assert nx.bidirectional_dijkstra(G, 0, 3) == (w1 + w2 + w4, [0, 1, 2, 3])
+
+        # Only-NaN edge (or all-NaN parallel bundle) makes target unreachable.
+        G_only = graph_cls()
+        G_only.add_edge(0, 1, weight=nan_w)
+        if G_only.is_multigraph():
+            G_only.add_edge(0, 1, weight=nan_w)
+
+        assert nx.single_source_dijkstra(G_only, 0) == ({0: 0}, {0: [0]})
+        assert nx.dijkstra_predecessor_and_distance(G_only, 0) == ({0: []}, {0: 0})
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G_only, 0, target=1)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.dijkstra_path(G_only, 0, 1)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.dijkstra_path_length(G_only, 0, 1)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.bidirectional_dijkstra(G_only, 0, 1)
+
+        # Callable weight returning NaN is skipped just like None.
+        G_call = graph_cls()
+        G_call.add_edge(0, 2, w=w1, bad=True)
+        G_call.add_edge(0, 1, w=w1)
+        G_call.add_edge(1, 2, w=w2)
+        G_call.add_edge(2, 3, w=w4)
+
+        if G_call.is_multigraph():
+
+            def wf(u, v, d):
+                if any(attr.get("bad") for attr in d.values()):
+                    return nan_w
+                return min(attr["w"] for attr in d.values())
+
+        else:
+
+            def wf(u, v, d):
+                return nan_w if d.get("bad") else d["w"]
+
+        dist_c, paths_c = nx.single_source_dijkstra(G_call, 0, weight=wf)
+        assert dist_c == expected_dist
+        assert paths_c[3] == [0, 1, 2, 3]
+        assert nx.dijkstra_path(G_call, 0, 3, weight=wf) == [0, 1, 2, 3]
+        assert nx.dijkstra_path_length(G_call, 0, 3, weight=wf) == w1 + w2 + w4
+        assert nx.dijkstra_predecessor_and_distance(G_call, 0, weight=wf) == (
+            expected_pred,
+            expected_dist,
+        )
+        assert nx.bidirectional_dijkstra(G_call, 0, 3, weight=wf) == (
+            w1 + w2 + w4,
+            [0, 1, 2, 3],
+        )
+
+    def test_dijkstra_numpy_nan_edge_weights_skipped(self):
+        np = pytest.importorskip("numpy")
+        for nan_w in (np.nan, np.float32("nan")):
+            G = nx.DiGraph()
+            G.add_edge(0, 2, weight=nan_w)
+            G.add_edge(0, 1, weight=1)
+            G.add_edge(1, 2, weight=2)
+            assert nx.dijkstra_path(G, 0, 2) == [0, 1, 2]
+            assert nx.dijkstra_path_length(G, 0, 2) == 3
+            assert nx.bidirectional_dijkstra(G, 0, 2) == (3, [0, 1, 2])
+            assert nx.single_source_dijkstra(G, 0, cutoff=nan_w) == ({}, {})
+
+    @pytest.mark.parametrize("cutoff", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_dijkstra_nan_cutoff(self, cutoff):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(0, 1, 1), (1, 2, 2)])
+
+        assert nx.single_source_dijkstra(G, 0, cutoff=cutoff) == ({}, {})
+        assert nx.single_source_dijkstra_path(G, 0, cutoff=cutoff) == {}
+        assert nx.single_source_dijkstra_path_length(G, 0, cutoff=cutoff) == {}
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G, 0, target=0, cutoff=cutoff)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G, 0, target=1, cutoff=cutoff)
+
+        assert nx.multi_source_dijkstra(G, {0, 2}, cutoff=cutoff) == ({}, {})
+        assert nx.multi_source_dijkstra_path(G, {0, 2}, cutoff=cutoff) == {}
+        assert nx.multi_source_dijkstra_path_length(G, {0, 2}, cutoff=cutoff) == {}
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.multi_source_dijkstra(G, {0, 2}, target=0, cutoff=cutoff)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.multi_source_dijkstra(G, {0, 2}, target=1, cutoff=cutoff)
+
+        assert nx.dijkstra_predecessor_and_distance(G, 0, cutoff=cutoff) == ({}, {})
+        assert dict(nx.all_pairs_dijkstra(G, cutoff=cutoff)) == {
+            0: ({}, {}),
+            1: ({}, {}),
+            2: ({}, {}),
+        }
+        assert dict(nx.all_pairs_dijkstra_path(G, cutoff=cutoff)) == {
+            0: {},
+            1: {},
+            2: {},
+        }
+        assert dict(nx.all_pairs_dijkstra_path_length(G, cutoff=cutoff)) == {
+            0: {},
+            1: {},
+            2: {},
+        }
+
+        with pytest.raises(nx.NodeNotFound):
+            nx.single_source_dijkstra(G, 99, cutoff=cutoff)
+        with pytest.raises(nx.NodeNotFound):
+            nx.dijkstra_predecessor_and_distance(G, 99, cutoff=cutoff)
+        with pytest.raises(ValueError):
+            nx.multi_source_dijkstra(G, set(), cutoff=cutoff)

@@ -557,6 +557,60 @@ def _assign_shortest_path_weights(
             edges[0][2]["weight"] = float("-inf")
         return "weight", False, True
 
+    if regime == "nan_none_hidden":
+        # Simple/all-NaN parallel bundles + {"weight": None} + finite detours.
+        bundles, loops = _group_edge_bundles(G)
+        is_multi = G.is_multigraph()
+        for u, v, dlist in bundles:
+            if is_multi and len(dlist) < 2 and rng.random() < 0.5:
+                G.add_edge(u, v)
+                dlist = list(G[u][v].values())
+            r = rng.random()
+            if r < 0.25:
+                for d in dlist:
+                    d["weight"] = rng.choice([float("nan"), None])
+                dlist[0]["weight"] = float("nan")
+            elif r < 0.45:
+                for d in dlist:
+                    d["weight"] = None
+            elif r < 0.65 and is_multi and len(dlist) >= 2:
+                dlist[0]["weight"] = rng.randint(0, 6)
+                for d in dlist[1:]:
+                    d["weight"] = rng.choice([float("nan"), None, rng.randint(0, 6)])
+            else:
+                dlist[0]["weight"] = rng.randint(0, 6)
+                for d in dlist[1:]:
+                    d["weight"] = rng.choice([rng.randint(0, 6), float("nan"), None])
+        if bundles:
+            has_all_nan = any(
+                all(d["weight"] is None or _is_nan_val(d["weight"]) for d in dl)
+                and any(_is_nan_val(d["weight"]) for d in dl)
+                for _, _, dl in bundles
+            )
+            if not has_all_nan:
+                for d in bundles[0][2]:
+                    d["weight"] = float("nan")
+            if len(bundles) >= 2:
+                has_all_none = any(
+                    all(d["weight"] is None for d in dl) for _, _, dl in bundles
+                )
+                if not has_all_none:
+                    for d in bundles[1][2]:
+                        d["weight"] = None
+            if len(bundles) >= 3:
+                has_fin = any(
+                    any(
+                        d["weight"] is not None and not _is_nan_val(d["weight"])
+                        for d in dl
+                    )
+                    for _, _, dl in bundles
+                )
+                if not has_fin:
+                    bundles[2][2][0]["weight"] = rng.randint(0, 5)
+        for _, d in loops:
+            d["weight"] = rng.choice([0, rng.randint(1, 5), float("nan"), None])
+        return "weight", False, True
+
     if regime == "callable_num":
         for _, _, d in edges:
             if rng.random() < 0.7:
@@ -613,6 +667,8 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
         ("MultiDiGraph", "combo_brutal", "mixed", "parallel_mixed_signed", 6),
         ("MultiDiGraph", "combo_brutal", "str", "disconnected_unreach_neg_cycle", 6),
         ("MultiDiGraph", "dag", "int", "neg_inf_dag", 5),
+        ("DiGraph", "combo_brutal", "int", "nan_none_hidden", 6),
+        ("MultiGraph", "combo_brutal", "opaque", "nan_none_hidden", 6),
     ]
 
     all_gtypes = ("Graph", "DiGraph", "MultiGraph", "MultiDiGraph")
@@ -643,6 +699,7 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
         "parallel_mixed_signed",
         "disconnected_unreach_neg_cycle",
         "neg_inf_dag",
+        "nan_none_hidden",
         "callable_num",
         "callable_hide",
     )
@@ -671,6 +728,9 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
             elif regime == "neg_inf_dag":
                 gtype = rng.choice(("DiGraph", "MultiDiGraph"))
                 topo = "dag"
+            elif regime == "nan_none_hidden":
+                if topo in ("empty", "singleton", "singleton_loop"):
+                    topo = "combo_brutal"
             elif topo == "dag" and gtype in ("Graph", "MultiGraph"):
                 gtype = "DiGraph" if gtype == "Graph" else "MultiDiGraph"
             if regime == "neg_acyclic" and gtype in ("Graph", "MultiGraph"):
@@ -682,7 +742,9 @@ def generate_shortest_path_cases(seed: int, n_cases: int) -> list[GraphCase]:
             elif topo in ("singleton", "singleton_loop"):
                 n = 1
             elif topo == "combo_brutal":
-                n = rng.randint(5, 9)
+                n = rng.randint(5, 6) if regime == "all_zero" else rng.randint(5, 9)
+            elif regime == "all_zero":
+                n = rng.randint(2, 6)
             else:
                 n = rng.randint(2, 9)
 
@@ -1436,6 +1498,11 @@ def generate_min_cost_flow_cases(seed: int, n_cases: int) -> list[GraphCase]:
         ("DiGraph", "dense_er", "int", "neg_cycle_inf_unbounded", 5),
         ("MultiDiGraph", "parallel", "opaque", "neg_cap_infeasible", 5),
         ("MultiDiGraph", "combo_brutal", "int", "numpy_int_types", 6),
+        ("DiGraph", "combo_brutal", "int", "nan_inf_error", 6),
+        ("MultiDiGraph", "parallel", "opaque", "nan_inf_error", 5),
+        ("MultiDiGraph", "combo_brutal", "str", "nan_inf_error", 6),
+        ("DiGraph", "sparse_er", "mixed", "nan_inf_error", 5),
+        ("DiGraph", "combo_brutal", "opaque", "nan_inf_error", 5),
     ]
 
     topos = (
@@ -1599,26 +1666,58 @@ def generate_min_cost_flow_cases(seed: int, n_cases: int) -> list[GraphCase]:
                 d["capacity"] = rng.randint(1, 8)
                 d["weight"] = rng.randint(-3, 5)
         elif regime == "nan_inf_error":
-            # Avoid 0-cap NaN and None attrs (known MCF-1 bug on current HEAD).
             for _, _, d in edges:
                 d["capacity"] = rng.randint(1, 8)
                 d["weight"] = rng.randint(-2, 5)
-            if not edges and n >= 2:
+            nonloops = [(u, v, d) for u, v, d in edges if u != v]
+            if not nonloops and n >= 2:
                 G.add_edge(nodes[0], nodes[1], capacity=3, weight=1)
                 edges = _iter_edge_dicts(G)
-            err_kind = rng.choice(("nan_demand", "nan_cap", "nan_wt", "pos_inf_wt"))
+                nonloops = [(u, v, d) for u, v, d in edges if u != v]
+            curated_err_kinds = {
+                12: "zero_cap_nan_wt",
+                13: "zero_cap_nan_wt",
+                14: "none_wt",
+                15: "none_cap",
+                16: "none_demand",
+            }
+            err_kind = curated_err_kinds.get(
+                idx,
+                rng.choice(
+                    (
+                        "nan_demand",
+                        "none_demand",
+                        "nan_cap",
+                        "none_cap",
+                        "nan_wt",
+                        "zero_cap_nan_wt",
+                        "none_wt",
+                        "pos_inf_wt",
+                    )
+                ),
+            )
             extra["nan_inf_kind"] = err_kind
             if err_kind == "nan_demand" and n >= 1:
                 G.nodes[nodes[0]]["demand"] = float("nan")
-            elif edges:
-                target_d = edges[0][2]
+            elif err_kind == "none_demand" and n >= 1:
+                G.nodes[nodes[0]]["demand"] = None
+            elif nonloops or edges:
+                target_d = nonloops[0][2] if nonloops else edges[0][2]
                 if err_kind == "nan_cap":
                     target_d["capacity"] = float("nan")
+                elif err_kind == "none_cap":
+                    target_d["capacity"] = None
                 elif err_kind == "nan_wt":
                     target_d["capacity"] = rng.randint(1, 6)
                     target_d["weight"] = float("nan")
+                elif err_kind == "zero_cap_nan_wt":
+                    target_d["capacity"] = 0
+                    target_d["weight"] = float("nan")
+                elif err_kind == "none_wt":
+                    target_d["capacity"] = rng.choice([0, rng.randint(1, 6)])
+                    target_d["weight"] = None
                 else:
-                    target_d["capacity"] = rng.randint(1, 6)
+                    target_d["capacity"] = rng.choice([0, rng.randint(1, 6)])
                     target_d["weight"] = float("inf")
         elif regime == "numpy_int_types":
             for _, _, d in edges:
@@ -1697,6 +1796,7 @@ def generate_connectivity_cuts_cases(seed: int, n_cases: int) -> list[GraphCase]
         ("Graph", "dense_er", "mixed", "float32_wt", 6),
         ("Graph", "dense_er", "int", "neg_wt_error", 5),
         ("Graph", "dense_er", "opaque", "nan_wt_error", 5),
+        ("Graph", "dense_er", "str", "none_wt_error", 5),
         ("MultiGraph", "combo_brutal", "mixed", "unweighted", 6),
         ("MultiDiGraph", "combo_brutal", "str", "unweighted", 6),
     ]
@@ -1722,6 +1822,7 @@ def generate_connectivity_cuts_cases(seed: int, n_cases: int) -> list[GraphCase]
         "float32_wt",
         "neg_wt_error",
         "nan_wt_error",
+        "none_wt_error",
     )
 
     for idx in range(n_cases):
@@ -1765,9 +1866,9 @@ def generate_connectivity_cuts_cases(seed: int, n_cases: int) -> list[GraphCase]
         else:
             extra = _add_edges_topology(G, nodes, topo, rng)
 
-        # Guarantee curated Stoer-Wagner Graph cases (indices 5..9) are connected
+        # Guarantee curated Stoer-Wagner Graph cases (indices 5..10) are connected
         # so weighted / error weight regimes are exercised thoroughly.
-        if idx in (5, 6, 7, 8, 9) and n >= 2:
+        if idx in (5, 6, 7, 8, 9, 10) and n >= 2:
             for i in range(n - 1):
                 if not G.has_edge(nodes[i], nodes[i + 1]):
                     G.add_edge(nodes[i], nodes[i + 1])
@@ -1800,6 +1901,12 @@ def generate_connectivity_cuts_cases(seed: int, n_cases: int) -> list[GraphCase]
                 d["weight"] = rng.randint(0, 6)
             if nonloops:
                 nonloops[0][2]["weight"] = float("nan")
+        elif regime == "none_wt_error":
+            nonloops = [(u, v, d) for u, v, d in edges if u != v]
+            for _, _, d in edges:
+                d["weight"] = rng.randint(0, 6)
+            if nonloops:
+                nonloops[0][2]["weight"] = None
 
         pairs: list[tuple[Any, Any]] = []
         if n >= 2:

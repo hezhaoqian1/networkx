@@ -569,6 +569,47 @@ def _check_single_source_dist_map(
     return None
 
 
+def _has_explicit_fw_nan_edge(
+    G: nx.Graph,
+    w_algo: str | Callable[..., Any],
+) -> bool:
+    """Return True if any non-loop ``(u, v)`` resolves to explicit NaN in Floyd-Warshall."""
+    if callable(w_algo):
+        for u in G.nodes():
+            for v in G[u]:
+                if u == v:
+                    continue
+                w = w_algo(u, v, G[u][v])
+                if w is not None and _is_nan(w):
+                    return True
+        return False
+    is_multi = G.is_multigraph()
+    for u in G.nodes():
+        for v in G[u]:
+            if u == v:
+                continue
+            data = G[u][v]
+            if is_multi:
+                has_non_nan = False
+                has_nan = False
+                for attr in data.values():
+                    w = attr.get(w_algo, 1)
+                    if w is None:
+                        continue
+                    if _is_nan(w):
+                        has_nan = True
+                    else:
+                        has_non_nan = True
+                        break
+                if has_nan and not has_non_nan:
+                    return True
+            else:
+                w = data.get(w_algo, 1)
+                if w is not None and _is_nan(w):
+                    return True
+    return False
+
+
 def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
     """Run shortest-path differential checks against SciPy and exact references."""
     G = case.graph
@@ -580,15 +621,13 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
     w_algo: str | Callable[..., Any] = (
         "weight" if case.weight_arg is None else case.weight_arg
     )
-    has_pos_inf = any(
-        _is_pos_inf(w) for nbrs in eff_adj.values() for w in nbrs.values()
-    )
     has_nonloop_pos_inf = any(
         _is_pos_inf(w) for u, nbrs in eff_adj.items() for v, w in nbrs.items() if u != v
     )
     has_neg_inf = any(
         _is_neg_inf(w) for nbrs in eff_adj.values() for w in nbrs.values()
     )
+    has_explicit_fw_nan = _has_explicit_fw_nan_edge(G, w_algo)
     all_nonneg = (
         (not has_neg_inf)
         and (not has_nonloop_pos_inf)
@@ -598,7 +637,6 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             for w in nbrs.values()
         )
     )
-    _ = has_pos_inf
 
     diffs: list[OracleDiscrepancy] = []
 
@@ -777,49 +815,35 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
                     except nx.NetworkXError:
                         pass
 
-                    # Known live NetworkX bug (SP-2): bellman_ford_predecessor_and_distance
-                    # and goldberg_radzik eagerly scan nx.nodes_with_selfloops(G) across
-                    # the entire graph (including components unreachable from ``s``) and
-                    # falsely raise NetworkXUnbounded on unreachable negative self-loops,
-                    # contradicting their docstring and single_source_bellman_ford /
-                    # find_negative_cycle. Gate only those two calls on that sub-regime.
-                    has_unreach_neg_selfloop = any(
-                        _is_pos_inf(ref_dist[s][u])
-                        and u in eff_adj[u]
-                        and (not _is_nan(eff_adj[u][u]))
-                        and eff_adj[u][u] < 0
-                        for u in nodes
+                    _, bf_dist = nx.bellman_ford_predecessor_and_distance(
+                        G, s, weight=w_algo
                     )
-                    if not has_unreach_neg_selfloop:
-                        _, bf_dist = nx.bellman_ford_predecessor_and_distance(
-                            G, s, weight=w_algo
-                        )
-                        disc = _check_single_source_dist_map(
-                            case,
-                            "bf_pd_unreach_neg_cyc",
-                            s,
-                            nodes,
-                            bf_dist,
-                            ref_dist[s],
-                            exact=case.exact_weights,
-                        )
-                        if disc is not None:
-                            diffs.append(disc)
-                            return diffs
+                    disc = _check_single_source_dist_map(
+                        case,
+                        "bf_pd_unreach_neg_cyc",
+                        s,
+                        nodes,
+                        bf_dist,
+                        ref_dist[s],
+                        exact=case.exact_weights,
+                    )
+                    if disc is not None:
+                        diffs.append(disc)
+                        return diffs
 
-                        _, gr_dist = nx.goldberg_radzik(G, s, weight=w_algo)
-                        disc = _check_single_source_dist_map(
-                            case,
-                            "goldberg_radzik_unreach_neg_cyc",
-                            s,
-                            nodes,
-                            gr_dist,
-                            ref_dist[s],
-                            exact=case.exact_weights,
-                        )
-                        if disc is not None:
-                            diffs.append(disc)
-                            return diffs
+                    _, gr_dist = nx.goldberg_radzik(G, s, weight=w_algo)
+                    disc = _check_single_source_dist_map(
+                        case,
+                        "goldberg_radzik_unreach_neg_cyc",
+                        s,
+                        nodes,
+                        gr_dist,
+                        ref_dist[s],
+                        exact=case.exact_weights,
+                    )
+                    if disc is not None:
+                        diffs.append(disc)
+                        return diffs
 
                     reach_targets = [
                         t for t in other_targets if not _is_pos_inf(ref_dist[s][t])
@@ -962,65 +986,68 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
 
     # 5. All-pairs NetworkX algorithms: Floyd-Warshall (+ predecessor/reconstruct),
     # Johnson, all_pairs_dijkstra, and single-source Bellman-Ford / Goldberg-Radzik.
-    fw_dist = nx.floyd_warshall(G, weight=w_algo)
-    for u in nodes:
-        for v in nodes:
-            got = fw_dist[u][v]
-            if not _num_close(got, ref_dist[u][v], exact=exact):
-                diffs.append(
-                    _make_discrepancy(
-                        case, f"floyd_warshall({u!r}->{v!r})", ref_dist[u][v], got
-                    )
-                )
-                return diffs
-
-    fw_pred, fw_pdist = nx.floyd_warshall_predecessor_and_distance(G, weight=w_algo)
-    for u in nodes:
-        for v in nodes:
-            got = fw_pdist[u][v]
-            if not _num_close(got, ref_dist[u][v], exact=exact):
-                diffs.append(
-                    _make_discrepancy(
-                        case,
-                        f"floyd_warshall_pd({u!r}->{v!r})",
-                        ref_dist[u][v],
-                        got,
-                    )
-                )
-                return diffs
-    for s, t in pairs:
-        if s == t:
-            rp = nx.reconstruct_path(s, t, fw_pred)
-            if rp != []:
-                diffs.append(
-                    _make_discrepancy(case, f"reconstruct_path_diag({s!r})", [], rp)
-                )
-                return diffs
-        elif not _is_pos_inf(ref_dist[s][t]):
-            rp = nx.reconstruct_path(s, t, fw_pred)
-            err = _validate_path(eff_adj, s, t, rp, ref_dist[s][t], exact=exact)
-            if err:
-                diffs.append(
-                    _make_discrepancy(
-                        case, f"reconstruct_path({s!r}->{t!r})", "valid", err
-                    )
-                )
-                return diffs
-
-    if not callable(w_algo):
-        fw_np = nx.floyd_warshall_numpy(G, nodelist=nodes, weight=w_algo)
-        for i, u in enumerate(nodes):
-            for j, v in enumerate(nodes):
-                if not _num_close(float(fw_np[i, j]), ref_dist[u][v], exact=exact):
+    # Floyd-Warshall propagates explicit NaN edge weights rather than hiding them,
+    # so gate only Floyd-Warshall checks strictly on explicit NaN propagation.
+    if not has_explicit_fw_nan:
+        fw_dist = nx.floyd_warshall(G, weight=w_algo)
+        for u in nodes:
+            for v in nodes:
+                got = fw_dist[u][v]
+                if not _num_close(got, ref_dist[u][v], exact=exact):
                     diffs.append(
                         _make_discrepancy(
-                            case,
-                            f"floyd_warshall_numpy({u!r}->{v!r})",
-                            ref_dist[u][v],
-                            float(fw_np[i, j]),
+                            case, f"floyd_warshall({u!r}->{v!r})", ref_dist[u][v], got
                         )
                     )
                     return diffs
+
+        fw_pred, fw_pdist = nx.floyd_warshall_predecessor_and_distance(G, weight=w_algo)
+        for u in nodes:
+            for v in nodes:
+                got = fw_pdist[u][v]
+                if not _num_close(got, ref_dist[u][v], exact=exact):
+                    diffs.append(
+                        _make_discrepancy(
+                            case,
+                            f"floyd_warshall_pd({u!r}->{v!r})",
+                            ref_dist[u][v],
+                            got,
+                        )
+                    )
+                    return diffs
+        for s, t in pairs:
+            if s == t:
+                rp = nx.reconstruct_path(s, t, fw_pred)
+                if rp != []:
+                    diffs.append(
+                        _make_discrepancy(case, f"reconstruct_path_diag({s!r})", [], rp)
+                    )
+                    return diffs
+            elif not _is_pos_inf(ref_dist[s][t]):
+                rp = nx.reconstruct_path(s, t, fw_pred)
+                err = _validate_path(eff_adj, s, t, rp, ref_dist[s][t], exact=exact)
+                if err:
+                    diffs.append(
+                        _make_discrepancy(
+                            case, f"reconstruct_path({s!r}->{t!r})", "valid", err
+                        )
+                    )
+                    return diffs
+
+        if not callable(w_algo):
+            fw_np = nx.floyd_warshall_numpy(G, nodelist=nodes, weight=w_algo)
+            for i, u in enumerate(nodes):
+                for j, v in enumerate(nodes):
+                    if not _num_close(float(fw_np[i, j]), ref_dist[u][v], exact=exact):
+                        diffs.append(
+                            _make_discrepancy(
+                                case,
+                                f"floyd_warshall_numpy({u!r}->{v!r})",
+                                ref_dist[u][v],
+                                float(fw_np[i, j]),
+                            )
+                        )
+                        return diffs
 
     if not case.weight_is_callable_hiding:
         j_paths = nx.johnson(G, weight=w_algo)
@@ -3459,10 +3486,10 @@ def _check_mcf_primal_and_kkt(
                 f"demand={exp_dem}"
             )
 
-    if int(flow_cost) != total_cost:
+    if flow_cost != total_cost:
         return f"reported flow_cost={flow_cost} != recomputed {total_cost}"
     cof = nx.cost_of_flow(G, flow_dict)
-    if int(cof) != total_cost:
+    if cof != total_cost:
         return f"cost_of_flow={cof} != recomputed {total_cost}"
 
     # Exact KKT / zero-negative-residual-cycle optimality proof via Bellman-Ford.
@@ -3539,6 +3566,16 @@ def check_min_cost_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                 )
                 return diffs
+            except (nx.NetworkXUnfeasible, nx.NetworkXUnbounded) as exc:
+                diffs.append(
+                    _make_discrepancy(
+                        case,
+                        f"{name}_nan_inf_error",
+                        "NetworkXError",
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                return diffs
             except nx.NetworkXError:
                 pass
         return diffs
@@ -3580,7 +3617,7 @@ def check_min_cost_flow(case: GraphCase) -> list[OracleDiscrepancy]:
             return diffs
         cost_ns, flow_ns = res_ns
         cost_cs, flow_cs = res_cs
-        if int(cost_ns) != int(cost_cs):
+        if cost_ns != cost_cs:
             diffs.append(_make_discrepancy(case, "mcf_cost_parity", cost_ns, cost_cs))
             return diffs
         for label, cost, fdict in (
@@ -3594,7 +3631,7 @@ def check_min_cost_flow(case: GraphCase) -> list[OracleDiscrepancy]:
         # Spot-check convenience wrappers min_cost_flow & min_cost_flow_cost.
         mcf_fd = nx.min_cost_flow(G)
         mcf_c = nx.min_cost_flow_cost(G)
-        if int(mcf_c) != int(cost_ns):
+        if mcf_c != cost_ns:
             diffs.append(_make_discrepancy(case, "min_cost_flow_cost", cost_ns, mcf_c))
             return diffs
         err = _check_mcf_primal_and_kkt(G, cost_ns, mcf_fd)
@@ -3718,7 +3755,7 @@ def check_min_cost_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                     )
                     return diffs
                 cs_cost, _ = nx.capacity_scaling(H)
-                if int(cost_mfmc) != int(cs_cost):
+                if cost_mfmc != cs_cost:
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -4141,15 +4178,15 @@ def check_connectivity_cuts(case: GraphCase) -> list[OracleDiscrepancy]:
             pass
         return diffs
 
-    has_neg = any(
-        (not _is_nan(d.get("weight", 1))) and d.get("weight", 1) < 0
-        for u, v, d in G.edges(data=True)
-        if u != v
-    )
-    has_nan = any(
-        _is_nan(d.get("weight", 1)) for u, v, d in G.edges(data=True) if u != v
-    )
-    if n < 2 or not nx.is_connected(G) or has_neg or has_nan:
+    has_invalid_wt = False
+    for u, v, d in G.edges(data=True):
+        if u == v:
+            continue
+        w = d.get("weight", 1)
+        if w is None or _is_nan(w) or w < 0:
+            has_invalid_wt = True
+            break
+    if n < 2 or not nx.is_connected(G) or has_invalid_wt:
         try:
             out = nx.stoer_wagner(G, weight="weight")
             diffs.append(
