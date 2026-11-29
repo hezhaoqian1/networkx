@@ -1594,15 +1594,15 @@ def bellman_ford_predecessor_and_distance(
     if source not in G:
         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
     weight = _weight_function(G, weight)
-    for u in nx.nodes_with_selfloops(G):
-        w = weight(u, u, G._adj[u][u])
-        if w is not None and not _is_nan(w) and w < 0:
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     dist = {source: 0}
     pred = {source: []}
 
     if len(G) == 1:
+        if source in G._adj[source]:
+            w = weight(source, source, G._adj[source][source])
+            if w is not None and not _is_nan(w) and w < 0:
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
         return pred, dist
 
     dist = _bellman_ford(
@@ -2907,12 +2907,12 @@ def goldberg_radzik(G, source, weight="weight"):
     if source not in G:
         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
     weight = _weight_function(G, weight)
-    for u in nx.nodes_with_selfloops(G):
-        w = weight(u, u, G._adj[u][u])
-        if w is not None and not _is_nan(w) and w < 0:
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
 
     if len(G) == 1:
+        if source in G._adj[source]:
+            w = weight(source, source, G._adj[source][source])
+            if w is not None and not _is_nan(w) and w < 0:
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
         return {source: None}, {source: 0}
 
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)

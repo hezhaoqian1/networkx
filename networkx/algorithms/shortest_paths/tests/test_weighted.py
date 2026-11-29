@@ -2287,3 +2287,216 @@ class TestWeightedEdgeCasesAndFallback:
         with pytest.raises(nx.NetworkXUnbounded):
             nx.bellman_ford_predecessor_and_distance(G_in_scc, 0)
         assert nx.negative_edge_cycle(G_in_scc)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.DiGraph, nx.MultiDiGraph, nx.Graph, nx.MultiGraph]
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize(
+        "algo", ["bellman_ford_h_true", "bellman_ford_h_false", "goldberg_radzik"]
+    )
+    def test_unreachable_negative_selfloop_ignored(self, graph_cls, weight_mode, algo):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=1)
+        G.add_edge(2, 2, weight=-1)
+        if G.is_multigraph():
+            G.add_edge(0, 1, weight=3)
+            G.add_edge(2, 2, weight=5)
+
+            def weight_fn(u, v, d):
+                return min(attr["weight"] for attr in d.values())
+
+        else:
+
+            def weight_fn(u, v, d):
+                return d["weight"]
+
+        w = "weight" if weight_mode == "attr" else weight_fn
+
+        if algo == "bellman_ford_h_true":
+            pred, dist = nx.bellman_ford_predecessor_and_distance(
+                G, 0, weight=w, heuristic=True
+            )
+            assert pred == {0: [], 1: [0]}
+            assert dist == {0: 0, 1: 1}
+        elif algo == "bellman_ford_h_false":
+            pred, dist = nx.bellman_ford_predecessor_and_distance(
+                G, 0, weight=w, heuristic=False
+            )
+            assert pred == {0: [], 1: [0]}
+            assert dist == {0: 0, 1: 1}
+        else:
+            pred, dist = nx.goldberg_radzik(G, 0, weight=w)
+            assert pred == {0: None, 1: 0}
+            assert dist == {0: 0, 1: 1}
+
+        assert nx.single_source_bellman_ford(G, 0, weight=w) == (
+            {0: 0, 1: 1},
+            {0: [0], 1: [0, 1]},
+        )
+        assert nx.bellman_ford_path(G, 0, 1, weight=w) == [0, 1]
+        assert nx.bellman_ford_path_length(G, 0, 1, weight=w) == 1
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0, weight=w)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize(
+        "block_mode", ["reverse_edge", "hidden_none", "nan_edge", "inf_edge"]
+    )
+    def test_unreachable_negative_selfloop_directed_or_hidden_edge(
+        self, graph_cls, block_mode
+    ):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=2)
+        G.add_edge(2, 2, weight=-1)
+        w = "weight"
+
+        if block_mode == "reverse_edge":
+            G.add_edge(2, 0, weight=1)
+        elif block_mode == "hidden_none":
+            G.add_edge(0, 2, weight=1)
+
+            def wf(u, v, d):
+                if (u, v) == (0, 2):
+                    return None
+                if G.is_multigraph():
+                    return min(attr["weight"] for attr in d.values())
+                return d["weight"]
+
+            w = wf
+        elif block_mode == "nan_edge":
+            G.add_edge(0, 2, weight=float("nan"))
+        elif block_mode == "inf_edge":
+            G.add_edge(0, 2, weight=math.inf)
+
+        for heuristic in (True, False):
+            pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                G, 0, weight=w, heuristic=heuristic
+            )
+            assert pred_bf == {0: [], 1: [0]}
+            assert dist_bf == {0: 0, 1: 2}
+
+        pred_gr, dist_gr = nx.goldberg_radzik(G, 0, weight=w)
+        assert pred_gr == {0: None, 1: 0}
+        assert dist_gr == {0: 0, 1: 2}
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    def test_unreachable_negative_selfloop_does_not_call_weight(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=1)
+        G.add_edge(2, 2, weight=-1)
+
+        def strict_weight(u, v, d):
+            assert u != 2 and v != 2
+            if G.is_multigraph():
+                return min(attr["weight"] for attr in d.values())
+            return d["weight"]
+
+        for heuristic in (True, False):
+            _, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                G, 0, weight=strict_weight, heuristic=heuristic
+            )
+            assert dist_bf == {0: 0, 1: 1}
+        _, dist_gr = nx.goldberg_radzik(G, 0, weight=strict_weight)
+        assert dist_gr == {0: 0, 1: 1}
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.DiGraph, nx.MultiDiGraph, nx.Graph, nx.MultiGraph]
+    )
+    @pytest.mark.parametrize(
+        "scenario",
+        ["singleton_source", "source_with_isolated", "source_with_edge", "downstream"],
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_reachable_negative_selfloop_detected(
+        self, graph_cls, scenario, weight_mode
+    ):
+        G = graph_cls()
+        if scenario == "singleton_source":
+            G.add_edge(0, 0, weight=-1)
+        elif scenario == "source_with_isolated":
+            G.add_edge(0, 0, weight=-1)
+            G.add_node(1)
+        elif scenario == "source_with_edge":
+            G.add_edge(0, 0, weight=-1)
+            G.add_edge(0, 1, weight=2)
+        elif scenario == "downstream":
+            G.add_edge(0, 1, weight=2)
+            G.add_edge(1, 1, weight=-1)
+
+        if G.is_multigraph():
+            loop_node = 1 if scenario == "downstream" else 0
+            G.add_edge(loop_node, loop_node, weight=5)
+
+            def weight_fn(u, v, d):
+                return min(attr["weight"] for attr in d.values())
+
+        else:
+
+            def weight_fn(u, v, d):
+                return d["weight"]
+
+        w = "weight" if weight_mode == "attr" else weight_fn
+
+        for heuristic in (True, False):
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(
+                    G, 0, weight=w, heuristic=heuristic
+                )
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G, 0, weight=w)
+
+    @pytest.mark.parametrize(
+        ("edge01", "loop_w"),
+        [
+            (None, -math.inf),
+            (None, Decimal("-Infinity")),
+            (None, Fraction(-1, 3)),
+            (None, -1e-300),
+            (1e20, -1.0),
+            (1.0, -1e-30),
+            (1.0, -math.inf),
+            (-math.inf, -1),
+            (Decimal("1e30"), Decimal("-1e-30")),
+            (Decimal("1"), Decimal("-Infinity")),
+            (Fraction(1, 2), Fraction(-1, 3)),
+        ],
+    )
+    def test_reachable_negative_selfloop_numeric_types(self, edge01, loop_w):
+        G = nx.DiGraph()
+        if edge01 is None:
+            G.add_edge(0, 0, weight=loop_w)
+        else:
+            G.add_edge(0, 1, weight=edge01)
+            G.add_edge(1, 1, weight=loop_w)
+
+        for heuristic in (True, False):
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(G, 0, heuristic=heuristic)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G, 0)
+
+    @pytest.mark.parametrize(
+        "loop_w",
+        [
+            0,
+            0.0,
+            -0.0,
+            5,
+            math.inf,
+            float("nan"),
+            Decimal("-0.0"),
+            Decimal("sNaN"),
+            None,
+        ],
+    )
+    def test_singleton_non_negative_or_ignored_selfloop(self, loop_w):
+        G = nx.DiGraph()
+        G.add_edge(0, 0, weight=loop_w)
+        w = (lambda u, v, d: d["weight"]) if loop_w is None else "weight"
+
+        for heuristic in (True, False):
+            assert nx.bellman_ford_predecessor_and_distance(
+                G, 0, weight=w, heuristic=heuristic
+            ) == ({0: []}, {0: 0})
+        assert nx.goldberg_radzik(G, 0, weight=w) == ({0: None}, {0: 0})
