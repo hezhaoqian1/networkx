@@ -3,6 +3,7 @@ Label propagation community detection algorithms.
 """
 
 import itertools
+import math
 from collections import Counter, defaultdict, deque
 
 import networkx as nx
@@ -13,6 +14,25 @@ __all__ = [
     "asyn_lpa_communities",
     "fast_label_propagation_communities",
 ]
+
+
+def _to_finite_float(w):
+    if type(w) is float:
+        if not math.isfinite(w):
+            raise nx.NetworkXError("Edge weights must be finite numbers.")
+        return w
+    if type(w) is int:
+        try:
+            return float(w)
+        except OverflowError as err:
+            raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    try:
+        is_finite = math.isfinite(w)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    if not is_finite:
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
+    return float(w)
 
 
 @py_random_state("seed")
@@ -64,6 +84,10 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
        fast label propagation." Scientific Reports 13 (2023): 2701.
        https://doi.org/10.1038/s41598-023-29610-z
     """
+
+    if weight is not None:
+        for _, _, w in G.edges(data=weight, default=1):
+            _to_finite_float(w)
 
     # Queue of nodes to be processed.
     nodes_queue = deque(G)
@@ -135,13 +159,13 @@ def _fast_label_count(G, comms, node, weight=None):
         # Weighted undirected simple/multigraph.
         label_freqs = defaultdict(float)
         for _, nbr, w in G.edges(node, data=weight, default=1):
-            label_freqs[comms[nbr]] += w
+            label_freqs[comms[nbr]] += _to_finite_float(w)
 
         # Weighted directed simple/multigraph.
         if G.is_directed():
             for nbr, _, w in G.in_edges(node, data=weight, default=1):
                 if nbr != node:
-                    label_freqs[comms[nbr]] += w
+                    label_freqs[comms[nbr]] += _to_finite_float(w)
 
     return label_freqs
 
@@ -198,6 +222,10 @@ def asyn_lpa_communities(G, weight=None, seed=None):
            networks." Physical Review E 76.3 (2007): 036106.
     """
 
+    if weight is not None:
+        for _, _, wt in G.edges(data=weight, default=1):
+            _to_finite_float(wt)
+
     labels = {n: i for i, n in enumerate(G)}
     cont = True
 
@@ -228,7 +256,7 @@ def asyn_lpa_communities(G, weight=None, seed=None):
                 # for getting weighted label frequencies
                 label_freq = defaultdict(float)
                 for _, v, wt in G.edges(node, data=weight, default=1):
-                    label_freq[labels[v]] += wt
+                    label_freq[labels[v]] += _to_finite_float(wt)
 
             # Get the labels that appear with maximum frequency.
             max_freq = max(label_freq.values())

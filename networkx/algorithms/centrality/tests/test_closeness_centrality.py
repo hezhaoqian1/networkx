@@ -442,3 +442,100 @@ def test_directed_callable_distance(graph_cls):
     assert expected == pytest.approx({0: 0.0, 1: 0.25, 2: 0.25})
     assert nx.closeness_centrality(G, distance=weight) == pytest.approx(expected)
     assert nx.closeness_centrality(G, u=2, distance=weight) == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("precompute_sp", (False, True))
+def test_closeness_infinite_and_decimal_edge_weights(precompute_sp):
+    import warnings
+    from decimal import Decimal
+
+    for inf_val in (float("inf"), Decimal("Infinity")):
+        G = nx.Graph([(0, 1, {"weight": inf_val}), (1, 2, {"weight": 1})])
+        sp = (
+            dict(nx.all_pairs_dijkstra_path_length(G, weight="weight"))
+            if precompute_sp
+            else None
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            cc_wf = nx.closeness_centrality(
+                G, distance="weight", wf_improved=True, sp=sp
+            )
+            cc_raw = nx.closeness_centrality(
+                G, distance="weight", wf_improved=False, sp=sp
+            )
+            cc_u1 = nx.closeness_centrality(G, u=1, distance="weight", sp=sp)
+        assert cc_wf == pytest.approx({0: 0.0, 1: 0.5, 2: 0.5})
+        assert cc_raw == pytest.approx({0: 0.0, 1: 1.0, 2: 1.0})
+        assert cc_u1 == pytest.approx(0.5)
+
+    # Directed graph: +inf incoming path from 0 must not poison node 2's finite path from 1
+    D = nx.DiGraph([(0, 1, {"weight": float("inf")}), (1, 2, {"weight": 1})])
+    sp_d = (
+        dict(nx.all_pairs_dijkstra_path_length(D, weight="weight"))
+        if precompute_sp
+        else None
+    )
+    assert nx.closeness_centrality(
+        D, distance="weight", wf_improved=True, sp=sp_d
+    ) == pytest.approx({0: 0.0, 1: 0.0, 2: 0.5})
+    assert nx.closeness_centrality(
+        D, distance="weight", wf_improved=False, sp=sp_d
+    ) == pytest.approx({0: 0.0, 1: 0.0, 2: 1.0})
+
+    # MultiGraph with all-inf parallel edges vs mixed inf+finite parallel edges
+    M_inf = nx.MultiGraph(
+        [
+            (0, 1, {"weight": float("inf")}),
+            (0, 1, {"weight": float("inf")}),
+            (1, 2, {"weight": 1}),
+        ]
+    )
+    sp_m = (
+        dict(nx.all_pairs_dijkstra_path_length(M_inf, weight="weight"))
+        if precompute_sp
+        else None
+    )
+    assert nx.closeness_centrality(M_inf, distance="weight", sp=sp_m) == pytest.approx(
+        {0: 0.0, 1: 0.5, 2: 0.5}
+    )
+
+    # Valid Decimal distances must not raise TypeError
+    G_dec = nx.Graph([(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": 1})])
+    G_flt = nx.Graph([(0, 1, {"weight": 1.5}), (1, 2, {"weight": 1.0})])
+    sp_dec = (
+        dict(nx.all_pairs_dijkstra_path_length(G_dec, weight="weight"))
+        if precompute_sp
+        else None
+    )
+    assert nx.closeness_centrality(
+        G_dec, distance="weight", sp=sp_dec
+    ) == pytest.approx(nx.closeness_centrality(G_flt, distance="weight"), abs=1e-12)
+
+
+def test_closeness_narrow_numpy_weights():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    G16 = nx.Graph([(0, 1, {"weight": np.float16(1.0)}), (1, 2, {"weight": 1})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        got16 = nx.closeness_centrality(G16, distance="weight")
+    expected16 = nx.closeness_centrality(nx.path_graph(3))
+    for n in G16:
+        assert type(got16[n]) is float
+        assert got16[n] == pytest.approx(expected16[n], abs=1e-12)
+
+    # 5 * int8(30) in totsp must not overflow int8 with RuntimeWarning
+    G8 = nx.star_graph(5)
+    G8_ref = nx.star_graph(5)
+    for u, v in G8.edges():
+        G8[u][v]["weight"] = np.int8(30)
+        G8_ref[u][v]["weight"] = 30.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        got8 = nx.closeness_centrality(G8, distance="weight")
+    assert got8 == pytest.approx(
+        nx.closeness_centrality(G8_ref, distance="weight"), abs=1e-12
+    )

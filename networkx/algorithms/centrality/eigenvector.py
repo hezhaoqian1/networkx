@@ -8,6 +8,16 @@ from networkx.utils import not_implemented_for
 __all__ = ["eigenvector_centrality", "eigenvector_centrality_numpy"]
 
 
+def _to_finite_float(value, msg="Edge weights must be finite numbers."):
+    try:
+        is_finite = math.isfinite(value)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError(msg) from err
+    if not is_finite:
+        raise nx.NetworkXError(msg)
+    return float(value)
+
+
 @not_implemented_for("multigraph")
 @nx._dispatchable(edge_attrs="weight")
 def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None):
@@ -165,29 +175,50 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
         )
     # If no initial vector is provided, start with the all-ones vector.
     if nstart is None:
-        nstart = {v: 1 for v in G}
+        nstart = {v: 1.0 for v in G}
+    else:
+        nstart = {
+            k: _to_finite_float(v, "initial vector values must be finite numbers")
+            for k, v in nstart.items()
+        }
     if all(v == 0 for v in nstart.values()):
         raise nx.NetworkXError("initial vector cannot have all zero values")
     # Normalize the initial vector.
     nstart_sum = sum(nstart.values())
+    if not math.isfinite(nstart_sum):
+        raise nx.NetworkXError("initial vector values must sum to a finite number")
     if nstart_sum == 0:
         raise nx.NetworkXError("initial vector cannot have zero sum")
     x = {k: v / nstart_sum for k, v in nstart.items()}
+    if weight is not None:
+        adj = {
+            n: [
+                (nbr, _to_finite_float(data.get(weight, 1)))
+                for nbr, data in G[n].items()
+            ]
+            for n in G
+        }
     nnodes = G.number_of_nodes()
     # make up to max_iter iterations
     for _ in range(max_iter):
         xlast = x
         x = xlast.copy()  # Start with xlast times I to iterate with (A+I)
         # do the multiplication y^T = x^T A (left eigenvector)
-        for n in x:
-            for nbr in G[n]:
-                w = G[n][nbr].get(weight, 1) if weight is not None else 1
-                x[nbr] += xlast[n] * w
+        if weight is None:
+            for n in x:
+                xn = xlast[n]
+                for nbr in G[n]:
+                    x[nbr] += xn
+        else:
+            for n in x:
+                xn = xlast[n]
+                for nbr, w in adj[n]:
+                    x[nbr] += xn * w
         # Normalize the vector. The normalization denominator `norm`
         # should never be zero by the Perron--Frobenius
         # theorem. However, in case it is due to numerical error, we
         # assume the norm to be one instead.
-        norm = math.hypot(*x.values()) or 1
+        norm = math.hypot(*x.values()) or 1.0
         x = {k: v / norm for k, v in x.items()}
         # Check for convergence (in the L_1 norm).
         if sum(abs(x[n] - xlast[n]) for n in x) < nnodes * tol:
@@ -349,7 +380,15 @@ def eigenvector_centrality_numpy(G, weight=None, max_iter=50, tol=0):
         raise nx.AmbiguousSolution(
             "`eigenvector_centrality_numpy` does not give consistent results for disconnected graphs"
         )
-    M = nx.to_scipy_sparse_array(G, nodelist=list(G), weight=weight, dtype=float)
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            M = nx.to_scipy_sparse_array(
+                G, nodelist=list(G), weight=weight, dtype=float
+            )
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    if not np.all(np.isfinite(M.data)):
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
     if len(G) <= 2:
         eigenvalues, eigenvectors = sp.linalg.eig(M.T.toarray())
         largest = eigenvectors[:, np.argmax(eigenvalues.real)].real

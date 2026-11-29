@@ -8,6 +8,16 @@ from networkx.utils import not_implemented_for
 __all__ = ["katz_centrality", "katz_centrality_numpy"]
 
 
+def _to_finite_float(value, msg="Edge weights must be finite numbers."):
+    try:
+        is_finite = math.isfinite(value)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError(msg) from err
+    if not is_finite:
+        raise nx.NetworkXError(msg)
+    return float(value)
+
+
 @not_implemented_for("multigraph")
 @nx._dispatchable(edge_attrs="weight")
 def katz_centrality(
@@ -149,33 +159,53 @@ def katz_centrality(
     if len(G) == 0:
         return {}
 
+    alpha = _to_finite_float(alpha, "alpha must be a finite number")
     nnodes = G.number_of_nodes()
 
     if nstart is None:
         # choose starting vector with entries of 0
-        x = {n: 0 for n in G}
+        x = dict.fromkeys(G, 0.0)
     else:
-        x = nstart
+        x = {
+            n: _to_finite_float(v, "nstart values must be finite numbers.")
+            for n, v in nstart.items()
+        }
 
     try:
-        b = dict.fromkeys(G, float(beta))
-    except (TypeError, ValueError, AttributeError) as err:
-        b = beta
+        b = dict.fromkeys(G, _to_finite_float(beta, "beta must be a finite number"))
+    except nx.NetworkXError as err:
+        if isinstance(beta, (str, bytes)) or not hasattr(beta, "keys"):
+            raise
         if set(beta) != set(G):
             raise nx.NetworkXError(
                 "beta dictionary must have a value for every node"
             ) from err
+        b = {n: _to_finite_float(beta[n], "beta must be a finite number") for n in G}
+
+    if weight is not None:
+        adj = {
+            n: [
+                (nbr, _to_finite_float(data.get(weight, 1)))
+                for nbr, data in G[n].items()
+            ]
+            for n in G
+        }
 
     # make up to max_iter iterations
     for _ in range(max_iter):
         xlast = x
-        x = dict.fromkeys(xlast, 0)
+        x = dict.fromkeys(xlast, 0.0)
         # do the multiplication y^T = Alpha * x^T A + Beta
-        for n in x:
-            for nbr in G[n]:
-                x[nbr] += xlast[n] * (
-                    G[n][nbr].get(weight, 1) if weight is not None else 1
-                )
+        if weight is None:
+            for n in x:
+                xn = xlast[n]
+                for nbr in G[n]:
+                    x[nbr] += xn
+        else:
+            for n in x:
+                xn = xlast[n]
+                for nbr, w in adj[n]:
+                    x[nbr] += xn * w
         for n in x:
             x[n] = alpha * x[n] + b[n]
 
@@ -189,7 +219,7 @@ def katz_centrality(
                 except ZeroDivisionError:
                     s = 1.0
             else:
-                s = 1
+                s = 1.0
             for n in x:
                 x[n] *= s
             return x
@@ -312,19 +342,42 @@ def katz_centrality_numpy(G, alpha=0.1, beta=1.0, normalized=True, weight=None):
 
     if len(G) == 0:
         return {}
+    if isinstance(alpha, (complex, np.complexfloating)):
+        alpha = complex(alpha)
+        if not (math.isfinite(alpha.real) and math.isfinite(alpha.imag)):
+            raise nx.NetworkXError("alpha must be a finite number")
+    else:
+        alpha = _to_finite_float(alpha, "alpha must be a finite number")
+
     try:
-        nodelist = beta.keys()
+        nodelist = list(beta.keys())
         if set(nodelist) != set(G):
             raise nx.NetworkXError("beta dictionary must have a value for every node")
-        b = np.array(list(beta.values()), dtype=float)
+        b = np.array(
+            [
+                _to_finite_float(v, "beta must be a finite number")
+                for v in beta.values()
+            ],
+            dtype=float,
+        )
     except AttributeError:
         nodelist = list(G)
-        try:
-            b = np.full(len(nodelist), float(beta), dtype=float)
-        except (TypeError, ValueError, AttributeError) as err:
-            raise nx.NetworkXError("beta must be a number") from err
+        b = np.full(
+            len(nodelist),
+            _to_finite_float(beta, "beta must be a finite number"),
+            dtype=float,
+        )
 
-    A = nx.adjacency_matrix(G, nodelist=nodelist, weight=weight).todense().T
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            A_sparse = nx.adjacency_matrix(
+                G, nodelist=nodelist, weight=weight, dtype=float
+            )
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    if not np.all(np.isfinite(A_sparse.data)):
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
+    A = A_sparse.todense().T
     n = A.shape[0]
     centrality = np.linalg.solve(np.eye(n, n) - (alpha * A), b)
 

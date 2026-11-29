@@ -344,3 +344,150 @@ def test_label_propagation_multigraph_multiplicity():
 
     result = {frozenset(c) for c in nx.community.label_propagation_communities(M)}
     assert result == {frozenset({0, 1, 2, 3}), frozenset({4, 5, 6})}
+
+
+@pytest.mark.parametrize(
+    "bad_weight",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        "bad",
+        pytest.param(10**400, id="huge-int"),
+    ],
+)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_lpa_nonfinite_and_invalid_weights(bad_weight, graph_cls):
+    import warnings
+
+    G = graph_cls([(0, 1, {"weight": bad_weight}), (1, 2, {"weight": 1})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(nx.NetworkXError):
+            list(nx.community.asyn_lpa_communities(G, weight="weight", seed=1))
+        with pytest.raises(nx.NetworkXError):
+            list(
+                nx.community.fast_label_propagation_communities(
+                    G, weight="weight", seed=1
+                )
+            )
+
+
+def test_lpa_decimal_and_special_weights():
+    import warnings
+    from decimal import Decimal
+
+    for bad_dec in (
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
+        G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": 1})])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(nx.NetworkXError):
+                list(nx.community.asyn_lpa_communities(G, weight="weight", seed=1))
+            with pytest.raises(nx.NetworkXError):
+                list(
+                    nx.community.fast_label_propagation_communities(
+                        G, weight="weight", seed=1
+                    )
+                )
+
+    # Valid Decimal, negative, zero, disconnected, and self-loops work cleanly
+    G_dec = nx.MultiDiGraph()
+    G_dec.add_edge(1, 2, weight=Decimal("1.41"))
+    G_dec.add_edge(2, 1, weight=Decimal("1.41"))
+    G_dec.add_edge(2, 3, weight=Decimal("1"))
+    G_dec.add_edge(3, 4, weight=Decimal("3.14"))
+    G_dec.add_node(99)  # disconnected
+    assert {
+        frozenset(c)
+        for c in nx.community.fast_label_propagation_communities(
+            G_dec, weight="weight", seed=42
+        )
+    } == {frozenset({1, 2}), frozenset({3, 4}), frozenset({99})}
+
+    G_neg = nx.Graph(
+        [
+            (0, 1, {"weight": 0.0}),
+            (1, 2, {"weight": -1.0}),
+            (2, 2, {"weight": 1.0}),
+        ]
+    )
+    res_asyn = list(nx.community.asyn_lpa_communities(G_neg, weight="weight", seed=1))
+    res_fast = list(
+        nx.community.fast_label_propagation_communities(G_neg, weight="weight", seed=1)
+    )
+    assert nx.community.is_partition(G_neg, res_asyn)
+    assert nx.community.is_partition(G_neg, res_fast)
+
+    # Unweighted (weight=None) ignores NaN attributes
+    G_unw = nx.Graph([(0, 1, {"weight": float("nan")}), (1, 2, {"weight": 1})])
+    assert nx.community.is_partition(
+        G_unw, list(nx.community.asyn_lpa_communities(G_unw, weight=None, seed=1))
+    )
+    assert nx.community.is_partition(
+        G_unw,
+        list(
+            nx.community.fast_label_propagation_communities(G_unw, weight=None, seed=1)
+        ),
+    )
+
+
+def test_lpa_narrow_numpy_weights():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    for graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+        for wt in (np.int8(100), np.float16(40000)):
+            G_narrow = graph_cls()
+            G_ref = graph_cls()
+            for u, v in [
+                (0, 1),
+                (0, 1),
+                (1, 0),
+                (1, 0),
+                (2, 3),
+                (2, 3),
+                (3, 2),
+                (3, 2),
+            ]:
+                G_narrow.add_edge(u, v, weight=wt)
+                G_ref.add_edge(u, v, weight=float(wt))
+            G_narrow.add_edge(1, 2, weight=type(wt)(1))
+            G_ref.add_edge(1, 2, weight=1.0)
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                got_asyn = [
+                    frozenset(c)
+                    for c in nx.community.asyn_lpa_communities(
+                        G_narrow, weight="weight", seed=7
+                    )
+                ]
+                got_fast = [
+                    frozenset(c)
+                    for c in nx.community.fast_label_propagation_communities(
+                        G_narrow, weight="weight", seed=7
+                    )
+                ]
+            exp_asyn = [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G_ref, weight="weight", seed=7
+                )
+            ]
+            exp_fast = [
+                frozenset(c)
+                for c in nx.community.fast_label_propagation_communities(
+                    G_ref, weight="weight", seed=7
+                )
+            ]
+            assert got_asyn == exp_asyn
+            assert got_fast == exp_fast

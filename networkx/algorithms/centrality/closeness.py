@@ -3,6 +3,7 @@ Closeness centrality measures.
 """
 
 import functools
+import math
 from collections import defaultdict
 
 import networkx as nx
@@ -149,14 +150,20 @@ def closeness_centrality(G, u=None, distance=None, wf_improved=True, *, sp=None)
         else:
             sp_node = sp[n]
 
-        totsp = sum(sp_node.values())
+        if distance is not None or sp is not None:
+            finite_dists = [float(d) for d in sp_node.values() if math.isfinite(d)]
+            totsp = sum(finite_dists)
+            n_reachable = len(finite_dists)
+        else:
+            totsp = sum(sp_node.values())
+            n_reachable = len(sp_node)
         len_G = len(G)
         _closeness_centrality = 0.0
         if totsp > 0.0 and len_G > 1:
-            _closeness_centrality = (len(sp_node) - 1.0) / totsp
+            _closeness_centrality = (n_reachable - 1.0) / totsp
             # normalize to number of nodes-1 in connected part
             if wf_improved:
-                s = (len(sp_node) - 1.0) / (len_G - 1)
+                s = (n_reachable - 1.0) / (len_G - 1)
                 _closeness_centrality *= s
         closeness_dict[n] = _closeness_centrality
     if u is not None:

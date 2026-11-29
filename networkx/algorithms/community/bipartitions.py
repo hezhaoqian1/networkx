@@ -1,5 +1,6 @@
 """Functions for splitting a network into two communities (finding a bipartition)."""
 
+import math
 import random
 
 import networkx as nx
@@ -9,6 +10,22 @@ __all__ = [
     "spectral_modularity_bipartition",
     "greedy_node_swap_bipartition",
 ]
+
+
+def _to_finite_weight(w):
+    if type(w) is int:
+        return w
+    if type(w) is float:
+        if not math.isfinite(w):
+            raise nx.NetworkXError("Edge weights must be finite numbers.")
+        return w
+    try:
+        is_finite = math.isfinite(w)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    if not is_finite:
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
+    return float(w)
 
 
 def _kernighan_lin_sweep(edge_info, side):
@@ -155,29 +172,49 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
 
             sum_weight = _unweighted
     elif callable(weight):
-        sum_weight = weight
+
+        def _callable_weight(u, v, d):
+            wt = weight(u, v, d)
+            return None if wt is None else _to_finite_weight(wt)
+
+        sum_weight = _callable_weight
     elif G.is_multigraph():
 
         def _multigraph_weight(u, v, d):
-            wts = [wt for dd in d.values() if (wt := dd.get(weight, 1)) is not None]
-            return sum(wts) if wts else None
+            wts = [
+                _to_finite_weight(wt)
+                for dd in d.values()
+                if (wt := dd.get(weight, 1)) is not None
+            ]
+            if not wts:
+                return None
+            total = sum(wts)
+            if type(total) is not int and not math.isfinite(total):
+                raise nx.NetworkXError("Edge weights must sum to a finite number.")
+            return total
 
         sum_weight = _multigraph_weight
     else:
 
         def _simple_weight(u, v, d):
-            return d.get(weight, 1)
+            wt = d.get(weight, 1)
+            return None if wt is None else _to_finite_weight(wt)
 
         sum_weight = _simple_weight
 
-    edge_info = {
-        u: {
-            v: wt
-            for v, d in nbrs.items()
-            if v != u and (wt := sum_weight(u, v, d)) is not None
-        }
-        for u, nbrs in G._adj.items()
-    }
+    validate_selfloops = weight is not None and not callable(weight)
+    edge_info = {}
+    for u, nbrs in G._adj.items():
+        info_u = {}
+        for v, d in nbrs.items():
+            if v == u:
+                if validate_selfloops:
+                    sum_weight(u, v, d)
+                continue
+            wt = sum_weight(u, v, d)
+            if wt is not None:
+                info_u[v] = wt
+        edge_info[u] = info_u
 
     for i in range(max_iter):
         costs = list(_kernighan_lin_sweep(edge_info, side))

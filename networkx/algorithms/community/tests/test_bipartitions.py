@@ -348,3 +348,131 @@ def test_greedy_node_swap_selfloops_and_weight_attr():
         d["weight"] = "heavy"
     split_str = greedy_node_swap_bipartition(H_str, init_split=({0, 1, 3}, {2, 4, 5}))
     assert_partition_equal(split_str, [{0, 1, 2}, {3, 4, 5}])
+
+
+@pytest.mark.parametrize(
+    "bad_weight",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "bad",
+    ],
+)
+def test_kernighan_lin_nonfinite_and_invalid_weights(bad_weight):
+    import warnings
+
+    G = nx.Graph([(0, 1, {"weight": bad_weight}), (1, 2, {"weight": 1})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(nx.NetworkXError):
+            kernighan_lin_bisection(G, seed=1)
+
+    M = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 1, {"weight": bad_weight}),
+            (1, 2, {"weight": 1}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(nx.NetworkXError):
+            kernighan_lin_bisection(M, seed=1)
+
+    # Callable returning non-finite must also raise NetworkXError
+    G_call = nx.path_graph(4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(nx.NetworkXError):
+            kernighan_lin_bisection(
+                G_call,
+                weight=lambda u, v, d: bad_weight if (u, v) in {(0, 1), (1, 0)} else 1,
+                seed=1,
+            )
+
+
+def test_kernighan_lin_decimal_and_special_weights():
+    import warnings
+    from decimal import Decimal
+
+    for bad_dec in (
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
+        G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": 1})])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(nx.NetworkXError):
+                kernighan_lin_bisection(G, seed=1)
+
+    # Valid Decimal, negative, zero, disconnected, and self-loops work cleanly
+    G_dec = nx.Graph(
+        [
+            (0, 1, {"weight": Decimal("10.5")}),
+            (2, 3, {"weight": Decimal("10.5")}),
+            (0, 2, {"weight": Decimal("0")}),
+            (1, 3, {"weight": Decimal("-1.5")}),
+            (0, 0, {"weight": Decimal("5")}),
+        ]
+    )
+    split = kernighan_lin_bisection(G_dec, partition=({0, 2}, {1, 3}))
+    assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    # Unweighted (weight=None) ignores NaN attributes
+    G_unw = nx.barbell_graph(3, 0)
+    for _, _, d in G_unw.edges(data=True):
+        d["weight"] = float("nan")
+    split_unw = kernighan_lin_bisection(G_unw, weight=None, seed=1)
+    assert_partition_equal(split_unw, [{0, 1, 2}, {3, 4, 5}])
+
+
+def test_kernighan_lin_narrow_numpy_weights():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    # Simple graph with int8(100): 2 * wt in swap update would wrap in int8
+    G = nx.Graph(
+        [
+            (0, 1, {"weight": np.int8(100)}),
+            (2, 3, {"weight": np.int8(100)}),
+            (0, 2, {"weight": np.int8(1)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        split = kernighan_lin_bisection(G, partition=({0, 2}, {1, 3}))
+    assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    # MultiGraph with parallel int8(100) and float16(40000) must not wrap/overflow
+    for wt in (np.int8(100), np.float16(40000)):
+        M = nx.MultiGraph(
+            [
+                (0, 1, {"weight": wt}),
+                (0, 1, {"weight": wt}),
+                (2, 3, {"weight": wt}),
+                (2, 3, {"weight": wt}),
+                (0, 2, {"weight": type(wt)(1)}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            split_m = kernighan_lin_bisection(M, partition=({0, 2}, {1, 3}))
+        assert_partition_equal(split_m, [{0, 1}, {2, 3}])
+
+
+def test_kernighan_lin_large_int_weights():
+    edges = [
+        (0, 1, {"weight": 10**400}),
+        (2, 3, {"weight": 10**400}),
+        (0, 2, {"weight": 1}),
+    ]
+    G = nx.Graph(edges)
+    M = nx.MultiGraph(edges)
+    split_g = kernighan_lin_bisection(G, partition=({0, 2}, {1, 3}))
+    split_m = kernighan_lin_bisection(M, partition=({0, 2}, {1, 3}))
+    assert_partition_equal(split_g, [{0, 1}, {2, 3}])
+    assert_partition_equal(split_m, split_g)

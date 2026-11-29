@@ -110,6 +110,79 @@ class TestKatzCentrality:
             G = nx.Graph([(0, 1)])
             nx.katz_centrality(G, 0.1, beta="foo")
 
+    @pytest.mark.parametrize(
+        "bad_weight",
+        [
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            None,
+            "bad",
+        ],
+    )
+    def test_nonfinite_and_invalid_weights(self, bad_weight):
+        import warnings
+
+        for G_cls in (nx.Graph, nx.DiGraph):
+            G = G_cls([(0, 1, {"weight": bad_weight}), (1, 2, {"weight": 1})])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                with pytest.raises(nx.NetworkXError):
+                    nx.katz_centrality(G, alpha=0.1, weight="weight")
+
+    def test_decimal_weights(self):
+        import warnings
+        from decimal import Decimal
+
+        for bad_dec in (
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+        ):
+            G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": 1})])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                with pytest.raises(nx.NetworkXError):
+                    nx.katz_centrality(G, alpha=0.1, weight="weight")
+
+        G_dec = nx.Graph([(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": 1})])
+        G_flt = nx.Graph([(0, 1, {"weight": 1.5}), (1, 2, {"weight": 1.0})])
+        got = nx.katz_centrality(G_dec, alpha=0.1, weight="weight", tol=1e-10)
+        expected = nx.katz_centrality(G_flt, alpha=0.1, weight="weight", tol=1e-10)
+        assert got == pytest.approx(expected, abs=1e-9)
+
+        # Unweighted ignores bad edge attributes
+        G_unw = nx.Graph([(0, 1, {"weight": float("nan")}), (1, 2, {"weight": 1})])
+        assert nx.katz_centrality(G_unw, alpha=0.1, weight=None) == pytest.approx(
+            nx.katz_centrality(nx.path_graph(3), alpha=0.1)
+        )
+
+    @pytest.mark.parametrize("dtype_name", ["float16", "float32", "int8"])
+    def test_narrow_numpy_weights_precision(self, dtype_name):
+        import warnings
+
+        np = pytest.importorskip("numpy")
+        dtype = getattr(np, dtype_name)
+
+        G_narrow = nx.path_graph(4)
+        G_ref = nx.path_graph(4)
+        for u, v in G_narrow.edges():
+            G_narrow[u][v]["weight"] = dtype(1)
+            G_ref[u][v]["weight"] = 1.0
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            got = nx.katz_centrality(
+                G_narrow, alpha=0.1, weight="weight", tol=1e-10, max_iter=1000
+            )
+        expected = nx.katz_centrality(
+            G_ref, alpha=0.1, weight="weight", tol=1e-10, max_iter=1000
+        )
+        for n in G_ref:
+            assert type(got[n]) is float
+            assert got[n] == pytest.approx(expected[n], abs=1e-9)
+
 
 class TestKatzCentralityNumpy:
     @classmethod
@@ -281,6 +354,68 @@ class TestKatzCentralityNumpy:
         b = nx.katz_centrality_numpy(G, alpha, weight=None)
         for n in sorted(G):
             assert b[n] == pytest.approx(b_answer[n], abs=1e-4)
+
+    @pytest.mark.parametrize("dtype_name", ["float16", "float32", "int8"])
+    def test_narrow_numpy_weights(self, dtype_name):
+        import warnings
+
+        dtype = getattr(np, dtype_name)
+        G_narrow = nx.path_graph(4)
+        G_ref = nx.path_graph(4)
+        val = 1 if dtype_name != "int8" else 2
+        for u, v in G_narrow.edges():
+            G_narrow[u][v]["weight"] = dtype(val)
+            G_ref[u][v]["weight"] = float(val)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            got = nx.katz_centrality_numpy(G_narrow, alpha=0.1, weight="weight")
+        expected = nx.katz_centrality_numpy(G_ref, alpha=0.1, weight="weight")
+        assert got == pytest.approx(expected, abs=1e-12)
+
+    @pytest.mark.parametrize(
+        "bad_weight",
+        [
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            None,
+            "bad",
+        ],
+    )
+    def test_nonfinite_and_invalid_weights(self, bad_weight):
+        import warnings
+
+        for G_cls in (nx.Graph, nx.DiGraph):
+            G = G_cls([(0, 1, {"weight": bad_weight}), (1, 2, {"weight": 1})])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                with pytest.raises(nx.NetworkXError):
+                    nx.katz_centrality_numpy(G, alpha=0.1, weight="weight")
+
+    def test_decimal_weights(self):
+        import warnings
+        from decimal import Decimal
+
+        for bad_dec in (
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+        ):
+            G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": 1})])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                with pytest.raises(nx.NetworkXError):
+                    nx.katz_centrality_numpy(G, alpha=0.1, weight="weight")
+
+        G_dec = nx.Graph([(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": 1})])
+        G_flt = nx.Graph([(0, 1, {"weight": 1.5}), (1, 2, {"weight": 1.0})])
+        assert nx.katz_centrality_numpy(
+            G_dec, alpha=0.1, weight="weight"
+        ) == pytest.approx(
+            nx.katz_centrality_numpy(G_flt, alpha=0.1, weight="weight"), abs=1e-12
+        )
 
 
 class TestKatzCentralityDirected:

@@ -218,3 +218,138 @@ def test_small_graphs_numpy():
     # 2-node MultiGraph
     MG2 = nx.MultiGraph([(0, 1), (0, 1)])
     assert nx.eigenvector_centrality_numpy(MG2) == pytest.approx(expected_k2, abs=1e-7)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "float32", "int8"])
+def test_narrow_numpy_weights_precision(dtype_name):
+    import warnings
+
+    dtype = getattr(np, dtype_name)
+    G_narrow = nx.path_graph(4)
+    G_ref = nx.path_graph(4)
+    for u, v in G_narrow.edges():
+        G_narrow[u][v]["weight"] = dtype(1)
+        G_ref[u][v]["weight"] = 1.0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        got_py = nx.eigenvector_centrality(
+            G_narrow, weight="weight", tol=1e-10, max_iter=1000
+        )
+        got_np = nx.eigenvector_centrality_numpy(G_narrow, weight="weight")
+    expected = nx.eigenvector_centrality_numpy(G_ref, weight="weight")
+    for n in G_ref:
+        assert type(got_py[n]) is float
+        assert got_py[n] == pytest.approx(expected[n], abs=1e-8)
+        assert got_np[n] == pytest.approx(expected[n], abs=1e-12)
+
+
+def test_multigraph_narrow_weights_numpy():
+    import warnings
+
+    MG = nx.MultiGraph(
+        [
+            (0, 1, {"weight": np.int8(100)}),
+            (0, 1, {"weight": np.int8(100)}),
+            (1, 2, {"weight": np.int8(100)}),
+        ]
+    )
+    MG_ref = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 100.0}),
+            (0, 1, {"weight": 100.0}),
+            (1, 2, {"weight": 100.0}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        got = nx.eigenvector_centrality_numpy(MG, weight="weight")
+    expected = nx.eigenvector_centrality_numpy(MG_ref, weight="weight")
+    assert got == pytest.approx(expected, abs=1e-12)
+
+    MG16 = nx.MultiGraph(
+        [
+            (0, 1, {"weight": np.float16(40000)}),
+            (0, 1, {"weight": np.float16(40000)}),
+            (1, 2, {"weight": np.float16(40000)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        got16 = nx.eigenvector_centrality_numpy(MG16, weight="weight")
+    assert got16 == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "bad_weight",
+    [
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        None,
+        "bad",
+    ],
+)
+def test_nonfinite_and_invalid_weights(bad_weight):
+    import warnings
+
+    for G in (
+        nx.Graph([(0, 1, {"weight": bad_weight}), (1, 2, {"weight": 1})]),
+        nx.Graph([(0, 1, {"weight": bad_weight})]),
+        nx.DiGraph(
+            [
+                (0, 1, {"weight": bad_weight}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+            ]
+        ),
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(nx.NetworkXError):
+                nx.eigenvector_centrality(G, weight="weight")
+            with pytest.raises(nx.NetworkXError):
+                nx.eigenvector_centrality_numpy(G, weight="weight")
+
+
+def test_decimal_and_multigraph_nonfinite_weights():
+    import warnings
+    from decimal import Decimal
+
+    for bad_dec in (
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
+        G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": 1})])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(nx.NetworkXError):
+                nx.eigenvector_centrality(G, weight="weight")
+            with pytest.raises(nx.NetworkXError):
+                nx.eigenvector_centrality_numpy(G, weight="weight")
+
+    G_dec = nx.Graph([(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": 1})])
+    G_flt = nx.Graph([(0, 1, {"weight": 1.5}), (1, 2, {"weight": 1.0})])
+    expected = nx.eigenvector_centrality_numpy(G_flt, weight="weight")
+    assert nx.eigenvector_centrality(
+        G_dec, weight="weight", tol=1e-10, max_iter=1000
+    ) == pytest.approx(expected, abs=1e-8)
+    assert nx.eigenvector_centrality_numpy(G_dec, weight="weight") == pytest.approx(
+        expected, abs=1e-12
+    )
+
+    # MultiGraph parallel +inf/-inf and overflow summation must raise without RuntimeWarning
+    for w1, w2 in [(float("inf"), float("-inf")), (1e308, 1e308)]:
+        MG = nx.MultiGraph(
+            [
+                (0, 1, {"weight": w1}),
+                (0, 1, {"weight": w2}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(nx.NetworkXError):
+                nx.eigenvector_centrality_numpy(MG, weight="weight")
