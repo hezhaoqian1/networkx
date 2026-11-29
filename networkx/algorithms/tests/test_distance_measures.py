@@ -430,13 +430,13 @@ class TestWeightedDistance:
         ecc = _extrema_bounding(G, compute="eccentricities", weight="w")
         ref_ecc = nx.eccentricity(G, weight="w")
 
-        assert math.isclose(diam, exp_diam, abs_tol=1e-12)
-        assert math.isclose(rad, exp_rad, abs_tol=1e-12)
+        assert math.isclose(diam, exp_diam, rel_tol=0, abs_tol=1e-12)
+        assert math.isclose(rad, exp_rad, rel_tol=0, abs_tol=1e-12)
         assert set(ctr) == exp_center
         assert set(per) == exp_periphery
         assert set(ecc) == set(ref_ecc)
         for u in ref_ecc:
-            assert math.isclose(ecc[u], ref_ecc[u], abs_tol=1e-12)
+            assert math.isclose(ecc[u], ref_ecc[u], rel_tol=0, abs_tol=1e-12)
 
     def test_bound_asymmetric_float_path_bounds(self, monkeypatch):
         # Asymmetric float paths and MultiGraphs with parallel edges/self-loops
@@ -462,22 +462,22 @@ class TestWeightedDistance:
             per = nx.periphery(G, usebounds=True, weight="w")
             ref_ecc = nx.eccentricity(G, weight="w")
 
-            assert math.isclose(diam, exp_diam, abs_tol=1e-12)
-            assert math.isclose(rad, exp_rad, abs_tol=1e-12)
+            assert math.isclose(diam, exp_diam, rel_tol=0, abs_tol=1e-12)
+            assert math.isclose(rad, exp_rad, rel_tol=0, abs_tol=1e-12)
             assert set(ctr) == exp_center
             assert set(per) == exp_periph
             for v in per:
-                assert math.isclose(ref_ecc[v], exp_diam, abs_tol=1e-12)
+                assert math.isclose(ref_ecc[v], exp_diam, rel_tol=0, abs_tol=1e-12)
 
         # MultiGraph with uniform float path, heavier parallel edge, and self-loop
         MG = nx.MultiGraph([(i, i + 1, {"w": 0.1}) for i in range(4)])
         MG.add_edge(1, 2, w=0.5)
         MG.add_edge(2, 2, w=0.05)
         assert math.isclose(
-            nx.diameter(MG, usebounds=True, weight="w"), 0.4, abs_tol=1e-12
+            nx.diameter(MG, usebounds=True, weight="w"), 0.4, rel_tol=0, abs_tol=1e-12
         )
         assert math.isclose(
-            nx.radius(MG, usebounds=True, weight="w"), 0.2, abs_tol=1e-12
+            nx.radius(MG, usebounds=True, weight="w"), 0.2, rel_tol=0, abs_tol=1e-12
         )
         assert set(nx.center(MG, usebounds=True, weight="w")) == {2}
         assert set(nx.periphery(MG, usebounds=True, weight="w")) == {0, 4}

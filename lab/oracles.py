@@ -715,7 +715,6 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             pass
 
     exact = case.exact_weights
-    tri_tol: float = 0 if exact else FLOAT_TOL
 
     sp_methods = ["BF", "J", "FW"]
     if all_nonneg:
@@ -754,16 +753,29 @@ def check_shortest_paths(case: GraphCase) -> list[OracleDiscrepancy]:
             if _is_inf(du):
                 continue
             for v, w in nbrs.items():
-                if ref_dist[s][v] > du + w + tri_tol:
-                    diffs.append(
-                        _make_discrepancy(
-                            case,
-                            f"triangle_ineq({s!r}->{u!r}->{v!r})",
-                            f"<= {du + w}",
-                            ref_dist[s][v],
+                if ref_dist[s][v] > du + w:
+                    tri_abs_tol: float | None = None
+                    if not exact:
+                        try:
+                            scale = abs(float(du))
+                            if _is_finite(w):
+                                scale = max(scale, abs(float(w)))
+                            if math.isfinite(scale):
+                                tri_abs_tol = max(FLOAT_ABS_TOL, FLOAT_TOL * scale)
+                        except OverflowError:
+                            pass
+                    if not _num_close(
+                        ref_dist[s][v], du + w, exact=exact, abs_tol=tri_abs_tol
+                    ):
+                        diffs.append(
+                            _make_discrepancy(
+                                case,
+                                f"triangle_ineq({s!r}->{u!r}->{v!r})",
+                                f"<= {du + w}",
+                                ref_dist[s][v],
+                            )
                         )
-                    )
-                    return diffs
+                        return diffs
 
     # 5. All-pairs NetworkX algorithms: Floyd-Warshall, Johnson, all_pairs_dijkstra.
     fw_dist = nx.floyd_warshall(G, weight=w_algo)
@@ -1234,7 +1246,7 @@ def _check_flow_invariants(
     strict_bounds: bool = False,
 ) -> str | None:
     """Verify capacity bounds, flow conservation, and max-flow == min-cut."""
-    bound_tol: float = 0 if (exact or strict_bounds) else FLOAT_TOL
+    strict = exact or strict_bounds
 
     if not _num_close(flow_val, cut_val, exact=exact):
         return f"flow_value={flow_val} != cut_value={cut_val}"
@@ -1246,24 +1258,28 @@ def _check_flow_invariants(
         for v, f in nbrs.items():
             if not _is_finite(f):
                 return f"non-finite flow {f} on edge ({u!r}, {v!r})"
-            if f < -bound_tol:
+            if (strict and f < 0) or (not strict and f < -FLOAT_ABS_TOL):
                 return f"negative flow {f} on edge ({u!r}, {v!r})"
             if u == v:
-                if abs(f) > bound_tol:
+                if f != 0:
                     return f"nonzero self-loop flow {f} on ({u!r}, {u!r})"
                 continue
             if not G.has_edge(u, v):
-                if abs(f) > bound_tol:
+                if f != 0:
                     return f"flow {f} on nonexistent edge ({u!r}, {v!r})"
                 continue
             cap = _effective_cap(G, u, v, cap_arg)
             if cap is None:
-                if abs(f) > bound_tol:
+                if f != 0:
                     return f"nonzero flow {f} on hidden edge ({u!r}, {v!r})"
             elif (
                 _strictly_gt(f, cap)
-                if bound_tol == 0
-                else (not (_is_inf(cap) and cap > 0) and f > cap + bound_tol)
+                if strict
+                else (
+                    not (_is_inf(cap) and cap > 0)
+                    and f > cap
+                    and not _num_close(f, cap, exact=False)
+                )
             ):
                 return f"capacity exceeded on ({u!r}, {v!r}): flow={f} > cap={cap}"
             f_acc = int(f) if isinstance(f, Integral) else f
@@ -1655,7 +1671,6 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
 
             tree_wt = _mst_edge_weight_sum(T, "weight")
             exact = case.exact_weights
-            opt_tol: float = 0 if exact else FLOAT_TOL
             if not _num_close(tree_wt, sp_total, exact=exact):
                 diffs.append(
                     _make_discrepancy(
@@ -1683,7 +1698,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                     )
                     return diffs
-                if mode == "min" and w < max(path_wts) - opt_tol:
+                if mode == "min" and w < max(path_wts):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -1693,7 +1708,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                         )
                     )
                     return diffs
-                if mode == "max" and w > min(path_wts) + opt_tol:
+                if mode == "max" and w > min(path_wts):
                     diffs.append(
                         _make_discrepancy(
                             case,
@@ -1727,7 +1742,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                     for (iu, iv), w_g in reduced.items():
                         nu, nv = nodes[iu], nodes[iv]
                         if (nu in side_u) != (nv in side_u):
-                            if mode == "min" and w_g < w_e - opt_tol:
+                            if mode == "min" and w_g < w_e:
                                 diffs.append(
                                     _make_discrepancy(
                                         case,
@@ -1737,7 +1752,7 @@ def check_mst(case: GraphCase) -> list[OracleDiscrepancy]:
                                     )
                                 )
                                 return diffs
-                            if mode == "max" and w_g > w_e + opt_tol:
+                            if mode == "max" and w_g > w_e:
                                 diffs.append(
                                     _make_discrepancy(
                                         case,
