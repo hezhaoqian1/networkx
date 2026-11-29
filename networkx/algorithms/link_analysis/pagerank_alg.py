@@ -1,8 +1,56 @@
 """PageRank analysis of graph structure."""
 
+import math
+
 import networkx as nx
 
 __all__ = ["pagerank", "google_matrix"]
+
+_UNWEIGHTED = object()
+
+
+def _raise_nonfinite_weight_error(G, weight):
+    if weight is not None:
+        for _, _, wt in G.edges(data=weight, default=1):
+            if wt is None:
+                raise TypeError("Edge weights must be numeric, not None")
+    raise ValueError("Edge weights must be finite numbers")
+
+
+def _normalize_vector_py(vec, nodes, name):
+    raw = {}
+    for n in nodes:
+        val = vec.get(n, 0)
+        if val is None:
+            raise TypeError(f"{name} values must be numeric, not None")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} values must be finite numbers")
+        raw[n] = fval
+    s = sum(raw.values())
+    if not math.isfinite(s):
+        raise ValueError(f"{name} values must sum to a finite number")
+    if s == 0:
+        raise ZeroDivisionError
+    return {k: v / s for k, v in raw.items()}
+
+
+def _normalize_vector_np(vec, nodelist, name):
+    import numpy as np
+
+    v = np.array([vec.get(n, 0) for n in nodelist], dtype=float)
+    if not np.all(np.isfinite(v)):
+        if any(vec.get(n, 0) is None for n in nodelist):
+            raise TypeError(f"{name} values must be numeric, not None")
+        raise ValueError(f"{name} values must be finite numbers")
+    with np.errstate(over="ignore"):
+        s = v.sum()
+    if not np.isfinite(s):
+        raise ValueError(f"{name} values must sum to a finite number")
+    if s == 0:
+        raise ZeroDivisionError
+    v /= s
+    return v
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -128,13 +176,49 @@ def _pagerank_python(
     weight="weight",
     dangling=None,
 ):
+    if not math.isfinite(alpha):
+        raise ValueError("alpha must be a finite number")
+
     if len(G) == 0:
         return {}
 
     D = G.to_directed()
+    if weight is not None:
+        if D.is_multigraph():
+            for nbrs in D.adj.values():
+                row_sum = 0.0
+                for keydict in nbrs.values():
+                    pair_sum = 0.0
+                    for data in keydict.values():
+                        wt = data.get(weight, 1)
+                        if wt is None:
+                            raise TypeError("Edge weights must be numeric, not None")
+                        fwt = float(wt)
+                        if not math.isfinite(fwt):
+                            raise ValueError("Edge weights must be finite numbers")
+                        pair_sum += fwt
+                    if not math.isfinite(pair_sum):
+                        raise ValueError("Edge weights must be finite numbers")
+                    row_sum += pair_sum
+                if not math.isfinite(row_sum):
+                    raise ValueError("Edge weights must sum to a finite number")
+        else:
+            for nbrs in D.adj.values():
+                row_sum = 0.0
+                for data in nbrs.values():
+                    wt = data.get(weight, 1)
+                    if wt is None:
+                        raise TypeError("Edge weights must be numeric, not None")
+                    fwt = float(wt)
+                    if not math.isfinite(fwt):
+                        raise ValueError("Edge weights must be finite numbers")
+                    row_sum += fwt
+                if not math.isfinite(row_sum):
+                    raise ValueError("Edge weights must sum to a finite number")
 
+    wkey = _UNWEIGHTED if weight is None else weight
     # Create a copy in (right) stochastic form
-    W = nx.stochastic_graph(D, weight=weight)
+    W = nx.stochastic_graph(D, weight=wkey)
     N = W.number_of_nodes()
 
     # Choose fixed starting vector if not given
@@ -142,23 +226,20 @@ def _pagerank_python(
         x = dict.fromkeys(W, 1.0 / N)
     else:
         # Normalized nstart vector
-        s = sum(nstart.values())
-        x = {k: v / s for k, v in nstart.items()}
+        x = _normalize_vector_py(nstart, W, "nstart")
 
     if personalization is None:
         # Assign uniform personalization vector if not given
         p = dict.fromkeys(W, 1.0 / N)
     else:
-        s = sum(personalization.values())
-        p = {k: v / s for k, v in personalization.items()}
+        p = _normalize_vector_py(personalization, W, "personalization")
 
     if dangling is None:
         # Use personalization vector if dangling vector not specified
         dangling_weights = p
     else:
-        s = sum(dangling.values())
-        dangling_weights = {k: v / s for k, v in dangling.items()}
-    dangling_nodes = [n for n in W if W.out_degree(n, weight=weight) == 0.0]
+        dangling_weights = _normalize_vector_py(dangling, W, "dangling")
+    dangling_nodes = [n for n in W if W.out_degree(n, weight=wkey) == 0.0]
 
     # power iteration: make up to max_iter iterations
     for _ in range(max_iter):
@@ -168,8 +249,8 @@ def _pagerank_python(
         for n in x:
             # this matrix multiply looks odd because it is
             # doing a left multiply x^T=xlast^T*W
-            for _, nbr, wt in W.edges(n, data=weight):
-                x[nbr] += alpha * xlast[n] * wt
+            for _, nbr, wt in W.edges(n, data=wkey):
+                x[nbr] += alpha * xlast[n] * float(wt)
             x[n] += danglesum * dangling_weights.get(n, 0) + (1.0 - alpha) * p.get(n, 0)
         # check convergence, l1 norm
         err = sum(abs(x[n] - xlast[n]) for n in x)
@@ -240,31 +321,45 @@ def google_matrix(
     """
     import numpy as np
 
+    if not math.isfinite(alpha):
+        raise ValueError("alpha must be a finite number")
+
     if nodelist is None:
         nodelist = list(G)
 
-    A = nx.to_numpy_array(G, nodelist=nodelist, weight=weight)
-    N = len(G)
+    wkey = _UNWEIGHTED if weight is None else weight
+    try:
+        A = nx.to_numpy_array(G, nodelist=nodelist, weight=wkey)
+    except ArithmeticError as exc:
+        from decimal import InvalidOperation
+
+        if isinstance(exc, InvalidOperation):
+            raise ValueError("Edge weights must be finite numbers") from exc
+        raise
+    N = len(nodelist)
     if N == 0:
         return A
+    if not np.all(np.isfinite(A)):
+        _raise_nonfinite_weight_error(G.subgraph(nodelist), weight)
+
+    with np.errstate(over="ignore"):
+        S = A.sum(axis=1)
+    if not np.all(np.isfinite(S)):
+        raise ValueError("Edge weights must sum to a finite number")
 
     # Personalization vector
     if personalization is None:
         p = np.repeat(1.0 / N, N)
     else:
-        p = np.array([personalization.get(n, 0) for n in nodelist], dtype=float)
-        if p.sum() == 0:
-            raise ZeroDivisionError
-        p /= p.sum()
+        p = _normalize_vector_np(personalization, nodelist, "personalization")
 
     # Dangling nodes
     if dangling is None:
         dangling_weights = p
     else:
         # Convert the dangling dictionary into an array in nodelist order
-        dangling_weights = np.array([dangling.get(n, 0) for n in nodelist], dtype=float)
-        dangling_weights /= dangling_weights.sum()
-    dangling_nodes = np.where(A.sum(axis=1) == 0)[0]
+        dangling_weights = _normalize_vector_np(dangling, nodelist, "dangling")
+    dangling_nodes = np.where(S == 0)[0]
 
     # Assign dangling_weights to any dangling nodes (nodes with no out links)
     A[dangling_nodes] = dangling_weights
@@ -346,6 +441,9 @@ def _pagerank_numpy(
        http://dbpubs.stanford.edu:8090/pub/showDoc.Fulltext?lang=en&doc=1999-66&format=pdf
     """
     import numpy as np
+
+    if not math.isfinite(alpha):
+        raise ValueError("alpha must be a finite number")
 
     if len(G) == 0:
         return {}
@@ -458,13 +556,29 @@ def _pagerank_scipy(
     import numpy as np
     import scipy as sp
 
+    if not math.isfinite(alpha):
+        raise ValueError("alpha must be a finite number")
+
     N = len(G)
     if N == 0:
         return {}
 
     nodelist = list(G)
-    A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, dtype=float)
-    S = A.sum(axis=1)
+    wkey = _UNWEIGHTED if weight is None else weight
+    try:
+        A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=wkey, dtype=float)
+    except ArithmeticError as exc:
+        from decimal import InvalidOperation
+
+        if isinstance(exc, InvalidOperation):
+            raise ValueError("Edge weights must be finite numbers") from exc
+        raise
+    if not np.all(np.isfinite(A.data)):
+        _raise_nonfinite_weight_error(G, weight)
+    with np.errstate(over="ignore"):
+        S = A.sum(axis=1)
+    if not np.all(np.isfinite(S)):
+        raise ValueError("Edge weights must sum to a finite number")
     dangling_nodes = S == 0
     S[~dangling_nodes] = 1.0 / S[~dangling_nodes]
     Q = sp.sparse.dia_array((S, 0), shape=A.shape).tocsr()
@@ -474,24 +588,19 @@ def _pagerank_scipy(
     if nstart is None:
         x = np.repeat(1.0 / N, N)
     else:
-        x = np.array([nstart.get(n, 0) for n in nodelist], dtype=float)
-        x /= x.sum()
+        x = _normalize_vector_np(nstart, nodelist, "nstart")
 
     # Personalization vector
     if personalization is None:
         p = np.repeat(1.0 / N, N)
     else:
-        p = np.array([personalization.get(n, 0) for n in nodelist], dtype=float)
-        if p.sum() == 0:
-            raise ZeroDivisionError
-        p /= p.sum()
+        p = _normalize_vector_np(personalization, nodelist, "personalization")
     # Dangling nodes
     if dangling is None:
         dangling_weights = p
     else:
         # Convert the dangling dictionary into an array in nodelist order
-        dangling_weights = np.array([dangling.get(n, 0) for n in nodelist], dtype=float)
-        dangling_weights /= dangling_weights.sum()
+        dangling_weights = _normalize_vector_np(dangling, nodelist, "dangling")
 
     # power iteration: make up to max_iter iterations
     for _ in range(max_iter):

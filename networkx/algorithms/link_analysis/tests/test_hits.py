@@ -1,3 +1,6 @@
+import math
+import warnings
+from decimal import Decimal
 from functools import partial
 
 import pytest
@@ -96,3 +99,226 @@ class TestHITS:
     def test_hits_invalid_method(self):
         with pytest.raises(ValueError, match="method not supported"):
             nx.hits(self.G, method="spam")
+
+
+def test_hits_svd_nstart_key_order_and_validation(monkeypatch):
+    nstart_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python)
+    G_ord = nx.DiGraph([(0, 1), (0, 2), (1, 2), (2, 0), (2, 3), (3, 1)])
+
+    seen_v0 = []
+    real_svds = sp.sparse.linalg.svds
+
+    def spy_svds(*args, **kwargs):
+        if kwargs.get("v0") is not None:
+            seen_v0.append(np.array(kwargs["v0"], copy=True))
+        return real_svds(*args, **kwargs)
+
+    monkeypatch.setattr(sp.sparse.linalg, "svds", spy_svds)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        h_ord, a_ord = _hits_svd(G_ord, nstart={0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0})
+        h_rev, a_rev = _hits_svd(G_ord, nstart={3: 4.0, 1: 2.0, 0: 1.0, 2: 3.0})
+        assert len(seen_v0) == 2
+        np.testing.assert_allclose(seen_v0[0], [0.1, 0.2, 0.3, 0.4])
+        np.testing.assert_allclose(seen_v0[1], seen_v0[0])
+        for n in G_ord:
+            assert h_rev[n] == pytest.approx(h_ord[n], abs=1e-7)
+            assert a_rev[n] == pytest.approx(a_ord[n], abs=1e-7)
+
+        G = nx.DiGraph([(0, 1), (0, 2), (1, 2), (2, 0)])
+        nstart_int = {0: 1, 1: 2, 2: 3}
+        nstart_extra = {2: 3.0, 0: 1.0, 1: 2.0, 99: 100.0}
+        for alg in nstart_algs:
+            ns_int_copy = dict(nstart_int)
+            h_i, a_i = alg(G, nstart=nstart_int)
+            assert nstart_int == ns_int_copy
+            assert all(math.isfinite(v) for v in h_i.values())
+            assert all(math.isfinite(v) for v in a_i.values())
+
+            ns_ext_copy = dict(nstart_extra)
+            h_e, a_e = alg(G, nstart=nstart_extra)
+            assert nstart_extra == ns_ext_copy
+            for n in G:
+                assert h_e[n] == pytest.approx(h_i[n], abs=1e-6)
+                assert a_e[n] == pytest.approx(a_i[n], abs=1e-6)
+
+            with pytest.raises(nx.NetworkXError):
+                alg(G, nstart={0: 1.0, 1: 1.0})
+            with pytest.raises(nx.NetworkXError):
+                alg(G, nstart={0: 0.0, 1: 0.0, 2: 0.0})
+            with pytest.raises(nx.NetworkXError):
+                alg(G, nstart={0: 1.0, 1: -1.0, 2: 0.0})
+            for bad in (float("nan"), float("inf"), float("-inf"), Decimal("sNaN")):
+                with pytest.raises(ValueError):
+                    alg(G, nstart={0: bad, 1: 1.0, 2: 1.0})
+            with pytest.raises(ValueError):
+                alg(G, nstart={0: 1e308, 1: 1e308, 2: 1.0})
+            with pytest.raises(TypeError):
+                alg(G, nstart={0: None, 1: 1.0, 2: 1.0})
+
+
+def test_hits_single_node_and_edgeless_graphs():
+    all_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python, _hits_numpy)
+    iter_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python)
+
+    G1_no_loop = nx.DiGraph()
+    G1_no_loop.add_node("a")
+    G1_loop = nx.DiGraph([("a", "a", {"weight": 3.0})])
+    G1_undir_loop = nx.Graph([("a", "a", {"weight": 2.0})])
+    G_edgeless = nx.empty_graph(4)
+    G_zero_w = nx.DiGraph([(0, 1, {"weight": 0.0}), (1, 2, {"weight": 0.0})])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for alg in all_algs:
+            for normalized in (True, False):
+                assert alg(G1_no_loop, normalized=normalized) == (
+                    {"a": 0.0},
+                    {"a": 0.0},
+                )
+                assert alg(G1_loop, normalized=normalized) == ({"a": 1.0}, {"a": 1.0})
+                assert alg(G1_undir_loop, normalized=normalized) == (
+                    {"a": 1.0},
+                    {"a": 1.0},
+                )
+                for G_zero in (G_edgeless, G_zero_w):
+                    expected = (dict.fromkeys(G_zero, 0.0), dict.fromkeys(G_zero, 0.0))
+                    assert alg(G_zero, normalized=normalized) == expected
+
+        for alg in iter_algs:
+            for G_case in (G1_no_loop, G1_loop, G_edgeless, G_zero_w):
+                with pytest.raises(nx.PowerIterationFailedConvergence):
+                    alg(G_case, max_iter=0)
+            with pytest.raises(nx.NetworkXError):
+                alg(G1_loop, nstart={"a": 0.0})
+            with pytest.raises(nx.NetworkXError):
+                alg(G1_no_loop, nstart={})
+
+        # Nullspace nstart on a nonzero graph must fail cleanly without RuntimeWarnings
+        G_ns = nx.DiGraph([(0, 1)])
+        for alg in (nx.hits, _hits_python):
+            with pytest.raises(nx.PowerIterationFailedConvergence):
+                alg(G_ns, nstart={0: 0.0, 1: 1.0})
+
+
+def test_hits_python_multigraph_parity():
+    all_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python, _hits_numpy)
+
+    MDG = nx.MultiDiGraph()
+    MDG.add_edge(0, 1, weight=2.0)
+    MDG.add_edge(0, 1, weight=3.0)
+    MDG.add_edge(0, 2)
+    MDG.add_edge(1, 2, weight=1.5)
+    MDG.add_edge(2, 0, weight=2.5)
+    MDG.add_edge(2, 2, weight=0.5)
+    MDG.add_edge(2, 2, weight=1.0)
+
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, weight=2.0)
+    MG.add_edge(0, 1, weight=3.0)
+    MG.add_edge(1, 2, weight=1.5)
+    MG.add_edge(1, 2)
+    MG.add_edge(2, 0, weight=2.0)
+    MG.add_edge(0, 0, weight=1.0)
+    MG.add_edge(0, 0, weight=2.0)
+
+    MG_cancel = nx.MultiDiGraph()
+    MG_cancel.add_edge(0, 1, weight=1.0)
+    MG_cancel.add_edge(0, 1, weight=-1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for G in (MDG, MG):
+            h_ref, a_ref = nx.hits(G, tol=1e-10)
+            for alg in all_algs:
+                h, a = alg(G)
+                for n in G:
+                    assert h[n] == pytest.approx(h_ref[n], abs=1e-5)
+                    assert a[n] == pytest.approx(a_ref[n], abs=1e-5)
+
+        for alg in all_algs:
+            assert alg(MG_cancel) == ({0: 0.0, 1: 0.0}, {0: 0.0, 1: 0.0})
+
+
+def test_hits_negative_nonfinite_and_none_weights():
+    all_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python, _hits_numpy)
+    iter_algs = (nx.hits, partial(nx.hits, method="svd"), _hits_python)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Negative weight where max(a) == 0.0 must not divide by zero
+        G_neg = nx.DiGraph([(0, 1, {"weight": -2.0})])
+        for alg in all_algs:
+            h, a = alg(G_neg, normalized=True)
+            assert h[0] == pytest.approx(1.0, abs=1e-7)
+            assert h[1] == pytest.approx(0.0, abs=1e-7)
+            assert a[0] == pytest.approx(0.0, abs=1e-7)
+            assert a[1] == pytest.approx(1.0, abs=1e-7)
+
+            h_u, a_u = alg(G_neg, normalized=False)
+            assert all(math.isfinite(v) for v in h_u.values())
+            assert all(math.isfinite(v) for v in a_u.values())
+
+        # Zero-sum nonzero authority/hub vectors on normalized=True raise ZeroDivisionError
+        G_cancel_a = nx.DiGraph([(0, 1, {"weight": 1.0}), (0, 2, {"weight": -1.0})])
+        G_cancel_h = nx.DiGraph([(0, 2, {"weight": 1.0}), (1, 2, {"weight": -1.0})])
+        for alg in (nx.hits, _hits_python):
+            with pytest.raises(ZeroDivisionError):
+                alg(G_cancel_a, normalized=True)
+        for alg in iter_algs:
+            h_u, a_u = alg(G_cancel_a, normalized=False)
+            assert all(math.isfinite(v) for v in h_u.values())
+            assert all(math.isfinite(v) for v in a_u.values())
+
+            with pytest.raises(ZeroDivisionError):
+                alg(G_cancel_h, nstart={0: 0.7, 1: 0.2, 2: 0.1}, normalized=True)
+
+        # Non-finite weights raise ValueError across all 4 backends
+        for bad_w in (float("nan"), float("inf"), float("-inf"), Decimal("sNaN")):
+            for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+                G_bad = cls()
+                G_bad.add_edge(0, 1, weight=bad_w)
+                G_bad.add_edge(1, 2, weight=1.0)
+                G_bad.add_edge(2, 0, weight=1.0)
+                for alg in all_algs:
+                    with pytest.raises(ValueError):
+                        alg(G_bad)
+
+            G_loop = nx.Graph()
+            G_loop.add_edge(0, 0, weight=bad_w)
+            G_loop.add_edge(0, 1, weight=1.0)
+            for alg in all_algs:
+                with pytest.raises(ValueError):
+                    alg(G_loop)
+
+        # Parallel edge overflow (1e308 + 1e308) and inf + -inf on Multi(Di)Graph
+        for cls in (nx.MultiDiGraph, nx.MultiGraph):
+            for w1, w2 in ((1e308, 1e308), (float("inf"), float("-inf"))):
+                G_par = cls()
+                G_par.add_edge(0, 1, weight=w1)
+                G_par.add_edge(0, 1, weight=w2)
+                G_par.add_edge(1, 0, weight=1.0)
+                for alg in all_algs:
+                    with pytest.raises(ValueError):
+                        alg(G_par)
+
+        # None weights raise TypeError across all 4 backends
+        for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+            G_none = cls()
+            G_none.add_edge(0, 1, weight=None)
+            G_none.add_edge(1, 2, weight=1.0)
+            G_none.add_edge(2, 0, weight=1.0)
+            for alg in all_algs:
+                with pytest.raises(TypeError):
+                    alg(G_none)
+
+        G_loop_none = nx.Graph()
+        G_loop_none.add_edge(0, 0, weight=None)
+        for alg in all_algs:
+            with pytest.raises(TypeError):
+                alg(G_loop_none)

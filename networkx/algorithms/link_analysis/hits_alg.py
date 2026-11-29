@@ -1,8 +1,40 @@
 """Hubs and authorities analysis of graph structure."""
 
+import math
+
 import networkx as nx
 
 __all__ = ["hits"]
+
+
+def _raise_nonfinite_weight_error(G):
+    for _, _, wt in G.edges(data="weight", default=1):
+        if wt is None:
+            raise TypeError("Edge weights must be numeric, not None")
+    raise ValueError("Edge weights must be finite numbers")
+
+
+def _validate_nstart(G, nodelist, nstart):
+    missing = G.nodes - nstart.keys()
+    if missing:
+        raise nx.NetworkXError(
+            f"nstart must have a value for every node; missing: {missing}"
+        )
+    vals = []
+    for node in nodelist:
+        val = nstart[node]
+        if val is None:
+            raise TypeError("nstart values must be numeric, not None")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError("nstart values must be finite numbers")
+        vals.append(fval)
+    s = sum(vals)
+    if not math.isfinite(s):
+        raise ValueError("nstart values must sum to a finite number")
+    if s == 0:
+        raise nx.NetworkXError("nstart values must not sum to zero")
+    return [v / s for v in vals]
 
 
 @nx._dispatchable(preserve_edge_attrs={"G": {"weight": 1}})
@@ -103,40 +135,52 @@ def _hits_power_iteration(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=T
     if N == 0:
         return {}, {}
     nodelist = list(G)
-    A = nx.adjacency_matrix(G, nodelist=nodelist, dtype=float)
+    try:
+        A = nx.adjacency_matrix(G, nodelist=nodelist, dtype=float)
+    except ArithmeticError as exc:
+        from decimal import InvalidOperation
+
+        if isinstance(exc, InvalidOperation):
+            raise ValueError("Edge weights must be finite numbers") from exc
+        raise
+    if not np.all(np.isfinite(A.data)):
+        _raise_nonfinite_weight_error(G)
 
     if nstart is None:
         h = np.full(N, 1.0 / N)
     else:
-        missing = G.nodes - nstart.keys()
-        if missing:
-            raise nx.NetworkXError(
-                f"nstart must have a value for every node; missing: {missing}"
-            )
-        h = np.array([nstart[node] for node in nodelist], dtype=float)
-        s = h.sum()
-        if s == 0:
-            raise nx.NetworkXError("nstart values must not sum to zero")
-        h = h / s
+        h = np.array(_validate_nstart(G, nodelist, nstart), dtype=float)
 
     if max_iter <= 0:
         raise nx.PowerIterationFailedConvergence(max_iter)
+
+    if A.nnz == 0 or not np.any(A.data):
+        return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
 
     for _ in range(max_iter):
         hlast = h
         a = h @ A
         h = A @ a
-        h /= h.max()
+        h_max = np.max(np.abs(h))
+        if h_max == 0:
+            raise nx.PowerIterationFailedConvergence(max_iter)
+        h /= h_max
         if np.abs(h - hlast).sum() < tol:
             break
     else:
         raise nx.PowerIterationFailedConvergence(max_iter)
 
     if normalized:
-        h /= h.sum()
-        a /= a.sum()
+        h_sum = h.sum()
+        a_sum = a.sum()
+        if h_sum == 0 or a_sum == 0:
+            raise ZeroDivisionError
+        h /= h_sum
+        a /= a_sum
     else:
-        a /= a.max()
+        a_max = np.max(np.abs(a))
+        if a_max != 0:
+            a /= a_max
     hubs = dict(zip(nodelist, map(float, h)))
     authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
@@ -146,14 +190,31 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
     import numpy as np
     import scipy as sp
 
-    if len(G) == 0:
+    N = len(G)
+    if N == 0:
         return {}, {}
-    A = nx.adjacency_matrix(G, nodelist=list(G), dtype=float)
+    nodelist = list(G)
+    try:
+        A = nx.adjacency_matrix(G, nodelist=nodelist, dtype=float)
+    except ArithmeticError as exc:
+        from decimal import InvalidOperation
+
+        if isinstance(exc, InvalidOperation):
+            raise ValueError("Edge weights must be finite numbers") from exc
+        raise
+    if not np.all(np.isfinite(A.data)):
+        _raise_nonfinite_weight_error(G)
 
     if nstart is not None:
-        nstart = np.array(list(nstart.values()))
+        nstart = np.array(_validate_nstart(G, nodelist, nstart), dtype=float)
     if max_iter <= 0:
         raise nx.PowerIterationFailedConvergence(max_iter)
+
+    if A.nnz == 0 or not np.any(A.data):
+        return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
+    if N == 1:
+        n = nodelist[0]
+        return {n: 1.0}, {n: 1.0}
     try:
         _, _, vt = sp.sparse.linalg.svds(A, k=1, v0=nstart, maxiter=max_iter, tol=tol)
     except sp.sparse.linalg.ArpackNoConvergence as exc:
@@ -162,46 +223,99 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
     a = vt.flatten().real
     h = A @ a
     if normalized:
-        h /= h.sum()
-        a /= a.sum()
-    hubs = dict(zip(G, map(float, h)))
-    authorities = dict(zip(G, map(float, a)))
+        h_sum = h.sum()
+        a_sum = a.sum()
+        if h_sum == 0 or a_sum == 0:
+            raise ZeroDivisionError
+        h /= h_sum
+        a /= a_sum
+    hubs = dict(zip(nodelist, map(float, h)))
+    authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
 
 
 def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
-    if isinstance(G, nx.MultiGraph | nx.MultiDiGraph):
-        raise Exception("hits() not defined for graphs with multiedges.")
-    if len(G) == 0:
+    N = len(G)
+    if N == 0:
         return {}, {}
+    nodelist = list(G)
+
+    adj = {}
+    has_nonzero = False
+    if G.is_multigraph():
+        for n in nodelist:
+            nbrs = []
+            for nbr, keydict in G[n].items():
+                wt_sum = 0.0
+                for d in keydict.values():
+                    wt = d.get("weight", 1)
+                    if wt is None:
+                        raise TypeError("Edge weights must be numeric, not None")
+                    fwt = float(wt)
+                    if not math.isfinite(fwt):
+                        raise ValueError("Edge weights must be finite numbers")
+                    wt_sum += fwt
+                if not math.isfinite(wt_sum):
+                    raise ValueError("Edge weights must be finite numbers")
+                if wt_sum != 0.0:
+                    has_nonzero = True
+                    nbrs.append((nbr, wt_sum))
+            adj[n] = nbrs
+    else:
+        for n in nodelist:
+            nbrs = []
+            for nbr, d in G[n].items():
+                wt = d.get("weight", 1)
+                if wt is None:
+                    raise TypeError("Edge weights must be numeric, not None")
+                fwt = float(wt)
+                if not math.isfinite(fwt):
+                    raise ValueError("Edge weights must be finite numbers")
+                if fwt != 0.0:
+                    has_nonzero = True
+                    nbrs.append((nbr, fwt))
+            adj[n] = nbrs
+
     # choose fixed starting vector if not given
     if nstart is None:
-        h = dict.fromkeys(G, 1.0 / G.number_of_nodes())
+        h = dict.fromkeys(nodelist, 1.0 / N)
     else:
-        h = nstart
-        # normalize starting vector
-        s = 1.0 / sum(h.values())
-        for k in h:
-            h[k] *= s
+        h = dict(zip(nodelist, _validate_nstart(G, nodelist, nstart)))
+
+    if max_iter <= 0:
+        raise nx.PowerIterationFailedConvergence(max_iter)
+
+    if not has_nonzero:
+        return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
+
     for _ in range(max_iter):  # power iteration: make up to max_iter iterations
         hlast = h
-        h = dict.fromkeys(hlast.keys(), 0)
-        a = dict.fromkeys(hlast.keys(), 0)
+        h = dict.fromkeys(hlast, 0.0)
+        a = dict.fromkeys(hlast, 0.0)
         # this "matrix multiply" looks odd because it is
         # doing a left multiply a^T=hlast^T*G
-        for n in h:
-            for nbr in G[n]:
-                a[nbr] += hlast[n] * G[n][nbr].get("weight", 1)
+        for n, nbrs in adj.items():
+            hn = hlast[n]
+            for nbr, wt in nbrs:
+                a[nbr] += hn * wt
         # now multiply h=Ga
-        for n in h:
-            for nbr in G[n]:
-                h[n] += a[nbr] * G[n][nbr].get("weight", 1)
+        for n, nbrs in adj.items():
+            total = 0.0
+            for nbr, wt in nbrs:
+                total += a[nbr] * wt
+            h[n] = total
         # normalize vector
-        s = 1.0 / max(h.values())
+        h_max = max(abs(v) for v in h.values())
+        if h_max == 0:
+            raise nx.PowerIterationFailedConvergence(max_iter)
+        s = 1.0 / h_max
         for n in h:
             h[n] *= s
         # normalize vector
-        s = 1.0 / max(a.values())
+        a_max = max(abs(v) for v in a.values())
+        if a_max == 0:
+            raise nx.PowerIterationFailedConvergence(max_iter)
+        s = 1.0 / a_max
         for n in a:
             a[n] *= s
         # check convergence, l1 norm
@@ -211,10 +325,14 @@ def _hits_python(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
     else:
         raise nx.PowerIterationFailedConvergence(max_iter)
     if normalized:
-        s = 1.0 / sum(a.values())
+        a_sum = sum(a.values())
+        h_sum = sum(h.values())
+        if a_sum == 0 or h_sum == 0:
+            raise ZeroDivisionError
+        s = 1.0 / a_sum
         for n in a:
             a[n] *= s
-        s = 1.0 / sum(h.values())
+        s = 1.0 / h_sum
         for n in h:
             h[n] *= s
     return h, a
@@ -284,7 +402,19 @@ def _hits_numpy(G, normalized=True):
 
     if len(G) == 0:
         return {}, {}
-    adj_ary = nx.to_numpy_array(G)
+    nodelist = list(G)
+    try:
+        adj_ary = nx.to_numpy_array(G, nodelist=nodelist)
+    except ArithmeticError as exc:
+        from decimal import InvalidOperation
+
+        if isinstance(exc, InvalidOperation):
+            raise ValueError("Edge weights must be finite numbers") from exc
+        raise
+    if not np.all(np.isfinite(adj_ary)):
+        _raise_nonfinite_weight_error(G)
+    if not np.any(adj_ary):
+        return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
     # Hub matrix
     H = adj_ary @ adj_ary.T
     e, ev = np.linalg.eigh(H)
@@ -299,8 +429,8 @@ def _hits_numpy(G, normalized=True):
         h /= h.sum()
         a /= a.sum()
     else:
-        h /= h.max()
-        a /= a.max()
-    hubs = dict(zip(G, map(float, h)))
-    authorities = dict(zip(G, map(float, a)))
+        h /= np.max(np.abs(h))
+        a /= np.max(np.abs(a))
+    hubs = dict(zip(nodelist, map(float, h)))
+    authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
