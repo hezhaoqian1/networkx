@@ -697,14 +697,17 @@ def _pagerank_scipy(
         dangling_weights = _normalize_vector_np(dangling, nodelist, "dangling")
 
     # power iteration: make up to max_iter iterations
-    for _ in range(max_iter):
-        xlast = x
-        x = (
-            alpha * (x @ A + np.sum(x[dangling_nodes]) * dangling_weights)
-            + (1 - alpha) * p
-        )
-        # check convergence, l1 norm
-        err = np.absolute(x - xlast).sum()
-        if err < N * tol:
-            return dict(zip(nodelist, map(float, x)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        for _ in range(max_iter):
+            xlast = x
+            x = (
+                alpha * (x @ A + np.sum(x[dangling_nodes]) * dangling_weights)
+                + (1 - alpha) * p
+            )
+            if not np.all(np.isfinite(x)):
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            # check convergence, l1 norm
+            err = np.absolute(x - xlast).sum()
+            if err < N * tol:
+                return dict(zip(nodelist, map(float, x)))
     raise nx.PowerIterationFailedConvergence(max_iter)

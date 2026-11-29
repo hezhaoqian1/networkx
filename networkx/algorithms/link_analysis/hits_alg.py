@@ -167,33 +167,43 @@ def _hits_power_iteration(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=T
     if A.nnz == 0 or not np.any(A.data):
         return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
 
-    for _ in range(max_iter):
-        hlast = h
-        a = h @ A
-        h = A @ a
-        h_max = np.max(np.abs(h))
-        if h_max == 0:
+    with np.errstate(over="ignore", invalid="ignore"):
+        for _ in range(max_iter):
+            hlast = h
+            a = h @ A
+            h = A @ a
+            if not (np.all(np.isfinite(a)) and np.all(np.isfinite(h))):
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            h_max = np.max(np.abs(h))
+            if h_max == 0:
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            h /= h_max
+            if not np.all(np.isfinite(h)):
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            if np.abs(h - hlast).sum() < tol:
+                break
+        else:
             raise nx.PowerIterationFailedConvergence(max_iter)
-        h /= h_max
-        if np.abs(h - hlast).sum() < tol:
-            break
-    else:
-        raise nx.PowerIterationFailedConvergence(max_iter)
 
     if normalized:
-        h_sum = h.sum()
-        a_sum = a.sum()
-        if h_sum == 0 or a_sum == 0:
-            raise ZeroDivisionError
         with np.errstate(over="ignore", invalid="ignore"):
+            h_sum = h.sum()
+            a_sum = a.sum()
+            if h_sum == 0 or a_sum == 0:
+                raise ZeroDivisionError
+            if not (np.isfinite(h_sum) and np.isfinite(a_sum)):
+                raise ValueError("HITS values must normalize to finite numbers")
             h /= h_sum
             a /= a_sum
         if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
             raise ValueError("HITS values must normalize to finite numbers")
     else:
-        a_max = np.max(np.abs(a))
-        if a_max != 0:
-            a /= a_max
+        with np.errstate(over="ignore", invalid="ignore"):
+            a_max = np.max(np.abs(a))
+            if a_max != 0:
+                a /= a_max
+        if not np.all(np.isfinite(a)):
+            raise ValueError("HITS values must normalize to finite numbers")
     hubs = dict(zip(nodelist, map(float, h)))
     authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
@@ -237,13 +247,18 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         raise nx.PowerIterationFailedConvergence(max_iter) from exc
 
     a = vt.flatten().real
-    h = A @ a
+    with np.errstate(over="ignore", invalid="ignore"):
+        h = A @ a
+    if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+        raise ValueError("HITS values must be finite numbers")
     if normalized:
-        h_sum = h.sum()
-        a_sum = a.sum()
-        if h_sum == 0 or a_sum == 0:
-            raise ZeroDivisionError
         with np.errstate(over="ignore", invalid="ignore"):
+            h_sum = h.sum()
+            a_sum = a.sum()
+            if h_sum == 0 or a_sum == 0:
+                raise ZeroDivisionError
+            if not (np.isfinite(h_sum) and np.isfinite(a_sum)):
+                raise ValueError("HITS values must normalize to finite numbers")
             h /= h_sum
             a /= a_sum
         if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):

@@ -490,3 +490,35 @@ def test_hits_none_precedence_over_nonfinite():
             for alg in all_algs:
                 with pytest.raises(TypeError):
                     alg(G_over_none)
+
+
+def test_hits_overflow_power_iteration_and_svd_no_warning(monkeypatch):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        G_over = nx.DiGraph([(0, 1, {"weight": 1e200}), (1, 0, {"weight": 1e200})])
+        G_over308 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (1, 0, {"weight": 1.0}),
+            ]
+        )
+        for G in (G_over, G_over308):
+            for alg in (nx.hits, _hits_python):
+                with pytest.raises(nx.PowerIterationFailedConvergence):
+                    alg(G)
+
+        # _hits_svd: h.sum() overflow must not warn or silently return all zeros.
+        G_svd = nx.DiGraph([(0, 1, {"weight": 1e308}), (1, 1, {"weight": 1e308})])
+
+        def fake_svds(*args, **kwargs):
+            return (
+                np.array([[1.0 / np.sqrt(2)], [1.0 / np.sqrt(2)]]),
+                np.array([np.sqrt(2) * 1e308]),
+                np.array([[0.0, 1.0]]),
+            )
+
+        monkeypatch.setattr(sp.sparse.linalg, "svds", fake_svds)
+        with pytest.raises(ValueError):
+            _hits_svd(G_svd, normalized=True)

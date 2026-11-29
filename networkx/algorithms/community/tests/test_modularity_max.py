@@ -600,3 +600,97 @@ def test_greedy_modularity_communities_decimal_deg_and_dq_overflow():
                 greedy_modularity_communities(G_dq_overflow, weight="weight")
                 == expected_dq
             )
+
+
+def test_greedy_modularity_communities_narrow_numpy_and_subnormal_float64():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Parallel np.int8 weights must not wrap in degree/size/dq_dict sums.
+        MG_i8 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(1)}),
+                (2, 3, {"weight": np.int8(100)}),
+                (2, 3, {"weight": np.int8(100)}),
+            ]
+        )
+        MG_ref = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 100}),
+                (0, 1, {"weight": 100}),
+                (1, 2, {"weight": 1}),
+                (2, 3, {"weight": 100}),
+                (2, 3, {"weight": 100}),
+            ]
+        )
+        expected = [frozenset({0, 1}), frozenset({2, 3})]
+        assert greedy_modularity_communities(MG_ref, weight="weight") == expected
+        assert greedy_modularity_communities(MG_i8, weight="weight") == expected
+
+        MDG_i8 = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 0, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(1)}),
+                (2, 3, {"weight": np.int8(100)}),
+                (2, 3, {"weight": np.int8(100)}),
+                (3, 2, {"weight": np.int8(100)}),
+            ]
+        )
+        assert greedy_modularity_communities(MDG_i8, weight="weight") == expected
+
+        # Parallel np.float32 weights must not overflow to inf.
+        MG_f32 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": np.float32(3e38)}),
+                (0, 1, {"weight": np.float32(3e38)}),
+                (1, 2, {"weight": np.float32(1e36)}),
+                (2, 3, {"weight": np.float32(3e38)}),
+                (2, 3, {"weight": np.float32(3e38)}),
+            ]
+        )
+        assert greedy_modularity_communities(MG_f32, weight="weight") == expected
+
+        # Subnormal np.float64 weights must not emit RuntimeWarning on 1 / m.
+        for cls in (nx.Graph, nx.DiGraph):
+            G_sub = cls(
+                [
+                    (0, 1, {"weight": np.float64(1e-320)}),
+                    (1, 2, {"weight": np.float64(1e-320)}),
+                ]
+            )
+            assert greedy_modularity_communities(G_sub, weight="weight") == [
+                frozenset({0}),
+                frozenset({1}),
+                frozenset({2}),
+            ]
+
+        # Undirected self-loops with narrow NumPy weights must match Python int.
+        G_loop_i8 = nx.Graph(
+            [
+                (0, 0, {"weight": np.int8(100)}),
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(1)}),
+                (2, 3, {"weight": np.int8(100)}),
+                (3, 3, {"weight": np.int8(100)}),
+            ]
+        )
+        G_loop_py = nx.Graph(
+            [
+                (0, 0, {"weight": 100}),
+                (0, 1, {"weight": 100}),
+                (1, 2, {"weight": 1}),
+                (2, 3, {"weight": 100}),
+                (3, 3, {"weight": 100}),
+            ]
+        )
+        assert greedy_modularity_communities(
+            G_loop_i8, weight="weight"
+        ) == greedy_modularity_communities(G_loop_py, weight="weight")

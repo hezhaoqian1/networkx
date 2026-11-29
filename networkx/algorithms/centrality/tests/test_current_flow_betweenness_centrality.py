@@ -491,3 +491,103 @@ def test_cfbc_weight_none_passes_genuine_none_to_laplacian(monkeypatch):
             val, abs=1e-7
         )
     assert got_mg_approx == pytest.approx(exp_mg_approx, abs=1e-7)
+
+
+def test_cfbc_multigraph_narrow_numpy_weights():
+    import warnings
+
+    cases = [
+        (
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": np.int8(100)}),
+                    (0, 1, {"weight": np.int8(100)}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 0, {"weight": 1.0}),
+                ]
+            ),
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 200.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 0, {"weight": 1.0}),
+                ]
+            ),
+        ),
+        (
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": np.int8(100)}),
+                    (0, 1, {"weight": np.int8(100)}),
+                    (1, 2, {"weight": np.int8(50)}),
+                    (2, 0, {"weight": np.int8(50)}),
+                ]
+            ),
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 200.0}),
+                    (1, 2, {"weight": 50.0}),
+                    (2, 0, {"weight": 50.0}),
+                ]
+            ),
+        ),
+        (
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": np.float32(3e38)}),
+                    (0, 1, {"weight": np.float32(3e38)}),
+                    (1, 2, {"weight": np.float32(1e38)}),
+                    (2, 0, {"weight": np.float32(1e38)}),
+                ]
+            ),
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 2.0 * float(np.float32(3e38))}),
+                    (1, 2, {"weight": float(np.float32(1e38))}),
+                    (2, 0, {"weight": float(np.float32(1e38))}),
+                ]
+            ),
+        ),
+        (
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": np.float16(50000)}),
+                    (0, 1, {"weight": np.float16(50000)}),
+                    (1, 2, {"weight": np.float16(10000)}),
+                    (2, 0, {"weight": np.float16(10000)}),
+                ]
+            ),
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 2.0 * float(np.float16(50000))}),
+                    (1, 2, {"weight": float(np.float16(10000))}),
+                    (2, 0, {"weight": float(np.float16(10000))}),
+                ]
+            ),
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for MG, S_ref in cases:
+            exp_node = nx.current_flow_betweenness_centrality(S_ref, weight="weight")
+            exp_edge = edge_current_flow(S_ref, weight="weight")
+            exp_close = nx.current_flow_closeness_centrality(S_ref, weight="weight")
+
+            got_node = nx.current_flow_betweenness_centrality(MG, weight="weight")
+            assert all(np.isfinite(v) and v >= -1e-12 for v in got_node.values())
+            assert got_node == pytest.approx(exp_node, abs=1e-7)
+
+            got_edge = edge_current_flow(MG, weight="weight")
+            for (u, v), val in exp_edge.items():
+                assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+                    val, abs=1e-7
+                )
+
+            got_close = nx.current_flow_closeness_centrality(MG, weight="weight")
+            assert got_close == pytest.approx(exp_close, rel=1e-7, abs=1e-7)
+
+            got_approx = approximate_cfbc(MG, weight="weight", epsilon=0.05, seed=42)
+            for n in MG:
+                assert got_approx[n] == pytest.approx(exp_node[n], abs=0.1)

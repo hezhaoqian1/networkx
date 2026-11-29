@@ -31,6 +31,17 @@ def _is_finite_nonzero(val):
     return _is_finite(val) and val != 0
 
 
+def _unwrap_weight(val):
+    dtype = getattr(val, "dtype", None)
+    if dtype is not None and callable(getattr(val, "item", None)):
+        if dtype.kind in ("i", "u", "b"):
+            return int(val)
+        if dtype.kind == "f":
+            return float(val)
+        return val.item()
+    return val
+
+
 def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
     r"""Yield community partitions of G and the modularity change at each step.
 
@@ -90,10 +101,62 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
     """
     directed = G.is_directed()
     N = G.number_of_nodes()
+    resolution = _unwrap_weight(resolution)
 
-    # Count edges (or the sum of edge-weights for weighted graphs)
     try:
-        m = G.size(weight)
+        ordered_nodes = sorted(G)
+    except TypeError:
+        ordered_nodes = list(G)
+    node_to_idx = {node: i for i, node in enumerate(ordered_nodes)}
+
+    # Count edges (or the sum of edge-weights for weighted graphs),
+    # node degrees, and pair edge-weight sums in pure Python.
+    m = 0
+    dq_dict = defaultdict(lambda: defaultdict(int))
+    try:
+        if directed:
+            out_deg = dict.fromkeys(range(N), 0)
+            in_deg = dict.fromkeys(range(N), 0)
+            if weight is None:
+                for u, v in G.edges():
+                    m += 1
+                    iu, iv = node_to_idx[u], node_to_idx[v]
+                    out_deg[iu] += 1
+                    in_deg[iv] += 1
+                    if iu != iv:
+                        dq_dict[iu][iv] += 1
+                        dq_dict[iv][iu] += 1
+            else:
+                for u, v, wt in G.edges(data=weight, default=1):
+                    wt = _unwrap_weight(wt)
+                    m += wt
+                    iu, iv = node_to_idx[u], node_to_idx[v]
+                    out_deg[iu] += wt
+                    in_deg[iv] += wt
+                    if iu != iv:
+                        dq_dict[iu][iv] += wt
+                        dq_dict[iv][iu] += wt
+        else:
+            deg = dict.fromkeys(range(N), 0)
+            if weight is None:
+                for u, v in G.edges():
+                    m += 1
+                    iu, iv = node_to_idx[u], node_to_idx[v]
+                    deg[iu] += 1
+                    deg[iv] += 1
+                    if iu != iv:
+                        dq_dict[iu][iv] += 1
+                        dq_dict[iv][iu] += 1
+            else:
+                for u, v, wt in G.edges(data=weight, default=1):
+                    wt = _unwrap_weight(wt)
+                    m += wt
+                    iu, iv = node_to_idx[u], node_to_idx[v]
+                    deg[iu] += wt
+                    deg[iv] += wt
+                    if iu != iv:
+                        dq_dict[iu][iv] += wt
+                        dq_dict[iv][iu] += wt
     except (InvalidOperation, Overflow, OverflowError):
         yield {n: frozenset([n]) for n in G}.values()
         return
@@ -109,29 +172,15 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
         yield {n: frozenset([n]) for n in G}.values()
         return
 
-    try:
-        ordered_nodes = sorted(G)
-    except TypeError:
-        ordered_nodes = list(G)
-    node_to_idx = {node: i for i, node in enumerate(ordered_nodes)}
-
     # Calculate degrees (notation from the papers)
     # a : the fraction of (weighted) out-degree for each node
     # b : the fraction of (weighted) in-degree for each node
     try:
         if directed:
-            a = {
-                node_to_idx[node]: deg_out * q0
-                for node, deg_out in G.out_degree(weight=weight)
-            }
-            b = {
-                node_to_idx[node]: deg_in * q0
-                for node, deg_in in G.in_degree(weight=weight)
-            }
+            a = {idx: d * q0 for idx, d in out_deg.items()}
+            b = {idx: d * q0 for idx, d in in_deg.items()}
         else:
-            a = b = {
-                node_to_idx[node]: deg * q0 / 2 for node, deg in G.degree(weight=weight)
-            }
+            a = b = {idx: d * q0 / 2 for idx, d in deg.items()}
     except (InvalidOperation, Overflow, OverflowError):
         yield {n: frozenset([n]) for n in G}.values()
         return
@@ -142,17 +191,7 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
         yield {n: frozenset([n]) for n in G}.values()
         return
 
-    # this preliminary step collects the edge weights for each node pair
-    # It handles multigraph and digraph and works fine for graph.
-    dq_dict = defaultdict(lambda: defaultdict(int))
     try:
-        for u, v, wt in G.edges(data=weight, default=1):
-            if u == v:
-                continue
-            iu, iv = node_to_idx[u], node_to_idx[v]
-            dq_dict[iu][iv] += wt
-            dq_dict[iv][iu] += wt
-
         # now scale and subtract the expected edge-weights term
         for u, nbrdict in dq_dict.items():
             for v, wt in nbrdict.items():

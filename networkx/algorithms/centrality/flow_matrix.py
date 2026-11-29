@@ -7,17 +7,25 @@ def _edge_weight(ed, weight, is_multigraph):
     if is_multigraph:
         if weight is None:
             return float(len(ed))
-        return sum(d.get(weight, 1.0) for d in ed.values())
-    return 1.0 if weight is None else ed.get(weight, 1.0)
+        return sum(float(d.get(weight, 1.0)) for d in ed.values())
+    return 1.0 if weight is None else float(ed.get(weight, 1.0))
 
 
 def _laplacian_matrix(G, nodelist, weight):
-    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
-        U = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
-        U.add_nodes_from(G)
-        U.add_edges_from(G.edges())
-        G = U
-    return nx.laplacian_matrix(G, nodelist=nodelist, weight=weight).asformat("csc")
+    if weight is None:
+        if any(None in d for _, _, d in G.edges(data=True)):
+            U = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
+            U.add_nodes_from(G)
+            U.add_edges_from(G.edges())
+            G = U
+        return nx.laplacian_matrix(G, nodelist=nodelist, weight=weight).asformat("csc")
+    import scipy as sp
+
+    A = nx.to_scipy_sparse_array(
+        G, nodelist=nodelist, weight=weight, dtype=float, format="csr"
+    )
+    D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=A.shape).tocsr()
+    return (D - A).asformat("csc")
 
 
 @nx._dispatchable(edge_attrs="weight")

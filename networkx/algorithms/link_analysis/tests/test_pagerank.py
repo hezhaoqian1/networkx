@@ -944,3 +944,18 @@ def test_pagerank_weight_none_dispatch_edge_attrs_is_none(monkeypatch):
         got_gm = nx.google_matrix(G, weight=None)
         np.testing.assert_allclose(got_gm, ref_gm)
         assert seen == [("to_numpy_array", None, [None])]
+
+
+def test_pagerank_scipy_divergent_alpha_no_warning():
+    iter_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python)
+    G_cyc = nx.DiGraph([(0, 1), (1, 0)])
+    G_dang = nx.DiGraph([(0, 1), (1, 2)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for G in (G_cyc, G_dang):
+            for alpha in (1e308, -1e308):
+                for alg in iter_algs:
+                    with pytest.raises(nx.PowerIterationFailedConvergence):
+                        alg(G, alpha=alpha)

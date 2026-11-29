@@ -141,9 +141,9 @@ def build_residual_network(G, capacity):
     has_fixed_int = False
     has_narrow_float = False
     has_wide_float = False
+    has_float_subclass = False
     has_other_finite = False
     has_fraction = False
-    has_large_fraction = False
     has_large_float = False
     has_decimal = False
     single_narrow_type = None
@@ -165,7 +165,7 @@ def build_residual_network(G, capacity):
             elif t_cap is float:
                 has_wide_float = True
                 has_other_finite = True
-                if cap > _EXACT_FLOAT_INT_LIMIT:
+                if cap >= _EXACT_FLOAT_INT_LIMIT:
                     has_large_float = True
                 finite_sum += cap
             else:
@@ -188,7 +188,7 @@ def build_residual_network(G, capacity):
                     elif single_narrow_type is not t_cap:
                         single_narrow_type = None
                     cap_f = float(cap)
-                    if cap_f > _EXACT_FLOAT_INT_LIMIT:
+                    if cap_f >= _EXACT_FLOAT_INT_LIMIT:
                         has_large_float = True
                     narrow_sum += cap_f
                     if dtype.itemsize == 2:
@@ -207,19 +207,24 @@ def build_residual_network(G, capacity):
                     has_other_finite = True
                     if isinstance(cap, float):
                         has_wide_float = True
-                        if cap > _EXACT_FLOAT_INT_LIMIT:
+                        has_float_subclass = True
+                        cap_f = float(cap)
+                        if cap_f >= _EXACT_FLOAT_INT_LIMIT:
                             has_large_float = True
+                        finite_sum += cap_f
                     elif isinstance(cap, Fraction):
                         has_fraction = True
-                        if cap > _EXACT_FLOAT_INT_LIMIT:
-                            has_large_fraction = True
+                        finite_sum += cap
                     elif isinstance(cap, Decimal):
                         has_decimal = True
+                        finite_sum += cap
                     elif isinstance(cap, Integral):
                         cap_i = int(cap)
                         if cap_i > max_int_cap:
                             max_int_cap = cap_i
-                    finite_sum += cap
+                        finite_sum += cap_i
+                    else:
+                        finite_sum += cap
     if has_narrow_float:
         try:
             finite_sum = finite_sum + narrow_sum
@@ -245,7 +250,7 @@ def build_residual_network(G, capacity):
     inf = 3 * finite_sum or 1
     promote_narrow_float = False
     safe_bound = inf
-    if has_fixed_int or has_narrow_float:
+    if has_fixed_int or has_narrow_float or has_float_subclass:
         edge_mult = 1 if G.is_directed() else 2
         safe_bound = (
             2 * (finite_sum + edge_mult * n_inf_edges * inf) if n_inf_edges else inf
@@ -264,11 +269,26 @@ def build_residual_network(G, capacity):
             ):
                 inf = single_narrow_type(inf)
     promote_large_float = (
-        has_large_float
-        and not has_decimal
-        and (max_int_cap > _EXACT_FLOAT_INT_LIMIT or has_large_fraction)
+        not has_decimal
+        and (max_int_cap > 0 or has_fraction)
+        and (
+            has_large_float
+            or (
+                isinstance(finite_sum, (Integral, Fraction))
+                and finite_sum >= _EXACT_FLOAT_INT_LIMIT
+            )
+            or (isinstance(finite_sum, float) and finite_sum >= _EXACT_FLOAT_INT_LIMIT)
+        )
     )
-    if has_fixed_int or promote_narrow_float or promote_large_float:
+    unwrap_overflow_float = has_float_subclass and (
+        not _is_finite_number(safe_bound) or safe_bound > _FLOAT64_MAX
+    )
+    if (
+        has_fixed_int
+        or promote_narrow_float
+        or promote_large_float
+        or unwrap_overflow_float
+    ):
         normalized = []
         for u, v, cap in edge_list:
             t_cap = type(cap)
@@ -280,10 +300,15 @@ def build_residual_network(G, capacity):
                     and getattr(getattr(cap, "dtype", None), "kind", None) == "f"
                 )
             ):
-                if _is_finite_number(cap) and float(cap) > _EXACT_FLOAT_INT_LIMIT:
-                    cap_q = _to_fraction(cap)
-                    cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
-                    t_cap = type(cap)
+                if _is_finite_number(cap):
+                    cap_f = float(cap)
+                    if cap_f >= _EXACT_FLOAT_INT_LIMIT or cap_f.is_integer():
+                        cap_q = _to_fraction(cap)
+                        cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
+                        t_cap = type(cap)
+            if unwrap_overflow_float and t_cap is not float and isinstance(cap, float):
+                cap = float(cap)
+                t_cap = float
             if t_cap is not int and t_cap is not float:
                 dtype = getattr(cap, "dtype", None)
                 if dtype is not None:
@@ -614,7 +639,7 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         attr_rev["flow"] = new_rev
         return saturated
 
-    # Fast path 2: builtin int/float with all int operands exactly representable in float64.
+    # Fast path 2: builtin int/float with all operands safely representable in float64.
     if (
         (t_cap is int or t_cap is float)
         and (t_old is int or t_old is float)
@@ -623,36 +648,56 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
     ):
         cap_rev = attr_rev.get("capacity")
         t_cap_rev = type(cap_rev)
+        has_nonzero_int = (
+            (t_cap is int and cap != 0)
+            or (t_old is int and old_flow != 0)
+            or (t_rev is int and old_rev != 0)
+            or (t_flow is int and flow != 0)
+            or (t_cap_rev is int and cap_rev != 0)
+        )
         if not (
             (
                 t_cap is int
-                and (cap > _EXACT_FLOAT_INT_LIMIT or cap < -_EXACT_FLOAT_INT_LIMIT)
+                and (cap >= _EXACT_FLOAT_INT_LIMIT or cap <= -_EXACT_FLOAT_INT_LIMIT)
             )
             or (
                 t_old is int
                 and (
-                    old_flow > _EXACT_FLOAT_INT_LIMIT
-                    or old_flow < -_EXACT_FLOAT_INT_LIMIT
+                    old_flow >= _EXACT_FLOAT_INT_LIMIT
+                    or old_flow <= -_EXACT_FLOAT_INT_LIMIT
                 )
             )
             or (
                 t_rev is int
                 and (
-                    old_rev > _EXACT_FLOAT_INT_LIMIT
-                    or old_rev < -_EXACT_FLOAT_INT_LIMIT
+                    old_rev >= _EXACT_FLOAT_INT_LIMIT
+                    or old_rev <= -_EXACT_FLOAT_INT_LIMIT
                 )
             )
             or (
                 t_flow is int
-                and (flow > _EXACT_FLOAT_INT_LIMIT or flow < -_EXACT_FLOAT_INT_LIMIT)
+                and (flow >= _EXACT_FLOAT_INT_LIMIT or flow <= -_EXACT_FLOAT_INT_LIMIT)
             )
             or (
                 cap_rev is not None
                 and t_cap_rev is not float
                 and (
                     t_cap_rev is not int
-                    or cap_rev > _EXACT_FLOAT_INT_LIMIT
-                    or cap_rev < -_EXACT_FLOAT_INT_LIMIT
+                    or cap_rev >= _EXACT_FLOAT_INT_LIMIT
+                    or cap_rev <= -_EXACT_FLOAT_INT_LIMIT
+                )
+            )
+            or (
+                has_nonzero_int
+                and (
+                    abs(cap) >= _EXACT_FLOAT_INT_LIMIT
+                    or abs(old_flow) >= _EXACT_FLOAT_INT_LIMIT
+                    or abs(old_rev) >= _EXACT_FLOAT_INT_LIMIT
+                    or abs(flow) >= _EXACT_FLOAT_INT_LIMIT
+                    or (cap_rev is not None and abs(cap_rev) >= _EXACT_FLOAT_INT_LIMIT)
+                    or abs(old_flow) + abs(flow) >= _EXACT_FLOAT_INT_LIMIT
+                    or abs(old_rev) + abs(flow) >= _EXACT_FLOAT_INT_LIMIT
+                    or abs(cap) + abs(old_flow) >= _EXACT_FLOAT_INT_LIMIT
                 )
             )
         ):
@@ -792,19 +837,58 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             elif dtype.itemsize == 4:
                 exact_int_limit = min(exact_int_limit, 1 << 24)
     has_large_int = (
-        (cap_is_int and abs(int(cap)) > exact_int_limit)
-        or (old_is_int and abs(int(old_flow)) > exact_int_limit)
-        or (rev_is_int and abs(int(old_rev)) > exact_int_limit)
-        or (flow_is_int and abs(int(flow)) > exact_int_limit)
-        or (cap_rev_is_int and abs(int(cap_rev)) > exact_int_limit)
-        or (t_cap is Fraction and abs(cap) > exact_int_limit)
-        or (t_old is Fraction and abs(old_flow) > exact_int_limit)
-        or (t_rev is Fraction and abs(old_rev) > exact_int_limit)
-        or (t_flow is Fraction and abs(flow) > exact_int_limit)
-        or (t_cap_rev is Fraction and abs(cap_rev) > exact_int_limit)
+        (cap_is_int and abs(int(cap)) >= exact_int_limit)
+        or (old_is_int and abs(int(old_flow)) >= exact_int_limit)
+        or (rev_is_int and abs(int(old_rev)) >= exact_int_limit)
+        or (flow_is_int and abs(int(flow)) >= exact_int_limit)
+        or (cap_rev_is_int and abs(int(cap_rev)) >= exact_int_limit)
+        or (t_cap is Fraction and abs(cap) >= exact_int_limit)
+        or (t_old is Fraction and abs(old_flow) >= exact_int_limit)
+        or (t_rev is Fraction and abs(old_rev) >= exact_int_limit)
+        or (t_flow is Fraction and abs(flow) >= exact_int_limit)
+        or (t_cap_rev is Fraction and abs(cap_rev) >= exact_int_limit)
+    )
+    has_exact_operand = (
+        (cap_is_int and int(cap) != 0)
+        or (old_is_int and int(old_flow) != 0)
+        or (rev_is_int and int(old_rev) != 0)
+        or (flow_is_int and int(flow) != 0)
+        or (cap_rev_is_int and int(cap_rev) != 0)
+        or t_cap is Fraction
+        or t_old is Fraction
+        or t_rev is Fraction
+        or t_flow is Fraction
+        or t_cap_rev is Fraction
+    )
+    has_large_float = has_exact_operand and any(
+        val is not None
+        and (isinstance(val, float) or _is_non_builtin_float(val))
+        and _is_finite_number(val)
+        and abs(float(val)) >= exact_int_limit
+        for val in (cap, old_flow, old_rev, flow, cap_rev)
     )
     if (
-        has_large_int
+        not has_large_int
+        and not has_large_float
+        and has_exact_operand
+        and not has_decimal
+        and _is_finite_number(cap)
+        and _is_finite_number(old_flow)
+        and _is_finite_number(old_rev)
+        and _is_finite_number(flow)
+    ):
+        f_cap = abs(float(cap))
+        f_old = abs(float(old_flow))
+        f_rev = abs(float(old_rev))
+        f_flow = abs(float(flow))
+        if (
+            f_old + f_flow >= exact_int_limit
+            or f_rev + f_flow >= exact_int_limit
+            or f_cap + f_old >= exact_int_limit
+        ):
+            has_large_float = True
+    if (
+        (has_large_int or has_large_float)
         and not has_decimal
         and _is_finite_number(cap)
         and _is_finite_number(old_flow)
@@ -821,12 +905,12 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 cap_i = int(cap)
                 if (t_old is Fraction or t_flow is Fraction) and abs(
                     cap_i
-                ) > exact_int_limit:
+                ) >= exact_int_limit:
                     fwd_val, rev_val = cap_i, -cap_i
                 else:
                     template = old_flow if not old_is_int else flow
                     fwd_val, rev_val = _exact_int_pair_as_type(cap_i, template)
-                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_i) > (
+                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_i) >= (
                     exact_int_limit
                     if _is_non_builtin_float(fwd_val)
                     else _EXACT_FLOAT_INT_LIMIT
@@ -856,7 +940,7 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             else:
                 fwd_val = cap
                 rev_val = cap if cap == 0 else -cap
-                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_q) > (
+                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_q) >= (
                     exact_int_limit
                     if _is_non_builtin_float(fwd_val)
                     else _EXACT_FLOAT_INT_LIMIT
@@ -954,7 +1038,7 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                         if _is_non_builtin_float(new_flow)
                         else _EXACT_FLOAT_INT_LIMIT
                     )
-                    if abs(exact_fwd) > limit:
+                    if abs(exact_fwd) >= limit:
                         precise = False
                 if precise and not isinstance(new_rev, (Integral, Fraction)):
                     limit = (
@@ -962,7 +1046,7 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                         if _is_non_builtin_float(new_rev)
                         else _EXACT_FLOAT_INT_LIMIT
                     )
-                    if abs(exact_rev) > limit:
+                    if abs(exact_rev) >= limit:
                         precise = False
                 if (
                     precise
@@ -1023,8 +1107,8 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 and rev_f is not None
                 and math.isfinite(fwd_f)
                 and math.isfinite(rev_f)
-                and abs(exact_fwd) <= _EXACT_FLOAT_INT_LIMIT
-                and abs(exact_rev) <= _EXACT_FLOAT_INT_LIMIT
+                and abs(exact_fwd) < _EXACT_FLOAT_INT_LIMIT
+                and abs(exact_rev) < _EXACT_FLOAT_INT_LIMIT
                 and Fraction(fwd_f) == exact_fwd
                 and Fraction(rev_f) == exact_rev
             ):
@@ -1185,13 +1269,40 @@ def _add_sub_residual(a, b, subtract=False):
     if ta is int and tb is int:
         return a - b if subtract else a + b
 
-    # Fast path 2: builtin int/float with all int operands exactly representable in float64.
+    # Fast path 2: builtin int/float with all operands safely representable in float64.
     if (ta is int or ta is float) and (tb is int or tb is float):
+        if ta is float and a == 0.0 and tb is int:
+            return -b if subtract else b
+        if tb is float and b == 0.0 and ta is int:
+            return a
         if not (
-            (ta is int and (a > _EXACT_FLOAT_INT_LIMIT or a < -_EXACT_FLOAT_INT_LIMIT))
+            (
+                ta is int
+                and (a >= _EXACT_FLOAT_INT_LIMIT or a <= -_EXACT_FLOAT_INT_LIMIT)
+            )
             or (
                 tb is int
-                and (b > _EXACT_FLOAT_INT_LIMIT or b < -_EXACT_FLOAT_INT_LIMIT)
+                and (b >= _EXACT_FLOAT_INT_LIMIT or b <= -_EXACT_FLOAT_INT_LIMIT)
+            )
+            or (
+                ta is float
+                and tb is int
+                and b != 0
+                and (
+                    a >= _EXACT_FLOAT_INT_LIMIT
+                    or a <= -_EXACT_FLOAT_INT_LIMIT
+                    or abs(a) + abs(b) >= _EXACT_FLOAT_INT_LIMIT
+                )
+            )
+            or (
+                tb is float
+                and ta is int
+                and a != 0
+                and (
+                    b >= _EXACT_FLOAT_INT_LIMIT
+                    or b <= -_EXACT_FLOAT_INT_LIMIT
+                    or abs(a) + abs(b) >= _EXACT_FLOAT_INT_LIMIT
+                )
             )
         ):
             return a - b if subtract else a + b
@@ -1247,13 +1358,35 @@ def _add_sub_residual(a, b, subtract=False):
             elif dtype.itemsize == 4:
                 exact_int_limit = min(exact_int_limit, 1 << 24)
     has_large_int = (
-        (a_is_int and abs(int(a)) > exact_int_limit)
-        or (b_is_int and abs(int(b)) > exact_int_limit)
-        or (ta is Fraction and abs(a) > exact_int_limit)
-        or (tb is Fraction and abs(b) > exact_int_limit)
+        (a_is_int and abs(int(a)) >= exact_int_limit)
+        or (b_is_int and abs(int(b)) >= exact_int_limit)
+        or (ta is Fraction and abs(a) >= exact_int_limit)
+        or (tb is Fraction and abs(b) >= exact_int_limit)
+    )
+    has_exact_operand = (
+        (a_is_int and int(a) != 0)
+        or (b_is_int and int(b) != 0)
+        or ta is Fraction
+        or tb is Fraction
+    )
+    has_large_float = has_exact_operand and any(
+        (isinstance(val, float) or _is_non_builtin_float(val))
+        and _is_finite_number(val)
+        and abs(float(val)) >= exact_int_limit
+        for val in (a, b)
     )
     if (
-        has_large_int
+        not has_large_int
+        and not has_large_float
+        and has_exact_operand
+        and not has_decimal
+        and _is_finite_number(a)
+        and _is_finite_number(b)
+        and abs(float(a)) + abs(float(b)) >= exact_int_limit
+    ):
+        has_large_float = True
+    if (
+        (has_large_int or has_large_float)
         and not has_decimal
         and _is_finite_number(a)
         and _is_finite_number(b)
@@ -1276,7 +1409,7 @@ def _add_sub_residual(a, b, subtract=False):
                         if _is_non_builtin_float(native)
                         else _EXACT_FLOAT_INT_LIMIT
                     )
-                    if abs(exact) > limit:
+                    if abs(exact) >= limit:
                         precise = False
             except (OverflowError, TypeError):
                 precise = False
@@ -1289,7 +1422,12 @@ def _add_sub_residual(a, b, subtract=False):
                 res_f = float(exact)
             except OverflowError:
                 res_f = None
-            if res_f is not None and math.isfinite(res_f) and Fraction(res_f) == exact:
+            if (
+                res_f is not None
+                and math.isfinite(res_f)
+                and abs(exact) < _EXACT_FLOAT_INT_LIMIT
+                and Fraction(res_f) == exact
+            ):
                 return res_f
         return exact
 
@@ -1299,6 +1437,10 @@ def _add_sub_residual(a, b, subtract=False):
             a = float(a)
         if _is_non_builtin_float(b):
             b = float(b)
+        if isinstance(a, float) and a == 0.0 and isinstance(b, Fraction):
+            return -b if subtract else b
+        if isinstance(b, float) and b == 0.0 and isinstance(a, Fraction):
+            return a
     return a - b if subtract else a + b
 
 
