@@ -92,9 +92,114 @@ def _dist_to_float(d):
         return -math.inf if d < 0 else math.inf
 
 
+def _multigraph_min_ignore_nan(ws):
+    """Return the minimum non-NaN, non-None weight from parallel edge weights."""
+    best = None
+    for w in ws:
+        if w is None or _is_nan(w):
+            continue
+        if best is None or w < best:
+            best = w
+    return math.nan if best is None else best
+
+
+def _none_to_nan_weight(G, weight):
+    """Return a weight function for ``floyd_warshall_numpy`` mapping ``None`` to ``NaN``."""
+    if weight is None:
+        return lambda u, v, d: 1
+    if callable(weight):
+
+        def _wrapped_callable(u, v, d):
+            w = weight(u, v, d)
+            return math.nan if w is None else w
+
+        return _wrapped_callable
+    if G.is_multigraph():
+
+        def _wrapped_multi(u, v, d):
+            return _multigraph_min_ignore_nan(
+                [attr.get(weight, 1) for attr in d.values()]
+            )
+
+        return _wrapped_multi
+
+    def _wrapped_simple(u, v, d):
+        w = d.get(weight, 1)
+        return math.nan if w is None else w
+
+    return _wrapped_simple
+
+
+def _is_overflowing_finite_weight(w, max_safe_float, max_safe_int):
+    """Return True if `w` is finite and large enough to overflow float64 sums."""
+    tw = type(w)
+    if tw is float:
+        return math.isfinite(w) and (w > max_safe_float or w < -max_safe_float)
+    if tw is int:
+        return w > max_safe_int or w < -max_safe_int
+    if w is None:
+        return False
+    if isinstance(w, Decimal):
+        if w.is_nan() or w.is_infinite():
+            return False
+        f_w = float(w)
+        return not math.isfinite(f_w) or f_w > max_safe_float or f_w < -max_safe_float
+    if isinstance(w, float):
+        f_w = float(w)
+        return math.isfinite(f_w) and (f_w > max_safe_float or f_w < -max_safe_float)
+    if isinstance(w, Integral):
+        w_int = int(w)
+        return w_int > max_safe_int or w_int < -max_safe_int
+    if isinstance(w, Fraction):
+        try:
+            f_w = float(w)
+        except OverflowError:
+            return True
+        return not math.isfinite(f_w) or f_w > max_safe_float or f_w < -max_safe_float
+    if _is_nan(w):
+        return False
+    try:
+        f_w = float(w)
+    except OverflowError:
+        return True
+    return math.isfinite(f_w) and (f_w > max_safe_float or f_w < -max_safe_float)
+
+
+def _has_overflowing_finite_weight(G, weight):
+    """Return True if any non-self-loop edge has a finite weight that can overflow float64."""
+    if weight is None:
+        return False
+    n = max(len(G), 1)
+    max_safe_float = sys.float_info.max / (2 * n)
+    max_safe_int = int(sys.float_info.max) // (2 * n)
+    if G.is_multigraph():
+        for u, nbrs in G._adj.items():
+            for v, keys in nbrs.items():
+                if u == v:
+                    continue
+                for attr in keys.values():
+                    if _is_overflowing_finite_weight(
+                        attr.get(weight, 1), max_safe_float, max_safe_int
+                    ):
+                        return True
+    else:
+        for u, nbrs in G._adj.items():
+            for v, attr in nbrs.items():
+                if u == v:
+                    continue
+                if _is_overflowing_finite_weight(
+                    attr.get(weight, 1), max_safe_float, max_safe_int
+                ):
+                    return True
+    return False
+
+
 def _edge_w_weight(u, v, w):
     """Weight adapter reading pre-evaluated edge weights from ``edge_w``."""
     return w
+
+
+setattr(_edge_w_weight, "_nx_internal_weight", True)
 
 
 def _compute_johnson_potential(G, dist):
@@ -172,7 +277,7 @@ def _verify_johnson_potential(G_succ, weight_fn, h):
                     return True
                 w = float(w_int)
             else:
-                if _is_nan(w_e) or w_e == inf:
+                if w_e is None or _is_nan(w_e) or w_e == inf:
                     continue
                 return True
             if not isfinite(w):
@@ -220,7 +325,7 @@ def _verify_johnson_potential(G_succ, weight_fn, h):
             elif isinstance(w_e, Integral):
                 w = float(int(w_e))
             else:
-                if _is_nan(w_e) or w_e == inf:
+                if w_e is None or _is_nan(w_e) or w_e == inf:
                     continue
                 return True
             s = hu + w
@@ -461,9 +566,10 @@ def _init_pred_dist(G, weight):
     has_inexact = False
     has_large_int = False
     has_decimal = False
+    has_fraction = False
     has_huge_exact = False
+    has_huge_float = False
     n = max(len(G), 1)
-    max_safe_int = _MAX_EXACT_FLOAT_INT // n
     max_safe_float_int = int(sys.float_info.max) // (2 * n)
     max_safe_frac = sys.float_info.max / (2 * n)
     for u, unbr in G._adj.items():
@@ -478,7 +584,7 @@ def _init_pred_dist(G, weight):
                     if not has_neg and cost < 0:
                         has_neg = True
                     if not has_huge_exact and (
-                        cost > max_safe_int or cost < -max_safe_int
+                        cost > _MAX_EXACT_FLOAT_INT or cost < -_MAX_EXACT_FLOAT_INT
                     ):
                         has_large_int = True
                         if u != v and (
@@ -489,16 +595,33 @@ def _init_pred_dist(G, weight):
                     has_inexact = True
                     if not has_neg and cost < 0:
                         has_neg = True
+                    if (
+                        u != v
+                        and not has_huge_float
+                        and math.isfinite(cost)
+                        and (cost > max_safe_frac or cost < -max_safe_frac)
+                    ):
+                        has_huge_float = True
                 elif isinstance(cost, float):
                     has_inexact = True
                     if not has_neg and cost < 0:
                         has_neg = True
+                    if (
+                        u != v
+                        and not has_huge_float
+                        and math.isfinite(cost)
+                        and (cost > max_safe_frac or cost < -max_safe_frac)
+                    ):
+                        has_huge_float = True
                 elif isinstance(cost, Integral):
                     if not has_neg and cost < 0:
                         has_neg = True
                     if not has_huge_exact:
                         c_int = int(cost)
-                        if c_int > max_safe_int or c_int < -max_safe_int:
+                        if (
+                            c_int > _MAX_EXACT_FLOAT_INT
+                            or c_int < -_MAX_EXACT_FLOAT_INT
+                        ):
                             has_large_int = True
                             if u != v and (
                                 c_int > max_safe_float_int
@@ -508,14 +631,19 @@ def _init_pred_dist(G, weight):
                 elif isinstance(cost, Fraction):
                     if not has_neg and cost < 0:
                         has_neg = True
-                    if u != v and not has_huge_exact:
-                        try:
-                            f_cost = float(cost)
-                        except OverflowError:
-                            has_huge_exact = True
-                        else:
-                            if not math.isfinite(f_cost) or abs(f_cost) > max_safe_frac:
+                    if u != v:
+                        has_fraction = True
+                        if not has_huge_exact:
+                            try:
+                                f_cost = float(cost)
+                            except OverflowError:
                                 has_huge_exact = True
+                            else:
+                                if (
+                                    not math.isfinite(f_cost)
+                                    or abs(f_cost) > max_safe_frac
+                                ):
+                                    has_huge_exact = True
                 else:
                     if not has_neg and not _is_nan(cost) and cost < 0:
                         has_neg = True
@@ -534,7 +662,7 @@ def _init_pred_dist(G, weight):
     for u in G:
         dist[u][u] = 0
     force_exact = edge_w is not None and (
-        has_large_int or has_decimal or has_huge_exact
+        has_large_int or has_decimal or has_fraction or has_huge_exact or has_huge_float
     )
     return pred, dist, edge_w, force_exact
 
@@ -612,10 +740,15 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
     # nonedges are not given the value 0 as well.
     try:
         A = nx.to_numpy_array(
-            G, nodelist, multigraph_weight=min, weight=weight, nonedge=np.inf
+            G,
+            nodelist,
+            multigraph_weight=_multigraph_min_ignore_nan,
+            weight=weight,
+            nonedge=np.inf,
         )
     except OverflowError:
-        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
+        weight_fn = _none_to_nan_weight(G, weight)
+        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
         nodes = list(G) if nodelist is None else nodelist
         return np.array(
             [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
@@ -631,8 +764,14 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             if not G.is_directed() or np.any(A + A.T < 0):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     np.fill_diagonal(A, 0)  # diagonal elements should be zero
+    has_nan = bool(np.any(np.isnan(A)))
     if has_neg:
-        if np.any(A <= -sys.float_info.max / (2 * max(n, 1))):
+        max_safe_float = sys.float_info.max / (2 * max(n, 1))
+        if (
+            has_nan
+            or np.any(A <= -max_safe_float)
+            or np.any(np.isfinite(A) & (A >= max_safe_float))
+        ):
             with np.errstate(invalid="ignore", over="ignore"):
                 for i in range(n):
                     if A[i, i] < 0:
@@ -645,15 +784,21 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                     break
                 # The second term has the same shape as A due to broadcasting
                 A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
+    elif has_nan:
+        with np.errstate(invalid="ignore", over="ignore"):
+            for i in range(n):
+                cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
+                A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
     else:
         for i in range(n):
             # The second term has the same shape as A due to broadcasting
             A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
-            if nx.negative_edge_cycle(G, weight=weight):
+            weight_fn = _none_to_nan_weight(G, weight)
+            if nx.negative_edge_cycle(G, weight=weight_fn):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
-            _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight)
+            _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
             nodes = list(G) if nodelist is None else nodelist
             A = np.array(
                 [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
@@ -663,16 +808,23 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     elif (has_neg or has_neg_zero) and _has_inexact_or_large_int_weight(G, weight):
         nodes = list(G) if nodelist is None else nodelist
-        h_arr = (
-            np.where(np.isnan(A), np.inf, A).min(axis=0)
-            if np.any(np.isnan(A))
-            else A.min(axis=0)
-        )
-        h = dict(zip(nodes, h_arr.tolist()))
-        if _verify_johnson_potential(
-            G._adj, _weight_function(G, weight), h
-        ) and nx.negative_edge_cycle(G, weight=weight):
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
+        weight_fn = _none_to_nan_weight(G, weight)
+        if _has_overflowing_finite_weight(G, weight):
+            _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
+            A = np.array(
+                [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
+                dtype=A.dtype,
+            )
+        else:
+            h_arr = (
+                np.where(np.isnan(A), np.inf, A).min(axis=0)
+                if np.any(np.isnan(A))
+                else A.min(axis=0)
+            )
+            h = dict(zip(nodes, h_arr.tolist()))
+            if _verify_johnson_potential(G._adj, weight_fn, h):
+                if nx.negative_edge_cycle(G, weight=weight_fn):
+                    raise nx.NetworkXUnbounded("Negative cycle detected.")
     return A
 
 
@@ -776,6 +928,12 @@ def floyd_warshall_tree(G, weight="weight"):
     tree_cycle = False
     # dont check for those w, `from` which `no` path exists
     for w, pred_w in pred.items():
+        d_ww = dist[w][w]
+        if not _is_nan(d_ww) and d_ww < 0:
+            if edge_w is None:
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
+            tree_cycle = True
+            break
         # out_w will store the adjacency list of the OUT_W tree of the paper,
         # it is a tree, parent --> list of children
         out_w = {parent: [] for parent in G}
@@ -906,8 +1064,11 @@ def floyd_warshall_predecessor_and_distance(G, weight="weight"):
         return _floyd_warshall_exact(G, edge_w)
     for w in G:
         dist_w = dist[w]  # save recomputation
-        if edge_w is None and dist_w[w] < 0:
-            raise nx.NetworkXUnbounded("Negative cycle detected.")
+        d_ww = dist_w[w]
+        if not _is_nan(d_ww) and d_ww < 0:
+            if edge_w is None:
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
+            break
         for u in G:
             dist_u = dist[u]  # save recomputation
             for v in G:
