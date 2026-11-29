@@ -247,3 +247,42 @@ def test_enumerate_all_cliques():
     ]
 
     assert sorted(map(sorted, cliques)) == sorted(map(sorted, expected_cliques))
+
+
+def test_make_clique_bipartite_negative_nodes():
+    G = nx.Graph([(-1, -2), (-2, -3)])
+    B = nx.make_clique_bipartite(G)
+    assert nx.is_bipartite(B)
+    assert nx.number_of_selfloops(B) == 0
+    for n in G:
+        assert B.nodes[n]["bipartite"] == 1
+    clique_nodes = {n for n, d in B.nodes(data=True) if d["bipartite"] == 0}
+    assert clique_nodes.isdisjoint(G.nodes)
+    assert clique_nodes == {-4, -5}
+    assert nx.projected_graph(B, G.nodes).adj == G.adj
+
+    G_float = nx.Graph([(-1.0, 0.0)])
+    B_float = nx.make_clique_bipartite(G_float)
+    assert nx.is_bipartite(B_float)
+    assert nx.number_of_selfloops(B_float) == 0
+    assert B_float.nodes[-1.0]["bipartite"] == 1
+    assert B_float.nodes[0.0]["bipartite"] == 1
+    assert B_float.nodes[-2]["bipartite"] == 0
+    assert len(B_float) == 3
+
+
+def test_number_of_cliques_iterables_and_edge_cases(G, cl):
+    assert nx.number_of_cliques(G, nodes={1, 2}) == {1: 1, 2: 2}
+    assert nx.number_of_cliques(G, nodes=(1, 2)) == {1: 1, 2: 2}
+    assert nx.number_of_cliques(G, nodes=G.nodes) == nx.number_of_cliques(G)
+    assert nx.number_of_cliques(G, nodes=(v for v in [1, 2])) == {1: 1, 2: 2}
+    assert nx.number_of_cliques(G, nodes=(v for v in [1, 2]), cliques=cl) == {
+        1: 1,
+        2: 2,
+    }
+    assert nx.number_of_cliques(G, nodes=99) == 0
+
+    H = nx.grid_2d_graph(2, 2)
+    assert nx.number_of_cliques(H, nodes=(0, 0)) == 2
+    assert nx.number_of_cliques(H, nodes=[(0, 0), (1, 1)]) == {(0, 0): 2, (1, 1): 2}
+    assert nx.number_of_cliques(H, nodes=((0, 0), (1, 1))) == {(0, 0): 2, (1, 1): 2}

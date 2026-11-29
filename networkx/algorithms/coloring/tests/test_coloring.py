@@ -499,6 +499,95 @@ class TestColoring:
                     assert full_color_assignment[ind + 1 :] == partial_color_assignment
                     assert full_colored_nodes == partial_colored_nodes
 
+    def test_greedy_color_directed(self):
+        G = nx.DiGraph([(0, 1), (1, 2), (2, 0), (1, 0)])
+        for strategy in ALL_STRATEGIES:
+            coloring = nx.coloring.greedy_color(G, strategy=strategy, interchange=False)
+            assert set(coloring) == set(G)
+            assert verify_coloring(G, coloring)
+            assert is_coloring(G, coloring)
+            if strategy not in INTERCHANGE_INVALID:
+                coloring = nx.coloring.greedy_color(
+                    G, strategy=strategy, interchange=True
+                )
+                assert set(coloring) == set(G)
+                assert verify_coloring(G, coloring)
+                assert is_coloring(G, coloring)
+
+    def test_greedy_color_multigraph(self):
+        for G in [
+            nx.MultiGraph([(0, 1), (0, 1), (1, 2), (1, 2), (2, 0)]),
+            nx.MultiDiGraph([(0, 1), (0, 1), (1, 2), (2, 1)]),
+        ]:
+            for strategy in ALL_STRATEGIES:
+                coloring = nx.coloring.greedy_color(
+                    G, strategy=strategy, interchange=False
+                )
+                assert set(coloring) == set(G)
+                assert is_coloring(G, coloring)
+                if strategy not in INTERCHANGE_INVALID:
+                    coloring = nx.coloring.greedy_color(
+                        G, strategy=strategy, interchange=True
+                    )
+                    assert set(coloring) == set(G)
+                    assert is_coloring(G, coloring)
+
+    def test_greedy_color_selfloops(self):
+        G = nx.Graph([(0, 0), (0, 1), (1, 2), (2, 2)])
+        for strategy in ALL_STRATEGIES:
+            coloring = nx.coloring.greedy_color(G, strategy=strategy, interchange=False)
+            assert set(coloring) == set(G)
+            assert all(coloring[u] != coloring[v] for u, v in G.edges() if u != v)
+            if strategy not in INTERCHANGE_INVALID:
+                coloring = nx.coloring.greedy_color(
+                    G, strategy=strategy, interchange=True
+                )
+                assert set(coloring) == set(G)
+                assert all(coloring[u] != coloring[v] for u, v in G.edges() if u != v)
+
+    def test_strategy_directed_helpers(self):
+        # _maximal_independent_set must respect incoming edges on DiGraph
+        G_mis = nx.DiGraph([(0, 1), (0, 2)])
+        mis = nx.algorithms.coloring.greedy_coloring._maximal_independent_set(G_mis)
+        assert mis == {1, 2}
+
+        # strategy_saturation_largest_first must count incoming neighbors on DiGraph
+        G_dsatur = nx.DiGraph([(1, 0), (2, 0), (3, 0), (4, 5), (4, 6)])
+        colors = {}
+        gen = nx.coloring.strategy_saturation_largest_first(G_dsatur, colors)
+        first = next(gen)
+        assert first == 0
+        colors[first] = 0
+        second = next(gen)
+        assert second in {1, 2, 3}
+
+        # strategy_connected_sequential must traverse weakly connected DiGraph
+        G_cs = nx.DiGraph([(1, 0), (2, 0)])
+        for traversal in ("bfs", "dfs"):
+            order = list(
+                nx.coloring.strategy_connected_sequential(G_cs, {}, traversal=traversal)
+            )
+            assert set(order) == {0, 1, 2}
+            assert len(order) == 3
+
+    def test_is_coloring_multigraph(self):
+        for cls in (nx.MultiGraph, nx.MultiDiGraph):
+            G = cls([(0, 1), (0, 1), (1, 2)])
+            assert is_coloring(G, {0: 0, 1: 1, 2: 0})
+            assert not is_coloring(G, {0: 0, 1: 0, 2: 1})
+
+    def test_pad_graph_single_pad_node(self):
+        pad_graph = nx.algorithms.coloring.equitable_coloring.pad_graph
+        G = nx.path_graph(2)
+        s = pad_graph(G, 3)
+        assert s == 1
+        assert len(G) == 3
+
+    def test_equitable_color_selfloop(self):
+        G = nx.Graph([(0, 0), (0, 1)])
+        with pytest.raises(nx.NetworkXAlgorithmError, match="self-loops"):
+            nx.coloring.equitable_color(G, 4)
+
 
 #  ############################  Utility functions ############################
 def verify_coloring(graph, coloring):

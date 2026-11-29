@@ -65,13 +65,17 @@ def strategy_smallest_last(G, colors):
     maximal independent set.
 
     """
-    H = G.copy()
+    if G.is_directed():
+        adj = {u: (set(G._adj[u]) | set(G._pred[u])) - {u} for u in G}
+    else:
+        adj = {u: set(G._adj[u]) - {u} for u in G}
     result = deque()
 
     # Build initial degree list (i.e. the bucket queue data structure)
     degrees = defaultdict(set)  # set(), for fast random-access removals
     lbound = float("inf")
-    for node, d in H.degree():
+    for node, nbrs in adj.items():
+        d = len(nbrs)
         degrees[d].add(node)
         lbound = min(lbound, d)  # Lower bound on min-degree.
 
@@ -89,16 +93,17 @@ def strategy_smallest_last(G, colors):
         result.appendleft(u)
 
         # Update degrees of removed node's neighbors.
-        for v in H[u]:
-            degree = H.degree(v)
+        for v in adj[u]:
+            degree = len(adj[v])
+            adj[v].remove(u)
             degrees[degree].remove(v)
             if not degrees[degree]:  # Clean up the degree list.
                 del degrees[degree]
             degrees[degree - 1].add(v)
 
         # Finally, remove the node.
-        H.remove_node(u)
-        lbound = min_degree - 1  # Subtract 1 in case of tied neighbors.
+        del adj[u]
+        lbound = max(0, min_degree - 1)  # Subtract 1 in case of tied neighbors.
 
     return result
 
@@ -115,7 +120,7 @@ def _maximal_independent_set(G):
         G = G.subgraph(remaining)
         v = min(remaining, key=G.degree)
         result.add(v)
-        remaining -= set(G[v]) | {v}
+        remaining -= set(nx.all_neighbors(G, v)) | {v}
     return result
 
 
@@ -192,12 +197,13 @@ def strategy_connected_sequential(G, colors, traversal="bfs"):
             "Please specify one of the strings 'bfs' or"
             " 'dfs' for connected sequential ordering"
         )
-    for component in nx.connected_components(G):
+    H = G.to_undirected(as_view=True) if G.is_directed() else G
+    for component in nx.connected_components(H):
         source = arbitrary_element(component)
         # Yield the source node, then all the nodes in the specified
         # traversal order.
         yield source
-        for _, end in traverse(G, source):
+        for _, end in traverse(H, source):
             yield end
 
 
@@ -214,7 +220,7 @@ def strategy_saturation_largest_first(G, colors):
     # Add the node color assignments given in colors to the
     # distinct colors set for each neighbor of that node
     for node, color in colors.items():
-        for neighbor in G[node]:
+        for neighbor in nx.all_neighbors(G, node):
             distinct_colors[neighbor].add(color)
 
     # Check that the color assignments in colors are valid
@@ -230,13 +236,13 @@ def strategy_saturation_largest_first(G, colors):
         yield node
         # Add the color 0 to the distinct colors set for each
         # neighbor of that node.
-        for v in G[node]:
+        for v in nx.all_neighbors(G, node):
             distinct_colors[v].add(0)
 
     while len(G) != len(colors):
         # Update the distinct color sets for the neighbors.
         for node, color in colors.items():
-            for neighbor in G[node]:
+            for neighbor in nx.all_neighbors(G, node):
                 distinct_colors[neighbor].add(color)
 
         # Compute the maximum saturation and the set of nodes that
@@ -363,9 +369,14 @@ def greedy_color(G, strategy="largest_first", interchange=False):
     nodes = strategy(G, colors)
     if interchange:
         return _greedy_coloring_with_interchange(G, nodes)
+    neighbors = (
+        (lambda n: itertools.chain(G._adj[n], G._pred[n]))
+        if G.is_directed()
+        else G.__getitem__
+    )
     for u in nodes:
         # Set to keep track of colors of neighbors
-        nbr_colors = {colors[v] for v in G[u] if v in colors}
+        nbr_colors = {colors[v] for v in neighbors(u) if v in colors}
         # Find the first unused color.
         for color in itertools.count():
             if color not in nbr_colors:
@@ -472,7 +483,14 @@ def _greedy_coloring_with_interchange(G, nodes):
 
     graph = {node: _Node(node, n) for node in G}
 
+    seen = set()
     for node1, node2 in G.edges():
+        if node1 == node2:
+            continue
+        edge = frozenset((node1, node2))
+        if edge in seen:
+            continue
+        seen.add(edge)
         adj_entry1 = _AdjEntry(node2)
         adj_entry2 = _AdjEntry(node1)
         adj_entry1.mate = adj_entry2

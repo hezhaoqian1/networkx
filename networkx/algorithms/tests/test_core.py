@@ -264,3 +264,20 @@ class TestCore:
             nx.NetworkXNotImplemented, match="Input graph contains self loops"
         ):
             nx.onion_layers(G)
+
+    def test_empty_graph_subgraphs(self):
+        for cls in (nx.Graph, nx.DiGraph):
+            G = cls()
+            assert len(nx.k_core(G)) == 0
+            assert len(nx.k_shell(G)) == 0
+            assert len(nx.k_crust(G)) == 0
+
+    def test_k_corona_directed(self):
+        G_cycle = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+        assert sorted(nx.k_corona(G_cycle, k=2).nodes()) == [0, 1, 2]
+
+        G_edge = nx.DiGraph([(0, 1)])
+        assert sorted(nx.k_corona(G_edge, k=1).nodes()) == [0, 1]
+
+        G_mixed = nx.DiGraph([(1, 2), (2, 1), (2, 3), (2, 4), (3, 4), (4, 3)])
+        assert sorted(nx.k_corona(G_mixed, k=2).nodes()) == [1]

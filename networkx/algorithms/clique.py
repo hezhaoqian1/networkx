@@ -508,12 +508,15 @@ def make_clique_bipartite(G, fpos=None, create_using=None, name=None):
     # The "bottom" nodes in the bipartite graph are the nodes of the
     # original graph, G.
     B.add_nodes_from(G, bipartite=1)
-    for i, cl in enumerate(find_cliques(G)):
+    clique_id = -1
+    for cl in find_cliques(G):
         # The "top" nodes in the bipartite graph are the cliques. These
         # nodes get negative numbers as labels.
-        name = -i - 1
-        B.add_node(name, bipartite=0)
-        B.add_edges_from((v, name) for v in cl)
+        while clique_id in B:
+            clique_id -= 1
+        B.add_node(clique_id, bipartite=0)
+        B.add_edges_from((v, clique_id) for v in cl)
+        clique_id -= 1
     return B
 
 
@@ -650,14 +653,16 @@ def number_of_cliques(G, nodes=None, cliques=None):
     if nodes is None:
         nodes = list(G.nodes())  # none, get entire graph
 
-    if not isinstance(nodes, list):  # check for a list
-        v = nodes
-        # assume it is a single value
-        numcliq = sum(1 for c in cliques if v in c)
-    else:
-        numcliq = Counter(chain.from_iterable(cliques))
-        numcliq = {v: numcliq[v] for v in nodes}  # return a dict
-    return numcliq
+    if nodes in G:
+        return sum(1 for c in cliques if nodes in c)
+
+    try:
+        iter(nodes)
+    except TypeError:
+        return sum(1 for c in cliques if nodes in c)
+
+    numcliq = Counter(chain.from_iterable(cliques))
+    return {v: numcliq[v] for v in nodes}
 
 
 class MaxWeightClique:

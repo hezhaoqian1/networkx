@@ -144,7 +144,7 @@ def _core_subgraph(G, k_filter, k=None, core=None):
     if core is None:
         core = core_number(G)
     if k is None:
-        k = max(core.values())
+        k = max(core.values(), default=0)
     nodes = (v for v in core if k_filter(v, k, core))
     return G.subgraph(nodes).copy()
 
@@ -339,7 +339,7 @@ def k_crust(G, k=None, core_number=None):
     if core_number is None:
         core_number = nx.core_number(G)
     if k is None:
-        k = max(core_number.values()) - 1
+        k = max(core_number.values(), default=0) - 1
     nodes = (v for v in core_number if core_number[v] <= k)
     return G.subgraph(nodes).copy()
 
@@ -401,7 +401,7 @@ def k_corona(G, k, core_number=None):
     """
 
     def func(v, k, c):
-        return c[v] == k and k == sum(1 for w in G[v] if c[w] >= k)
+        return c[v] == k and k == sum(1 for w in nx.all_neighbors(G, v) if c[w] >= k)
 
     return _core_subgraph(G, func, k, core_number)
 

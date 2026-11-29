@@ -13,7 +13,7 @@ __all__ = ["equitable_color"]
 def is_coloring(G, coloring):
     """Determine if the coloring is a valid coloring for the graph G."""
     # Verify that the coloring is valid.
-    return all(coloring[s] != coloring[d] for s, d in G.edges)
+    return all(coloring[s] != coloring[d] for s in G for d in G[s])
 
 
 @nx._dispatchable
@@ -133,6 +133,7 @@ def pad_graph(G, num_colors):
 
         # Complete graph K_p between (imaginary) nodes [n_, ... , n_ + p]
         K = nx.relabel_nodes(nx.complete_graph(p), {idx: idx + n_ for idx in range(p)})
+        G.add_nodes_from(K.nodes)
         G.add_edges_from(K.edges)
 
     return s
@@ -427,6 +428,10 @@ def equitable_color(G, num_colors):
         (2010). A fast algorithm for equitable coloring. Combinatorica, 30(2),
         217-224.
     """
+    if nx.number_of_selfloops(G) > 0:
+        raise nx.NetworkXAlgorithmError(
+            "Graph has self-loops, so no valid coloring exists."
+        )
 
     # Map nodes to integers for simplicity later.
     nodes_to_int = {}
