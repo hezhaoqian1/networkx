@@ -896,3 +896,51 @@ def test_pagerank_none_precedence_over_nonfinite():
         for alg in iter_algs:
             with pytest.raises(TypeError):
                 alg(G_ok, nstart=bad_vec)
+
+
+def test_pagerank_weight_none_dispatch_edge_attrs_is_none(monkeypatch):
+    seen = []
+    for func_name in ("to_scipy_sparse_array", "to_numpy_array"):
+        orig = getattr(nx, func_name)
+
+        def make_spy(orig_fn, name):
+            def spy(*args, **kwargs):
+                captured = []
+
+                def fake_convert_graph(backend_name, graph, *, edge_attrs=None, **kw):
+                    captured.append(edge_attrs)
+                    return graph
+
+                disp = orig_fn.__wrapped__
+                with monkeypatch.context() as mp:
+                    mp.setattr(disp, "_convert_graph", fake_convert_graph)
+                    disp._convert_arguments(
+                        "spy", args, kwargs, use_cache=False, mutations=None
+                    )
+                seen.append((name, kwargs.get("weight", "<missing>"), captured))
+                return orig_fn(*args, **kwargs)
+
+            return spy
+
+        monkeypatch.setattr(nx, func_name, make_spy(orig, func_name))
+
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        base = graph_cls([(0, 1), (1, 2), (2, 0)])
+        if base.is_multigraph():
+            base.add_edge(0, 1)
+        ref_pr = nx.pagerank(base, weight=None)
+        ref_gm = nx.google_matrix(base, weight=None)
+
+        G = graph_cls([(0, 1, {None: 5.0}), (1, 2, {None: -5.0}), (2, 0)])
+        if G.is_multigraph():
+            G.add_edges_from([(0, 1, {None: -5.0})])
+
+        seen.clear()
+        got_pr = nx.pagerank(G, weight=None)
+        assert got_pr == pytest.approx(ref_pr)
+        assert seen == [("to_scipy_sparse_array", None, [None])]
+
+        seen.clear()
+        got_gm = nx.google_matrix(G, weight=None)
+        np.testing.assert_allclose(got_gm, ref_gm)
+        assert seen == [("to_numpy_array", None, [None])]

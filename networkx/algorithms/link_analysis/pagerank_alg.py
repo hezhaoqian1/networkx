@@ -6,8 +6,6 @@ import networkx as nx
 
 __all__ = ["pagerank", "google_matrix"]
 
-_UNWEIGHTED = object()
-
 
 def _sum_multigraph_weights(weights):
     return sum(map(float, weights))
@@ -399,12 +397,20 @@ def google_matrix(
     if nodelist is None:
         nodelist = list(G)
 
-    wkey = _UNWEIGHTED if weight is None else weight
+    G_mat = G
+    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+        if G.is_multigraph():
+            G_mat = nx.MultiDiGraph() if G.is_directed() else nx.MultiGraph()
+        else:
+            G_mat = nx.DiGraph() if G.is_directed() else nx.Graph()
+        G_mat.add_nodes_from(G)
+        G_mat.add_edges_from(G.edges())
+
     try:
         A = nx.to_numpy_array(
-            G,
+            G_mat,
             nodelist=nodelist,
-            weight=wkey,
+            weight=weight,
             multigraph_weight=_sum_multigraph_weights,
         )
     except ArithmeticError as exc:
@@ -648,9 +654,8 @@ def _pagerank_scipy(
         return {}
 
     nodelist = list(G)
-    wkey = _UNWEIGHTED if weight is None else weight
     try:
-        A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=wkey, dtype=float)
+        A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, dtype=float)
     except ArithmeticError as exc:
         from decimal import InvalidOperation
 

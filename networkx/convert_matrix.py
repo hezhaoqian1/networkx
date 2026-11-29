@@ -687,10 +687,13 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
             G = G.subgraph(nodelist)
 
     index = dict(zip(nodelist, range(nlen)))
+    edges = (
+        ((u, v, 1) for u, v in G.edges())
+        if weight is None
+        else G.edges(data=weight, default=1)
+    )
     if G.is_directed():
-        coefficients = zip(
-            *((index[u], index[v], wt) for u, v, wt in G.edges(data=weight, default=1))
-        )
+        coefficients = zip(*((index[u], index[v], wt) for u, v, wt in edges))
         try:
             row, col, data = coefficients
         except ValueError:
@@ -700,7 +703,7 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
     else:
         # symmetrize matrix, duplicating only off-diagonal entries
         row, col, data = [], [], []
-        for u, v, wt in G.edges(data=weight, default=1):
+        for u, v, wt in edges:
             iu = index[u]
             iv = index[v]
             row.append(iu)

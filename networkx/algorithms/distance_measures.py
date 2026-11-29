@@ -20,8 +20,6 @@ __all__ = [
     "effective_graph_resistance",
 ]
 
-_UNWEIGHTED = object()
-
 
 def _extrema_bounding(G, compute="diameter", weight=None):
     """Compute requested extreme distance metric of undirected graph G
@@ -815,32 +813,157 @@ def centroid(G, weight=None, attr=None, sp=None):
     else:
         if not isinstance(sp, Mapping):
             raise nx.NetworkXError('Format of "sp" is invalid.')
-        sp_iter = ((v, sp.get(v, ())) for v in G)
+        sp_iter = ((v, sp.get(v, {})) for v in G)
     smallest, centroid_vertices, n = float("inf"), [], len(G)
+    barycentricities = {} if attr is not None else None
     for v, dists in sp_iter:
-        try:
-            num_dists = len(dists)
-        except TypeError as err:
-            raise nx.NetworkXError('Format of "sp" is invalid.') from err
-        if num_dists < n:
+        if not isinstance(dists, Mapping):
+            raise nx.NetworkXError('Format of "sp" is invalid.')
+        if len(dists) < n:
             raise nx.NetworkXNoPath(
                 f"Input graph {G} is disconnected, so every induced subgraph "
                 "has infinite barycentricity."
             )
         barycentricity = sum(dists.values())
-        if attr is not None:
-            G.nodes[v][attr] = barycentricity
+        if barycentricities is not None:
+            barycentricities[v] = barycentricity
         if barycentricity < smallest:
             smallest = barycentricity
             centroid_vertices = [v]
         elif barycentricity == smallest:
             centroid_vertices.append(v)
-    if attr is not None:
+    if barycentricities is not None:
+        for v, barycentricity in barycentricities.items():
+            G.nodes[v][attr] = barycentricity
         nx._clear_cache(G)
     return centroid_vertices
 
 
 barycenter = centroid
+
+
+def _conductance_adjacency(G, node_list, weight, invert_weight):
+    """Build float64 conductance CSR adjacency matrix with self-loops removed."""
+    import numpy as np
+
+    H = G.copy()
+    H.remove_edges_from(
+        list(nx.selfloop_edges(H, keys=True))
+        if H.is_multigraph()
+        else list(nx.selfloop_edges(H))
+    )
+    if invert_weight and weight is not None:
+        edges_iter = (
+            (d for _, _, _, d in H.edges(keys=True, data=True))
+            if H.is_multigraph()
+            else (d for _, _, d in H.edges(data=True))
+        )
+        for d in edges_iter:
+            w = d.get(weight, 1)
+            if isinstance(w, np.number):
+                w = w.item()
+            if w == 0:
+                raise ZeroDivisionError("division by zero")
+            d[weight] = 1 / w
+
+    A = nx.adjacency_matrix(H, nodelist=node_list, dtype=float, weight=weight)
+    if len(A.data) and not np.all(np.isfinite(A.data)):
+        raise nx.NetworkXError("The weights of graph G must be finite.")
+    A.eliminate_zeros()
+    return A
+
+
+def _householder_deflate_laplacian(L_dense):
+    """Project out the constant nullspace vector 1/sqrt(n) via Householder reflection."""
+    import numpy as np
+
+    n = L_dense.shape[0]
+    u = np.full(n, 1.0 / math.sqrt(n), dtype=float)
+    u[0] += 1.0
+    u /= np.linalg.norm(u)
+    w = L_dense @ u
+    p = 2.0 * w - (2.0 * float(u @ w)) * u
+    Lh = L_dense - np.outer(u, p) - np.outer(p, u)
+    Lred = Lh[1:, 1:]
+    return 0.5 * (Lred + Lred.T)
+
+
+def _psd_star_mesh_ldlt(A_csr):
+    """Subtraction-free Kron/star-mesh LDL^T factorization of a connected positive-
+    conductance Laplacian, returning ``(inv_sqrt_d, M_T)`` such that
+    ``R(i, j) = sum_k ((M_T[i, k] - M_T[j, k]) * inv_sqrt_d[k]) ** 2``.
+    """
+    import numpy as np
+
+    n = A_csr.shape[0]
+    W = A_csr.toarray().astype(float, copy=True)
+    np.fill_diagonal(W, 0.0)
+    d_exp = np.empty(n - 1, dtype=np.int32)
+    d_mant = np.empty(n - 1, dtype=float)
+    P = np.zeros((n - 1, n), dtype=float)
+    order = np.arange(n)
+    w_shift = 0
+    big_thresh = 8e307
+
+    for k in range(n - 1):
+        rem = W[k:, k:]
+        piv_rel = int(np.argmax(rem.max(axis=1)))
+        if piv_rel != 0:
+            piv = k + piv_rel
+            W[[k, piv], :] = W[[piv, k], :]
+            W[:, [k, piv]] = W[:, [piv, k]]
+            order[[k, piv]] = order[[piv, k]]
+            P[:k, [k, piv]] = P[:k, [piv, k]]
+
+        w = W[k, k + 1 :].copy()
+        w_max = float(np.max(w))
+        if w_max == 0.0:
+            d_mant[k] = 0.5
+            d_exp[k] = -1074 + w_shift
+            P[k, n - 1] = 1.0
+            continue
+
+        w_norm = w / w_max
+        s_norm = float(np.sum(w_norm))
+        p = w_norm / s_norm
+
+        m1, e1 = math.frexp(w_max)
+        m2, e2 = math.frexp(s_norm)
+        m_tot, e_tot = math.frexp(m1 * m2)
+        d_mant[k] = m_tot
+        d_exp[k] = e1 + e2 + e_tot + w_shift
+        P[k, k + 1 :] = p
+
+        # Symmetric subtraction-free Schur complement: min(w_a, w_b) * (max(w_a, w_b) / d_k)
+        upd = np.outer(w, p)
+        upd = np.where(w[:, None] <= w[None, :], upd, upd.T)
+        np.fill_diagonal(upd, 0.0)
+        sub = W[k + 1 :, k + 1 :]
+        if sub.size:
+            while float(np.max(sub)) > big_thresh or float(np.max(upd)) > big_thresh:
+                sub *= 0.5
+                upd *= 0.5
+                w_shift += 1
+            sub += upd
+
+    # Anchored backward substitution eliminates spurious O(eps) cancellation on
+    # strongly-coupled clusters sharing identical hitting probabilities.
+    M_T = np.zeros((n, n - 1), dtype=float)
+    for c in range(n - 2, -1, -1):
+        M_T[c, c] = 1.0
+        if c + 1 < n - 1:
+            p_row = P[c, c + 1 : n]
+            j_rel = int(np.argmax(p_row))
+            anchor = M_T[c + 1 + j_rel, c + 1 :]
+            diffs = M_T[c + 1 : n, c + 1 :] - anchor[None, :]
+            M_T[c, c + 1 :] = anchor + (p_row @ diffs)
+
+    M_T = M_T[np.argsort(order)]
+    half_exp = d_exp // 2
+    rem_exp = d_exp - 2 * half_exp
+    d_rem = np.ldexp(d_mant, rem_exp)
+    inv_sqrt_d = np.ldexp(1.0 / np.sqrt(d_rem), -half_exp)
+    return inv_sqrt_d, M_T
 
 
 @not_implemented_for("directed")
@@ -926,54 +1049,96 @@ def resistance_distance(G, nodeA=None, nodeB=None, weight=None, invert_weight=Tr
     if nodeB is not None and nodeB not in G:
         raise nx.NetworkXError("Node B is not in graph G.")
 
-    G = G.copy()
-    G.remove_edges_from(
-        list(nx.selfloop_edges(G, keys=True))
-        if G.is_multigraph()
-        else list(nx.selfloop_edges(G))
-    )
     node_list = list(G)
     node_to_idx = {n: i for i, n in enumerate(node_list)}
 
-    # Invert weights
-    if invert_weight and weight is not None:
-        if G.is_multigraph():
-            for u, v, k, d in G.edges(keys=True, data=True):
-                d[weight] = 1 / d.get(weight, 1)
-        else:
-            for u, v, d in G.edges(data=True):
-                d[weight] = 1 / d.get(weight, 1)
-
     # Compute resistance distance using the Pseudo-inverse of the Laplacian
     # Self-loops are ignored
-    wkey = _UNWEIGHTED if weight is None else weight
-    L = nx.laplacian_matrix(G, nodelist=node_list, weight=wkey)
-    L.eliminate_zeros()
-    if (
-        sp.sparse.csgraph.connected_components(L, directed=False, return_labels=False)
-        > 1
-    ):
-        raise nx.NetworkXError("Graph G must be strongly connected.")
-    Linv = np.linalg.pinv(L.todense(), hermitian=True)
+    A = _conductance_adjacency(G, node_list, weight, invert_weight)
+    if len(G) == 1:
+        Linv_scaled = np.zeros((1, 1), dtype=float)
+        max_w = 1.0
+    else:
+        if (
+            sp.sparse.csgraph.connected_components(
+                A, directed=False, return_labels=False
+            )
+            > 1
+        ):
+            raise nx.NetworkXError("Graph G must be strongly connected.")
+        all_positive = bool(np.all(A.data > 0))
+        abs_data = np.abs(A.data)
+        max_w = float(np.max(abs_data))
+        min_w = float(np.min(abs_data))
+        if all_positive and max_w / min_w > 1e4:
+            inv_sqrt_d, M_T = _psd_star_mesh_ldlt(A)
+            if nodeA is not None and nodeB is not None:
+                i = node_to_idx[nodeA]
+                j = node_to_idx[nodeB]
+                with np.errstate(over="ignore", under="ignore"):
+                    scaled = (M_T[i] - M_T[j]) * inv_sqrt_d
+                    return float(np.sum(scaled * scaled))
+            if nodeA is not None:
+                i = node_to_idx[nodeA]
+                with np.errstate(over="ignore", under="ignore"):
+                    scaled = (M_T - M_T[i]) * inv_sqrt_d
+                    dists = np.sum(scaled * scaled, axis=1)
+                return {n: float(dists[j]) for n, j in node_to_idx.items()}
+            if nodeB is not None:
+                j = node_to_idx[nodeB]
+                with np.errstate(over="ignore", under="ignore"):
+                    scaled = (M_T - M_T[j]) * inv_sqrt_d
+                    dists = np.sum(scaled * scaled, axis=1)
+                return {n: float(dists[i]) for n, i in node_to_idx.items()}
+            d = {}
+            with np.errstate(over="ignore", under="ignore"):
+                for n, i in node_to_idx.items():
+                    scaled = (M_T - M_T[i]) * inv_sqrt_d
+                    row = np.sum(scaled * scaled, axis=1)
+                    d[n] = {n2: float(row[j]) for n2, j in node_to_idx.items()}
+            return d
+
+        A_scaled = A.copy()
+        A_scaled.data = A_scaled.data / max_w
+        D = sp.sparse.dia_array((A_scaled.sum(axis=1), 0), shape=A.shape).tocsr()
+        L_scaled = D - A_scaled
+        if len(L_scaled.data) and not np.all(np.isfinite(L_scaled.data)):
+            raise nx.NetworkXError("The weights of graph G must be finite.")
+        Linv_scaled = np.linalg.pinv(L_scaled.toarray(), hermitian=True)
 
     # Return relevant distances
     if nodeA is not None and nodeB is not None:
         i = node_to_idx[nodeA]
         j = node_to_idx[nodeB]
-        return Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
+        return (
+            Linv_scaled.item(i, i)
+            + Linv_scaled.item(j, j)
+            - Linv_scaled.item(i, j)
+            - Linv_scaled.item(j, i)
+        ) / max_w
 
     elif nodeA is not None:
         i = node_to_idx[nodeA]
         d = {}
         for n, j in node_to_idx.items():
-            d[n] = Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
+            d[n] = (
+                Linv_scaled.item(i, i)
+                + Linv_scaled.item(j, j)
+                - Linv_scaled.item(i, j)
+                - Linv_scaled.item(j, i)
+            ) / max_w
         return d
 
     elif nodeB is not None:
         j = node_to_idx[nodeB]
         d = {}
         for n, i in node_to_idx.items():
-            d[n] = Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
+            d[n] = (
+                Linv_scaled.item(i, i)
+                + Linv_scaled.item(j, j)
+                - Linv_scaled.item(i, j)
+                - Linv_scaled.item(j, i)
+            ) / max_w
         return d
 
     else:
@@ -982,11 +1147,11 @@ def resistance_distance(G, nodeA=None, nodeB=None, weight=None, invert_weight=Tr
             d[n] = {}
             for n2, j in node_to_idx.items():
                 d[n][n2] = (
-                    Linv.item(i, i)
-                    + Linv.item(j, j)
-                    - Linv.item(i, j)
-                    - Linv.item(j, i)
-                )
+                    Linv_scaled.item(i, i)
+                    + Linv_scaled.item(j, j)
+                    - Linv_scaled.item(i, j)
+                    - Linv_scaled.item(j, i)
+                ) / max_w
         return d
 
 
@@ -1061,37 +1226,46 @@ def effective_graph_resistance(G, weight=None, invert_weight=True):
     if not nx.is_connected(G):
         return float("inf")
 
-    # Strip self-loops and invert weights
-    G = G.copy()
-    G.remove_edges_from(
-        list(nx.selfloop_edges(G, keys=True))
-        if G.is_multigraph()
-        else list(nx.selfloop_edges(G))
-    )
-    if invert_weight and weight is not None:
-        if G.is_multigraph():
-            for u, v, k, d in G.edges(keys=True, data=True):
-                d[weight] = 1 / d.get(weight, 1)
-        else:
-            for u, v, d in G.edges(data=True):
-                d[weight] = 1 / d.get(weight, 1)
-
-    wkey = _UNWEIGHTED if weight is None else weight
-    L = nx.laplacian_matrix(G, weight=wkey)
-    L.eliminate_zeros()
+    # Strip self-loops and build float64 conductance adjacency matrix
+    A = _conductance_adjacency(G, list(G), weight, invert_weight)
+    n = G.number_of_nodes()
+    if n == 1:
+        return 0.0
     if (
-        sp.sparse.csgraph.connected_components(L, directed=False, return_labels=False)
+        sp.sparse.csgraph.connected_components(A, directed=False, return_labels=False)
         > 1
     ):
         return float("inf")
 
-    # Get Laplacian eigenvalues and drop the zero eigenvalue
-    mu = sp.linalg.eigvalsh(L.todense())
-    mu = np.delete(mu, int(np.argmin(np.abs(mu))))
+    all_positive = bool(np.all(A.data > 0))
+    abs_data = np.abs(A.data)
+    max_w = float(np.max(abs_data))
+    min_w = float(np.min(abs_data))
+    if all_positive and max_w / min_w > 1e4:
+        inv_sqrt_d, M_T = _psd_star_mesh_ldlt(A)
+        xc = M_T - M_T.mean(axis=0, keepdims=True)
+        with np.errstate(over="ignore", under="ignore"):
+            scaled = xc * inv_sqrt_d[None, :]
+            return float(np.sum(scaled * scaled) * n)
+
+    A_scaled = A.copy()
+    A_scaled.data = A_scaled.data / max_w
+    D = sp.sparse.dia_array((A_scaled.sum(axis=1), 0), shape=A.shape).tocsr()
+    L_scaled = D - A_scaled
+    if len(L_scaled.data) and not np.all(np.isfinite(L_scaled.data)):
+        raise nx.NetworkXError("The weights of graph G must be finite.")
+
+    # Deflate the constant nullspace vector analytically before eigendecomposition
+    L_red = _householder_deflate_laplacian(L_scaled.toarray())
+    mu = sp.linalg.eigvalsh(L_red)
+    if not all_positive:
+        tol = n * np.finfo(float).eps * float(np.max(np.abs(mu)))
+        mu = mu[np.abs(mu) > tol]
 
     # Compute Effective graph resistance based on spectrum of the Laplacian
     # Self-loops are ignored
-    return float(np.sum(1 / mu) * G.number_of_nodes())
+    with np.errstate(over="ignore"):
+        return float((np.sum(1.0 / mu) / max_w) * n)
 
 
 @nx.utils.not_implemented_for("directed")
@@ -1170,8 +1344,7 @@ def kemeny_constant(G, *, weight=None):
         raise nx.NetworkXError("The weights of graph G must be nonnegative.")
 
     # Compute matrix H = D^-1/2 A D^-1/2
-    wkey = _UNWEIGHTED if weight is None else weight
-    A = nx.adjacency_matrix(G, weight=wkey)
+    A = nx.adjacency_matrix(G, dtype=float, weight=weight)
     if len(A.data) and not np.all(np.isfinite(A.data)):
         raise nx.NetworkXError("The weights of graph G must be finite.")
     if len(G) == 1:
@@ -1182,6 +1355,8 @@ def kemeny_constant(G, *, weight=None):
         > 1
     ):
         raise nx.NetworkXError("Graph G must be connected.")
+    # Scale A by its maximum entry so row sums never overflow float64
+    A.data = A.data / float(np.max(A.data))
     n, m = A.shape
     diags = A.sum(axis=1)
     with np.errstate(divide="ignore"):
@@ -1191,7 +1366,7 @@ def kemeny_constant(G, *, weight=None):
     H = DH @ (A @ DH)
 
     # Compute eigenvalues of H
-    eig = np.sort(sp.linalg.eigvalsh(H.todense()))
+    eig = np.sort(sp.linalg.eigvalsh(H.toarray()))
 
     # Compute the Kemeny constant
     return float(np.sum(1 / (1 - eig[:-1])))

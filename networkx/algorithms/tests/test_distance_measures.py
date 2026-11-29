@@ -1,6 +1,7 @@
 import itertools
 import math
 import time
+import warnings
 from random import Random
 
 import pytest
@@ -693,6 +694,247 @@ class TestResistanceDistance:
                 )
                 assert np.isclose(nx.kemeny_constant(G, weight=None), ref_kc)
 
+    def test_matrix_distance_measures_weight_none_dispatch_edge_attrs(
+        self, monkeypatch
+    ):
+        seen = []
+        for func_name in ("laplacian_matrix", "adjacency_matrix"):
+            orig = getattr(nx, func_name)
+
+            def make_spy(orig_fn, name):
+                def spy(*args, **kwargs):
+                    captured = []
+
+                    def fake_convert_graph(
+                        backend_name, graph, *, edge_attrs=None, **kw
+                    ):
+                        captured.append(edge_attrs)
+                        return graph
+
+                    disp = orig_fn.__wrapped__
+                    with monkeypatch.context() as mp:
+                        mp.setattr(disp, "_convert_graph", fake_convert_graph)
+                        disp._convert_arguments(
+                            "spy", args, kwargs, use_cache=False, mutations=None
+                        )
+                    seen.append((name, kwargs.get("weight", "<missing>"), captured))
+                    return orig_fn(*args, **kwargs)
+
+                return spy
+
+            monkeypatch.setattr(nx, func_name, make_spy(orig, func_name))
+
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            base = graph_cls([(0, 1), (1, 2), (0, 2)])
+            if base.is_multigraph():
+                base.add_edge(0, 1)
+            ref_rd = nx.resistance_distance(base, 0, 1, weight=None)
+            ref_egr = nx.effective_graph_resistance(base, weight=None)
+            ref_kc = nx.kemeny_constant(base, weight=None)
+
+            G = graph_cls([(0, 1, {None: 5.0}), (1, 2, {None: -5.0}), (0, 2)])
+            if G.is_multigraph():
+                G.add_edges_from([(0, 1, {None: -5.0})])
+
+            for fn, ref in (
+                (lambda g: nx.resistance_distance(g, 0, 1, weight=None), ref_rd),
+                (lambda g: nx.effective_graph_resistance(g, weight=None), ref_egr),
+                (lambda g: nx.kemeny_constant(g, weight=None), ref_kc),
+            ):
+                seen.clear()
+                assert np.isclose(fn(G), ref)
+                assert len(seen) >= 1
+                assert all(w is None and attrs == [None] for _, w, attrs in seen)
+
+    def test_resistance_and_egr_overflow_wraparound_and_nonfinite(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Narrow integer MultiGraph parallel weights must not wrap around
+            for narrow_w, expected_sum in (
+                (np.uint8(128), 256.0),
+                (np.int8(100), 200.0),
+            ):
+                MG = nx.MultiGraph(
+                    [
+                        (0, 1, {"w": narrow_w}),
+                        (0, 1, {"w": narrow_w}),
+                        (1, 2, {"w": np.uint8(1)}),
+                    ]
+                )
+                ref = nx.Graph([(0, 1, {"w": expected_sum}), (1, 2, {"w": 1.0})])
+                assert np.isclose(
+                    nx.resistance_distance(MG, 0, 2, weight="w", invert_weight=False),
+                    nx.resistance_distance(ref, 0, 2, weight="w", invert_weight=False),
+                )
+                assert np.isclose(
+                    nx.effective_graph_resistance(MG, weight="w", invert_weight=False),
+                    nx.effective_graph_resistance(ref, weight="w", invert_weight=False),
+                )
+
+            # Large finite conductances must scale without overflow RuntimeWarning
+            for large_w in (1e308, np.float32(3e38)):
+                G_big = nx.Graph([(0, 1, {"w": large_w}), (1, 2, {"w": large_w})])
+                fw = float(large_w)
+                assert nx.resistance_distance(
+                    G_big, 0, 2, weight="w", invert_weight=False
+                ) == pytest.approx(2.0 / fw, rel=1e-12, abs=0)
+                assert nx.effective_graph_resistance(
+                    G_big, weight="w", invert_weight=False
+                ) == pytest.approx(4.0 / fw, rel=1e-12, abs=0)
+
+            # Narrow zero weight raises ZeroDivisionError cleanly; tiny float32 does not overflow
+            for z in (np.float64(0.0), np.int8(0)):
+                Gz = nx.Graph([(0, 1, {"w": z}), (1, 2, {"w": 1.0})])
+                with pytest.raises(ZeroDivisionError):
+                    nx.resistance_distance(Gz, 0, 2, weight="w", invert_weight=True)
+                with pytest.raises(ZeroDivisionError):
+                    nx.effective_graph_resistance(Gz, weight="w", invert_weight=True)
+
+            G_f32 = nx.Graph(
+                [(0, 1, {"w": np.float32(1e-39)}), (1, 2, {"w": np.float32(1.0)})]
+            )
+            assert np.isclose(
+                nx.resistance_distance(G_f32, 0, 2, weight="w", invert_weight=True),
+                1.0,
+            )
+            assert np.isclose(
+                nx.effective_graph_resistance(G_f32, weight="w", invert_weight=True),
+                2.0,
+            )
+
+            # Non-finite conductances raise NetworkXError warning-free
+            for bad_w in (float("nan"), float("inf"), float("-inf")):
+                G_bad = nx.Graph([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
+                with pytest.raises(nx.NetworkXError, match="finite"):
+                    nx.resistance_distance(G_bad, 0, 2, weight="w", invert_weight=False)
+                with pytest.raises(nx.NetworkXError, match="finite"):
+                    nx.effective_graph_resistance(
+                        G_bad, weight="w", invert_weight=False
+                    )
+
+            for bad_w in (float("nan"), 1e-320):
+                G_bad_inv = nx.Graph([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
+                with pytest.raises(nx.NetworkXError, match="finite"):
+                    nx.resistance_distance(
+                        G_bad_inv, 0, 2, weight="w", invert_weight=True
+                    )
+                with pytest.raises(nx.NetworkXError, match="finite"):
+                    nx.effective_graph_resistance(
+                        G_bad_inv, weight="w", invert_weight=True
+                    )
+
+            MG_over = nx.MultiGraph(
+                [
+                    (0, 1, {"w": 1e308}),
+                    (0, 1, {"w": 1e308}),
+                    (1, 2, {"w": 1.0}),
+                ]
+            )
+            with pytest.raises(nx.NetworkXError, match="finite"):
+                nx.resistance_distance(MG_over, 0, 2, weight="w", invert_weight=False)
+            with pytest.raises(nx.NetworkXError, match="finite"):
+                nx.effective_graph_resistance(MG_over, weight="w", invert_weight=False)
+
+            # Single-node graph returns 0.0
+            G1 = nx.empty_graph(1)
+            assert nx.resistance_distance(G1, 0, 0) == 0.0
+            assert nx.effective_graph_resistance(G1) == 0.0
+
+    def test_resistance_and_egr_subnormal_and_extreme_ratios(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Uniform tiny conductance below 1 / float_max (~5.56e-309) must not
+            # overflow sparse division A / max_w
+            K20 = nx.complete_graph(20)
+            for u, v in K20.edges():
+                K20[u][v]["w"] = 1e-309
+            assert nx.resistance_distance(
+                K20, 0, 1, weight="w", invert_weight=False
+            ) == pytest.approx(1.0e308, rel=1e-12, abs=0)
+
+            # Extreme mixed conductances spanning float64 range (1e308, 1e-309 / 1e-320)
+            for small_w in (1e-309, 1e-320):
+                G_mix = nx.Graph([(0, 1, {"w": 1e308}), (1, 2, {"w": small_w})])
+                assert nx.resistance_distance(
+                    G_mix, 0, 1, weight="w", invert_weight=False
+                ) == pytest.approx(1e-308, rel=1e-12, abs=0)
+                assert math.isinf(
+                    nx.resistance_distance(G_mix, 1, 2, weight="w", invert_weight=False)
+                )
+                assert math.isinf(
+                    nx.effective_graph_resistance(
+                        G_mix, weight="w", invert_weight=False
+                    )
+                )
+
+            # Ill-conditioned PSD resistance_distance must preserve tiny resistance 1e-18
+            G_ill = nx.path_graph(6)
+            for u, v in G_ill.edges():
+                G_ill[u][v]["w"] = 1 / 3
+            G_ill[0][1]["w"] = 1e-18
+            assert nx.resistance_distance(G_ill, 0, 1, weight="w") == pytest.approx(
+                1e-18, rel=1e-12, abs=0
+            )
+            assert nx.effective_graph_resistance(G_ill, weight="w") == pytest.approx(
+                10.0, rel=1e-12, abs=0
+            )
+            rd_from_0 = nx.resistance_distance(G_ill, nodeA=0, weight="w")
+            rd_to_1 = nx.resistance_distance(G_ill, nodeB=1, weight="w")
+            rd_all = nx.resistance_distance(G_ill, weight="w")
+            assert rd_from_0[1] == pytest.approx(1e-18, rel=1e-12, abs=0)
+            assert rd_to_1[0] == pytest.approx(1e-18, rel=1e-12, abs=0)
+            assert rd_all[0][1] == pytest.approx(1e-18, rel=1e-12, abs=0)
+            assert type(rd_all[0][1]) is float
+            assert list(rd_all.keys()) == list(G_ill)
+
+            # (1e-320, 1.0) with invert_weight=False: R(1,2)=1.0 exact, R(0,1)=inf,
+            # no NaN and no RuntimeWarning across all query modes
+            G_tiny = nx.Graph([(0, 1, {"w": 1e-320}), (1, 2, {"w": 1.0})])
+            assert nx.resistance_distance(
+                G_tiny, 1, 2, weight="w", invert_weight=False
+            ) == pytest.approx(1.0, rel=1e-12, abs=0)
+            assert math.isinf(
+                nx.resistance_distance(G_tiny, 0, 1, weight="w", invert_weight=False)
+            )
+            rd_tiny_all = nx.resistance_distance(
+                G_tiny, weight="w", invert_weight=False
+            )
+            assert rd_tiny_all[1][2] == pytest.approx(1.0, rel=1e-12, abs=0)
+            assert math.isinf(rd_tiny_all[0][1])
+            assert rd_tiny_all[0][0] == 0.0
+            assert nx.resistance_distance(
+                G_tiny, nodeA=1, weight="w", invert_weight=False
+            )[2] == pytest.approx(1.0, rel=1e-12, abs=0)
+            assert nx.resistance_distance(
+                G_tiny, nodeB=2, weight="w", invert_weight=False
+            )[1] == pytest.approx(1.0, rel=1e-12, abs=0)
+
+            # EGR on (1e-308, 1.0) is 2e308 + 2 -> inf with zero RuntimeWarning
+            G_egr_inf = nx.Graph([(0, 1, {"w": 1e-308}), (1, 2, {"w": 1.0})])
+            assert math.isinf(
+                nx.effective_graph_resistance(
+                    G_egr_inf, weight="w", invert_weight=False
+                )
+            )
+
+            # Multi-scale barbell (condition number 1e600): two K5 cliques at 1e300
+            # joined by a 1e-300 bridge -> R(0,1)=4e-301, R(4,5)=1e300, EGR=2.5e301
+            G_barbell = nx.disjoint_union(nx.complete_graph(5), nx.complete_graph(5))
+            for u, v in G_barbell.edges():
+                G_barbell[u][v]["w"] = 1e300
+            G_barbell.add_edge(4, 5, w=1e-300)
+            assert nx.resistance_distance(
+                G_barbell, 0, 1, weight="w", invert_weight=False
+            ) == pytest.approx(4e-301, rel=1e-12, abs=0)
+            assert nx.resistance_distance(
+                G_barbell, 4, 5, weight="w", invert_weight=False
+            ) == pytest.approx(1e300, rel=1e-12, abs=0)
+            assert nx.effective_graph_resistance(
+                G_barbell, weight="w", invert_weight=False
+            ) == pytest.approx(2.5e301, rel=1e-12, abs=0)
+
 
 class TestEffectiveGraphResistance:
     @classmethod
@@ -797,6 +1039,30 @@ class TestEffectiveGraphResistance:
         assert np.isclose(
             nx.effective_graph_resistance(G2, weight="w", invert_weight=True), rd_sum
         )
+
+    def test_effective_graph_resistance_ill_conditioned_positive_and_singular_negative(
+        self,
+    ):
+        # Ill-conditioned positive-weighted path graph: exact EGR = 10.0 + 5e-16
+        G_ill = nx.path_graph(6)
+        for u, v in G_ill.edges():
+            G_ill[u][v]["w"] = 1 / 3
+        G_ill[0][1]["w"] = 1e-16
+        assert nx.effective_graph_resistance(G_ill, weight="w") == pytest.approx(
+            10.0, rel=1e-9
+        )
+        rd_ill = nx.resistance_distance(G_ill, weight="w")
+        rd_ill_sum = sum(rd_ill[u][v] for u in G_ill for v in G_ill if u < v)
+        assert rd_ill_sum == pytest.approx(10.0, rel=1e-9)
+
+        # Connected negative-weighted graph with singular reduced Laplacian (spectrum [0, 0, 3])
+        G_sing = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0}), (0, 2, {"w": -0.5})])
+        rd_sing = nx.resistance_distance(G_sing, weight="w", invert_weight=False)
+        rd_sing_sum = sum(rd_sing[u][v] for u in G_sing for v in G_sing if u < v)
+        assert rd_sing_sum == pytest.approx(1.0)
+        assert nx.effective_graph_resistance(
+            G_sing, weight="w", invert_weight=False
+        ) == pytest.approx(1.0)
 
 
 class TestCentroid:
@@ -911,6 +1177,39 @@ class TestCentroid:
         for bad_sp in (1, []):
             with pytest.raises(nx.NetworkXError, match='Format of "sp" is invalid'):
                 nx.centroid(K_5, sp=bad_sp)
+
+    def test_centroid_invalid_inner_sp_and_no_partial_mutation(self):
+        P2 = nx.path_graph(2)
+        for bad_inner in ([0, 1], (0, 1), None, 42):
+            with pytest.raises(nx.NetworkXError, match='Format of "sp" is invalid'):
+                nx.centroid(P2, sp={0: bad_inner, 1: {0: 1, 1: 0}})
+
+        # Incomplete sp after valid node must not partially mutate G.nodes
+        P3 = nx.path_graph(3)
+        sp_incomplete = {
+            0: {0: 0, 1: 1, 2: 2},
+            1: {1: 0, 2: 1},
+            2: {0: 2, 1: 1, 2: 0},
+        }
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.centroid(P3, sp=sp_incomplete, attr="bary")
+        assert all("bary" not in P3.nodes[n] for n in P3)
+
+        # Invalid inner sp after valid node must not partially mutate G.nodes
+        sp_bad_second = {
+            0: {0: 0, 1: 1, 2: 2},
+            1: [1, 0, 1],
+            2: {0: 2, 1: 1, 2: 0},
+        }
+        with pytest.raises(nx.NetworkXError, match='Format of "sp" is invalid'):
+            nx.centroid(P3, sp=sp_bad_second, attr="bary")
+        assert all("bary" not in P3.nodes[n] for n in P3)
+
+        # Weakly connected DiGraph must not partially mutate G.nodes on NetworkXNoPath
+        DG = nx.DiGraph([(0, 1)])
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.centroid(DG, attr="bary")
+        assert all("bary" not in DG.nodes[n] for n in DG)
 
 
 class TestKemenyConstant:
@@ -1094,3 +1393,38 @@ class TestKemenyConstant:
         # Single-node graphs still return 0.0
         assert nx.kemeny_constant(nx.empty_graph(1)) == 0.0
         assert nx.kemeny_constant(nx.Graph([(0, 0, {"w": 2.0})]), weight="w") == 0.0
+
+    def test_kemeny_constant_wraparound_and_large_weight_overflow(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Narrow integer MultiGraph wraparound must not occur
+            for narrow_w, expected_sum in (
+                (np.uint8(128), 256.0),
+                (np.int8(100), 200.0),
+            ):
+                MG = nx.MultiGraph(
+                    [
+                        (0, 1, {"w": narrow_w}),
+                        (0, 1, {"w": narrow_w}),
+                        (1, 2, {"w": np.uint8(1)}),
+                    ]
+                )
+                ref = nx.Graph([(0, 1, {"w": expected_sum}), (1, 2, {"w": 1.0})])
+                assert np.isclose(
+                    nx.kemeny_constant(MG, weight="w"),
+                    nx.kemeny_constant(ref, weight="w"),
+                )
+
+            # Extreme positive weights must not overflow row sums
+            for large_w in (1e308, np.float32(3e38)):
+                G_big = nx.Graph([(0, 1, {"w": large_w}), (1, 2, {"w": large_w})])
+                assert nx.kemeny_constant(G_big, weight="w") == pytest.approx(1.5)
+
+            # Tiny positive weights below 1 / float_max (~5.56e-309) must not
+            # overflow sparse division A / max_w
+            for tiny_w in (1e-320, 5e-309):
+                G_tiny = nx.Graph([(0, 1, {"w": tiny_w}), (1, 2, {"w": tiny_w})])
+                assert nx.kemeny_constant(G_tiny, weight="w") == pytest.approx(
+                    1.5, rel=1e-12, abs=0
+                )

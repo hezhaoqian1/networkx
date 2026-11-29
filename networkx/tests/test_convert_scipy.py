@@ -331,3 +331,25 @@ def test_to_scipy_sparse_array_undirected_selfloop_dtypes(dtype):
     G_empty.add_nodes_from([0, 1])
     A_empty = nx.to_scipy_sparse_array(G_empty, dtype=dtype)
     np.testing.assert_array_equal(A_empty.toarray(), np.zeros((2, 2), dtype=dtype))
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_to_scipy_sparse_array_weight_none_ignores_none_attr(graph_cls):
+    G = graph_cls([(0, 1, {None: 5.0}), (0, 0, {None: -3.0})])
+    A = nx.to_scipy_sparse_array(G, weight=None)
+    expected = (
+        np.array([[1, 1], [0, 0]]) if G.is_directed() else np.array([[1, 1], [1, 0]])
+    )
+    np.testing.assert_array_equal(A.toarray(), expected)
+
+    if G.is_multigraph():
+        MG = graph_cls([(0, 1, {None: 5.0}), (0, 1, {None: -5.0})])
+        A_mg = nx.to_scipy_sparse_array(MG, weight=None)
+        expected_mg = (
+            np.array([[0, 2], [0, 0]])
+            if MG.is_directed()
+            else np.array([[0, 2], [2, 0]])
+        )
+        np.testing.assert_array_equal(A_mg.toarray(), expected_mg)
