@@ -386,7 +386,7 @@ def edge_betweenness_centrality(G, k=None, normalized=True, weight=None, seed=No
     else:
         nodes = seed.sample(nodes_list, k)
 
-    use_flat = not callable(weight) and len(nodes) > 1
+    use_flat = not callable(weight) and len(nodes) > 2
     if use_flat:
         node_to_idx = {u: i for i, u in enumerate(nodes_list)}
         # Fall back if any edge tuple collides with a node label (legacy dict key behavior).
@@ -466,12 +466,23 @@ def _has_node_edge_collision(G, nodes_list, node_to_idx):
     has_custom = False
     for x in nodes_list:
         tx = type(x)
-        if tx is int or tx is str or tx is float or tx is bytes or tx is frozenset:
+        if tx in (int, str, float, bytes, frozenset, bool, complex):
             continue
         if tx is tuple:
             if len(x) == 2 and x[0] in node_to_idx and x[1] in G_adj[x[0]]:
                 return True
-        else:
+        elif isinstance(x, tuple):
+            if (
+                tx.__eq__ is tuple.__eq__
+                and tx.__hash__ is tuple.__hash__
+                and tx.__len__ is tuple.__len__
+                and tx.__getitem__ is tuple.__getitem__
+            ):
+                if len(x) == 2 and x[0] in node_to_idx and x[1] in G_adj[x[0]]:
+                    return True
+            else:
+                has_custom = True
+        elif tx.__eq__ is not object.__eq__:
             has_custom = True
     if has_custom:
         for u in nodes_list:

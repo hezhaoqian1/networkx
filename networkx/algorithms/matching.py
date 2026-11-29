@@ -965,7 +965,7 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
-    if has_inf or (has_decimal and has_nan):
+    if has_inf or (has_nan and (has_decimal or has_fraction or has_large_int)):
         safe_float_limit = sys.float_info.max / (8 * max(len(gnodes), 1))
         use_exact_fin = (
             has_decimal

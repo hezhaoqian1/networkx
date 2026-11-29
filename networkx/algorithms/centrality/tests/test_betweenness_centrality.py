@@ -1,8 +1,11 @@
 import math
+from collections import namedtuple
+from enum import Enum
 
 import pytest
 
 import networkx as nx
+from networkx.algorithms.centrality.betweenness import _has_node_edge_collision
 
 
 def weighted_G():
@@ -968,3 +971,244 @@ class TestWeightedEdgeBetweennessCentrality:
             nx.edge_betweenness_centrality(MG, normalized=False, weight="weight")
             == expected_mg
         )
+
+    def test_has_node_edge_collision_non_colliding_types(self):
+        class ObjNode:
+            pass
+
+        class Color(Enum):
+            RED = 1
+            GREEN = 2
+            BLUE = 3
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        node_sets = [
+            [ObjNode(), ObjNode(), ObjNode(), ObjNode()],
+            [Color.RED, Color.GREEN, Color.BLUE],
+            [False, True, 1 + 2j, 3 + 4j],
+        ]
+        for nodes in node_sets:
+            G = nx.Graph()
+            for idx in range(len(nodes) - 1):
+                G.add_edge(nodes[idx], nodes[idx + 1], weight=idx + 1.5)
+            nodes_list = list(G)
+            node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+            assert _has_node_edge_collision(G, nodes_list, node_to_idx) is False
+
+            expected_unw = nx.edge_betweenness_centrality(
+                G, normalized=False, weight=unit_wf
+            )
+            assert nx.edge_betweenness_centrality(G, normalized=False) == expected_unw
+
+            expected_w = nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+            assert (
+                nx.edge_betweenness_centrality(G, normalized=False, weight="weight")
+                == expected_w
+            )
+
+    def test_has_node_edge_collision_namedtuple(self):
+        Pair = namedtuple("Pair", ["u", "v"])
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        for colliding_node in (Pair(0, 1), Pair(1, 0)):
+            G = nx.Graph()
+            G.add_nodes_from([0, 1, colliding_node])
+            G.add_edge(0, 1, weight=2.0)
+            nodes_list = list(G)
+            node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+            assert _has_node_edge_collision(G, nodes_list, node_to_idx) is True
+
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=unit_wf)
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False, weight="weight"
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+
+        G_no_hit = nx.Graph()
+        G_no_hit.add_nodes_from([0, 1, 2, Pair(0, 2)])
+        G_no_hit.add_edge(0, 1, weight=2.0)
+        G_no_hit.add_edge(1, 2, weight=3.0)
+        nodes_list = list(G_no_hit)
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        assert _has_node_edge_collision(G_no_hit, nodes_list, node_to_idx) is False
+        assert nx.edge_betweenness_centrality(
+            G_no_hit, normalized=False, weight="weight"
+        ) == nx.edge_betweenness_centrality(G_no_hit, normalized=False, weight=wf)
+
+    def test_has_node_edge_collision_tuple_subclass_object_eq(self):
+        class Crazy(tuple):
+            __eq__ = object.__eq__
+            __hash__ = tuple.__hash__
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        for colliding_node in (Crazy((0, 1)), Crazy((1, 0))):
+            G = nx.Graph()
+            G.add_nodes_from([0, 1, colliding_node])
+            G.add_edge(0, 1, weight=2.0)
+            nodes_list = list(G)
+            node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+            assert _has_node_edge_collision(G, nodes_list, node_to_idx) is True
+
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=unit_wf)
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False, weight="weight"
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+
+    def test_has_node_edge_collision_tuple_subclass_object_hash(self):
+        class HashableListTuple(tuple):
+            __hash__ = object.__hash__
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        node = HashableListTuple(([0], 1))
+        G = nx.Graph()
+        G.add_edge(0, 1, weight=2.0)
+        G.add_edge(1, node, weight=3.0)
+        nodes_list = list(G)
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        assert _has_node_edge_collision(G, nodes_list, node_to_idx) is False
+
+        assert nx.edge_betweenness_centrality(
+            G, normalized=False
+        ) == nx.edge_betweenness_centrality(G, normalized=False, weight=unit_wf)
+        assert nx.edge_betweenness_centrality(
+            G, normalized=False, weight="weight"
+        ) == nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+
+    def test_has_node_edge_collision_tuple_subclass_custom_len(self):
+        class CustomLenTuple(tuple):
+            def __len__(self):
+                return 0
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        node = CustomLenTuple((0, 1))
+        G = nx.Graph()
+        G.add_edge(0, 1, weight=2.0)
+        G.add_edge(1, 2, weight=3.0)
+        G.add_edge(2, node, weight=4.0)
+        nodes_list = list(G)
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        assert _has_node_edge_collision(G, nodes_list, node_to_idx) is True
+
+        assert nx.edge_betweenness_centrality(
+            G, normalized=False
+        ) == nx.edge_betweenness_centrality(G, normalized=False, weight=unit_wf)
+        assert nx.edge_betweenness_centrality(
+            G, normalized=False, weight="weight"
+        ) == nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+
+    def test_has_node_edge_collision_tuple_subclass_custom_getitem(self):
+        class ReversedIndexTuple(tuple):
+            def __getitem__(self, i):
+                return tuple.__getitem__(self, -1 - i)
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        node = ReversedIndexTuple((0, 1))
+        DG = nx.DiGraph()
+        DG.add_edge(0, 1, weight=2.0)
+        DG.add_edge(1, 2, weight=3.0)
+        DG.add_edge(2, node, weight=4.0)
+        nodes_list = list(DG)
+        node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+        assert _has_node_edge_collision(DG, nodes_list, node_to_idx) is True
+
+        assert nx.edge_betweenness_centrality(
+            DG, normalized=False
+        ) == nx.edge_betweenness_centrality(DG, normalized=False, weight=unit_wf)
+        assert nx.edge_betweenness_centrality(
+            DG, normalized=False, weight="weight"
+        ) == nx.edge_betweenness_centrality(DG, normalized=False, weight=wf)
+
+    def test_has_node_edge_collision_custom_eq_non_tuple(self):
+        class EdgeAlias:
+            def __init__(self, target):
+                self.target = target
+
+            def __hash__(self):
+                return hash(self.target)
+
+            def __eq__(self, other):
+                return other == self.target
+
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        for target in ((0, 1), (1, 0)):
+            G = nx.Graph()
+            G.add_nodes_from([0, 1, EdgeAlias(target)])
+            G.add_edge(0, 1, weight=2.0)
+            nodes_list = list(G)
+            node_to_idx = {u: i for i, u in enumerate(nodes_list)}
+            assert _has_node_edge_collision(G, nodes_list, node_to_idx) is True
+
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=unit_wf)
+            assert nx.edge_betweenness_centrality(
+                G, normalized=False, weight="weight"
+            ) == nx.edge_betweenness_centrality(G, normalized=False, weight=wf)
+
+    @pytest.mark.parametrize("normalized", [False, True])
+    def test_edge_betweenness_k2_parity(self, normalized):
+        def unit_wf(u, v, d):
+            return 1
+
+        def wf(u, v, d):
+            return d.get("weight", 1)
+
+        G = weighted_G()
+        DG = nx.DiGraph(G)
+        for graph in (G, DG):
+            expected_unw = nx.edge_betweenness_centrality(
+                graph, k=2, normalized=normalized, weight=unit_wf, seed=42
+            )
+            assert (
+                nx.edge_betweenness_centrality(
+                    graph, k=2, normalized=normalized, seed=42
+                )
+                == expected_unw
+            )
+            expected_w = nx.edge_betweenness_centrality(
+                graph, k=2, normalized=normalized, weight=wf, seed=42
+            )
+            assert (
+                nx.edge_betweenness_centrality(
+                    graph, k=2, normalized=normalized, weight="weight", seed=42
+                )
+                == expected_w
+            )

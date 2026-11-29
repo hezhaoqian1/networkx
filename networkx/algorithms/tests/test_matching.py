@@ -965,6 +965,74 @@ class TestMaxWeightMatching:
         assert r_int_div.inf == 2
         assert r_int_div.fin == 1.5
 
+    @pytest.mark.parametrize(
+        "big_wt", [Fraction(10**400, 1), 10**400], ids=["fraction", "large_int"]
+    )
+    @pytest.mark.parametrize(
+        "nan_wt",
+        [math.nan, Decimal("NaN"), Decimal("sNaN")],
+        ids=["float_nan", "decimal_nan", "decimal_snan"],
+    )
+    def test_large_exact_weights_with_nan_no_overflow(self, big_wt, nan_wt):
+        for edges in (
+            [(0, 1, {"weight": big_wt}), (1, 2, {"weight": nan_wt})],
+            [(1, 2, {"weight": nan_wt}), (0, 1, {"weight": big_wt})],
+        ):
+            G = nx.Graph(edges)
+            assert edges_equal(
+                nx.max_weight_matching(G, maxcardinality=False), {(0, 1)}
+            )
+            assert edges_equal(nx.max_weight_matching(G, maxcardinality=True), {(0, 1)})
+
+        small_wt = Fraction(1, 1) if isinstance(big_wt, Fraction) else 1
+        for edges in (
+            [
+                (0, 1, {"weight": big_wt}),
+                (0, 2, {"weight": small_wt}),
+                (0, 3, {"weight": nan_wt}),
+            ],
+            [
+                (0, 3, {"weight": nan_wt}),
+                (0, 1, {"weight": big_wt}),
+                (0, 2, {"weight": small_wt}),
+            ],
+        ):
+            G_min = nx.Graph(edges)
+            assert edges_equal(nx.min_weight_matching(G_min), {(0, 2)})
+            assert edges_equal(
+                nx.max_weight_matching(G_min, maxcardinality=False), {(0, 1)}
+            )
+            assert edges_equal(
+                nx.max_weight_matching(G_min, maxcardinality=True), {(0, 1)}
+            )
+
+        # Odd-cycle (3-cycle + tail) blossom case exercising delta3 & blossomdual
+        # on exact _InfWeight.
+        blossom_edges = [
+            (0, 1, {"weight": big_wt}),
+            (1, 2, {"weight": big_wt - 1}),
+            (0, 2, {"weight": big_wt - 2}),
+            (2, 3, {"weight": big_wt - 5}),
+        ]
+        G_blossom = nx.Graph([*blossom_edges, (3, 4, {"weight": nan_wt})])
+        assert edges_equal(
+            nx.max_weight_matching(G_blossom, maxcardinality=False),
+            {(0, 1), (2, 3)},
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G_blossom, maxcardinality=True),
+            {(0, 1), (2, 3)},
+        )
+        assert edges_equal(
+            nx.min_weight_matching(G_blossom),
+            {(0, 1), (2, 3)},
+        )
+        G_blossom_nan_first = nx.Graph([(3, 4, {"weight": nan_wt}), *blossom_edges])
+        assert edges_equal(
+            nx.max_weight_matching(G_blossom_nan_first, maxcardinality=False),
+            {(0, 1), (2, 3)},
+        )
+
 
 class TestIsMatching:
     """Unit tests for the
