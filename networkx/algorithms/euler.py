@@ -220,12 +220,14 @@ def eulerian_circuit(G, source=None, keys=False):
     """
     if not is_eulerian(G):
         raise nx.NetworkXError("G is not Eulerian.")
+    if source is None:
+        source = arbitrary_element(G)
+    elif source not in G:
+        raise nx.NodeNotFound(f"Source {source} is not in G")
     if G.is_directed():
         G = G.reverse()
     else:
         G = G.copy()
-    if source is None:
-        source = arbitrary_element(G)
     if G.is_multigraph():
         for u, v, k in _multigraph_eulerian_circuit(G, source):
             if keys:
@@ -300,7 +302,10 @@ def has_eulerian_path(G, source=None):
     eulerian_path
     """
     if nx.is_eulerian(G):
-        return True
+        return source is None or source in G
+
+    if source is not None and source not in G:
+        return False
 
     if G.is_directed():
         ins = G.in_degree

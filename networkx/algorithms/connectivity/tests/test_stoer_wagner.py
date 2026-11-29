@@ -1,3 +1,4 @@
+from decimal import Decimal
 from itertools import chain
 
 import pytest
@@ -100,3 +101,75 @@ def test_exceptions():
     pytest.raises(nx.NetworkXNotImplemented, nx.stoer_wagner, G)
     G = nx.MultiDiGraph()
     pytest.raises(nx.NetworkXNotImplemented, nx.stoer_wagner, G)
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_inf_weights(heap):
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=float("inf"))
+    G.add_edge(1, 2, weight=float("inf"))
+    G.add_edge(0, 2, weight=float("inf"))
+    cut_value, partition = nx.stoer_wagner(G, heap=heap)
+    assert cut_value == float("inf")
+    _check_partition(G, cut_value, partition, "weight")
+
+    G_mixed = nx.Graph()
+    G_mixed.add_edge(0, 1, weight=float("inf"))
+    G_mixed.add_edge(1, 2, weight=3)
+    G_mixed.add_edge(0, 2, weight=4)
+    cut_value, partition = nx.stoer_wagner(G_mixed, heap=heap)
+    assert cut_value == 7
+    _check_partition(G_mixed, cut_value, partition, "weight")
+
+
+@pytest.mark.parametrize("nan_val", (float("nan"), Decimal("NaN"), Decimal("sNaN")))
+def test_nan_weights(nan_val):
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=nan_val)
+    G.add_edge(1, 2, weight=1)
+    with pytest.raises(nx.NetworkXError, match="NaN"):
+        nx.stoer_wagner(G)
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "val", "expected"),
+    [
+        ("uint8", 200, 400),
+        ("int8", 100, 200),
+        ("bool_", True, 2),
+    ],
+)
+def test_numpy_fixed_width_weights(dtype_name, val, expected):
+    np = pytest.importorskip("numpy")
+    dtype = getattr(np, dtype_name)
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=dtype(val))
+    G.add_edge(1, 2, weight=dtype(val))
+    G.add_edge(0, 2, weight=dtype(val))
+    for heap in (nx.utils.BinaryHeap, nx.utils.PairingHeap):
+        cut_value, partition = nx.stoer_wagner(G, heap=heap)
+        assert cut_value == expected
+        assert len(partition) == 2
+        assert set(chain.from_iterable(partition)) == {0, 1, 2}
+
+
+def test_weight_none_and_zero_weights():
+    G = nx.Graph([(0, 1), (1, 2), (0, 2)])
+    for u, v in G.edges():
+        G[u][v]["weight"] = 10
+        G[u][v][None] = 10
+    for heap in (nx.utils.BinaryHeap, nx.utils.PairingHeap):
+        cut_value, partition = nx.stoer_wagner(G, weight=None, heap=heap)
+        assert cut_value == 2
+        assert set(chain.from_iterable(partition)) == {0, 1, 2}
+
+    G_zero = nx.Graph()
+    G_zero.add_edge(0, 1, weight=0)
+    G_zero.add_edge(1, 2, weight=5)
+    G_zero.add_edge(0, 2, weight=0)
+    _test_stoer_wagner(G_zero, 0)
+
+    G_none_val = nx.Graph()
+    G_none_val.add_edge(0, 1, weight=None)
+    with pytest.raises(TypeError):
+        nx.stoer_wagner(G_none_val)

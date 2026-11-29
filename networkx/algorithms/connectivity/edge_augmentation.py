@@ -347,12 +347,9 @@ def partial_k_edge_augmentation(G, k, avail, weight=None):
 
     # Find which parts of the graph can be k-edge-connected
     H = G.copy()
-    H.add_edges_from(
-        (
-            (u, v, {"weight": w, "generator": (u, v)})
-            for (u, v), w in zip(avail, avail_w)
-        )
-    )
+    for (u, v), w in zip(avail_uv, avail_w):
+        if not H.has_edge(u, v) or w < H[u][v]["weight"]:
+            H.add_edge(u, v, weight=w, generator=(u, v))
     k_edge_subgraphs = list(nx.k_edge_subgraphs(H, k=k))
 
     # Generate edges to k-edge-connect internal subgraphs
@@ -514,9 +511,14 @@ def _unpack_available_edges(avail, weight=None, G=None):
         avail_uv = [tup[0:2] for tup in avail]
         avail_w = [1 if len(tup) == 2 else _try_getitem(tup[-1]) for tup in avail]
 
+    for w in avail_w:
+        is_nan = getattr(w, "is_nan", None)
+        if is_nan() if callable(is_nan) else w != w:
+            raise ValueError("available edge weights cannot be NaN")
+
     if G is not None:
-        # Edges already in the graph are filtered
-        flags = [not G.has_edge(u, v) for u, v in avail_uv]
+        # Edges already in the graph and self-loops are filtered
+        flags = [u != v and not G.has_edge(u, v) for u, v in avail_uv]
         avail_uv = list(it.compress(avail_uv, flags))
         avail_w = list(it.compress(avail_w, flags))
     return avail_uv, avail_w
@@ -570,7 +572,7 @@ def _lightest_meta_edges(mapping, avail_uv, avail_w):
         # Ignore available edges within the same meta-node
         if mu != mv:
             # Choose the lightest available edge belonging to each meta-edge
-            w, u, v = min(choices_wuv)
+            w, u, v = min(choices_wuv, key=lambda x: x[0])
             yield MetaEdge((mu, mv), (u, v), w)
 
 
@@ -825,10 +827,7 @@ def unconstrained_bridge_augmentation(G):
     for k, v in C.graph["mapping"].items():
         inverse[v].append(k)
     # sort so we choose minimum degree nodes first
-    inverse = {
-        mu: sorted(mapped, key=lambda u: (G.degree(u), u))
-        for mu, mapped in inverse.items()
-    }
+    inverse = {mu: sorted(mapped, key=G.degree) for mu, mapped in inverse.items()}
 
     # For each meta-edge, map back to an arbitrary pair in the original graph
     G2 = G.copy()
@@ -915,8 +914,6 @@ def weighted_bridge_augmentation(G, avail, weight=None):
         H = G.copy()
         connectors = list(one_edge_augmentation(H, avail=avail, weight=weight))
         H.add_edges_from(connectors)
-
-        yield from connectors
     else:
         connectors = []
         H = G
@@ -955,6 +952,7 @@ def weighted_bridge_augmentation(G, avail, weight=None):
     try:
         root = next(n for n, d in C.degree() if d == 1)
     except StopIteration:  # no nodes found with degree == 1
+        yield from connectors
         return
     # Root C into a tree TR by directing all edges away from the root
     # Note in their paper T directs edges towards the root
@@ -972,20 +970,24 @@ def weighted_bridge_augmentation(G, avail, weight=None):
         TR, root=root, pairs=meta_to_wuv.keys()
     )
 
+    def _add_if_lighter(a, b, w, uv):
+        if not D.has_edge(a, b) or w < D[a][b]["weight"]:
+            D.add_edge(a, b, weight=w, generator=uv)
+
     for (mu, mv), lca in lca_gen:
         w, uv = meta_to_wuv[(mu, mv)]
         if lca == mu:
             # If u is an ancestor of v in TR, then add edge u->v to D
-            D.add_edge(lca, mv, weight=w, generator=uv)
+            _add_if_lighter(lca, mv, w, uv)
         elif lca == mv:
             # If v is an ancestor of u in TR, then add edge v->u to D
-            D.add_edge(lca, mu, weight=w, generator=uv)
+            _add_if_lighter(lca, mu, w, uv)
         else:
             # If neither u nor v is a ancestor of the other in TR
             # let t = lca(TR, u, v) and add edges t->u and t->v
             # Track the original edge that GENERATED these edges.
-            D.add_edge(lca, mu, weight=w, generator=uv)
-            D.add_edge(lca, mv, weight=w, generator=uv)
+            _add_if_lighter(lca, mu, w, uv)
+            _add_if_lighter(lca, mv, w, uv)
 
     # Then compute a minimum rooted branching
     try:
@@ -1009,6 +1011,7 @@ def weighted_bridge_augmentation(G, avail, weight=None):
             edge = data["generator"]
             bridge_connectors.add(edge)
 
+    yield from connectors
     yield from bridge_connectors
 
 
@@ -1081,7 +1084,7 @@ def collapse(G, grouped_nodes):
     mapping = {}
     members = {}
     C = G.__class__()
-    i = 0  # required if G is empty
+    i = -1  # required if grouped_nodes is empty
     remaining = set(G.nodes())
     for i, group in enumerate(grouped_nodes):
         group = set(group)
@@ -1227,14 +1230,14 @@ def greedy_k_edge_augmentation(G, k, avail=None, weight=None, seed=None):
 
     # Greedy: order lightest edges. Use degree sum to tie-break
     tiebreaker = [sum(map(G.degree, uv)) for uv in avail_uv]
-    avail_wduv = sorted(zip(avail_w, tiebreaker, avail_uv))
+    avail_wduv = sorted(zip(avail_w, tiebreaker, avail_uv), key=lambda x: (x[0], x[1]))
     avail_uv = [uv for w, d, uv in avail_wduv]
 
     # Incrementally add edges in until we are k-connected
     H = G.copy()
     for u, v in avail_uv:
         done = False
-        if not is_locally_k_edge_connected(H, u, v, k=k):
+        if not H.has_edge(u, v) and not is_locally_k_edge_connected(H, u, v, k=k):
             # Only add edges in parts that are not yet locally k-edge-connected
             aug_edges.append((u, v))
             H.add_edge(u, v)

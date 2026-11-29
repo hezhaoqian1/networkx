@@ -112,6 +112,14 @@ class TestEulerianCircuit:
         with pytest.raises(nx.NetworkXError):
             f = list(nx.eulerian_circuit(nx.complete_graph(4)))
 
+    @pytest.mark.parametrize(
+        "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_eulerian_circuit_source_not_in_graph(self, graph_type):
+        G = graph_type([(0, 1), (1, 2), (2, 0)])
+        with pytest.raises(nx.NodeNotFound):
+            list(nx.eulerian_circuit(G, source=99))
+
 
 class TestIsSemiEulerian:
     def test_is_semieulerian(self):
@@ -165,6 +173,20 @@ class TestHasEulerianPath:
     def test_has_eulerian_path_unbalancedins_more_than_one(self, G):
         G.add_edges_from([(0, 1), (2, 3)])
         assert not nx.has_eulerian_path(G)
+
+    @pytest.mark.parametrize(
+        "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_has_eulerian_path_source_not_in_graph(self, graph_type):
+        # Eulerian graph
+        G_eul = graph_type([(0, 1), (1, 2), (2, 0)])
+        assert not nx.has_eulerian_path(G_eul, source=99)
+        # Semi-Eulerian graph
+        G_semi = graph_type([(0, 1), (1, 2)])
+        assert not nx.has_eulerian_path(G_semi, source=99)
+        # Empty graph still raises NetworkXPointlessConcept
+        with pytest.raises(nx.NetworkXPointlessConcept):
+            nx.has_eulerian_path(graph_type(), source=99)
 
 
 class TestFindPathStart:
@@ -257,6 +279,17 @@ class TestEulerianPath:
         G = graph_type([(0, 1), (1, 0)])
         answer = nx.eulerian_path(G, keys=True)
         assert list(answer) == result
+
+    @pytest.mark.parametrize(
+        "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_eulerian_path_source_not_in_graph(self, graph_type):
+        G_eul = graph_type([(0, 1), (1, 2), (2, 0)])
+        with pytest.raises(nx.NetworkXError):
+            list(nx.eulerian_path(G_eul, source=99))
+        G_semi = graph_type([(0, 1), (1, 2)])
+        with pytest.raises(nx.NetworkXError):
+            list(nx.eulerian_path(G_semi, source=99))
 
 
 class TestEulerize:

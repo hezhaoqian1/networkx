@@ -1,5 +1,6 @@
 import itertools as it
 import random
+from decimal import Decimal
 
 import pytest
 
@@ -11,6 +12,7 @@ from networkx.algorithms.connectivity.edge_augmentation import (
     complement_edges,
     is_k_edge_connected,
     is_locally_k_edge_connected,
+    weighted_bridge_augmentation,
 )
 from networkx.utils import pairwise
 
@@ -499,3 +501,103 @@ def _check_unconstrained_bridge_property(G, info1):
         assert size_aug == size_target, (
             "augmentation size is different from what theory predicts"
         )
+
+
+def test_partial_k_edge_augmentation_3tuple_and_overlap():
+    G = nx.path_graph([1, 2, 3, 4])
+    G.add_node(5)
+    # Includes an edge already in G (1, 2), 3-tuples, and duplicate/reversed
+    # edges (1, 4, 1) vs (4, 1, 1000) where the lighter weight must be kept.
+    avail = [
+        (1, 2, 1),
+        (1, 4, 1),
+        (4, 1, 1000),
+        (1, 3, 2),
+        (2, 4, 2),
+        (1, 5, 1),
+    ]
+    aug = list(k_edge_augmentation(G, k=2, avail=avail, partial=True))
+    aug_norm = {frozenset(e) for e in aug}
+    assert frozenset((1, 2)) not in aug_norm
+    assert aug_norm == {frozenset((1, 4)), frozenset((1, 5))}
+
+
+def test_weighted_bridge_augmentation_no_overwrite():
+    # Star centered at 1 with leaves 0, 2, 3, 4.
+    # OPT is {(0, 4), (2, 3)} with total weight 2.
+    # Without _add_if_lighter, (2, 4, 100) overwrites the weight-1 LCA edge
+    # 1 -> 2 in D, yielding {(0, 4), (2, 3), (2, 4)} with cost 102 (51x OPT).
+    G = nx.Graph([(0, 1), (1, 2), (1, 3), (1, 4)])
+    avail = [(0, 4, 1), (2, 3, 1), (2, 4, 100)]
+    weight_map = {frozenset((u, v)): w for u, v, w in avail}
+    aug = list(k_edge_augmentation(G, k=2, avail=avail))
+    H = G.copy()
+    H.add_edges_from(aug)
+    assert is_k_edge_connected(H, 2)
+    total_weight = sum(weight_map[frozenset(e)] for e in aug)
+    assert total_weight == 2
+
+
+def test_weighted_bridge_augmentation_disconnected_unfeasible_no_partial_yield():
+    G = nx.Graph([(0, 1), (2, 3)])
+    avail = [(1, 2, 1)]
+    yielded = []
+    with pytest.raises(nx.NetworkXUnfeasible):
+        for edge in weighted_bridge_augmentation(G, avail=avail):
+            yielded.append(edge)
+    assert yielded == []
+
+
+@pytest.mark.parametrize("k", (1, 2, 3))
+def test_mixed_noncomparable_nodes(k):
+    G = nx.Graph([(0, "a"), ("a", 1), (1, 0), (2, "b"), ("b", "c"), ("c", 2)])
+    avail = [(u, v, 1) for u, v in complement_edges(G)]
+
+    # Unweighted (unconstrained)
+    aug_unweighted = list(k_edge_augmentation(G, k=k))
+    H1 = G.copy()
+    H1.add_edges_from(aug_unweighted)
+    assert is_k_edge_connected(H1, k)
+
+    # Weighted (constrained with equal weights triggering tie-breakers)
+    aug_weighted = list(k_edge_augmentation(G, k=k, avail=avail))
+    H2 = G.copy()
+    H2.add_edges_from(aug_weighted)
+    assert is_k_edge_connected(H2, k)
+
+
+def test_collapse_empty_groups():
+    C_empty = collapse(nx.Graph(), [])
+    assert len(C_empty) == 0
+    assert C_empty.graph["mapping"] == {}
+    assert nx.get_node_attributes(C_empty, "members") == {}
+
+    G = nx.Graph([(1, 2)])
+    C = collapse(G, [])
+    assert set(C.nodes()) == {0, 1}
+    assert C.number_of_edges() == 1
+    members = nx.get_node_attributes(C, "members")
+    assert set(members.keys()) == {0, 1}
+    assert set(map(frozenset, members.values())) == {frozenset({1}), frozenset({2})}
+
+
+def test_avail_selfloops_duplicates_and_nan():
+    G = nx.cycle_graph(4)
+    avail = [(0, 0, 1), (0, 2, 1), (2, 0, 1), (1, 3, 1), (3, 1, 1)]
+    avail_uv, avail_w = _unpack_available_edges(avail, G=G)
+    assert (0, 0) not in avail_uv
+    assert len(avail_uv) == 4
+    assert len(avail_w) == 4
+
+    aug = list(k_edge_augmentation(G, k=3, avail=avail))
+    assert all(u != v for u, v in aug)
+    assert len({frozenset(e) for e in aug}) == len(aug)
+    H = G.copy()
+    H.add_edges_from(aug)
+    assert is_k_edge_connected(H, 3)
+
+    for nan_val in (float("nan"), Decimal("NaN"), Decimal("sNaN")):
+        with pytest.raises(ValueError, match="NaN"):
+            _unpack_available_edges([(0, 2, nan_val)], G=G)
+        with pytest.raises(ValueError, match="NaN"):
+            list(k_edge_augmentation(G, k=3, avail=[(0, 2, nan_val)]))

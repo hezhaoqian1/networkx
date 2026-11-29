@@ -92,16 +92,26 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
         raise nx.NetworkXError("graph is not connected.")
 
     # Make a copy of the graph for internal use.
-    G = nx.Graph(
-        (u, v, {"weight": e.get(weight, 1)}) for u, v, e in G.edges(data=True) if u != v
-    )
+    edges = []
+    for u, v, e in G.edges(data=True):
+        if u == v:
+            continue
+        w = 1 if weight is None else e.get(weight, 1)
+        if callable(getattr(w, "item", None)):
+            w = w.item()
+        if isinstance(w, bool):
+            w = int(w)
+        is_nan = getattr(w, "is_nan", None)
+        if is_nan() if callable(is_nan) else w != w:
+            raise nx.NetworkXError("graph has a NaN-weighted edge.")
+        if w < 0:
+            raise nx.NetworkXError("graph has a negative-weighted edge.")
+        edges.append((u, v, {"weight": w}))
+    G = nx.Graph(edges)
     G.__networkx_cache__ = None  # Disable caching
 
-    for u, v, e in G.edges(data=True):
-        if e["weight"] < 0:
-            raise nx.NetworkXError("graph has a negative-weighted edge.")
-
     cut_value = float("inf")
+    best_phase = None
     nodes = set(G)
     contractions = []  # contracted node pairs
 
@@ -129,7 +139,7 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
         # multiple nodes in the original graph.
         v, w = h.min()
         w = -w
-        if w < cut_value:
+        if best_phase is None or w < cut_value:
             cut_value = w
             best_phase = i
         # Contract v and the last node added to A.
