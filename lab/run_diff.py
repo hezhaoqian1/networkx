@@ -11,16 +11,20 @@ from dataclasses import dataclass
 from lab.generators import (
     GraphCase,
     generate_components_topo_cases,
+    generate_connectivity_cuts_cases,
     generate_matching_cases,
     generate_max_flow_cases,
+    generate_min_cost_flow_cases,
     generate_mst_cases,
     generate_shortest_path_cases,
 )
 from lab.oracles import (
     OracleDiscrepancy,
     check_components_topo,
+    check_connectivity_cuts,
     check_matching,
     check_max_flow,
+    check_min_cost_flow,
     check_mst,
     check_shortest_paths,
     format_graph_spec,
@@ -35,6 +39,8 @@ SUITES: dict[str, tuple[CaseGenerator, CaseChecker]] = {
     "mst": (generate_mst_cases, check_mst),
     "matching": (generate_matching_cases, check_matching),
     "components_topo": (generate_components_topo_cases, check_components_topo),
+    "min_cost_flow": (generate_min_cost_flow_cases, check_min_cost_flow),
+    "connectivity_cuts": (generate_connectivity_cuts_cases, check_connectivity_cuts),
 }
 
 
@@ -179,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         total_failures += len(res.discrepancies)
         status = "PASS" if not res.discrepancies else f"FAIL ({len(res.discrepancies)})"
         print(
-            f"[{suite_name:16s}] {status:10s} "
+            f"[{suite_name:18s}] {status:10s} "
             f"cases={res.cases_run:<5d} seed={res.seed} time={res.elapsed_s:.3f}s"
         )
         for disc in res.discrepancies:
