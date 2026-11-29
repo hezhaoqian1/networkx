@@ -365,9 +365,11 @@ def all_simple_edge_paths(G, source, target, cutoff=None):
 
     if target in G:
         targets = {target}
+    elif isinstance(target, str | bytes):
+        raise nx.NodeNotFound(f"target node {target!r} not in graph")
     else:
         try:
-            targets = set(target)
+            targets = {t for t in set(target) if t in G}
         except TypeError as err:
             raise nx.NodeNotFound(f"target node {target} not in graph") from err
 

@@ -143,6 +143,17 @@ class TestTreeLCA:
         ans = list(tree_all_pairs_lca(G))
         assert ans == [((3, 3), 3)]
 
+    def test_tree_all_pairs_lca_self_pairs_not_duplicated(self):
+        pairs = [(1, 1), (0, 0), (1, 2)]
+        ans = list(tree_all_pairs_lca(self.DG, pairs=pairs))
+        assert len(ans) == 3
+        assert sorted(ans) == [((0, 0), 0), ((1, 1), 1), ((1, 2), 0)]
+
+        pairs_both = [(1, 1), (1, 2), (2, 1)]
+        ans_both = list(tree_all_pairs_lca(self.DG, root=0, pairs=pairs_both))
+        assert len(ans_both) == 3
+        assert sorted(ans_both) == [((1, 1), 1), ((1, 2), 0), ((2, 1), 0)]
+
 
 class TestMultiTreeLCA(TestTreeLCA):
     @classmethod
@@ -457,3 +468,40 @@ def test_lca_dont_rely_on_single_successor():
     G.add_nodes_from(range(4))
     G.add_edges_from([(2, 0), (2, 1), (3, 1), (3, 0), (3, 2)])
     assert nx.lowest_common_ancestor(G, 0, 1) == 2
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [(0, 1), (2, 3), (3, 2)],
+        [(0, 1), (2, 2)],
+        [(0, 1), (2, 2), (2, 3)],
+        [(0, 1), (2, 2), (2, 2)],
+    ],
+)
+def test_tree_all_pairs_lca_disconnected_cycles(graph_cls, edges):
+    G = graph_cls(edges)
+    gen = tree_all_pairs_lca(G)
+    with pytest.raises(nx.NetworkXError):
+        next(gen)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [(0, 0)],
+        [(0, 1), (1, 0)],
+        [(0, 0), (0, 1)],
+        [(0, 1), (1, 2), (2, 1)],
+        [(0, 1), (1, 1)],
+        [(0, 1), (0, 2), (1, 3), (2, 3)],
+        [(0, 1), (99, 1), (0, 2)],
+    ],
+)
+def test_tree_all_pairs_lca_explicit_root_not_tree(graph_cls, edges):
+    G = graph_cls(edges)
+    gen = tree_all_pairs_lca(G, root=0)
+    with pytest.raises(nx.NetworkXError):
+        next(gen)

@@ -253,8 +253,19 @@ def tree_all_pairs_lowest_common_ancestor(G, root=None, pairs=None):
             elif deg > 1 and len(G.pred[n]) > 1:
                 msg = "Tree LCA only defined on trees; use DAG routine."
                 raise nx.NetworkXError(msg)
-    if root is None:
-        raise nx.NetworkXError("Graph contains a cycle.")
+        if root is None:
+            raise nx.NetworkXError("Graph contains a cycle.")
+        postorder = list(nx.dfs_postorder_nodes(G, root))
+        if len(postorder) != len(G):
+            raise nx.NetworkXError("Graph contains a cycle.")
+    else:
+        postorder = list(nx.dfs_postorder_nodes(G, root))
+        postorder_set = set(postorder)
+        if any(p in postorder_set for p in G.pred[root]):
+            raise nx.NetworkXError("Graph contains a cycle.")
+        if any(len(G.pred[n]) > 1 for n in postorder if n != root):
+            msg = "Tree LCA only defined on trees; use DAG routine."
+            raise nx.NetworkXError(msg)
 
     # Iterative implementation of Tarjan's offline lca algorithm
     # as described in CLRS on page 521 (2nd edition)/page 584 (3rd edition)
@@ -264,7 +275,7 @@ def tree_all_pairs_lowest_common_ancestor(G, root=None, pairs=None):
         ancestors[node] = uf[node]
 
     colors = defaultdict(bool)
-    for node in nx.dfs_postorder_nodes(G, root):
+    for node in postorder:
         colors[node] = True
         for v in pair_dict[node] if pairs is not None else G:
             if colors[v]:
@@ -272,7 +283,7 @@ def tree_all_pairs_lowest_common_ancestor(G, root=None, pairs=None):
                 # Otherwise, just give one.
                 if pairs is not None and (node, v) in pairs:
                     yield (node, v), ancestors[uf[v]]
-                if pairs is None or (v, node) in pairs:
+                if pairs is None or (v != node and (v, node) in pairs):
                     yield (v, node), ancestors[uf[v]]
         if node != root:
             parent = arbitrary_element(G.pred[node])

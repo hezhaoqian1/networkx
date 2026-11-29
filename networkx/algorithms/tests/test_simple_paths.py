@@ -465,6 +465,131 @@ def test_edge_target_missing():
         list(nx.all_simple_edge_paths(nx.MultiGraph(G), 1, 4))
 
 
+@pytest.mark.parametrize("func", [nx.all_simple_paths, nx.all_simple_edge_paths])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_simple_paths_missing_str_and_bytes_target(func, graph_cls):
+    G = graph_cls([("a", "b"), ("b", "c")])
+    with pytest.raises(nx.NodeNotFound):
+        list(func(G, "a", "bc"))
+    with pytest.raises(nx.NodeNotFound):
+        list(func(G, "a", ""))
+
+    G_bytes = graph_cls([(b"a", b"b"), (b"b", b"c")])
+    with pytest.raises(nx.NodeNotFound):
+        list(func(G_bytes, b"a", b"bc"))
+
+    # bytes iterates to ints (ord('b')=98, ord('c')=99); must not match int nodes
+    G_ints = graph_cls([(97, 98), (98, 99)])
+    with pytest.raises(nx.NodeNotFound):
+        list(func(G_ints, 97, b"bc"))
+
+    # Present str and bytes nodes still work normally
+    G_present_str = graph_cls([("ab", "cd")])
+    assert len(list(func(G_present_str, "ab", "cd"))) == 1
+    G_present_bytes = graph_cls([(b"ab", b"cd")])
+    assert len(list(func(G_present_bytes, b"ab", b"cd"))) == 1
+
+    # Unhashable elements inside target iterable still raise NodeNotFound
+    with pytest.raises(nx.NodeNotFound):
+        list(func(G_ints, 97, [[98]]))
+
+
+class _CountingEdgeView:
+    def __init__(self, view, calls):
+        self._view = view
+        self._calls = calls
+
+    def __call__(self, nbunch=None, *args, **kwargs):
+        if nbunch is not None:
+            self._calls.append(nbunch)
+        return self._view(nbunch, *args, **kwargs)
+
+    def __iter__(self):
+        return iter(self._view)
+
+    def __len__(self):
+        return len(self._view)
+
+    def __contains__(self, item):
+        return item in self._view
+
+    def __getattr__(self, name):
+        return getattr(self._view, name)
+
+
+@pytest.mark.parametrize("func", [nx.all_simple_paths, nx.all_simple_edge_paths])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_simple_paths_missing_target_list_no_exploration(
+    func, graph_cls, monkeypatch
+):
+    G = nx.complete_graph(6, create_using=graph_cls())
+    calls = []
+    monkeypatch.setattr(G, "edges", _CountingEdgeView(G.edges, calls))
+    assert list(func(G, 0, [999])) == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("func", [nx.all_simple_paths, nx.all_simple_edge_paths])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_simple_paths_mixed_target_list_stops_at_present_targets(
+    func, graph_cls, monkeypatch
+):
+    # Attach a K_6 clique behind node 1: 0 -> 1 -> 2 -> K_6(2..7)
+    G = graph_cls()
+    G.add_edges_from([(0, 1), (1, 2)])
+    if G.is_multigraph():
+        G.add_edge(0, 1)
+    clique = nx.complete_graph(range(2, 8), create_using=graph_cls())
+    G.add_edges_from(clique.edges())
+
+    calls = []
+    monkeypatch.setattr(G, "edges", _CountingEdgeView(G.edges, calls))
+    paths = list(func(G, 0, [1, 999]))
+    expected_count = 2 if G.is_multigraph() else 1
+    assert len(paths) == expected_count
+    assert set(calls) <= {0}
+
+    calls.clear()
+    self_paths = list(func(G, 0, [0, 999]))
+    assert len(self_paths) == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize("func", [nx.all_simple_paths, nx.all_simple_edge_paths])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_simple_paths_missing_targets_no_factorial_blowup(func, graph_cls):
+    # Complete graph K_15 would take O(15!) if missing target 999 were retained
+    K15 = nx.complete_graph(15, create_using=graph_cls())
+    assert list(func(K15, 0, [999])) == []
+
+    # 0 -> 1 -> 2 -> K_15(2..16): stops at 1 instead of entering the K_15 clique
+    G = graph_cls()
+    G.add_edges_from([(0, 1), (1, 2)])
+    if G.is_multigraph():
+        G.add_edge(0, 1)
+    clique = nx.complete_graph(range(2, 17), create_using=graph_cls())
+    G.add_edges_from(clique.edges())
+
+    paths = list(func(G, 0, [1, 999]))
+    if func is nx.all_simple_paths:
+        assert paths == ([[0, 1], [0, 1]] if G.is_multigraph() else [[0, 1]])
+    else:
+        assert paths == (
+            [[(0, 1, 0)], [(0, 1, 1)]] if G.is_multigraph() else [[(0, 1)]]
+        )
+    assert list(func(G, 0, [0, 999])) == (
+        [[0]] if func is nx.all_simple_paths else [[]]
+    )
+
+
 # Tests for shortest_simple_paths
 def test_shortest_simple_paths():
     G = cnlti(nx.grid_2d_graph(4, 4), first_label=1, ordering="sorted")
