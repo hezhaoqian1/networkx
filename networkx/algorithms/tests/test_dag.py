@@ -840,7 +840,7 @@ def test_ancestors_descendants_undirected():
     """Regression test to ensure ancestors and descendants work as expected on
     undirected graphs."""
     G = nx.path_graph(5)
-    nx.ancestors(G, 2) == nx.descendants(G, 2) == {0, 1, 3, 4}
+    assert nx.ancestors(G, 2) == nx.descendants(G, 2) == {0, 1, 3, 4}
 
 
 def test_v_structures_raise():
@@ -892,3 +892,237 @@ def test_colliders(edgelist, expected):
     G = nx.DiGraph(edgelist)
     colliders = set(nx.dag.colliders(G))
     assert colliders == expected
+
+
+def test_transitive_closure_reflexive_int_and_bool_like():
+    from decimal import Decimal
+
+    class _BoolLike:
+        def __init__(self, value):
+            self._value = bool(value)
+
+        def __bool__(self):
+            return self._value
+
+        def __eq__(self, other):
+            return isinstance(other, bool) and other == self._value
+
+        def __hash__(self):
+            return hash(self._value)
+
+    dag = nx.DiGraph([(1, 2), (2, 3)])
+    dag_false = nx.transitive_closure(dag, reflexive=False).edges()
+    dag_true = nx.transitive_closure(dag, reflexive=True).edges()
+
+    cycle = nx.DiGraph([(1, 2), (2, 3), (3, 1)])
+    cycle_false = nx.transitive_closure(cycle, reflexive=False).edges()
+    cycle_true = nx.transitive_closure(cycle, reflexive=True).edges()
+
+    false_like = [0, 0.0, _BoolLike(False)]
+    true_like = [1, 1.0, _BoolLike(True)]
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+    else:
+        false_like.append(np.bool_(False))
+        true_like.append(np.bool_(True))
+
+    for val in false_like:
+        assert edges_equal(
+            nx.transitive_closure(dag, reflexive=val).edges(),
+            dag_false,
+            directed=True,
+        )
+        assert edges_equal(
+            nx.transitive_closure(cycle, reflexive=val).edges(),
+            cycle_false,
+            directed=True,
+        )
+
+    for val in true_like:
+        assert edges_equal(
+            nx.transitive_closure(dag, reflexive=val).edges(),
+            dag_true,
+            directed=True,
+        )
+        assert edges_equal(
+            nx.transitive_closure(cycle, reflexive=val).edges(),
+            cycle_true,
+            directed=True,
+        )
+
+    for G in (dag, nx.DiGraph()):
+        for bad in ([], {}, Decimal("sNaN"), Decimal("NaN"), float("nan"), 2, -1):
+            with pytest.raises(nx.NetworkXError):
+                nx.transitive_closure(G, reflexive=bad)
+
+
+def test_dag_longest_path_nan_none_inf_and_decimal():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    # NaN and None weights are ignored on DiGraph
+    G = nx.DiGraph()
+    G.add_edge(0, 1, weight=float("nan"))
+    G.add_edge(0, 2, weight=3)
+    G.add_edge(2, 1, weight=4)
+    G.add_edge(1, 3, weight=None)
+    assert nx.dag_longest_path(G) == [0, 2, 1]
+    assert nx.dag_longest_path_length(G) == 7
+
+    # All NaN/None edges yield single-node path of length 0
+    G_nan = nx.DiGraph([(0, 1, {"weight": float("nan")}), (1, 2, {"weight": None})])
+    assert nx.dag_longest_path(G_nan) == [0]
+    assert nx.dag_longest_path_length(G_nan) == 0
+
+    # weight=None uses default_weight and ignores edge attributes
+    G_w = nx.DiGraph(
+        [(0, 1, {"weight": 100}), (1, 2, {"weight": 100}), (0, 2, {"weight": 1})]
+    )
+    assert nx.dag_longest_path(G_w, weight=None, default_weight=2) == [0, 1, 2]
+    assert nx.dag_longest_path_length(G_w, weight=None, default_weight=2) == 4
+
+    # MultiDiGraph skips NaN and None among parallel edges
+    MG = nx.MultiDiGraph()
+    MG.add_edge(0, 1, weight=float("nan"))
+    MG.add_edge(0, 1, weight=None)
+    MG.add_edge(0, 1, weight=2)
+    MG.add_edge(0, 1, weight=5)
+    MG.add_edge(1, 2, weight=float("nan"))
+    MG.add_edge(1, 2, weight=None)
+    assert nx.dag_longest_path(MG) == [0, 1]
+    assert nx.dag_longest_path_length(MG) == 5
+
+    # +inf followed by -inf produces NaN candidate and is skipped
+    G_inf = nx.DiGraph()
+    G_inf.add_edge(0, 1, weight=float("inf"))
+    G_inf.add_edge(1, 2, weight=float("-inf"))
+    G_inf.add_edge(0, 2, weight=3)
+    assert nx.dag_longest_path(G_inf) == [0, 1]
+    assert nx.dag_longest_path_length(G_inf) == float("inf")
+
+    # Leading -inf terminates so path starts at node 1
+    G_neginf = nx.DiGraph([(0, 1, {"weight": float("-inf")}), (1, 2, {"weight": 4})])
+    assert nx.dag_longest_path(G_neginf) == [1, 2]
+    assert nx.dag_longest_path_length(G_neginf) == 4
+
+    # Decimal weights including NaN, sNaN, and +inf + -inf InvalidOperation
+    G_dec = nx.DiGraph()
+    G_dec.add_edge(0, 1, weight=Decimal("1.5"))
+    G_dec.add_edge(1, 2, weight=Decimal("2.5"))
+    G_dec.add_edge(0, 2, weight=Decimal("NaN"))
+    G_dec.add_edge(2, 3, weight=Decimal("sNaN"))
+    assert nx.dag_longest_path(G_dec) == [0, 1, 2]
+    length = nx.dag_longest_path_length(G_dec)
+    assert isinstance(length, Decimal)
+    assert length == Decimal("4.0")
+
+    G_dec_inf = nx.DiGraph()
+    G_dec_inf.add_edge(0, 1, weight=Decimal("Infinity"))
+    G_dec_inf.add_edge(1, 2, weight=Decimal("-Infinity"))
+    G_dec_inf.add_edge(0, 2, weight=Decimal("3"))
+    assert nx.dag_longest_path(G_dec_inf) == [0, 1]
+    assert nx.dag_longest_path_length(G_dec_inf) == Decimal("Infinity")
+
+    # Exact Fraction weights are preserved
+    G_frac = nx.DiGraph(
+        [(0, 1, {"weight": Fraction(1, 3)}), (1, 2, {"weight": Fraction(2, 3)})]
+    )
+    assert nx.dag_longest_path(G_frac) == [0, 1, 2]
+    frac_len = nx.dag_longest_path_length(G_frac)
+    assert isinstance(frac_len, Fraction)
+    assert frac_len == Fraction(1, 1)
+
+
+def test_dag_longest_path_numpy_int_and_bool():
+    np = pytest.importorskip("numpy")
+
+    G_i8 = nx.DiGraph(
+        [(0, 1, {"weight": np.int8(100)}), (1, 2, {"weight": np.int8(100)})]
+    )
+    assert nx.dag_longest_path(G_i8) == [0, 1, 2]
+    assert nx.dag_longest_path_length(G_i8) == 200
+
+    G_u8 = nx.DiGraph(
+        [(0, 1, {"weight": np.uint8(200)}), (1, 2, {"weight": np.uint8(100)})]
+    )
+    assert nx.dag_longest_path(G_u8) == [0, 1, 2]
+    assert nx.dag_longest_path_length(G_u8) == 300
+
+    G_bool = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.bool_(True)}),
+            (1, 2, {"weight": np.bool_(True)}),
+            (2, 3, {"weight": np.bool_(True)}),
+            (0, 3, {"weight": np.bool_(True)}),
+        ]
+    )
+    assert nx.dag_longest_path(G_bool) == [0, 1, 2, 3]
+    assert nx.dag_longest_path_length(G_bool) == 3
+
+    MG = nx.MultiDiGraph()
+    MG.add_edge(0, 1, weight=np.float64("nan"))
+    MG.add_edge(0, 1, weight=np.int8(100))
+    MG.add_edge(0, 1, weight=np.int8(120))
+    MG.add_edge(1, 2, weight=np.int8(120))
+    assert nx.dag_longest_path(MG) == [0, 1, 2]
+    assert nx.dag_longest_path_length(MG) == 240
+
+
+def test_transitive_reduction_multidigraph_and_edge_cases():
+    import tracemalloc
+
+    # Empty graphs and isolated nodes
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        empty_tr = nx.transitive_reduction(cls())
+        assert isinstance(empty_tr, nx.DiGraph)
+        assert len(empty_tr) == 0
+
+        iso = cls()
+        iso.add_nodes_from([1, 2, 3])
+        iso_tr = nx.transitive_reduction(iso)
+        assert set(iso_tr.nodes()) == {1, 2, 3}
+        assert len(iso_tr.edges()) == 0
+
+    # Cycles and self-loops raise NetworkXError
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        with pytest.raises(nx.NetworkXError):
+            nx.transitive_reduction(cls([(1, 2), (2, 1)]))
+        with pytest.raises(nx.NetworkXError):
+            nx.transitive_reduction(cls([(1, 1)]))
+
+    # Undirected MultiGraph raises NetworkXNotImplemented
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.transitive_reduction(nx.MultiGraph([(1, 2), (2, 3)]))
+
+    # MultiDiGraph parallel edges and transitive shortcuts
+    MG = nx.MultiDiGraph([(1, 2), (1, 2), (2, 3), (2, 3), (1, 3), (1, 3)])
+    TR = nx.transitive_reduction(MG)
+    assert isinstance(TR, nx.DiGraph)
+    assert edges_equal(TR.edges(), [(1, 2), (2, 3)], directed=True)
+
+    # Verify descendants cache is freed on MultiDiGraph with parallel edges
+    n = 250
+    chain_edges = [(i, i + 1) for i in range(n)]
+    DG_chain = nx.DiGraph(chain_edges)
+    MG_chain = nx.MultiDiGraph(chain_edges + chain_edges)
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        di_base, _ = tracemalloc.get_traced_memory()
+        nx.transitive_reduction(DG_chain)
+        _, di_peak = tracemalloc.get_traced_memory()
+
+        tracemalloc.reset_peak()
+        multi_base, _ = tracemalloc.get_traced_memory()
+        nx.transitive_reduction(MG_chain)
+        _, multi_peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert (multi_peak - multi_base) < 4 * (di_peak - di_base)

@@ -343,6 +343,8 @@ def condensation(G, scc=None):
     ------
     NetworkXNotImplemented
         If G is undirected.
+    NetworkXError
+        If `scc` is provided and does not partition the nodes of `G`.
 
     Examples
     --------
@@ -373,23 +375,40 @@ def condensation(G, scc=None):
     the resulting graph is a directed acyclic graph.
 
     """
-    if scc is None:
-        scc = nx.strongly_connected_components(G)
     mapping = {}
     members = {}
     C = nx.DiGraph()
     # Add mapping dict as graph attribute
     C.graph["mapping"] = mapping
-    if len(G) == 0:
-        return C
-    for i, component in enumerate(scc):
-        members[i] = component
-        mapping.update((n, i) for n in component)
-    number_of_components = i + 1
-    C.add_nodes_from(range(number_of_components))
+    if scc is None:
+        if len(G) == 0:
+            return C
+        for i, component in enumerate(nx.strongly_connected_components(G)):
+            members[i] = component
+            mapping.update((n, i) for n in component)
+    else:
+        for i, component in enumerate(scc):
+            comp_set = set()
+            for n in component:
+                if n not in G:
+                    raise nx.NetworkXError(f"Node {n!r} in `scc` is not in graph `G`.")
+                if n in mapping:
+                    raise nx.NetworkXError(
+                        f"Node {n!r} appears more than once in `scc`."
+                    )
+                comp_set.add(n)
+                mapping[n] = i
+            if not comp_set:
+                raise nx.NetworkXError("Components in `scc` must be non-empty.")
+            members[i] = comp_set
+        if len(mapping) != len(G):
+            raise nx.NetworkXError("`scc` must partition all nodes in `G`.")
+        if len(G) == 0:
+            return C
+    C.add_nodes_from(range(len(members)))
     C.add_edges_from(
         (mapping[u], mapping[v]) for u, v in G.edges() if mapping[u] != mapping[v]
     )
-    # Add a list of members (ie original nodes) to each node (ie scc) in C.
+    # Add a set of members (ie original nodes) to each node (ie scc) in C.
     nx.set_node_attributes(C, members, "members")
     return C

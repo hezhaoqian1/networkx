@@ -209,3 +209,107 @@ class TestStronglyConnected:
             assert len(seen & component) == 0
             seen.update(component)
             component.clear()
+
+    def test_condensation_empty_and_invalid_scc(self):
+        empty = nx.DiGraph()
+        for scc in (None, [], iter([])):
+            C = nx.condensation(empty, scc=scc)
+            assert len(C) == 0
+            assert C.graph["mapping"] == {}
+
+        for bad_scc in ([{1}], iter([{1}]), [set()]):
+            with pytest.raises(nx.NetworkXError):
+                nx.condensation(empty, scc=bad_scc)
+
+        G = nx.DiGraph([(0, 1)])
+        for bad_scc in (
+            [],
+            iter([]),
+            [{0}],
+            [{0}, {1}, {2}],
+            [{0, 2}, {1}],
+            [{0, 1}, {1}],
+            [[0, 0], [1]],
+            [{0}, set(), {1}],
+        ):
+            with pytest.raises(nx.NetworkXError):
+                nx.condensation(G, scc=bad_scc)
+
+        C = nx.condensation(G, scc=[[0], (1,)])
+        assert C.nodes[0]["members"] == {0}
+        assert C.nodes[1]["members"] == {1}
+        assert isinstance(C.nodes[0]["members"], set)
+        assert isinstance(C.nodes[1]["members"], set)
+        assert C.graph["mapping"] == {0: 0, 1: 1}
+        assert list(C.edges()) == [(0, 1)]
+
+    def test_condensation_generator_multidigraph_selfloops_unorderable(self):
+        nodes = [object() for _ in range(4)]
+        a, b, c, d = nodes
+        MG = nx.MultiDiGraph()
+        MG.add_edges_from(
+            [
+                (a, b),
+                (a, b),
+                (b, a),
+                (a, a),
+                (b, c),
+                (b, c),
+                (c, d),
+                (d, c),
+                (d, d),
+            ]
+        )
+        gen = (list(comp) for comp in nx.strongly_connected_components(MG))
+        C = nx.condensation(MG, scc=gen)
+
+        assert isinstance(C, nx.DiGraph)
+        assert not C.is_multigraph()
+        assert nx.is_directed_acyclic_graph(C)
+        assert list(nx.selfloop_edges(C)) == []
+        assert len(C) == 2
+
+        mapping = C.graph["mapping"]
+        assert set(mapping) == set(nodes)
+        assert mapping[a] == mapping[b]
+        assert mapping[c] == mapping[d]
+        assert mapping[a] != mapping[c]
+        assert list(C.edges()) == [(mapping[a], mapping[c])]
+        for cid in C:
+            assert isinstance(C.nodes[cid]["members"], set)
+        assert C.nodes[mapping[a]]["members"] == {a, b}
+        assert C.nodes[mapping[c]]["members"] == {c, d}
+
+    @pytest.mark.parametrize("get_components", strong_cc_methods)
+    def test_scc_multidigraph_selfloops_unorderable_deep_chain(self, get_components):
+        nodes = [object() for _ in range(5)]
+        a, b, c, d, e = nodes
+        MG = nx.MultiDiGraph()
+        MG.add_edges_from(
+            [
+                (a, b),
+                (a, b),
+                (b, a),
+                (a, a),
+                (b, c),
+                (c, c),
+                (c, d),
+                (d, e),
+                (e, d),
+                (e, d),
+            ]
+        )
+        expected = {frozenset([a, b]), frozenset([c]), frozenset([d, e])}
+        assert {frozenset(comp) for comp in get_components(MG)} == expected
+
+        # Deep chain exceeding default recursion limit (~1000)
+        n = 1500
+        chain = nx.path_graph(n, create_using=nx.DiGraph)
+        chain_sccs = list(get_components(chain))
+        assert len(chain_sccs) == n
+        assert set().union(*chain_sccs) == set(range(n))
+
+        # Deep single cycle exceeding default recursion limit
+        cycle = nx.cycle_graph(n, create_using=nx.DiGraph)
+        cycle_sccs = list(get_components(cycle))
+        assert cycle_sccs == [set(range(n))]

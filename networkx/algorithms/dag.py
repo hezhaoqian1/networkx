@@ -6,7 +6,9 @@ to the user to check for that.
 """
 
 import heapq
+import math
 from collections import deque
+from decimal import InvalidOperation
 from itertools import combinations, product
 from math import gcd
 
@@ -858,19 +860,25 @@ def transitive_closure(G, reflexive=False):
     ----------
     .. [1] https://www.ics.uci.edu/~eppstein/PADS/PartialOrder.py
     """
-    TC = G.copy()
-
-    if reflexive not in {None, True, False}:
+    try:
+        valid = reflexive in {None, True, False}
+    except TypeError:
+        valid = False
+    if not valid:
         raise nx.NetworkXError("Incorrect value for the parameter `reflexive`")
 
-    for v in G:
-        if reflexive is None:
+    TC = G.copy()
+
+    if reflexive is None:
+        for v in G:
             TC.add_edges_from((v, u) for u in nx.descendants(G, v) if u not in TC[v])
-        elif reflexive is True:
+    elif reflexive:
+        for v in G:
             TC.add_edges_from(
                 (v, u) for u in nx.descendants(G, v) | {v} if u not in TC[v]
             )
-        elif reflexive is False:
+    else:
+        for v in G:
             TC.add_edges_from((v, e[1]) for e in nx.edge_bfs(G, v) if e[1] not in TC[v])
 
     return TC
@@ -991,7 +999,7 @@ def transitive_reduction(G):
     TR.add_nodes_from(G.nodes())
     descendants = {}
     # count before removing set stored in descendants
-    check_count = dict(G.in_degree)
+    check_count = {v: len(G.pred[v]) for v in G}
     for u in G:
         u_nbrs = set(G[u])
         for v in G[u]:
@@ -1073,6 +1081,45 @@ def antichains(G, topo_order=None):
             antichains_stacks.append((new_antichain, new_stack))
 
 
+def _is_nan(x):
+    if isinstance(x, float):
+        return math.isnan(x)
+    if isinstance(x, int):
+        return False
+    is_nan = getattr(x, "is_nan", None)
+    if callable(is_nan):
+        return bool(is_nan())
+    try:
+        return math.isnan(x)
+    except (TypeError, OverflowError, ValueError):
+        return x != x
+
+
+def _promote_weight(w):
+    if w is None:
+        return None
+    if not isinstance(w, int | float):
+        item = getattr(w, "item", None)
+        if callable(item):
+            w = item()
+    if w is None or _is_nan(w):
+        return None
+    return w
+
+
+def _dag_edge_weight(data, weight, default_weight, is_multigraph):
+    if weight is None:
+        return _promote_weight(default_weight)
+    if is_multigraph:
+        best = None
+        for edge_data in data.values():
+            w = _promote_weight(edge_data.get(weight, default_weight))
+            if w is not None and (best is None or w > best):
+                best = w
+        return best
+    return _promote_weight(data.get(weight, default_weight))
+
+
 @not_implemented_for("undirected")
 @nx._dispatchable(edge_attrs={"weight": "default_weight"})
 def dag_longest_path(G, weight="weight", default_weight=1, topo_order=None):
@@ -1139,25 +1186,30 @@ def dag_longest_path(G, weight="weight", default_weight=1, topo_order=None):
     if topo_order is None:
         topo_order = nx.topological_sort(G)
 
+    is_multigraph = G.is_multigraph()
     dist = {}  # stores {v : (length, u)}
     for v in topo_order:
-        us = [
-            (
-                dist[u][0]
-                + (
-                    max(data.values(), key=lambda x: x.get(weight, default_weight))
-                    if G.is_multigraph()
-                    else data
-                ).get(weight, default_weight),
-                u,
-            )
-            for u, data in G.pred[v].items()
-        ]
+        has_best = False
+        best_len = 0
+        best_pred = v
+        for u, data in G.pred[v].items():
+            w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
+            if w is None:
+                continue
+            try:
+                cand = dist[u][0] + w
+            except InvalidOperation:
+                continue
+            if _is_nan(cand):
+                continue
+            if not has_best or cand > best_len:
+                has_best = True
+                best_len = cand
+                best_pred = u
 
         # Use the best predecessor if there is one and its distance is
         # non-negative, otherwise terminate.
-        maxu = max(us, key=lambda x: x[0]) if us else (0, v)
-        dist[v] = maxu if maxu[0] >= 0 else (0, v)
+        dist[v] = (best_len, best_pred) if has_best and best_len >= 0 else (0, v)
 
     u = None
     v = max(dist, key=lambda x: dist[x][0])
@@ -1214,14 +1266,10 @@ def dag_longest_path_length(G, weight="weight", default_weight=1):
     dag_longest_path
     """
     path = nx.dag_longest_path(G, weight, default_weight)
+    is_multigraph = G.is_multigraph()
     path_length = 0
-    if G.is_multigraph():
-        for u, v in pairwise(path):
-            i = max(G[u][v], key=lambda x: G[u][v][x].get(weight, default_weight))
-            path_length += G[u][v][i].get(weight, default_weight)
-    else:
-        for u, v in pairwise(path):
-            path_length += G[u][v].get(weight, default_weight)
+    for u, v in pairwise(path):
+        path_length += _dag_edge_weight(G[u][v], weight, default_weight, is_multigraph)
 
     return path_length
 
