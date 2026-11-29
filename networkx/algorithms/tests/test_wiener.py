@@ -155,3 +155,37 @@ def test_hyper_wiener_of_weighted_graph():
     G = nx.path_graph(3)
     G.edges[0, 1]["weight"] = 2
     assert nx.hyper_wiener_index(G, weight="weight") == 20.0
+
+
+def test_schultz_and_gutman_index_node_named_weight():
+    G = nx.Graph([("weight", "a"), ("a", "b")])
+    P = nx.path_graph(3)
+    assert nx.schultz_index(G) == nx.schultz_index(P)
+    assert nx.gutman_index(G) == nx.gutman_index(P)
+
+    G.edges["weight", "a"]["w"] = 2
+    G.edges["a", "b"]["w"] = 3
+    P.edges[0, 1]["w"] = 2
+    P.edges[1, 2]["w"] = 3
+    assert nx.schultz_index(G, weight="w") == nx.schultz_index(P, weight="w")
+    assert nx.gutman_index(G, weight="w") == nx.gutman_index(P, weight="w")
+
+
+def test_wiener_family_none_weight_disconnect():
+    G = nx.Graph([(0, 1, {"w": 1}), (1, 2, {"w": None})])
+    assert nx.wiener_index(G, weight="w") == float("inf")
+    assert nx.schultz_index(G, weight="w") == float("inf")
+    assert nx.gutman_index(G, weight="w") == float("inf")
+    assert nx.hyper_wiener_index(G, weight="w") == float("inf")
+
+    DG = nx.DiGraph([(0, 1, {"w": 1}), (1, 0, {"w": None})])
+    assert nx.wiener_index(DG, weight="w") == float("inf")
+
+    MG_disc = nx.MultiGraph([(0, 1, {"w": 1}), (1, 2, {"w": None})])
+    assert nx.wiener_index(MG_disc, weight="w") == float("inf")
+
+    MG_conn = nx.MultiGraph([(0, 1, {"w": None}), (0, 1, {"w": 2}), (1, 2, {"w": 3})])
+    assert nx.wiener_index(MG_conn, weight="w") == 10.0
+
+    MDG = nx.MultiDiGraph([(0, 1, {"w": 1}), (1, 0, {"w": None})])
+    assert nx.wiener_index(MDG, weight="w") == float("inf")

@@ -56,3 +56,20 @@ class TestEfficiency:
         For more information, see GitHub issue #2710.
         """
         assert nx.local_efficiency(self.G3) == 7 / 12
+
+    def test_local_efficiency_empty_graph(self):
+        assert nx.local_efficiency(nx.Graph()) == 0
+        assert nx.local_efficiency(nx.MultiGraph()) == 0
+
+    def test_local_efficiency_selfloops(self):
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            G = graph_cls(nx.star_graph(3))
+            G.add_edge(0, 0)
+            assert nx.local_efficiency(G) == 0
+            G.add_edge(1, 1)
+            assert nx.local_efficiency(G) == 0
+
+            H = graph_cls(self.G3)
+            for v in H:
+                H.add_edge(v, v)
+            assert nx.local_efficiency(H) == 7 / 12

@@ -1,6 +1,7 @@
 """Graph diameter, radius, eccentricity and other properties."""
 
 import math
+from collections.abc import Mapping
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -18,6 +19,8 @@ __all__ = [
     "kemeny_constant",
     "effective_graph_resistance",
 ]
+
+_UNWEIGHTED = object()
 
 
 def _extrema_bounding(G, compute="diameter", weight=None):
@@ -95,6 +98,9 @@ def _extrema_bounding(G, compute="diameter", weight=None):
        Theoretical Computer Science, 2015
        https://www.sciencedirect.com/science/article/pii/S0304397515001644
     """
+    if len(G) == 0:
+        raise nx.NetworkXPointlessConcept(f"Cannot compute {compute} of a null graph.")
+
     # init variables
     degrees = dict(G.degree())  # start with the highest degree node
     minlowernode = max(degrees, key=degrees.get)
@@ -792,19 +798,31 @@ def centroid(G, weight=None, attr=None, sp=None):
     periphery
     :func:`~networkx.algorithms.tree.distance_measures.centroid` : tree centroid
     """
+    if sp is not None and weight is not None:
+        raise ValueError("Cannot use both sp, weight arguments together")
+
+    if len(G) == 0:
+        if sp is not None and not isinstance(sp, Mapping):
+            raise nx.NetworkXError('Format of "sp" is invalid.')
+        return []
+
     if weight is None and attr is None and sp is None:
         if not G.is_directed() and nx.is_tree(G):
             return nx.tree.centroid(G)
 
     if sp is None:
-        sp = nx.shortest_path_length(G, weight=weight)
+        sp_iter = nx.shortest_path_length(G, weight=weight)
     else:
-        sp = sp.items()
-        if weight is not None:
-            raise ValueError("Cannot use both sp, weight arguments together")
+        if not isinstance(sp, Mapping):
+            raise nx.NetworkXError('Format of "sp" is invalid.')
+        sp_iter = ((v, sp.get(v, ())) for v in G)
     smallest, centroid_vertices, n = float("inf"), [], len(G)
-    for v, dists in sp:
-        if len(dists) < n:
+    for v, dists in sp_iter:
+        try:
+            num_dists = len(dists)
+        except TypeError as err:
+            raise nx.NetworkXError('Format of "sp" is invalid.') from err
+        if num_dists < n:
             raise nx.NetworkXNoPath(
                 f"Input graph {G} is disconnected, so every induced subgraph "
                 "has infinite barycentricity."
@@ -897,6 +915,7 @@ def resistance_distance(G, nodeA=None, nodeB=None, weight=None, invert_weight=Tr
         J. of Math. Chem. 12:81-95, 1993.
     """
     import numpy as np
+    import scipy as sp
 
     if len(G) == 0:
         raise nx.NetworkXError("Graph G must contain at least one node.")
@@ -908,51 +927,60 @@ def resistance_distance(G, nodeA=None, nodeB=None, weight=None, invert_weight=Tr
         raise nx.NetworkXError("Node B is not in graph G.")
 
     G = G.copy()
+    G.remove_edges_from(
+        list(nx.selfloop_edges(G, keys=True))
+        if G.is_multigraph()
+        else list(nx.selfloop_edges(G))
+    )
     node_list = list(G)
+    node_to_idx = {n: i for i, n in enumerate(node_list)}
 
     # Invert weights
     if invert_weight and weight is not None:
         if G.is_multigraph():
             for u, v, k, d in G.edges(keys=True, data=True):
-                d[weight] = 1 / d[weight]
+                d[weight] = 1 / d.get(weight, 1)
         else:
             for u, v, d in G.edges(data=True):
-                d[weight] = 1 / d[weight]
+                d[weight] = 1 / d.get(weight, 1)
 
     # Compute resistance distance using the Pseudo-inverse of the Laplacian
     # Self-loops are ignored
-    L = nx.laplacian_matrix(G, weight=weight).todense()
-    Linv = np.linalg.pinv(L, hermitian=True)
+    wkey = _UNWEIGHTED if weight is None else weight
+    L = nx.laplacian_matrix(G, nodelist=node_list, weight=wkey)
+    L.eliminate_zeros()
+    if (
+        sp.sparse.csgraph.connected_components(L, directed=False, return_labels=False)
+        > 1
+    ):
+        raise nx.NetworkXError("Graph G must be strongly connected.")
+    Linv = np.linalg.pinv(L.todense(), hermitian=True)
 
     # Return relevant distances
     if nodeA is not None and nodeB is not None:
-        i = node_list.index(nodeA)
-        j = node_list.index(nodeB)
+        i = node_to_idx[nodeA]
+        j = node_to_idx[nodeB]
         return Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
 
     elif nodeA is not None:
-        i = node_list.index(nodeA)
+        i = node_to_idx[nodeA]
         d = {}
-        for n in G:
-            j = node_list.index(n)
+        for n, j in node_to_idx.items():
             d[n] = Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
         return d
 
     elif nodeB is not None:
-        j = node_list.index(nodeB)
+        j = node_to_idx[nodeB]
         d = {}
-        for n in G:
-            i = node_list.index(n)
+        for n, i in node_to_idx.items():
             d[n] = Linv.item(i, i) + Linv.item(j, j) - Linv.item(i, j) - Linv.item(j, i)
         return d
 
     else:
         d = {}
-        for n in G:
-            i = node_list.index(n)
+        for n, i in node_to_idx.items():
             d[n] = {}
-            for n2 in G:
-                j = node_list.index(n2)
+            for n2, j in node_to_idx.items():
                 d[n][n2] = (
                     Linv.item(i, i)
                     + Linv.item(j, j)
@@ -1024,6 +1052,7 @@ def effective_graph_resistance(G, weight=None, invert_weight=True):
         Lin. Alg. Appl. 435:2491-2506, 2011.
     """
     import numpy as np
+    import scipy as sp
 
     if len(G) == 0:
         raise nx.NetworkXError("Graph G must contain at least one node.")
@@ -1032,22 +1061,37 @@ def effective_graph_resistance(G, weight=None, invert_weight=True):
     if not nx.is_connected(G):
         return float("inf")
 
-    # Invert weights
+    # Strip self-loops and invert weights
     G = G.copy()
+    G.remove_edges_from(
+        list(nx.selfloop_edges(G, keys=True))
+        if G.is_multigraph()
+        else list(nx.selfloop_edges(G))
+    )
     if invert_weight and weight is not None:
         if G.is_multigraph():
             for u, v, k, d in G.edges(keys=True, data=True):
-                d[weight] = 1 / d[weight]
+                d[weight] = 1 / d.get(weight, 1)
         else:
             for u, v, d in G.edges(data=True):
-                d[weight] = 1 / d[weight]
+                d[weight] = 1 / d.get(weight, 1)
 
-    # Get Laplacian eigenvalues
-    mu = np.sort(nx.laplacian_spectrum(G, weight=weight))
+    wkey = _UNWEIGHTED if weight is None else weight
+    L = nx.laplacian_matrix(G, weight=wkey)
+    L.eliminate_zeros()
+    if (
+        sp.sparse.csgraph.connected_components(L, directed=False, return_labels=False)
+        > 1
+    ):
+        return float("inf")
+
+    # Get Laplacian eigenvalues and drop the zero eigenvalue
+    mu = sp.linalg.eigvalsh(L.todense())
+    mu = np.delete(mu, int(np.argmin(np.abs(mu))))
 
     # Compute Effective graph resistance based on spectrum of the Laplacian
     # Self-loops are ignored
-    return float(np.sum(1 / mu[1:]) * G.number_of_nodes())
+    return float(np.sum(1 / mu) * G.number_of_nodes())
 
 
 @nx.utils.not_implemented_for("directed")
@@ -1122,11 +1166,22 @@ def kemeny_constant(G, *, weight=None):
         raise nx.NetworkXError("Graph G must contain at least one node.")
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph G must be connected.")
-    if nx.is_negatively_weighted(G, weight=weight):
+    if weight is not None and nx.is_negatively_weighted(G, weight=weight):
         raise nx.NetworkXError("The weights of graph G must be nonnegative.")
 
     # Compute matrix H = D^-1/2 A D^-1/2
-    A = nx.adjacency_matrix(G, weight=weight)
+    wkey = _UNWEIGHTED if weight is None else weight
+    A = nx.adjacency_matrix(G, weight=wkey)
+    if len(A.data) and not np.all(np.isfinite(A.data)):
+        raise nx.NetworkXError("The weights of graph G must be finite.")
+    if len(G) == 1:
+        return 0.0
+    A.eliminate_zeros()
+    if (
+        sp.sparse.csgraph.connected_components(A, directed=False, return_labels=False)
+        > 1
+    ):
+        raise nx.NetworkXError("Graph G must be connected.")
     n, m = A.shape
     diags = A.sum(axis=1)
     with np.errstate(divide="ignore"):

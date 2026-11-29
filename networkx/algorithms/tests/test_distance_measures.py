@@ -178,6 +178,15 @@ class TestDistance:
         with pytest.raises(nx.NetworkXPointlessConcept, match="null graph"):
             nx.radius(G)
 
+    def test_usebounds_empty_graph(self):
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            G = graph_cls()
+            for func in (nx.diameter, nx.radius, nx.center, nx.periphery):
+                with pytest.raises(nx.NetworkXPointlessConcept, match="null graph"):
+                    func(G, usebounds=True)
+            with pytest.raises(nx.NetworkXPointlessConcept, match="null graph"):
+                _extrema_bounding(G, compute="eccentricities")
+
 
 class TestWeightedDistance:
     def setup_method(self):
@@ -587,6 +596,103 @@ class TestResistanceDistance:
         assert isinstance(rd, dict)
         assert round(rd[1][3], 5) == 1
 
+    def test_resistance_and_egr_selfloops_and_missing_weight(self):
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            base = graph_cls(
+                [
+                    (0, 1, {"w": 2.0}),
+                    (1, 2, {"w": 4.0}),
+                    (0, 2, {"w": 1.0}),
+                ]
+            )
+            for inv in (True, False):
+                ref_rd = nx.resistance_distance(
+                    base, 0, 2, weight="w", invert_weight=inv
+                )
+                ref_egr = nx.effective_graph_resistance(
+                    base, weight="w", invert_weight=inv
+                )
+                G = base.copy()
+                G.add_edge(0, 0, w=0.0)
+                G.add_edge(1, 1)
+                G.add_edge(2, 2, w=float("inf"))
+                assert np.isclose(
+                    nx.resistance_distance(G, 0, 2, weight="w", invert_weight=inv),
+                    ref_rd,
+                )
+                assert np.isclose(
+                    nx.effective_graph_resistance(G, weight="w", invert_weight=inv),
+                    ref_egr,
+                )
+                # Caller graph is not mutated
+                assert G.has_edge(0, 0)
+                assert G.has_edge(1, 1)
+                assert G.has_edge(2, 2)
+
+            # Missing weight defaults to 1 when invert_weight=True
+            H = graph_cls([(0, 1, {"w": 2.0}), (1, 2)])
+            assert np.isclose(
+                nx.resistance_distance(H, 0, 2, weight="w", invert_weight=True), 3.0
+            )
+            assert np.isclose(
+                nx.effective_graph_resistance(H, weight="w", invert_weight=True), 6.0
+            )
+
+    def test_resistance_and_egr_zero_conductance_disconnect(self):
+        # Zero conductance edge disconnects node 2
+        G = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 0.0})])
+        with pytest.raises(nx.NetworkXError, match="strongly connected"):
+            nx.resistance_distance(G, 0, 2, weight="w", invert_weight=False)
+        with pytest.raises(nx.NetworkXError, match="strongly connected"):
+            nx.resistance_distance(G, weight="w", invert_weight=False)
+        assert math.isinf(
+            nx.effective_graph_resistance(G, weight="w", invert_weight=False)
+        )
+
+        # Zero conductance bridge
+        G_bridge = nx.Graph(
+            [(0, 1, {"w": 2.0}), (1, 2, {"w": 0.0}), (2, 3, {"w": 3.0})]
+        )
+        with pytest.raises(nx.NetworkXError, match="strongly connected"):
+            nx.resistance_distance(G_bridge, 0, 3, weight="w", invert_weight=False)
+        assert math.isinf(
+            nx.effective_graph_resistance(G_bridge, weight="w", invert_weight=False)
+        )
+
+        # MultiGraph cancelling parallel conductances disconnect node 2
+        MG = nx.MultiGraph(
+            [(0, 1, {"w": 2.0}), (1, 2, {"w": 1.0}), (1, 2, {"w": -1.0})]
+        )
+        with pytest.raises(nx.NetworkXError, match="strongly connected"):
+            nx.resistance_distance(MG, 0, 2, weight="w", invert_weight=False)
+        assert math.isinf(
+            nx.effective_graph_resistance(MG, weight="w", invert_weight=False)
+        )
+
+        # Non-bridge zero conductance preserves electrical connectivity
+        G_tri = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0}), (0, 2, {"w": 0.0})])
+        assert np.isclose(
+            nx.resistance_distance(G_tri, 0, 2, weight="w", invert_weight=False), 2.0
+        )
+        assert np.isclose(
+            nx.effective_graph_resistance(G_tri, weight="w", invert_weight=False), 4.0
+        )
+
+    def test_matrix_distance_measures_ignore_none_edge_attr(self):
+        K3 = nx.complete_graph(3)
+        ref_rd = nx.resistance_distance(K3, 0, 1)
+        ref_egr = nx.effective_graph_resistance(K3)
+        ref_kc = nx.kemeny_constant(K3)
+
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            for val in (5.0, -5.0):
+                G = graph_cls([(0, 1, {None: val}), (1, 2), (0, 2)])
+                assert np.isclose(nx.resistance_distance(G, 0, 1, weight=None), ref_rd)
+                assert np.isclose(
+                    nx.effective_graph_resistance(G, weight=None), ref_egr
+                )
+                assert np.isclose(nx.kemeny_constant(G, weight=None), ref_kc)
+
 
 class TestEffectiveGraphResistance:
     @classmethod
@@ -672,6 +778,25 @@ class TestEffectiveGraphResistance:
         G = nx.path_graph(N)
         RG = nx.effective_graph_resistance(G)
         assert np.isclose(RG, (N - 1) * N * (N + 1) // 6)
+
+    def test_effective_graph_resistance_negative_eigenvalue(self):
+        G1 = nx.Graph([(0, 1, {"w": -2.0})])
+        assert np.isclose(
+            nx.effective_graph_resistance(G1, weight="w", invert_weight=True), -2.0
+        )
+        assert np.isclose(
+            nx.effective_graph_resistance(G1, weight="w", invert_weight=False), -0.5
+        )
+
+        G2 = nx.Graph([(0, 1, {"w": 2.0}), (1, 2, {"w": 1.0}), (0, 2, {"w": -0.5})])
+        assert np.isclose(
+            nx.effective_graph_resistance(G2, weight="w", invert_weight=True), 0.4
+        )
+        rd_all = nx.resistance_distance(G2, weight="w", invert_weight=True)
+        rd_sum = sum(rd_all[u][v] for u in G2 for v in G2 if u < v)
+        assert np.isclose(
+            nx.effective_graph_resistance(G2, weight="w", invert_weight=True), rd_sum
+        )
 
 
 class TestCentroid:
@@ -762,6 +887,30 @@ class TestCentroid:
         assert not b.edges
         for node, barycentricity in expected_barycentricity.items():
             assert g.nodes[node]["barycentricity2"] == barycentricity * 2
+
+    def test_empty_graph_and_incomplete_sp(self):
+        for graph_cls in (nx.Graph, nx.MultiGraph, nx.DiGraph):
+            G = graph_cls()
+            assert nx.centroid(G) == []
+            assert nx.barycenter(G) == []
+            assert nx.centroid(G, weight="weight") == []
+            assert nx.centroid(G, attr="b") == []
+            assert nx.centroid(G, sp={}) == []
+        with pytest.raises(ValueError, match="Cannot use both sp, weight"):
+            nx.centroid(nx.Graph(), sp={}, weight="weight")
+
+        K_5 = nx.complete_graph(5)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.centroid(K_5, sp={})
+
+        sp_missing_outer = dict(nx.shortest_path_length(K_5))
+        del sp_missing_outer[0]
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.centroid(K_5, sp=sp_missing_outer)
+
+        for bad_sp in (1, []):
+            with pytest.raises(nx.NetworkXError, match='Format of "sp" is invalid'):
+                nx.centroid(K_5, sp=bad_sp)
 
 
 class TestKemenyConstant:
@@ -921,3 +1070,27 @@ class TestKemenyConstant:
         G = nx.path_graph(n)
         K = nx.kemeny_constant(G)
         assert np.isclose(K, n**2 / 3 - 2 * n / 3 + 1 / 2)
+
+    def test_kemeny_constant_zero_disconnect_and_nonfinite(self):
+        # Zero-weight disconnecting edges
+        for G in (
+            nx.Graph([(0, 1, {"w": 0.0})]),
+            nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 0.0}), (2, 3, {"w": 1.0})]),
+            nx.Graph([(0, 0, {"w": 1.0}), (0, 1, {"w": 0.0}), (1, 1, {"w": 1.0})]),
+        ):
+            with pytest.raises(nx.NetworkXError, match="connected"):
+                nx.kemeny_constant(G, weight="w")
+
+        # Non-finite weights
+        for bad_w in (float("inf"), float("nan")):
+            G = nx.Graph([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
+            with pytest.raises(nx.NetworkXError, match="finite"):
+                nx.kemeny_constant(G, weight="w")
+
+        G_ninf = nx.Graph([(0, 1, {"w": float("-inf")}), (1, 2, {"w": 1.0})])
+        with pytest.raises(nx.NetworkXError):
+            nx.kemeny_constant(G_ninf, weight="w")
+
+        # Single-node graphs still return 0.0
+        assert nx.kemeny_constant(nx.empty_graph(1)) == 0.0
+        assert nx.kemeny_constant(nx.Graph([(0, 0, {"w": 2.0})]), weight="w") == 0.0

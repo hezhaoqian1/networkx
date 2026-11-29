@@ -162,5 +162,9 @@ def local_efficiency(G):
            <https://doi.org/10.1103/PhysRevLett.87.198701>
 
     """
-    efficiency_list = (global_efficiency(G.subgraph(G[v])) for v in G)
+    if len(G) == 0:
+        return 0
+    efficiency_list = (
+        global_efficiency(G.subgraph(u for u in G[v] if u != v)) for v in G
+    )
     return sum(efficiency_list) / len(G)

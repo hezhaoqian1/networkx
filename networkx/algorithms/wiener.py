@@ -15,8 +15,6 @@ References
        https://hrcak.srce.hr/132323
 """
 
-import itertools as it
-
 import networkx as nx
 
 __all__ = ["wiener_index", "schultz_index", "gutman_index", "hyper_wiener_index"]
@@ -86,8 +84,12 @@ def wiener_index(G, weight=None):
     if not connected:
         return float("inf")
 
-    spl = nx.shortest_path_length(G, weight=weight)
-    total = sum(it.chain.from_iterable(nbrs.values() for node, nbrs in spl))
+    n = len(G)
+    total = 0
+    for _, nbrs in nx.shortest_path_length(G, weight=weight):
+        if len(nbrs) < n:
+            return float("inf")
+        total += sum(nbrs.values())
     # Need to account for double counting pairs of nodes in undirected graphs.
     return total if G.is_directed() else total / 2
 
@@ -155,9 +157,15 @@ def schultz_index(G, weight=None):
     if not nx.is_connected(G):
         return float("inf")
 
-    spl = nx.shortest_path_length(G, weight=weight)
-    d = dict(G.degree, weight=weight)
-    return sum(dist * (d[u] + d[v]) for u, info in spl for v, dist in info.items()) / 2
+    n = len(G)
+    d = dict(G.degree)
+    total = 0
+    for u, info in nx.shortest_path_length(G, weight=weight):
+        if len(info) < n:
+            return float("inf")
+        du = d[u]
+        total += sum(dist * (du + d[v]) for v, dist in info.items())
+    return total / 2
 
 
 @nx.utils.not_implemented_for("directed")
@@ -221,9 +229,15 @@ def gutman_index(G, weight=None):
     if not nx.is_connected(G):
         return float("inf")
 
-    spl = nx.shortest_path_length(G, weight=weight)
-    d = dict(G.degree, weight=weight)
-    return sum(dist * d[u] * d[v] for u, vinfo in spl for v, dist in vinfo.items()) / 2
+    n = len(G)
+    d = dict(G.degree)
+    total = 0
+    for u, vinfo in nx.shortest_path_length(G, weight=weight):
+        if len(vinfo) < n:
+            return float("inf")
+        du = d[u]
+        total += sum(dist * du * d[v] for v, dist in vinfo.items())
+    return total / 2
 
 
 @nx.utils.not_implemented_for("directed")
@@ -273,6 +287,10 @@ def hyper_wiener_index(G, weight=None):
     if not nx.is_connected(G):
         return float("inf")
 
-    spl = nx.shortest_path_length(G, weight=weight)
-    total = sum(dist + dist**2 for _, lengths in spl for dist in lengths.values())
+    n = len(G)
+    total = 0
+    for _, lengths in nx.shortest_path_length(G, weight=weight):
+        if len(lengths) < n:
+            return float("inf")
+        total += sum(dist + dist**2 for dist in lengths.values())
     return total / 2
