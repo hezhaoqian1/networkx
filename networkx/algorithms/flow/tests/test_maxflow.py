@@ -2400,6 +2400,369 @@ def test_preflow_push_global_relabel_freq_nan(bad_freq):
         preflow_push(G, 1, 2, global_relabel_freq=bad_freq)
 
 
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+def test_flow_large_fraction_mixed_float_conservation(flow_func):
+    big_frac = Fraction((1 << 55) + 1, 2)
+    cap_bt = Fraction(18014398509481985)
+    G = nx.DiGraph(
+        [
+            ("s", "x", {"capacity": big_frac}),
+            ("x", "a", {"capacity": big_frac}),
+            ("s", "c", {"capacity": 1.6}),
+            ("c", "t", {"capacity": 1.0}),
+            ("c", "a", {"capacity": 0.6}),
+            ("a", "b", {"capacity": Fraction(1 << 55)}),
+            ("b", "t", {"capacity": cap_bt}),
+        ]
+    )
+    R = flow_func(G, "s", "t")
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["a"]["b"]) == Fraction(18014398509481985)
+    for node in G:
+        if node in ("s", "t"):
+            continue
+        inflow = sum(_exact_fraction(fd[u][node]) for u in G.predecessors(node))
+        outflow = sum(_exact_fraction(fd[node][v]) for v in G.successors(node))
+        assert inflow == outflow
+
+    # Also cover float push arriving before large Fraction push on a large-Fraction edge.
+    G_aug = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.6}),
+            ("s", "c", {"capacity": big_frac}),
+            ("c", "a", {"capacity": big_frac}),
+            ("a", "b", {"capacity": cap_bt}),
+            ("b", "t", {"capacity": cap_bt}),
+            ("a", "d", {"capacity": 1}),
+            ("d", "t", {"capacity": 1}),
+        ]
+    )
+    R_aug = flow_func(G_aug, "s", "t")
+    fd_aug = build_flow_dict(G_aug, R_aug)
+    for node in G_aug:
+        if node in ("s", "t"):
+            continue
+        inflow = sum(_exact_fraction(fd_aug[u][node]) for u in G_aug.predecessors(node))
+        outflow = sum(_exact_fraction(fd_aug[node][v]) for v in G_aug.successors(node))
+        assert inflow == outflow
+    assert _exact_fraction(fd_aug["a"]["b"]) + _exact_fraction(
+        fd_aug["a"]["d"]
+    ) == big_frac + Fraction(0.6)
+
+
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+def test_flow_float_cap_large_fraction_subsequent_unit_push_conservation(flow_func):
+    for big, flt, cap_at in (
+        (Fraction(1 << 54), 4.0, float(1 << 55)),
+        (Fraction((1 << 53) + 2), 2.0, float(1 << 54)),
+    ):
+        G = nx.DiGraph(
+            [
+                ("s", "x", {"capacity": big}),
+                ("x", "a", {"capacity": big}),
+                ("s", "y", {"capacity": flt}),
+                ("y", "a", {"capacity": flt}),
+                ("s", "z", {"capacity": 1}),
+                ("z", "a", {"capacity": 1}),
+                ("a", "t", {"capacity": cap_at}),
+            ]
+        )
+        R = flow_func(G, "s", "t")
+        flow_dict = build_flow_dict(G, R)
+        expected = big + Fraction(flt) + 1
+        assert _exact_fraction(flow_dict["a"]["t"]) == expected
+        if flow_func is preflow_push:
+            assert _exact_fraction(R.graph["flow_value"]) == expected
+        for node in G:
+            if node in ("s", "t"):
+                continue
+            inflow = sum(
+                _exact_fraction(flow_dict[u][node]) for u in G.predecessors(node)
+            )
+            outflow = sum(
+                _exact_fraction(flow_dict[node][v]) for v in G.successors(node)
+            )
+            assert inflow == outflow
+
+
+def test_augment_residual_edge_float_cap_no_large_float_demotion():
+    for big, flt, cap in (
+        (Fraction(1 << 54), 4.0, float(1 << 55)),
+        (Fraction((1 << 53) + 2), 2.0, float(1 << 54)),
+    ):
+        attr_fwd = {"capacity": cap, "flow": 0}
+        attr_rev = {"capacity": 0, "flow": 0}
+        assert not _augment_residual_edge(attr_fwd, attr_rev, big)
+        assert not _augment_residual_edge(attr_fwd, attr_rev, flt)
+        assert isinstance(attr_fwd["flow"], (Integral, Fraction))
+        assert isinstance(attr_rev["flow"], (Integral, Fraction))
+        assert not _augment_residual_edge(attr_fwd, attr_rev, 1)
+        expected = big + Fraction(flt) + 1
+        assert _exact_fraction(attr_fwd["flow"]) == expected
+        assert _exact_fraction(attr_rev["flow"]) == -expected
+
+
+def test_augment_residual_edge_numpy_float_cap_no_large_float_demotion():
+    np = pytest.importorskip("numpy")
+    for cap, flt in (
+        (np.float64(1 << 55), np.float64(4.0)),
+        (np.float32(1 << 55), np.float32(4.0)),
+    ):
+        attr_fwd = {"capacity": cap, "flow": 0}
+        attr_rev = {"capacity": 0, "flow": 0}
+        assert not _augment_residual_edge(attr_fwd, attr_rev, Fraction(1 << 54))
+        assert not _augment_residual_edge(attr_fwd, attr_rev, flt)
+        assert isinstance(attr_fwd["flow"], (Integral, Fraction))
+        assert isinstance(attr_rev["flow"], (Integral, Fraction))
+        assert not _augment_residual_edge(attr_fwd, attr_rev, 1)
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction((1 << 54) + 5)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-((1 << 54) + 5))
+
+
+def test_augment_residual_edge_saturated_no_large_float_demotion():
+    for cap, push in (
+        (float(1 << 54), Fraction(1 << 54)),
+        (float(1 << 54), 1 << 54),
+        (1 << 54, float(1 << 54)),
+    ):
+        attr_fwd = {"capacity": cap, "flow": 0}
+        attr_rev = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(attr_fwd, attr_rev, push) is True
+        assert isinstance(attr_fwd["flow"], (Integral, Fraction))
+        assert isinstance(attr_rev["flow"], (Integral, Fraction))
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction(1 << 54)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-(1 << 54))
+        assert _augment_residual_edge(attr_rev, attr_fwd, 1) is False
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction((1 << 54) - 1)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-((1 << 54) - 1))
+
+
+def test_augment_residual_edge_numpy_saturated_no_large_float_demotion():
+    np = pytest.importorskip("numpy")
+    for cap, push in (
+        (np.float64(1 << 54), Fraction(1 << 54)),
+        (np.float64(1 << 54), 1 << 54),
+        (np.float32(1 << 54), Fraction(1 << 54)),
+        (np.float32(1 << 54), 1 << 54),
+        (1 << 54, np.float64(1 << 54)),
+        (1 << 54, np.float32(1 << 54)),
+    ):
+        attr_fwd = {"capacity": cap, "flow": 0}
+        attr_rev = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(attr_fwd, attr_rev, push) is True
+        assert isinstance(attr_fwd["flow"], (Integral, Fraction))
+        assert isinstance(attr_rev["flow"], (Integral, Fraction))
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction(1 << 54)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-(1 << 54))
+        assert _augment_residual_edge(attr_rev, attr_fwd, 1) is False
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction((1 << 54) - 1)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-((1 << 54) - 1))
+
+    # Narrow float32 at 1 << 25 mixed with exact int/Fraction also preserves exact reverse cancel.
+    for cap, push in (
+        (np.float32(1 << 25), Fraction(1 << 25)),
+        (np.float32(1 << 25), 1 << 25),
+        (1 << 25, np.float32(1 << 25)),
+    ):
+        attr_fwd = {"capacity": cap, "flow": 0}
+        attr_rev = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(attr_fwd, attr_rev, push) is True
+        assert _augment_residual_edge(attr_rev, attr_fwd, 1) is False
+        assert _exact_fraction(attr_fwd["flow"]) == Fraction((1 << 25) - 1)
+        assert _exact_fraction(attr_rev["flow"]) == Fraction(-((1 << 25) - 1))
+
+
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+@pytest.mark.parametrize("cap_kind", ["float", "np_float64", "np_float32", "int_cap"])
+def test_flow_saturated_large_float_reverse_cancel_conservation(flow_func, cap_kind):
+    if cap_kind.startswith("np_"):
+        np = pytest.importorskip("numpy")
+    if cap_kind == "float":
+        cap_sa, cap_ab, cap_bt = Fraction(1 << 54), float(1 << 54), Fraction(1 << 54)
+    elif cap_kind == "np_float64":
+        cap_sa, cap_ab, cap_bt = (
+            Fraction(1 << 54),
+            np.float64(1 << 54),
+            Fraction(1 << 54),
+        )
+    elif cap_kind == "np_float32":
+        cap_sa, cap_ab, cap_bt = (
+            Fraction(1 << 54),
+            np.float32(1 << 54),
+            Fraction(1 << 54),
+        )
+    else:
+        cap_sa, cap_ab, cap_bt = float(1 << 54), 1 << 54, float(1 << 54)
+
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": cap_sa}),
+            ("a", "b", {"capacity": cap_ab}),
+            ("b", "t", {"capacity": cap_bt}),
+            ("s", "x", {"capacity": 1}),
+            ("x", "b", {"capacity": 1}),
+            ("a", "y", {"capacity": 1}),
+            ("y", "t", {"capacity": 1}),
+        ]
+    )
+    R = flow_func(G, "s", "t")
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["a"]["b"]) == Fraction((1 << 54) - 1)
+    assert _exact_fraction(fd["s"]["x"]) == Fraction(1)
+    assert _exact_fraction(fd["a"]["y"]) == Fraction(1)
+    for node in G:
+        if node in ("s", "t"):
+            continue
+        inflow = sum(_exact_fraction(fd[u][node]) for u in G.predecessors(node))
+        outflow = sum(_exact_fraction(fd[node][v]) for v in G.successors(node))
+        assert inflow == outflow
+
+
+def test_minimum_cut_prebuilt_residual_narrow_float_precision():
+    np = pytest.importorskip("numpy")
+
+    cap_sa = (1 << 25) - 1
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": cap_sa}),
+            ("a", "d", {"capacity": np.float32(1 << 25)}),
+            ("d", "t", {"capacity": np.float32(1 << 25)}),
+        ]
+    )
+    R_raw = nx.DiGraph()
+    for u, v, d in G.edges(data=True):
+        R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+        R_raw.add_edge(v, u, capacity=0, flow=0)
+    R_raw.graph["inf"] = 1 << 27
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cut_val, part = nx.minimum_cut(
+            G, "s", "t", residual=R_raw, flow_func=preflow_push
+        )
+    assert cut_val == cap_sa
+    assert part == ({"s"}, {"a", "d", "t"})
+    cut_cap = sum(G[u][v]["capacity"] for u, v in compute_cutset(G, part))
+    assert cut_cap == cut_val
+
+
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+@pytest.mark.parametrize(
+    ("big_cap", "extra_cap"),
+    [
+        pytest.param(1 << 54, 0.5, id="int_and_small_float"),
+        pytest.param(1 << 54, float(1 << 54), id="int_and_large_float"),
+        pytest.param(Fraction(1 << 54), 0.5, id="fraction_and_small_float"),
+        pytest.param(1 << 53, 0.5, id="int_2p53_and_small_float"),
+        pytest.param(1 << 52, 0.5, id="int_2p52_and_small_float"),
+        pytest.param(Fraction(1 << 52), 0.5, id="fraction_2p52_and_small_float"),
+        pytest.param(100, float(1 << 54), id="small_int_and_large_float"),
+        pytest.param(1 << 54, 1e308, id="int_and_huge_float"),
+    ],
+)
+def test_flow_infinite_edge_large_exact_mixed_float_conservation(
+    flow_func, big_cap, extra_cap
+):
+    G = nx.DiGraph(
+        [
+            ("s", "x", {"capacity": 1}),
+            ("x", "b", {"capacity": 1}),
+            ("s", "b"),  # default infinite capacity
+            ("b", "t", {"capacity": big_cap}),
+            ("u", "v", {"capacity": extra_cap}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        R = flow_func(G, "s", "t")
+    expected = Fraction(big_cap)
+    assert _exact_fraction(R.graph["flow_value"]) == expected
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["b"]["t"]) == expected
+    for node in G:
+        if node in ("s", "t"):
+            continue
+        inflow = sum(_exact_fraction(fd[u][node]) for u in G.predecessors(node))
+        outflow = sum(_exact_fraction(fd[node][v]) for v in G.successors(node))
+        assert inflow == outflow
+    assert isinstance(R.graph["inf"], (Integral, Fraction))
+
+
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+def test_flow_infinite_edge_large_exact_mixed_numpy_float64_huge_no_warning(flow_func):
+    np = pytest.importorskip("numpy")
+
+    big_cap = 1 << 54
+    G = nx.DiGraph(
+        [
+            ("s", "x", {"capacity": 1}),
+            ("x", "b", {"capacity": 1}),
+            ("s", "b"),  # default infinite capacity
+            ("b", "t", {"capacity": big_cap}),
+            ("u", "v", {"capacity": np.float64(1e308)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t")
+    expected = Fraction(big_cap)
+    assert _exact_fraction(R.graph["flow_value"]) == expected
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["b"]["t"]) == expected
+    for node in G:
+        if node in ("s", "t"):
+            continue
+        inflow = sum(_exact_fraction(fd[u][node]) for u in G.predecessors(node))
+        outflow = sum(_exact_fraction(fd[node][v]) for v in G.successors(node))
+        assert inflow == outflow
+    assert isinstance(R.graph["inf"], (Integral, Fraction))
+
+
+@pytest.mark.parametrize(
+    "flow_func",
+    [preflow_push, edmonds_karp, dinitz, shortest_augmenting_path, boykov_kolmogorov],
+)
+def test_flow_large_int_float_mixed_numpy_float16_no_warning(flow_func):
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1 << 54}),
+            ("a", "b", {"capacity": float(1 << 54)}),
+            ("b", "t", {"capacity": np.float16(100.0)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t")
+    assert R.graph["flow_value"] == 100.0
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(100)
+    assert _exact_fraction(fd["a"]["b"]) == Fraction(100)
+    assert _exact_fraction(fd["b"]["t"]) == Fraction(100)
+
+
 class TestCutoff:
     def test_cutoff(self):
         k = 5

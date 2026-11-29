@@ -1,6 +1,10 @@
 """Functions for detecting communities based on modularity."""
 
+import math
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation, Overflow
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.community.quality import modularity
@@ -10,6 +14,21 @@ __all__ = [
     "greedy_modularity_communities",
     "naive_greedy_modularity_communities",
 ]
+
+
+def _is_finite(val):
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    if isinstance(val, (Integral, Fraction)):
+        return True
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return True
+
+
+def _is_finite_nonzero(val):
+    return _is_finite(val) and val != 0
 
 
 def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
@@ -73,45 +92,78 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
     N = G.number_of_nodes()
 
     # Count edges (or the sum of edge-weights for weighted graphs)
-    m = G.size(weight)
-    if m == 0:
+    try:
+        m = G.size(weight)
+    except (InvalidOperation, Overflow, OverflowError):
         yield {n: frozenset([n]) for n in G}.values()
         return
-    q0 = 1 / m
+    if not _is_finite_nonzero(m):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
+    try:
+        q0 = 1 / m
+    except (OverflowError, ZeroDivisionError, InvalidOperation, Overflow):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
+    if not _is_finite_nonzero(q0):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
 
-    node_to_idx = {node: i for i, node in enumerate(G)}
+    try:
+        ordered_nodes = sorted(G)
+    except TypeError:
+        ordered_nodes = list(G)
+    node_to_idx = {node: i for i, node in enumerate(ordered_nodes)}
 
     # Calculate degrees (notation from the papers)
     # a : the fraction of (weighted) out-degree for each node
     # b : the fraction of (weighted) in-degree for each node
-    if directed:
-        a = {
-            node_to_idx[node]: deg_out * q0
-            for node, deg_out in G.out_degree(weight=weight)
-        }
-        b = {
-            node_to_idx[node]: deg_in * q0
-            for node, deg_in in G.in_degree(weight=weight)
-        }
-    else:
-        a = b = {
-            node_to_idx[node]: deg * q0 * 0.5 for node, deg in G.degree(weight=weight)
-        }
+    try:
+        if directed:
+            a = {
+                node_to_idx[node]: deg_out * q0
+                for node, deg_out in G.out_degree(weight=weight)
+            }
+            b = {
+                node_to_idx[node]: deg_in * q0
+                for node, deg_in in G.in_degree(weight=weight)
+            }
+        else:
+            a = b = {
+                node_to_idx[node]: deg * q0 / 2 for node, deg in G.degree(weight=weight)
+            }
+    except (InvalidOperation, Overflow, OverflowError):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
+    if not (
+        all(_is_finite(val) for val in a.values())
+        and (a is b or all(_is_finite(val) for val in b.values()))
+    ):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
 
     # this preliminary step collects the edge weights for each node pair
     # It handles multigraph and digraph and works fine for graph.
-    dq_dict = defaultdict(lambda: defaultdict(float))
-    for u, v, wt in G.edges(data=weight, default=1):
-        if u == v:
-            continue
-        iu, iv = node_to_idx[u], node_to_idx[v]
-        dq_dict[iu][iv] += wt
-        dq_dict[iv][iu] += wt
+    dq_dict = defaultdict(lambda: defaultdict(int))
+    try:
+        for u, v, wt in G.edges(data=weight, default=1):
+            if u == v:
+                continue
+            iu, iv = node_to_idx[u], node_to_idx[v]
+            dq_dict[iu][iv] += wt
+            dq_dict[iv][iu] += wt
 
-    # now scale and subtract the expected edge-weights term
-    for u, nbrdict in dq_dict.items():
-        for v, wt in nbrdict.items():
-            dq_dict[u][v] = q0 * wt - resolution * (a[u] * b[v] + b[u] * a[v])
+        # now scale and subtract the expected edge-weights term
+        for u, nbrdict in dq_dict.items():
+            for v, wt in nbrdict.items():
+                dq = q0 * wt - resolution * (a[u] * b[v] + b[u] * a[v])
+                if not _is_finite(dq):
+                    yield {n: frozenset([n]) for n in G}.values()
+                    return
+                dq_dict[u][v] = dq
+    except (InvalidOperation, Overflow, OverflowError):
+        yield {n: frozenset([n]) for n in G}.values()
+        return
 
     # Use -dq to get a max_heap instead of a min_heap
     # dq_heap holds a heap for each node's neighbors
@@ -122,7 +174,7 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
     H = MappedQueue([dq_heap[n].heap[0] for n in range(N) if len(dq_heap[n]) > 0])
 
     # Initialize single-node communities
-    communities = {i: frozenset([node]) for i, node in enumerate(G)}
+    communities = {node_to_idx[node]: frozenset([node]) for node in G}
     yield communities.values()
 
     # Merge the two communities that lead to the largest modularity

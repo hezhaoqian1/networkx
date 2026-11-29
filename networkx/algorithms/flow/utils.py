@@ -143,6 +143,9 @@ def build_residual_network(G, capacity):
     has_wide_float = False
     has_other_finite = False
     has_fraction = False
+    has_large_fraction = False
+    has_large_float = False
+    has_decimal = False
     single_narrow_type = None
     narrow_max_finite = None
     max_int_cap = 0
@@ -162,6 +165,8 @@ def build_residual_network(G, capacity):
             elif t_cap is float:
                 has_wide_float = True
                 has_other_finite = True
+                if cap > _EXACT_FLOAT_INT_LIMIT:
+                    has_large_float = True
                 finite_sum += cap
             else:
                 dtype = getattr(cap, "dtype", None)
@@ -182,7 +187,10 @@ def build_residual_network(G, capacity):
                         single_narrow_type = t_cap
                     elif single_narrow_type is not t_cap:
                         single_narrow_type = None
-                    narrow_sum += float(cap)
+                    cap_f = float(cap)
+                    if cap_f > _EXACT_FLOAT_INT_LIMIT:
+                        has_large_float = True
+                    narrow_sum += cap_f
                     if dtype.itemsize == 2:
                         narrow_max_finite = (
                             _FLOAT16_MAX
@@ -199,8 +207,14 @@ def build_residual_network(G, capacity):
                     has_other_finite = True
                     if isinstance(cap, float):
                         has_wide_float = True
+                        if cap > _EXACT_FLOAT_INT_LIMIT:
+                            has_large_float = True
                     elif isinstance(cap, Fraction):
                         has_fraction = True
+                        if cap > _EXACT_FLOAT_INT_LIMIT:
+                            has_large_fraction = True
+                    elif isinstance(cap, Decimal):
+                        has_decimal = True
                     elif isinstance(cap, Integral):
                         cap_i = int(cap)
                         if cap_i > max_int_cap:
@@ -211,8 +225,26 @@ def build_residual_network(G, capacity):
             finite_sum = finite_sum + narrow_sum
         except OverflowError:
             finite_sum = finite_sum + math.ceil(narrow_sum)
+    if (
+        not has_decimal
+        and (max_int_cap > 0 or has_fraction)
+        and (isinstance(finite_sum, float) or _is_non_builtin_float(finite_sum))
+        and _is_finite_number(finite_sum)
+        and (
+            float(finite_sum) >= _EXACT_FLOAT_INT_LIMIT / 3
+            or (
+                n_inf_edges
+                and (3 * (1 if G.is_directed() else 2) * n_inf_edges + 1)
+                * float(finite_sum)
+                >= _EXACT_FLOAT_INT_LIMIT
+            )
+        )
+    ):
+        fs_q = _to_fraction(finite_sum)
+        finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
     inf = 3 * finite_sum or 1
     promote_narrow_float = False
+    safe_bound = inf
     if has_fixed_int or has_narrow_float:
         edge_mult = 1 if G.is_directed() else 2
         safe_bound = (
@@ -231,28 +263,45 @@ def build_residual_network(G, capacity):
                 and single_narrow_type is not None
             ):
                 inf = single_narrow_type(inf)
-        if has_fixed_int or promote_narrow_float:
-            normalized = []
-            for u, v, cap in edge_list:
-                t_cap = type(cap)
-                if t_cap is not int and t_cap is not float:
-                    dtype = getattr(cap, "dtype", None)
-                    if dtype is not None:
-                        if has_fixed_int and dtype.kind == "u":
+    promote_large_float = (
+        has_large_float
+        and not has_decimal
+        and (max_int_cap > _EXACT_FLOAT_INT_LIMIT or has_large_fraction)
+    )
+    if has_fixed_int or promote_narrow_float or promote_large_float:
+        normalized = []
+        for u, v, cap in edge_list:
+            t_cap = type(cap)
+            if promote_large_float and (
+                t_cap is float
+                or isinstance(cap, float)
+                or (
+                    t_cap is not int
+                    and getattr(getattr(cap, "dtype", None), "kind", None) == "f"
+                )
+            ):
+                if _is_finite_number(cap) and float(cap) > _EXACT_FLOAT_INT_LIMIT:
+                    cap_q = _to_fraction(cap)
+                    cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
+                    t_cap = type(cap)
+            if t_cap is not int and t_cap is not float:
+                dtype = getattr(cap, "dtype", None)
+                if dtype is not None:
+                    if has_fixed_int and dtype.kind == "u":
+                        cap = int(cap)
+                    elif has_fixed_int and dtype.kind == "i":
+                        max_val = (1 << (8 * dtype.itemsize - 1)) - 1
+                        if safe_bound > max_val:
                             cap = int(cap)
-                        elif has_fixed_int and dtype.kind == "i":
-                            max_val = (1 << (8 * dtype.itemsize - 1)) - 1
-                            if safe_bound > max_val:
-                                cap = int(cap)
-                        elif (
-                            promote_narrow_float
-                            and dtype.kind == "f"
-                            and not isinstance(cap, float)
-                            and (has_fraction or getattr(dtype, "itemsize", 8) < 8)
-                        ):
-                            cap = float(cap)
-                normalized.append((u, v, cap))
-            edge_list = normalized
+                    elif (
+                        promote_narrow_float
+                        and dtype.kind == "f"
+                        and not isinstance(cap, float)
+                        and (has_fraction or getattr(dtype, "itemsize", 8) < 8)
+                    ):
+                        cap = float(cap)
+            normalized.append((u, v, cap))
+        edge_list = normalized
     if G.is_directed():
         for u, v, cap in edge_list:
             r = _min_residual(cap, inf)
@@ -687,6 +736,7 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 t_cap_rev = int
         cap_rev_is_int = t_cap_rev is int or isinstance(cap_rev, Integral)
     else:
+        t_cap_rev = None
         cap_rev_is_int = False
 
     # Promote narrow floats (e.g. np.float16/np.float32) losslessly to builtin
@@ -723,9 +773,10 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             t_flow = float
         if cap_rev_narrow:
             cap_rev = float(cap_rev)
+            t_cap_rev = float
 
-    # Exact Fraction path when mixing large Integral (above floating-point exact int
-    # limit) with non-Decimal floats/Fractions.
+    # Exact Fraction path when mixing large exact values (above floating-point
+    # exact int limit) with non-Decimal floats/Fractions.
     has_decimal = (
         isinstance(cap, Decimal)
         or isinstance(old_flow, Decimal)
@@ -746,6 +797,11 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         or (rev_is_int and abs(int(old_rev)) > exact_int_limit)
         or (flow_is_int and abs(int(flow)) > exact_int_limit)
         or (cap_rev_is_int and abs(int(cap_rev)) > exact_int_limit)
+        or (t_cap is Fraction and abs(cap) > exact_int_limit)
+        or (t_old is Fraction and abs(old_flow) > exact_int_limit)
+        or (t_rev is Fraction and abs(old_rev) > exact_int_limit)
+        or (t_flow is Fraction and abs(flow) > exact_int_limit)
+        or (t_cap_rev is Fraction and abs(cap_rev) > exact_int_limit)
     )
     if (
         has_large_int
@@ -770,7 +826,15 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 else:
                     template = old_flow if not old_is_int else flow
                     fwd_val, rev_val = _exact_int_pair_as_type(cap_i, template)
-                if cap_rev_is_int and not isinstance(rev_val, Integral):
+                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_i) > (
+                    exact_int_limit
+                    if _is_non_builtin_float(fwd_val)
+                    else _EXACT_FLOAT_INT_LIMIT
+                ):
+                    fwd_val, rev_val = cap_i, -cap_i
+                if (cap_rev_is_int or t_cap_rev is Fraction) and not isinstance(
+                    rev_val, (Integral, Fraction)
+                ):
                     rev_exact = False
                     cap_rev_q = _to_fraction(cap_rev)
                     if not _exceeds_float_max(
@@ -792,7 +856,16 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             else:
                 fwd_val = cap
                 rev_val = cap if cap == 0 else -cap
-                if cap_rev_is_int:
+                if not isinstance(fwd_val, (Integral, Fraction)) and abs(cap_q) > (
+                    exact_int_limit
+                    if _is_non_builtin_float(fwd_val)
+                    else _EXACT_FLOAT_INT_LIMIT
+                ):
+                    fwd_val = cap_q.numerator if cap_q.denominator == 1 else cap_q
+                    rev_val = -fwd_val
+                if (cap_rev_is_int or t_cap_rev is Fraction) and not isinstance(
+                    rev_val, (Integral, Fraction)
+                ):
                     rev_exact = False
                     cap_rev_q = _to_fraction(cap_rev)
                     if not _exceeds_float_max(
@@ -824,7 +897,9 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                                 and not _exceeds_float_max(cap_rev_q + cap_q, -fwd_f)
                             ):
                                 rev_f = -fwd_f
-                                rem_rev = int(cap_rev) - rev_f
+                                rem_rev = (
+                                    int(cap_rev) if cap_rev_is_int else cap_rev
+                                ) - rev_f
                                 if (
                                     math.isfinite(rem_rev)
                                     and Fraction(rem_rev) == cap_rev_q + cap_q
@@ -873,7 +948,27 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                     and _to_fraction(new_flow) == exact_fwd
                     and _to_fraction(new_rev) == exact_rev
                 )
-                if precise and cap_is_int and not isinstance(new_flow, Integral):
+                if precise and not isinstance(new_flow, (Integral, Fraction)):
+                    limit = (
+                        exact_int_limit
+                        if _is_non_builtin_float(new_flow)
+                        else _EXACT_FLOAT_INT_LIMIT
+                    )
+                    if abs(exact_fwd) > limit:
+                        precise = False
+                if precise and not isinstance(new_rev, (Integral, Fraction)):
+                    limit = (
+                        exact_int_limit
+                        if _is_non_builtin_float(new_rev)
+                        else _EXACT_FLOAT_INT_LIMIT
+                    )
+                    if abs(exact_rev) > limit:
+                        precise = False
+                if (
+                    precise
+                    and (cap_is_int or t_cap is Fraction)
+                    and not isinstance(new_flow, (Integral, Fraction))
+                ):
                     if _exceeds_float_max(cap, new_flow) or _exceeds_float_max(
                         cap_q - exact_fwd, new_flow
                     ):
@@ -883,7 +978,11 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                         precise = _is_finite_number(rem_fwd) and _to_fraction(
                             rem_fwd
                         ) == (cap_q - exact_fwd)
-                if precise and cap_rev_is_int and not isinstance(new_rev, Integral):
+                if (
+                    precise
+                    and (cap_rev_is_int or t_cap_rev is Fraction)
+                    and not isinstance(new_rev, (Integral, Fraction))
+                ):
                     cap_rev_q = _to_fraction(cap_rev)
                     if _exceeds_float_max(cap_rev, new_rev) or _exceeds_float_max(
                         cap_rev_q - exact_rev, new_rev
@@ -924,28 +1023,30 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 and rev_f is not None
                 and math.isfinite(fwd_f)
                 and math.isfinite(rev_f)
+                and abs(exact_fwd) <= _EXACT_FLOAT_INT_LIMIT
+                and abs(exact_rev) <= _EXACT_FLOAT_INT_LIMIT
                 and Fraction(fwd_f) == exact_fwd
                 and Fraction(rev_f) == exact_rev
             ):
                 use_float = True
-                if cap_is_int:
+                if cap_is_int or t_cap is Fraction:
                     if _exceeds_float_max(cap, fwd_f) or _exceeds_float_max(
                         cap_q - exact_fwd, fwd_f
                     ):
                         use_float = False
                     else:
-                        rem_fwd = int(cap) - fwd_f
+                        rem_fwd = (int(cap) if cap_is_int else cap) - fwd_f
                         use_float = math.isfinite(rem_fwd) and (
                             Fraction(rem_fwd) == cap_q - exact_fwd
                         )
-                if use_float and cap_rev_is_int:
+                if use_float and (cap_rev_is_int or t_cap_rev is Fraction):
                     cap_rev_q = _to_fraction(cap_rev)
                     if _exceeds_float_max(cap_rev, rev_f) or _exceeds_float_max(
                         cap_rev_q - exact_rev, rev_f
                     ):
                         use_float = False
                     else:
-                        rem_rev = int(cap_rev) - rev_f
+                        rem_rev = (int(cap_rev) if cap_rev_is_int else cap_rev) - rev_f
                         use_float = math.isfinite(rem_rev) and (
                             Fraction(rem_rev) == cap_rev_q - exact_rev
                         )

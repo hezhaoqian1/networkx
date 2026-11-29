@@ -1,3 +1,6 @@
+from decimal import Decimal, Overflow, localcontext
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
@@ -421,3 +424,179 @@ def test_greedy_modularity_communities_nan_and_inf_weights():
     res_inf = greedy_modularity_communities(G_inf, weight="weight")
     assert len(res_inf) == len(G_inf)
     assert set(res_inf) == {frozenset([n]) for n in G_inf}
+
+
+def test_greedy_modularity_communities_comparable_tie_break_order():
+    G = nx.Graph([(4, 3), (3, 2), (2, 1), (1, 0)])
+    assert greedy_modularity_communities(G) == [frozenset({0, 1, 2}), frozenset({3, 4})]
+
+    D = nx.DiGraph([(4, 3), (3, 2), (2, 1), (1, 0)])
+    assert greedy_modularity_communities(D) == [frozenset({0, 1, 2}), frozenset({3, 4})]
+
+    MG = nx.MultiGraph([(4, 3), (3, 2), (2, 1), (1, 0)])
+    assert greedy_modularity_communities(MG) == [
+        frozenset({0, 1, 2}),
+        frozenset({3, 4}),
+    ]
+
+    # Equal-length community tie order preserves graph node insertion order
+    G_eq = nx.Graph([(3, 2), (1, 0)])
+    assert greedy_modularity_communities(G_eq) == [
+        frozenset({2, 3}),
+        frozenset({0, 1}),
+    ]
+
+
+def test_greedy_modularity_communities_mixed_nonfinite_weights():
+    # 9-node graph mixing an inf weight edge with finite 1.0 edges previously
+    # caused NaN and 0.0 priorities to coexist in MappedQueue and raise KeyError.
+    for bad_weight in (float("inf"), float("-inf"), float("nan")):
+        G = nx.complete_graph(9)
+        for _, _, d in G.edges(data=True):
+            d["weight"] = 1.0
+        G[0][1]["weight"] = bad_weight
+        res = greedy_modularity_communities(G, weight="weight")
+        assert res == [frozenset({n}) for n in G]
+        assert all(isinstance(c, frozenset) for c in res)
+
+    for bad_dec in (
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+    ):
+        G_dec = nx.complete_graph(4)
+        for _, _, d in G_dec.edges(data=True):
+            d["weight"] = Decimal("1")
+        G_dec[0][1]["weight"] = bad_dec
+        res_dec = greedy_modularity_communities(G_dec, weight="weight")
+        assert res_dec == [frozenset({n}) for n in G_dec]
+        assert all(isinstance(c, frozenset) for c in res_dec)
+
+
+def test_greedy_modularity_communities_subnormal_and_overflow_weights():
+    from networkx.algorithms.community.modularity_max import (
+        _greedy_modularity_communities_generator,
+    )
+
+    for G in (nx.complete_graph(3), nx.path_graph(4), nx.DiGraph([(0, 1), (1, 2)])):
+        for _, _, d in G.edges(data=True):
+            d["weight"] = 1e-320
+        steps = list(_greedy_modularity_communities_generator(G, weight="weight"))
+        assert len(steps) == 1
+        res = greedy_modularity_communities(G, weight="weight")
+        assert res == [frozenset({n}) for n in G]
+        assert all(isinstance(c, frozenset) for c in res)
+
+    # Tiny Decimal weights where 1 / m overflows to Infinity (or raises Overflow)
+    G_dec = nx.complete_graph(3)
+    for _, _, d in G_dec.edges(data=True):
+        d["weight"] = Decimal("1e-1000005")
+    res_dec = greedy_modularity_communities(G_dec, weight="weight")
+    assert res_dec == [frozenset({n}) for n in G_dec]
+    with localcontext() as ctx:
+        ctx.traps[Overflow] = True
+        res_dec_trapped = greedy_modularity_communities(G_dec, weight="weight")
+    assert res_dec_trapped == [frozenset({n}) for n in G_dec]
+
+    # Mixed-sign weights with finite m and q0 where deg * q0 overflows to inf
+    G_deg_overflow = nx.Graph(
+        [
+            (0, 1, {"weight": 10.0}),
+            (1, 2, {"weight": -10.0}),
+            (2, 0, {"weight": 1e-308}),
+            (0, 3, {"weight": 1e-308}),
+        ]
+    )
+    steps_deg = list(
+        _greedy_modularity_communities_generator(G_deg_overflow, weight="weight")
+    )
+    assert len(steps_deg) == 1
+    res_deg = greedy_modularity_communities(G_deg_overflow, weight="weight")
+    assert res_deg == [frozenset({n}) for n in G_deg_overflow]
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_greedy_modularity_communities_decimal_and_fraction_weights(graph_cls):
+    edges = [
+        (0, 1, "2.5"),
+        (1, 2, "2.5"),
+        (2, 0, "2.5"),
+        (2, 3, "0.25"),
+        (3, 4, "2.5"),
+        (4, 5, "2.5"),
+        (5, 3, "2.5"),
+    ]
+    G_flt = graph_cls([(u, v, {"weight": float(w)}) for u, v, w in edges])
+    G_dec = graph_cls([(u, v, {"weight": Decimal(w)}) for u, v, w in edges])
+    G_frac = graph_cls([(u, v, {"weight": Fraction(w)}) for u, v, w in edges])
+
+    expected = greedy_modularity_communities(G_flt, weight="weight")
+    assert set(expected) == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+    assert greedy_modularity_communities(G_dec, weight="weight") == expected
+    assert greedy_modularity_communities(G_frac, weight="weight") == expected
+
+
+def test_greedy_modularity_communities_decimal_deg_and_dq_overflow():
+    from networkx.algorithms.community.modularity_max import (
+        _greedy_modularity_communities_generator,
+    )
+
+    # Mixed-sign Decimal weights with finite m and q0 where deg * q0 overflows.
+    G_deg_overflow = nx.Graph(
+        [
+            (0, 1, {"weight": Decimal("1e500000")}),
+            (2, 3, {"weight": Decimal("-1e500000")}),
+            (4, 5, {"weight": Decimal("1e-500001")}),
+        ]
+    )
+    expected_deg = [frozenset({n}) for n in G_deg_overflow]
+    assert (
+        len(
+            list(
+                _greedy_modularity_communities_generator(
+                    G_deg_overflow, weight="weight"
+                )
+            )
+        )
+        == 1
+    )
+    assert (
+        greedy_modularity_communities(G_deg_overflow, weight="weight") == expected_deg
+    )
+    with localcontext() as ctx:
+        ctx.traps[Overflow] = True
+        assert (
+            greedy_modularity_communities(G_deg_overflow, weight="weight")
+            == expected_deg
+        )
+
+    # Mixed-sign Decimal weights where a and b stay finite but a[u] * b[v] overflows in dq_dict.
+    for graph_cls in (nx.Graph, nx.DiGraph):
+        G_dq_overflow = graph_cls(
+            [
+                (0, 1, {"weight": Decimal("1e500001")}),
+                (2, 3, {"weight": Decimal("-1e500001")}),
+                (4, 5, {"weight": Decimal("1")}),
+            ]
+        )
+        expected_dq = [frozenset({n}) for n in G_dq_overflow]
+        assert (
+            len(
+                list(
+                    _greedy_modularity_communities_generator(
+                        G_dq_overflow, weight="weight"
+                    )
+                )
+            )
+            == 1
+        )
+        assert (
+            greedy_modularity_communities(G_dq_overflow, weight="weight") == expected_dq
+        )
+        with localcontext() as ctx:
+            ctx.traps[Overflow] = True
+            assert (
+                greedy_modularity_communities(G_dq_overflow, weight="weight")
+                == expected_dq
+            )

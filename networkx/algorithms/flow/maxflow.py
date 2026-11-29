@@ -9,7 +9,7 @@ from .dinitz_alg import dinitz
 from .edmondskarp import edmonds_karp
 from .preflowpush import preflow_push
 from .shortestaugmentingpath import shortest_augmenting_path
-from .utils import build_flow_dict
+from .utils import _lt_residual, build_flow_dict
 
 # Define the default flow function for computing maximum flow.
 default_flow_func = preflow_push
@@ -536,7 +536,9 @@ def minimum_cut(flowG, _s, _t, capacity="capacity", flow_func=None, **kwargs):
         next_layer = []
         for v in queue:
             for u, attr in R_pred[v].items():
-                if u not in non_reachable and attr["flow"] < attr["capacity"]:
+                if u not in non_reachable and _lt_residual(
+                    attr["flow"], attr["capacity"]
+                ):
                     non_reachable.add(u)
                     next_layer.append(u)
         queue = next_layer
