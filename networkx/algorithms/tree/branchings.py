@@ -29,6 +29,8 @@ This implementation is based on:
 # }
 import string
 from dataclasses import dataclass, field
+from decimal import Decimal
+from numbers import Integral
 from operator import itemgetter
 from queue import PriorityQueue
 
@@ -57,6 +59,12 @@ STYLES = {
 }
 
 INF = float("inf")
+
+
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
 
 
 @py_random_state(1)
@@ -179,13 +187,15 @@ def greedy_branching(G, attr="weight", default=1, kind="max", seed=None):
     return B
 
 
-@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
-def maximum_branching(
+def _edmonds_branching(
     G,
     attr="weight",
     default=1,
     preserve_attrs=False,
     partition=None,
+    *,
+    kind="max",
+    require_positive=True,
 ):
     #######################################
     ### Data Structure Helper Functions ###
@@ -219,7 +229,7 @@ def maximum_branching(
         if key in edge_index:
             uu, vv, _ = edge_index[key]
             if (u != uu) or (v != vv):
-                raise Exception(f"Key {key!r} is already in use.")
+                raise nx.NetworkXException(f"Key {key!r} is already in use.")
 
         G.add_edge(u, v, key, **d)
         edge_index[key] = (u, v, G.succ[u][v][key])
@@ -262,11 +272,62 @@ def maximum_branching(
 
     # A dict to reliably track mutations to the edges using the key of the edge.
     G_edge_index = {}
+    orig_weights = {}
+    orig_keys = {}
+    included_targets = set()
+    is_multigraph = G_original.is_multigraph()
+    edge_iter = (
+        G_original.edges(keys=True, data=True)
+        if is_multigraph
+        else G_original.edges(data=True)
+    )
     # Each edge is given an arbitrary numerical key
-    for key, (u, v, data) in enumerate(G_original.edges(data=True)):
-        d = {attr: data.get(attr, default)}
+    for key, edge in enumerate(edge_iter):
+        if is_multigraph:
+            u, v, orig_key, data = edge
+        else:
+            u, v, data = edge
 
-        if data.get(partition) is not None:
+        is_included = (
+            partition is not None and data.get(partition) == nx.EdgePartition.INCLUDED
+        )
+        if u == v and not is_included:
+            continue
+
+        orig_w = data.get(attr, default)
+        if _is_nan(orig_w):
+            if is_included:
+                raise ValueError(
+                    f"NaN found as an included edge weight on edge {(u, v)!r}."
+                )
+            continue
+
+        if is_included:
+            if v in included_targets:
+                raise nx.NetworkXException(
+                    f"Node {v!r} cannot have more than one included incoming edge."
+                )
+            included_targets.add(v)
+
+        orig_weights[key] = orig_w
+        if is_multigraph:
+            orig_keys[key] = orig_key
+
+        t = type(orig_w)
+        if t is int or t is float:
+            work_w = orig_w
+        elif isinstance(orig_w, Integral) or (
+            getattr(getattr(orig_w, "dtype", None), "kind", None) == "b"
+        ):
+            work_w = int(orig_w)
+        else:
+            work_w = orig_w
+        if kind == "min":
+            work_w = -work_w
+
+        d = {attr: work_w}
+
+        if partition is not None and data.get(partition) is not None:
             d[partition] = data.get(partition)
 
         if preserve_attrs:
@@ -343,19 +404,27 @@ def maximum_branching(
         max_weight = -INF
         for u, _, key, data in G.in_edges(v, data=True, keys=True):
             # Skip excluded edges
-            if data.get(partition) == nx.EdgePartition.EXCLUDED:
+            if (
+                partition is not None
+                and data.get(partition) == nx.EdgePartition.EXCLUDED
+            ):
                 continue
 
             new_weight = data[attr]
+            if _is_nan(new_weight):
+                continue
 
             # Return the included edge
-            if data.get(partition) == nx.EdgePartition.INCLUDED:
+            if (
+                partition is not None
+                and data.get(partition) == nx.EdgePartition.INCLUDED
+            ):
                 max_weight = new_weight
                 edge = (u, v, key, new_weight, data)
                 break
 
             # Find the best open edge
-            if new_weight > max_weight:
+            if edge is None or new_weight > max_weight:
                 max_weight = new_weight
                 edge = (u, v, key, new_weight, data)
 
@@ -396,11 +465,19 @@ def maximum_branching(
             # We cannot remove an included edge, even if it is the
             # minimum edge in the circuit
             Q_incoming_weight[v] = w
-            if data.get(partition) == nx.EdgePartition.INCLUDED:
+            if (
+                partition is not None
+                and data.get(partition) == nx.EdgePartition.INCLUDED
+            ):
                 continue
-            if w < minweight:
+            if minedge is None or w < minweight:
                 minweight = w
                 minedge = edge_key
+
+        if minedge is None:
+            raise nx.NetworkXException(
+                "Cannot find a branching with the given partition."
+            )
 
         circuits.append(Q_edges)
         minedge_circuit.append(minedge)
@@ -425,9 +502,15 @@ def maximum_branching(
             else:
                 if v in Q_incoming_weight:
                     # Incoming edge to the circuit.
-                    # Update it's weight
+                    # Update its weight
                     w = data[attr]
-                    w += minweight - Q_incoming_weight[v]
+                    q_in = Q_incoming_weight[v]
+                    if minweight == q_in:
+                        pass
+                    elif w == q_in:
+                        w = minweight
+                    else:
+                        w = w + (minweight - q_in)
                     dd = data.copy()
                     dd[attr] = w
                     new_edges.append((u, new_node, key, dd))
@@ -464,7 +547,7 @@ def maximum_branching(
             The edges for which to check if `u` is a root of.
         """
         if u not in G:
-            raise Exception(f"{u!r} not in G")
+            raise nx.NetworkXException(f"{u!r} not in G")
 
         for v in G.pred[u]:
             for edgekey in G.pred[u][v]:
@@ -506,13 +589,15 @@ def maximum_branching(
 
         # There might be no desired edge if all edges are excluded or
         # v is the last node to be added to B, the ultimate root of the branching
-        if desired_edge is not None and desired_edge_weight > 0:
+        if desired_edge is not None and (
+            not require_positive or desired_edge_weight > 0
+        ):
             u = desired_edge[0]
             # Flag adding the edge will create a circuit before merging the two
             # connected components of u and v in B
             circuit = uf[u] == uf[v]
             dd = {attr: desired_edge_weight}
-            if desired_edge[4].get(partition) is not None:
+            if partition is not None and desired_edge[4].get(partition) is not None:
                 dd[partition] = desired_edge[4].get(partition)
 
             edmonds_add_edge(B, B_edge_index, u, v, desired_edge[2], **dd)
@@ -563,7 +648,9 @@ def maximum_branching(
         if isroot:
             minedge = minedge_circuit[level]
             if minedge is None:
-                raise Exception
+                raise nx.NetworkXException(
+                    "Cannot find a branching with the given partition."
+                )
 
             # Remove the edge in the cycle with minimum weight
             edges.remove(minedge)
@@ -583,21 +670,26 @@ def maximum_branching(
                 if v == target:
                     break
             else:
-                raise Exception("Couldn't find edge incoming to merged node.")
+                raise nx.NetworkXException(
+                    "Couldn't find edge incoming to merged node."
+                )
 
             edges.remove(edgekey)
 
     H.add_nodes_from(G_original)
     for edgekey in edges:
         u, v, d = graphs[0][1][edgekey]
-        dd = {attr: d[attr]}
+        dd = {attr: orig_weights[edgekey]}
 
         if preserve_attrs:
             for key, value in d.items():
-                if key not in [attr, candidate_attr]:
+                if key not in (attr, candidate_attr):
                     dd[key] = value
 
-        H.add_edge(u, v, **dd)
+        if is_multigraph:
+            H.add_edge(u, v, key=orig_keys[edgekey], **dd)
+        else:
+            H.add_edge(u, v, **dd)
 
     ###################
     ### END STEP I3 ###
@@ -606,28 +698,41 @@ def maximum_branching(
     return H
 
 
-@nx._dispatchable(preserve_edge_attrs=True, mutates_input=True, returns_graph=True)
+@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
+def maximum_branching(
+    G,
+    attr="weight",
+    default=1,
+    preserve_attrs=False,
+    partition=None,
+):
+    return _edmonds_branching(
+        G,
+        attr=attr,
+        default=default,
+        preserve_attrs=preserve_attrs,
+        partition=partition,
+        kind="max",
+        require_positive=True,
+    )
+
+
+@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
 def minimum_branching(
     G, attr="weight", default=1, preserve_attrs=False, partition=None
 ):
-    for _, _, d in G.edges(data=True):
-        d[attr] = -d.get(attr, default)
-    nx._clear_cache(G)
-
-    B = maximum_branching(G, attr, default, preserve_attrs, partition)
-
-    for _, _, d in G.edges(data=True):
-        d[attr] = -d.get(attr, default)
-    nx._clear_cache(G)
-
-    for _, _, d in B.edges(data=True):
-        d[attr] = -d.get(attr, default)
-    nx._clear_cache(B)
-
-    return B
+    return _edmonds_branching(
+        G,
+        attr=attr,
+        default=default,
+        preserve_attrs=preserve_attrs,
+        partition=partition,
+        kind="min",
+        require_positive=True,
+    )
 
 
-@nx._dispatchable(preserve_edge_attrs=True, mutates_input=True, returns_graph=True)
+@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
 def minimal_branching(
     G, /, *, attr="weight", default=1, preserve_attrs=False, partition=None
 ):
@@ -661,71 +766,30 @@ def minimal_branching(
     B : (multi)digraph-like
         A minimal branching.
     """
-    max_weight = -INF
-    min_weight = INF
-    for _, _, w in G.edges(data=attr, default=default):
-        if w > max_weight:
-            max_weight = w
-        if w < min_weight:
-            min_weight = w
-
-    for _, _, d in G.edges(data=True):
-        # Transform the weights so that the minimum weight is larger than
-        # the difference between the max and min weights. This is important
-        # in order to prevent the edge weights from becoming negative during
-        # computation
-        d[attr] = max_weight + 1 + (max_weight - min_weight) - d.get(attr, default)
-    nx._clear_cache(G)
-
-    B = maximum_branching(G, attr, default, preserve_attrs, partition)
-
-    # Reverse the weight transformations
-    for _, _, d in G.edges(data=True):
-        d[attr] = max_weight + 1 + (max_weight - min_weight) - d.get(attr, default)
-    nx._clear_cache(G)
-
-    for _, _, d in B.edges(data=True):
-        d[attr] = max_weight + 1 + (max_weight - min_weight) - d.get(attr, default)
-    nx._clear_cache(B)
-
-    return B
+    return _edmonds_branching(
+        G,
+        attr=attr,
+        default=default,
+        preserve_attrs=preserve_attrs,
+        partition=partition,
+        kind="min",
+        require_positive=False,
+    )
 
 
-@nx._dispatchable(preserve_edge_attrs=True, mutates_input=True, returns_graph=True)
+@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
 def maximum_spanning_arborescence(
     G, attr="weight", default=1, preserve_attrs=False, partition=None
 ):
-    # In order to use the same algorithm is the maximum branching, we need to adjust
-    # the weights of the graph. The branching algorithm can choose to not include an
-    # edge if it doesn't help find a branching, mainly triggered by edges with negative
-    # weights.
-    #
-    # To prevent this from happening while trying to find a spanning arborescence, we
-    # just have to tweak the edge weights so that they are all positive and cannot
-    # become negative during the branching algorithm, find the maximum branching and
-    # then return them to their original values.
-
-    min_weight = INF
-    max_weight = -INF
-    for _, _, w in G.edges(data=attr, default=default):
-        if w < min_weight:
-            min_weight = w
-        if w > max_weight:
-            max_weight = w
-
-    for _, _, d in G.edges(data=True):
-        d[attr] = d.get(attr, default) - min_weight + 1 - (min_weight - max_weight)
-    nx._clear_cache(G)
-
-    B = maximum_branching(G, attr, default, preserve_attrs, partition)
-
-    for _, _, d in G.edges(data=True):
-        d[attr] = d.get(attr, default) + min_weight - 1 + (min_weight - max_weight)
-    nx._clear_cache(G)
-
-    for _, _, d in B.edges(data=True):
-        d[attr] = d.get(attr, default) + min_weight - 1 + (min_weight - max_weight)
-    nx._clear_cache(B)
+    B = _edmonds_branching(
+        G,
+        attr=attr,
+        default=default,
+        preserve_attrs=preserve_attrs,
+        partition=partition,
+        kind="max",
+        require_positive=False,
+    )
 
     if not is_arborescence(B):
         raise nx.NetworkXException("No maximum spanning arborescence in G.")
@@ -733,7 +797,7 @@ def maximum_spanning_arborescence(
     return B
 
 
-@nx._dispatchable(preserve_edge_attrs=True, mutates_input=True, returns_graph=True)
+@nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
 def minimum_spanning_arborescence(
     G, attr="weight", default=1, preserve_attrs=False, partition=None
 ):
@@ -882,10 +946,28 @@ class ArborescenceIterator:
         )
         if init_partition is not None:
             partition_dict = {}
-            for e in init_partition[0]:
-                partition_dict[e] = nx.EdgePartition.INCLUDED
-            for e in init_partition[1]:
-                partition_dict[e] = nx.EdgePartition.EXCLUDED
+            is_multigraph = self.G.is_multigraph()
+            for status, edge_list in (
+                (nx.EdgePartition.INCLUDED, init_partition[0]),
+                (nx.EdgePartition.EXCLUDED, init_partition[1]),
+            ):
+                for e in edge_list:
+                    if is_multigraph and len(e) == 2:
+                        u, v = e
+                        if self.G.has_edge(u, v):
+                            if (
+                                status == nx.EdgePartition.INCLUDED
+                                and len(self.G[u][v]) > 1
+                            ):
+                                raise nx.NetworkXError(
+                                    f"Ambiguous 2-tuple edge {e!r} in included "
+                                    "partition of a multigraph; specify a 3-tuple "
+                                    "(u, v, key)."
+                                )
+                            for k in self.G[u][v]:
+                                partition_dict[(u, v, k)] = status
+                    else:
+                        partition_dict[e] = status
             self.init_partition = ArborescenceIterator.Partition(0, partition_dict)
         else:
             self.init_partition = None
@@ -965,15 +1047,20 @@ class ArborescenceIterator:
         # create two new partitions with the data from the input partition dict
         p1 = self.Partition(0, partition.partition_dict.copy())
         p2 = self.Partition(0, partition.partition_dict.copy())
-        for e in partition_arborescence.edges:
+        edges = (
+            partition_arborescence.edges(keys=True)
+            if self.G.is_multigraph()
+            else partition_arborescence.edges()
+        )
+        for e in edges:
             # determine if the edge was open or included
             if e not in partition.partition_dict:
                 # This is an open edge
                 p1.partition_dict[e] = nx.EdgePartition.EXCLUDED
                 p2.partition_dict[e] = nx.EdgePartition.INCLUDED
 
-                self._write_partition(p1)
                 try:
+                    self._write_partition(p1)
                     p1_mst = self.method(
                         self.G,
                         self.weight,
@@ -1002,12 +1089,18 @@ class ArborescenceIterator:
             A Partition dataclass describing a partition on the edges of the
             graph.
         """
-        for u, v, d in self.G.edges(data=True):
-            if (u, v) in partition.partition_dict:
-                d[self.partition_key] = partition.partition_dict[(u, v)]
-            else:
-                d[self.partition_key] = nx.EdgePartition.OPEN
-        nx._clear_cache(self.G)
+        if self.G.is_multigraph():
+            for u, v, k, d in self.G.edges(keys=True, data=True):
+                if (u, v, k) in partition.partition_dict:
+                    d[self.partition_key] = partition.partition_dict[(u, v, k)]
+                else:
+                    d[self.partition_key] = nx.EdgePartition.OPEN
+        else:
+            for u, v, d in self.G.edges(data=True):
+                if (u, v) in partition.partition_dict:
+                    d[self.partition_key] = partition.partition_dict[(u, v)]
+                else:
+                    d[self.partition_key] = nx.EdgePartition.OPEN
 
         for n in self.G:
             included_count = 0
@@ -1017,12 +1110,19 @@ class ArborescenceIterator:
                     included_count += 1
                 elif d.get(self.partition_key) == nx.EdgePartition.EXCLUDED:
                     excluded_count += 1
+            if included_count > 1:
+                nx._clear_cache(self.G)
+                raise nx.NetworkXException(
+                    f"Node {n!r} cannot have more than one included incoming edge."
+                )
             # Check that if there is an included edges, all other incoming ones
             # are excluded. If not fix it!
             if included_count == 1 and excluded_count != self.G.in_degree(n) - 1:
                 for u, v, d in self.G.in_edges(nbunch=n, data=True):
                     if d.get(self.partition_key) != nx.EdgePartition.INCLUDED:
                         d[self.partition_key] = nx.EdgePartition.EXCLUDED
+
+        nx._clear_cache(self.G)
 
     def _clear_partition(self, G):
         """
@@ -1031,4 +1131,4 @@ class ArborescenceIterator:
         for u, v, d in G.edges(data=True):
             if self.partition_key in d:
                 del d[self.partition_key]
-        nx._clear_cache(self.G)
+        nx._clear_cache(G)
