@@ -1884,7 +1884,7 @@ class TestJohnsonAlgorithm(WeightedTestBase):
                     path_len = sum(
                         G[x][y]["weight"] for x, y in nx.utils.pairwise(path)
                     )
-                    assert path_len == pytest.approx(fw[u][v], abs=1e-14)
+                    assert path_len == pytest.approx(fw[u][v], rel=0, abs=1e-14)
 
     def test_johnson_decimal_neg_inf(self):
         G = nx.DiGraph(
@@ -1968,3 +1968,322 @@ class TestJohnsonAlgorithm(WeightedTestBase):
             1: {1: [1], 2: [1, 2]},
             2: {2: [2]},
         }
+
+    def test_johnson_finite_float_reweight_overflow_and_pos_inf_parity(self):
+        # Finite float64 reweighting w_e + h[u] - h[v] overflows to +inf.
+        G_ovf = nx.DiGraph()
+        G_ovf.add_weighted_edges_from(
+            [
+                (0, 1, -1e308),
+                (2, 1, 1.5e308),
+                (2, 3, 0.5e308),
+                (3, 1, 0.5e308),
+            ]
+        )
+        assert nx.johnson(G_ovf)[2][1] == [2, 3, 1]
+
+        # +inf edges must be ignored consistently whether or not -inf triggers
+        # Bellman-Ford fallback.
+        G1 = nx.DiGraph()
+        G1.add_weighted_edges_from([(0, 1, math.inf), (2, 3, 1.0)])
+        G2 = nx.DiGraph()
+        G2.add_weighted_edges_from([(0, 1, math.inf), (2, 3, -math.inf)])
+        assert nx.johnson(G1)[0] == {0: [0]} == nx.johnson(G2)[0]
+
+    def test_johnson_multihop_reweight_overflow_and_all_positive_overflow(self):
+        # Individually finite reweighted edges whose multi-hop sum overflows to
+        # +inf in Dijkstra must fall back to Bellman-Ford and return optimal
+        # [0, 1, 2] rather than suboptimal [0, 3, 2].
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (9, 2, -1.5e308),
+                (0, 1, 0.45e308),
+                (1, 2, 0.05e308),
+                (0, 3, 0.40e308),
+                (3, 2, 0.20e308),
+            ]
+        )
+        assert nx.johnson(G)[0][2] == [0, 1, 2]
+
+        # All-positive graph (no negative potentials) preserves Dijkstra's
+        # [0, 1, 2] path even when the 2-hop sum overflows float64.
+        G_pos = nx.DiGraph()
+        G_pos.add_weighted_edges_from([(0, 1, 1e308), (1, 2, 1e308)])
+        assert nx.johnson(G_pos)[0][2] == [0, 1, 2]
+
+    def test_johnson_exact_bf_fallback_on_float_overflow(self):
+        # Unrelated negative potential triggers Dijkstra overflow fallback;
+        # source 0 cannot reach any negative edge, yet exact BF must preserve
+        # reachable 2-hop overflow path [0, 1, 2].
+        G1 = nx.DiGraph()
+        G1.add_weighted_edges_from([(9, 10, -1.0), (0, 1, 1e308), (1, 2, 1e308)])
+        assert nx.johnson(G1)[0][2] == [0, 1, 2]
+
+        # Reweighting overflow on edge (1, 2) triggers fallback; source 0
+        # cannot reach the negative edge (9, 2).
+        G2 = nx.DiGraph()
+        G2.add_weighted_edges_from([(9, 2, -1e308), (0, 1, 1e308), (1, 2, 1e308)])
+        assert nx.johnson(G2)[0][2] == [0, 1, 2]
+
+        # Exact BF fallback must distinguish overflowing 2-hop totals
+        # (2.0e308 < 2.2e308) and pick optimal [0, 1, 2].
+        G3 = nx.DiGraph()
+        G3.add_weighted_edges_from(
+            [
+                (9, 2, -1e308),
+                (0, 1, 1.0e308),
+                (1, 2, 1.0e308),
+                (0, 3, 1.1e308),
+                (3, 2, 1.1e308),
+            ]
+        )
+        assert nx.johnson(G3)[0][2] == [0, 1, 2]
+
+        # MultiDiGraph with -inf fallback, parallel edges, ignored NaN/+inf,
+        # overflowing 2-hop path, and an isolated node.
+        MG = nx.MultiDiGraph()
+        MG.add_edge(9, 10, weight=-math.inf)
+        MG.add_edge(0, 1, weight=1.5e308)
+        MG.add_edge(0, 1, weight=1.0e308)
+        MG.add_edge(0, 1, weight=float("nan"))
+        MG.add_edge(1, 2, weight=1.0e308)
+        MG.add_edge(0, 2, weight=math.inf)
+        MG.add_edge(0, 3, weight=1.1e308)
+        MG.add_edge(3, 2, weight=1.1e308)
+        MG.add_node(4)
+        paths_mg = nx.johnson(MG)
+        assert paths_mg[0][2] == [0, 1, 2]
+        assert paths_mg[9][10] == [9, 10]
+        assert paths_mg[4] == {4: [4]}
+
+
+class TestWeightedEdgeCasesAndFallback:
+    @pytest.mark.parametrize(
+        ("nan_w", "neg_w", "pos_w"),
+        [
+            (float("nan"), -1.0, 1.0),
+            (Decimal("sNaN"), Decimal("-1.0"), Decimal("1.0")),
+        ],
+    )
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_multigraph_parallel_nan_and_negative_selfloop(
+        self, nan_w, neg_w, pos_w, reverse_order
+    ):
+        G = nx.MultiDiGraph()
+        loops = [nan_w, neg_w]
+        if reverse_order:
+            loops.reverse()
+        for w in loops:
+            G.add_edge(0, 0, weight=w)
+        G.add_edge(0, 1, weight=pos_w)
+
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_predecessor_and_distance(G, 0)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G, 0)
+
+    @pytest.mark.parametrize(
+        ("nan_w", "fin_w"),
+        [
+            (float("nan"), 3),
+            (Decimal("sNaN"), Decimal("3")),
+        ],
+    )
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_multigraph_parallel_nan_and_finite_edge(self, nan_w, fin_w, reverse_order):
+        G = nx.MultiDiGraph()
+        weights = [nan_w, fin_w]
+        if reverse_order:
+            weights.reverse()
+        for w in weights:
+            G.add_edge(0, 1, weight=w)
+        assert nx.bellman_ford_path_length(G, 0, 1) == fin_w
+
+    @pytest.mark.parametrize("nan_w", [float("nan"), Decimal("sNaN")])
+    def test_multigraph_all_parallel_nan_edges_no_path(self, nan_w):
+        G = nx.MultiDiGraph()
+        G.add_edge(0, 1, weight=nan_w)
+        G.add_edge(0, 1, weight=nan_w)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.bellman_ford_path_length(G, 0, 1)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize(
+        ("w02", "w21", "expected_d1"),
+        [
+            (1, 2, 3),
+            (1.0, -0.5, 0.5),
+            (Decimal("1"), Decimal("-0.5"), Decimal("0.5")),
+        ],
+    )
+    def test_callable_weight_returning_none_hides_edges(
+        self, graph_cls, w02, w21, expected_d1
+    ):
+        G = graph_cls()
+        G.add_edge(0, 0, weight=-10, hide=True)
+        G.add_edge(0, 1, weight=-5, hide=True)
+        G.add_edge(0, 2, weight=w02, hide=False)
+        G.add_edge(2, 1, weight=w21, hide=False)
+
+        if G.is_multigraph():
+
+            def wf(u, v, d):
+                vals = [a["weight"] for a in d.values() if not a.get("hide")]
+                return min(vals) if vals else None
+
+        else:
+
+            def wf(u, v, d):
+                return None if d.get("hide") else d["weight"]
+
+        _, dist_bf = nx.bellman_ford_predecessor_and_distance(G, 0, weight=wf)
+        assert dist_bf == {0: 0, 2: w02, 1: expected_d1}
+        assert nx.bellman_ford_path(G, 0, 1, weight=wf) == [0, 2, 1]
+
+        _, dist_gr = nx.goldberg_radzik(G, 0, weight=wf)
+        assert dist_gr == {0: 0, 2: w02, 1: expected_d1}
+
+        assert not nx.negative_edge_cycle(G, weight=wf)
+        with pytest.raises(nx.NetworkXError):
+            nx.find_negative_cycle(G, 0, weight=wf)
+        assert nx.johnson(G, weight=wf)[0][1] == [0, 2, 1]
+
+    def test_large_safe_int_does_not_trigger_exact_fallback(self, monkeypatch):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1.0),
+                (0, 2, 1.0),
+                (1, 3, 0.0),
+                (2, 4, -1.0),
+                (3, 4, -1.0),
+                (0, 5, 2**51),
+            ]
+        )
+        G_flt = nx.DiGraph()
+        G_flt.add_weighted_edges_from(
+            [
+                (0, 1, 1.0),
+                (0, 2, 1.0),
+                (1, 3, 0.0),
+                (2, 4, -1.0),
+                (3, 4, -1.0),
+                (0, 5, float(2**51)),
+            ]
+        )
+
+        weighted_mod = nx.algorithms.shortest_paths.weighted
+        orig_exact = weighted_mod._inner_bellman_ford_exact
+        exact_calls = 0
+
+        def spy_exact(*args, **kwargs):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(weighted_mod, "_inner_bellman_ford_exact", spy_exact)
+
+        pred_flt, _ = nx.goldberg_radzik(G_flt, 0)
+        pred, _ = nx.goldberg_radzik(G, 0)
+        assert exact_calls == 0
+        assert pred[4] == pred_flt[4] == 3
+
+        nx.bellman_ford_predecessor_and_distance(G, 0)
+        assert exact_calls == 0
+
+    def test_needs_exact_float_fallback_caches_callable_weight_pass2(self):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [
+                (0, 1, 1.0),
+                (1, 2, 1.0),
+                (2, 3, float(2**53)),
+                (3, 4, -0.75),
+                (0, 4, float(2**53 + 2)),
+            ]
+        )
+        calls = {}
+
+        def counting_weight(u, v, d):
+            calls[(u, v)] = calls.get((u, v), 0) + 1
+            return d["weight"]
+
+        nx.bellman_ford_predecessor_and_distance(G, 0, weight=counting_weight)
+        assert calls[(0, 1)] <= 2
+
+    @pytest.mark.parametrize("heuristic", [False, True])
+    def test_bellman_ford_zero_cycle_star_linear_weight_calls(self, heuristic):
+        n = 200
+        G = nx.DiGraph()
+        G.add_edge(0, n, weight=-1.0)
+        for k in range(1, n):
+            G.add_edge(0, k, weight=0.0)
+        for k in range(1, n - 1):
+            G.add_edge(k, k + 1, weight=0.0)
+        G.add_edge(n - 1, 0, weight=0.0)
+
+        total_calls = 0
+
+        def counting_weight(u, v, d):
+            nonlocal total_calls
+            total_calls += 1
+            return d["weight"]
+
+        _, dist = nx.bellman_ford_predecessor_and_distance(
+            G, 0, weight=counting_weight, heuristic=heuristic
+        )
+        assert dist[n] == -1.0
+        assert all(dist[k] == 0.0 for k in range(n))
+        assert total_calls < 20 * G.number_of_edges()
+
+    def test_disjoint_zero_cycle_and_unrelated_rounding_no_exact_fallback(
+        self, monkeypatch
+    ):
+        G = nx.DiGraph()
+        G.add_weighted_edges_from(
+            [(0, 1, 1.0), (1, 0, -1.0), (2, 3, -1.0), (3, 4, 0.3), (0, 2, 1.0)]
+        )
+        # Single-source variant where max_neg_err is non-empty even from source 0.
+        G_ss = nx.DiGraph()
+        G_ss.add_weighted_edges_from(
+            [(0, 1, 1.0), (1, 0, -1.0), (2, 3, -1.0), (3, 4, 0.3), (0, 2, 0.0)]
+        )
+
+        weighted_mod = nx.algorithms.shortest_paths.weighted
+        orig_exact = weighted_mod._inner_bellman_ford_exact
+        exact_calls = 0
+
+        def spy_exact(*args, **kwargs):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(weighted_mod, "_inner_bellman_ford_exact", spy_exact)
+
+        for H in (G, G_ss):
+            nx.bellman_ford_predecessor_and_distance(H, 0)
+            nx.goldberg_radzik(H, 0)
+            assert not nx.negative_edge_cycle(H)
+        assert exact_calls == 0
+
+        # Positive control: when the rounding edge lies inside the cycle's SCC
+        # and creates a hidden negative cycle (exact sum -5.55e-17), exact
+        # fallback must trigger and detect the negative cycle.
+        G_in_scc = nx.DiGraph()
+        G_in_scc.add_weighted_edges_from(
+            [
+                (0, 1, 1.0),
+                (1, 0, -1.0),
+                (0, 2, 0.0),
+                (2, 3, -1.0),
+                (3, 4, 0.3),
+                (4, 0, 0.7),
+            ]
+        )
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G_in_scc, 0)
+        assert exact_calls >= 1
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_predecessor_and_distance(G_in_scc, 0)
+        assert nx.negative_edge_cycle(G_in_scc)

@@ -78,8 +78,32 @@ def _weight_function(G, weight):
     # string representing the edge attribute containing the weight of
     # the edge.
     if G.is_multigraph():
-        return lambda u, v, d: min(attr.get(weight, 1) for attr in d.values())
-    return lambda u, v, data: data.get(weight, 1)
+
+        def multigraph_weight(u, v, d):
+            if len(d) == 1:
+                return next(iter(d.values())).get(weight, 1)
+            best = None
+            has_best = False
+            nan_val = None
+            for attr in d.values():
+                w = attr.get(weight, 1)
+                if w is None or _is_nan(w):
+                    if nan_val is None and w is not None:
+                        nan_val = w
+                    continue
+                if not has_best or w < best:
+                    best = w
+                    has_best = True
+            return best if has_best else nan_val
+
+        setattr(multigraph_weight, "_nx_internal_weight", True)
+        return multigraph_weight
+
+    def attr_weight(u, v, data):
+        return data.get(weight, 1)
+
+    setattr(attr_weight, "_nx_internal_weight", True)
+    return attr_weight
 
 
 _MAX_EXACT_FLOAT_INT = 1 << 53
@@ -128,7 +152,7 @@ def _exact_cycle_is_negative(weights):
                     has_pos_inf = True
             use_fraction = True
         else:
-            if w != w:  # NaN
+            if w is None or w != w:  # None or NaN
                 return False
             if w == math.inf:
                 has_pos_inf = True
@@ -168,13 +192,16 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
     Uses Dekker's exact FastTwoSum error-free transformation on tight edges
     (``s == d[v]``) to compute an upper bound ``M = fsum(max_neg_err)`` on
     the negative exact reduced cost of any simple cycle, then checks whether
-    the subgraph of edges with ``s - d[v] <= 4 * M`` contains any cycle.
-    By IEEE-754 monotonic rounding, every excluded edge has exact reduced
-    cost ``> 2 * M``, so an acyclic filtered subgraph proves no negative
-    cycle exists on `reached` in O(V + E) time.
+    any non-trivial SCC of the subgraph of edges with ``s - d[v] <= 4 * M``
+    contains a vertex in ``max_neg_err``. By IEEE-754 monotonic rounding,
+    every excluded edge has exact reduced cost ``> 2 * M`` and every vertex
+    outside ``max_neg_err`` has only non-negative exact reduced costs, so the
+    absence of such an SCC proves no negative cycle exists on `reached` in
+    O(V + E) time.
     """
     inf = float("inf")
     isfinite = math.isfinite
+    cache_all = not getattr(weight, "_nx_internal_weight", False)
     max_neg_err = {}
     slacks = {}
     for u in reached:
@@ -198,7 +225,7 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
         else:
             return True
         abs_du = -du if du < 0.0 else du
-        u_slacks = [] if max_neg_err else None
+        u_slacks = [] if (cache_all or max_neg_err) else None
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
             if type(w_e) is float:
@@ -219,7 +246,7 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                     return True
                 w = float(w_int)
             else:
-                if _is_nan(w_e) or w_e == inf:
+                if w_e is None or _is_nan(w_e) or w_e == inf:
                     continue
                 return True
             if not isfinite(w):
@@ -254,6 +281,8 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 abs_w = -w if w < 0.0 else w
                 err = (du - s) + w if abs_du >= abs_w else (w - s) + du
                 if err < 0.0:
+                    if u == v:
+                        return True
                     neg_err = -err
                     if neg_err > max_neg_err.get(u, 0.0):
                         max_neg_err[u] = neg_err
@@ -284,37 +313,58 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
             return float(int(x))
         return float(x)
 
-    # Plain 3-color cycle-existence DFS over reached edges with s - d[v] <= bound.
-    state = {}
+    # Iterative Tarjan SCC over reached edges with s - d[v] <= bound.
+    # A hidden negative cycle requires a non-trivial SCC containing at least
+    # one vertex in max_neg_err (self-loops with err < 0 returned above).
+    index_counter = 0
+    index = {}
+    lowlink = {}
+    on_stack = set()
+    scc_stack = []
     for start in reached:
-        if state.get(start, 0) != 0:
+        if start in index:
             continue
-        state[start] = 1
+        index[start] = lowlink[start] = index_counter
+        index_counter += 1
+        scc_stack.append(start)
+        on_stack.add(start)
         u_sl = slacks.get(start)
         if u_sl is not None:
-            stack = [(start, iter(u_sl), True, 0.0)]
+            call_stack = [(start, iter(u_sl), True, 0.0)]
         else:
-            stack = [
+            call_stack = [
                 (start, iter(G_succ[start].items()), False, _as_float(dist[start]))
             ]
-        while stack:
-            u, it, cached, du = stack[-1]
+        while call_stack:
+            u, it, cached, du = call_stack[-1]
+            try:
+                item = next(it)
+            except StopIteration:
+                call_stack.pop()
+                if lowlink[u] == index[u]:
+                    scc_size = 0
+                    has_err = False
+                    while True:
+                        w_node = scc_stack.pop()
+                        on_stack.remove(w_node)
+                        scc_size += 1
+                        if w_node in max_neg_err:
+                            has_err = True
+                        if w_node == u:
+                            break
+                    if scc_size > 1 and has_err:
+                        return True
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+                continue
             if cached:
-                try:
-                    v, slack = next(it)
-                except StopIteration:
-                    stack.pop()
-                    state[u] = 2
-                    continue
+                v, slack = item
                 if slack > bound:
                     continue
             else:
-                try:
-                    v, e = next(it)
-                except StopIteration:
-                    stack.pop()
-                    state[u] = 2
-                    continue
+                v, e = item
                 if v == u or v not in reached:
                     continue
                 w_e = weight(u, v, e)
@@ -331,24 +381,26 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 elif isinstance(w_e, Integral):
                     w = float(int(w_e))
                 else:
-                    if _is_nan(w_e) or w_e == inf:
+                    if w_e is None or _is_nan(w_e) or w_e == inf:
                         continue
                     w = float(w_e)
                 s = du + w
                 if s - _as_float(dist[v]) > bound:
                     continue
-            st = state.get(v, 0)
-            if st == 0:
-                state[v] = 1
+            if v not in index:
+                index[v] = lowlink[v] = index_counter
+                index_counter += 1
+                scc_stack.append(v)
+                on_stack.add(v)
                 v_sl = slacks.get(v)
                 if v_sl is not None:
-                    stack.append((v, iter(v_sl), True, 0.0))
+                    call_stack.append((v, iter(v_sl), True, 0.0))
                 else:
-                    stack.append(
+                    call_stack.append(
                         (v, iter(G_succ[v].items()), False, _as_float(dist[v]))
                     )
-            elif st == 1:
-                return True
+            elif v in on_stack and index[v] < lowlink[u]:
+                lowlink[u] = index[v]
     return False
 
 
@@ -1761,6 +1813,8 @@ def _inner_bellman_ford_exact(
         edges = []
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
+            if w_e is None:
+                continue
             if isinstance(w_e, Decimal):
                 if w_e.is_nan():
                     continue
@@ -2060,7 +2114,7 @@ def _inner_bellman_ford(
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
     inf = float("inf")
     n = len(G)
-    max_safe_int = _MAX_EXACT_FLOAT_INT // max(n, 1)
+    max_safe_int = _MAX_EXACT_FLOAT_INT
 
     has_inexact = False
     has_neg = False
@@ -2143,7 +2197,7 @@ def _inner_bellman_ford(
                     if not has_large_int and abs(int(w_e)) > max_safe_int:
                         has_large_int = True
                 else:
-                    if _is_nan(w_e) or w_e == inf:
+                    if w_e is None or _is_nan(w_e) or w_e == inf:
                         continue
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -2300,58 +2354,8 @@ def _inner_bellman_ford(
                 for node in chain:
                     state[node] = 2
 
-        # 2. If pred_edge is acyclic, scan pred for any cycle created by float
-        # absorption ties or 0-weight cycles (which may hide negative chords):
-        # exact negative -> write cycle into pred_edge and return; otherwise
-        # fall back to exact Fraction SPFA.
-        if not needs_exact:
-            state = {}
-            for start in pred:
-                if state.get(start, 0) != 0:
-                    continue
-                state[start] = 1
-                stack_nodes = [start]
-                stack_pos = {start: 0}
-                stack_iters = [iter(pred[start])]
-                while stack_nodes:
-                    try:
-                        p = next(stack_iters[-1])
-                    except StopIteration:
-                        done = stack_nodes.pop()
-                        del stack_pos[done]
-                        stack_iters.pop()
-                        state[done] = 2
-                        continue
-                    st = state.get(p, 0)
-                    if st == 0:
-                        state[p] = 1
-                        stack_pos[p] = len(stack_nodes)
-                        stack_nodes.append(p)
-                        stack_iters.append(iter(pred.get(p, ())))
-                    elif st == 1:
-                        if p == stack_nodes[-1]:
-                            w_self = weight(p, p, G_succ[p][p])
-                            if not _is_nan(w_self):
-                                if w_self < 0:
-                                    pred_edge[p] = p
-                                    return p
-                                if w_self == 0:
-                                    continue
-                            needs_exact = True
-                            break
-                        cycle = [p]
-                        cycle.extend(reversed(stack_nodes[stack_pos[p] :]))
-                        if _cycle_is_negative(G_succ, weight, cycle):
-                            for i in range(len(cycle) - 1):
-                                pred_edge[cycle[i + 1]] = cycle[i]
-                            return p
-                        needs_exact = True
-                        break
-                if needs_exact:
-                    break
-
-        # 3. Dekker FastTwoSum certificate: verify no float-absorbed negative
-        # cycle exists even when pred_edge and pred are both acyclic.
+        # 2. Dekker FastTwoSum certificate: verify no float-absorbed negative
+        # cycle exists on reached nodes (including self-loops and tie cycles).
         if not needs_exact and _needs_exact_float_fallback(G_succ, weight, dist, dist):
             needs_exact = True
 
@@ -2918,7 +2922,7 @@ def goldberg_radzik(G, source, weight="weight"):
     d[source] = 0
     pred = {source: None}
 
-    max_safe_int = _MAX_EXACT_FLOAT_INT // max(len(G), 1)
+    max_safe_int = _MAX_EXACT_FLOAT_INT
     has_inexact = False
     has_neg = False
     has_large_int = False
@@ -2979,7 +2983,7 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_large_int and abs(int(w_e)) > max_safe_int:
                         has_large_int = True
                 else:
-                    if _is_nan(w_e) or w_e == inf:
+                    if w_e is None or _is_nan(w_e) or w_e == inf:
                         continue
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -3057,7 +3061,7 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_large_int and abs(int(w_e)) > max_safe_int:
                         has_large_int = True
                 else:
-                    if _is_nan(w_e) or w_e == inf:
+                    if w_e is None or _is_nan(w_e) or w_e == inf:
                         continue
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -3150,7 +3154,7 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_large_int and abs(int(w_e)) > max_safe_int:
                         has_large_int = True
                 else:
-                    if _is_nan(w_e) or w_e == inf:
+                    if w_e is None or _is_nan(w_e) or w_e == inf:
                         continue
                     if not has_neg and w_e < 0:
                         has_neg = True
@@ -3623,34 +3627,58 @@ def johnson(G, weight="weight"):
     def _all_pairs_bf_paths():
         result = {}
         for v in G:
-            paths = {v: [v]}
-            _bellman_ford(G, [v], weight, paths=paths)
-            result[v] = paths
+            bf_pred = {v: []}
+            bf_dist = {v: 0}
+            bf_pred_edge = {v: None}
+            neg_cycle = _inner_bellman_ford_exact(
+                G,
+                [v],
+                weight,
+                bf_pred,
+                bf_dist,
+                {v: 0},
+                {v: []},
+                bf_pred_edge,
+                True,
+            )
+            if neg_cycle is not None:
+                raise nx.NetworkXUnbounded("Negative cycle detected.")
+            result[v] = {
+                dst: next(_build_paths_from_predecessors({v}, dst, bf_pred))
+                for dst in bf_pred
+            }
         return result
 
     inf = float("inf")
     if any(not _is_nan(d) and d == -inf for d in dist_bellman.values()):
         return _all_pairs_bf_paths()
+    has_neg_potential = any(not _is_nan(d) and d < 0 for d in dist_bellman.values())
 
     # Update the weight function to take into account the Bellman--Ford
     # relaxation distances.
     def new_weight(u, v, d):
         w_e = weight(u, v, d)
-        if w_e is None or _is_nan(w_e):
+        if w_e is None or _is_nan(w_e) or w_e == inf:
             return None
-        if w_e == inf:
-            return w_e
         try:
             w = w_e + dist_bellman[u] - dist_bellman[v]
         except InvalidOperation:
             return None
         if _is_nan(w):
             return None
-        return 0 if w < 0 else w
+        if w < 0:
+            if w == -inf:
+                raise OverflowError
+            return 0
+        if w == inf:
+            raise OverflowError
+        return w
 
     def dist_path(v):
         paths = {v: [v]}
-        _dijkstra(G, v, new_weight, paths=paths)
+        d = _dijkstra(G, v, new_weight, paths=paths)
+        if has_neg_potential and any(val == inf for val in d.values()):
+            raise OverflowError
         return paths
 
     try:
