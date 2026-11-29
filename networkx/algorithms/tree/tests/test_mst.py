@@ -1180,3 +1180,387 @@ def test_weight_none_param_and_none_attr():
         for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
             with pytest.raises(TypeError):
                 list(fn(MG, algorithm=algo))
+
+
+def test_random_spanning_tree_selfloops_excluded():
+    pytest.importorskip("scipy")
+
+    G2 = nx.Graph()
+    G2.add_weighted_edges_from([(0, 1, 2.0), (0, 0, 100.0), (1, 1, 100.0)])
+
+    G3 = nx.Graph()
+    G3.add_weighted_edges_from(
+        [
+            (0, 1, 1.0),
+            (1, 2, 1.0),
+            (0, 2, 1.0),
+            (0, 0, 50.0),
+            (1, 1, 50.0),
+            (2, 2, 50.0),
+        ]
+    )
+
+    for multiplicative in (True, False):
+        for seed in range(10):
+            t2 = nx.random_spanning_tree(
+                G2, weight="weight", multiplicative=multiplicative, seed=seed
+            )
+            assert nx.is_tree(t2)
+            assert nodes_equal(t2.nodes, G2.nodes)
+            assert edges_equal(t2.edges, [(0, 1)])
+            assert list(nx.selfloop_edges(t2)) == []
+
+            t3 = nx.random_spanning_tree(
+                G3, weight="weight", multiplicative=multiplicative, seed=seed
+            )
+            assert nx.is_tree(t3)
+            assert nodes_equal(t3.nodes, G3.nodes)
+            assert len(t3.edges) == 2
+            assert list(nx.selfloop_edges(t3)) == []
+
+
+def test_random_spanning_tree_additive_weight_none_and_missing():
+    pytest.importorskip("scipy")
+
+    # (a) weight=None with multiplicative=False on 2-node and 3-node graphs
+    for G in (nx.path_graph(2), nx.cycle_graph(3)):
+        for seed in range(5):
+            t = nx.random_spanning_tree(G, weight=None, multiplicative=False, seed=seed)
+            assert nx.is_tree(t)
+            assert nodes_equal(t.nodes, G.nodes)
+
+    # (b) missing weight attribute defaults to 1 (both multiplicative modes)
+    G_missing = nx.Graph()
+    G_missing.add_edge(0, 1, weight=3.0)
+    G_missing.add_edge(1, 2)
+    G_missing.add_edge(0, 2)
+    for multiplicative in (True, False):
+        for seed in range(5):
+            t = nx.random_spanning_tree(
+                G_missing, weight="weight", multiplicative=multiplicative, seed=seed
+            )
+            assert nx.is_tree(t)
+            assert nodes_equal(t.nodes, G_missing.nodes)
+
+    G_missing_2 = nx.path_graph(2)
+    for multiplicative in (True, False):
+        t = nx.random_spanning_tree(
+            G_missing_2, weight="weight", multiplicative=multiplicative, seed=0
+        )
+        assert nx.is_tree(t)
+        assert edges_equal(t.edges, [(0, 1)])
+
+    # (c) literal None attribute key must not leak when weight=None
+    G_none_attr = nx.cycle_graph(3)
+    G_none_attr[0][1][None] = 100
+    G_none_attr[1][2][None] = math.nan
+    G_none_attr[0][2][None] = -50
+    for multiplicative in (True, False):
+        for seed in range(5):
+            t = nx.random_spanning_tree(
+                G_none_attr, weight=None, multiplicative=multiplicative, seed=seed
+            )
+            assert nx.is_tree(t)
+            assert nodes_equal(t.nodes, G_none_attr.nodes)
+
+
+def test_random_spanning_tree_multigraph_and_directed_rejection():
+    pytest.importorskip("scipy")
+
+    # Directed graphs must raise NetworkXNotImplemented
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.random_spanning_tree(cls())
+        D = cls([(0, 1), (1, 2)])
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.random_spanning_tree(D)
+
+    # Trivial MultiGraphs preserve type
+    mg_empty = nx.random_spanning_tree(nx.MultiGraph())
+    assert isinstance(mg_empty, nx.MultiGraph)
+    assert len(mg_empty) == 0
+
+    mg_one_in = nx.MultiGraph()
+    mg_one_in.add_node("x")
+    mg_one_in.add_edge("x", "x", key="loop", weight=5.0)
+    mg_one = nx.random_spanning_tree(mg_one_in, weight="weight")
+    assert isinstance(mg_one, nx.MultiGraph)
+    assert nodes_equal(mg_one.nodes, ["x"])
+    assert len(mg_one.edges) == 0
+
+    # MultiGraph with parallel edges, custom keys, missing weight attr, and self-loop
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key="a", weight=2.0)
+    MG.add_edge(0, 1, key="b", weight=5.0)
+    MG.add_edge(1, 2, key="c")
+    MG.add_edge(0, 2, key="d", weight=3.0)
+    MG.add_edge(0, 0, key="loop", weight=10.0)
+
+    valid_keys = {
+        (min(u, v), max(u, v), k) for u, v, k in MG.edges(keys=True) if u != v
+    }
+    for weight in (None, "weight"):
+        for multiplicative in (True, False):
+            seen_keys = set()
+            for seed in range(12):
+                t = nx.random_spanning_tree(
+                    MG, weight=weight, multiplicative=multiplicative, seed=seed
+                )
+                assert isinstance(t, nx.MultiGraph)
+                assert nx.is_tree(t)
+                assert nodes_equal(t.nodes, MG.nodes)
+                assert len(t.edges) == 2
+                for u, v, k, d in t.edges(keys=True, data=True):
+                    assert (min(u, v), max(u, v), k) in valid_keys
+                    assert d == {}
+                    seen_keys.add(k)
+            assert len(seen_keys) >= 2
+
+    # Zero-weight parallel edge must never be chosen in multiplicative mode
+    MG_zero = nx.MultiGraph()
+    MG_zero.add_edge(0, 1, key="heavy", weight=10.0)
+    MG_zero.add_edge(0, 1, key="zero", weight=0.0)
+    MG_zero.add_edge(1, 2, key="bridge", weight=3.0)
+    for seed in range(10):
+        t = nx.random_spanning_tree(
+            MG_zero, weight="weight", multiplicative=True, seed=seed
+        )
+        assert isinstance(t, nx.MultiGraph)
+        assert nx.is_tree(t)
+        chosen = {(min(u, v), max(u, v), k) for u, v, k in t.edges(keys=True)}
+        assert chosen == {(0, 1, "heavy"), (1, 2, "bridge")}
+
+
+def test_random_spanning_tree_disconnected_and_invalid_weights():
+    pytest.importorskip("scipy")
+
+    # Disconnected graphs -> NetworkXError
+    for G in (
+        nx.empty_graph(2),
+        nx.Graph([(0, 1), (2, 3)]),
+        nx.MultiGraph([(0, 1), (2, 3)]),
+    ):
+        for multiplicative in (True, False):
+            with pytest.raises(nx.NetworkXError):
+                nx.random_spanning_tree(G, multiplicative=multiplicative, seed=0)
+
+    # {"weight": None} -> TypeError
+    for cls in (nx.Graph, nx.MultiGraph):
+        G_none = cls()
+        G_none.add_edge(0, 1, weight=None)
+        G_none.add_edge(1, 2, weight=1.0)
+        for multiplicative in (True, False):
+            with pytest.raises(TypeError):
+                nx.random_spanning_tree(
+                    G_none, weight="weight", multiplicative=multiplicative, seed=0
+                )
+
+    # Negative, NaN, sNaN, +inf, -inf -> ValueError
+    for bad_w in (-1, -0.5, math.nan, Decimal("sNaN"), math.inf, -math.inf):
+        G_bad = nx.Graph([(0, 1, {"weight": bad_w}), (1, 2, {"weight": 1.0})])
+        for multiplicative in (True, False):
+            with pytest.raises(ValueError):
+                nx.random_spanning_tree(
+                    G_bad, weight="weight", multiplicative=multiplicative, seed=0
+                )
+
+    # All-zero weights -> ValueError (both modes)
+    G_all_zero = nx.Graph([(0, 1, {"weight": 0.0}), (1, 2, {"weight": 0.0})])
+    for multiplicative in (True, False):
+        with pytest.raises(ValueError):
+            nx.random_spanning_tree(
+                G_all_zero, weight="weight", multiplicative=multiplicative, seed=0
+            )
+
+    # Zero-weight bridge -> ValueError in multiplicative mode, succeeds in additive mode
+    G_zero_bridge = nx.Graph([(0, 1, {"weight": 0.0}), (1, 2, {"weight": 5.0})])
+    with pytest.raises(ValueError):
+        nx.random_spanning_tree(
+            G_zero_bridge, weight="weight", multiplicative=True, seed=0
+        )
+    t_add = nx.random_spanning_tree(
+        G_zero_bridge, weight="weight", multiplicative=False, seed=0
+    )
+    assert nx.is_tree(t_add)
+    assert edges_equal(t_add.edges, [(0, 1), (1, 2)])
+
+    # Non-bridge 0.0 edge succeeds cleanly in both modes
+    G_zero_nonbridge = nx.Graph()
+    G_zero_nonbridge.add_weighted_edges_from([(0, 1, 1.0), (1, 2, 1.0), (0, 2, 0.0)])
+    for seed in range(10):
+        t_mult = nx.random_spanning_tree(
+            G_zero_nonbridge, weight="weight", multiplicative=True, seed=seed
+        )
+        assert nx.is_tree(t_mult)
+        assert edges_equal(t_mult.edges, [(0, 1), (1, 2)])
+
+        t_add2 = nx.random_spanning_tree(
+            G_zero_nonbridge, weight="weight", multiplicative=False, seed=seed
+        )
+        assert nx.is_tree(t_add2)
+
+    # Zero-probability edge must not be picked even if RNG draws exact 0.0
+    from random import Random
+
+    class ZeroUniformRNG(Random):
+        def shuffle(self, x):
+            pass
+
+        def uniform(self, a, b):
+            return 0.0
+
+    G_zero_first = nx.Graph()
+    G_zero_first.add_weighted_edges_from([(0, 2, 0.0), (0, 1, 1.0), (1, 2, 1.0)])
+    t_zero_rng = nx.random_spanning_tree(
+        G_zero_first, weight="weight", multiplicative=True, seed=ZeroUniformRNG()
+    )
+    assert nx.is_tree(t_zero_rng)
+    assert edges_equal(t_zero_rng.edges, [(0, 1), (1, 2)])
+
+
+def test_spanning_tree_iterator_disconnected_empty_and_directed():
+    # Empty graphs yield nothing
+    for cls in (nx.Graph, nx.MultiGraph):
+        assert list(nx.SpanningTreeIterator(cls())) == []
+
+    # Single-node graph still yields the single-node tree
+    G1 = nx.Graph()
+    G1.add_node(0)
+    trees_1 = list(nx.SpanningTreeIterator(G1))
+    assert len(trees_1) == 1
+    assert nodes_equal(trees_1[0].nodes, [0])
+    assert len(trees_1[0].edges) == 0
+
+    # Disconnected graphs yield nothing (minimum=True and False)
+    for G in (nx.empty_graph(3), nx.Graph([(0, 1), (2, 3)])):
+        for minimum in (True, False):
+            assert list(nx.SpanningTreeIterator(G, minimum=minimum)) == []
+
+    # Disconnected graph with NaN still raises when ignore_nan=False, yields [] when True
+    G_disc_nan = nx.Graph([(0, 1, {"weight": math.nan}), (2, 3, {"weight": 1.0})])
+    with pytest.raises(ValueError):
+        list(nx.SpanningTreeIterator(G_disc_nan, ignore_nan=False))
+    assert list(nx.SpanningTreeIterator(G_disc_nan, ignore_nan=True)) == []
+
+    # Connected graph disconnected after ignore_nan=True yields []
+    G_nan_bridge = nx.Graph([(0, 1, {"weight": 1.0}), (1, 2, {"weight": math.nan})])
+    with pytest.raises(ValueError):
+        list(nx.SpanningTreeIterator(G_nan_bridge, ignore_nan=False))
+    assert list(nx.SpanningTreeIterator(G_nan_bridge, ignore_nan=True)) == []
+
+    # Directed graphs raise NetworkXNotImplemented on both iterator and partition_spanning_tree
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        for D in (cls(), cls([(0, 1), (1, 2)])):
+            with pytest.raises(nx.NetworkXNotImplemented):
+                nx.SpanningTreeIterator(D)
+            with pytest.raises(nx.NetworkXNotImplemented):
+                nx.partition_spanning_tree(D)
+
+    # PEP 234: repeated next() after exhaustion raises StopIteration (not AttributeError)
+    for G in (nx.cycle_graph(3), nx.Graph(), nx.empty_graph(2)):
+        it = nx.SpanningTreeIterator(G)
+        list(it)
+        with pytest.raises(StopIteration):
+            next(it)
+        with pytest.raises(StopIteration):
+            next(it)
+
+
+def test_spanning_tree_iterator_exact_weights_and_inf_ordering():
+    # (a) Huge integer weights (10**400) must not raise OverflowError
+    base = 10**400
+    G_big = nx.Graph()
+    G_big.add_weighted_edges_from([(0, 1, base), (1, 2, base + 1), (0, 2, base + 2)])
+    min_big_sums = [
+        sum(d["weight"] for _, _, d in t.edges(data=True))
+        for t in nx.SpanningTreeIterator(G_big, minimum=True)
+    ]
+    max_big_sums = [
+        sum(d["weight"] for _, _, d in t.edges(data=True))
+        for t in nx.SpanningTreeIterator(G_big, minimum=False)
+    ]
+    assert min_big_sums == [2 * base + 1, 2 * base + 2, 2 * base + 3]
+    assert max_big_sums == [2 * base + 3, 2 * base + 2, 2 * base + 1]
+
+    # (b) Mixed +inf / -inf / finite float weights on K4 (16 spanning trees)
+    G_inf = nx.Graph()
+    G_inf.add_weighted_edges_from(
+        [
+            (0, 1, math.inf),
+            (1, 2, -math.inf),
+            (2, 3, 1.0),
+            (0, 3, 2.0),
+            (1, 3, 4.0),
+            (0, 2, 8.0),
+        ]
+    )
+    for minimum in (True, False):
+        trees = list(nx.SpanningTreeIterator(G_inf, minimum=minimum))
+        assert len(trees) == 16
+        assert all(nx.is_tree(t) and len(t) == 4 for t in trees)
+        finite_sums = []
+        for t in trees:
+            s = sum(d["weight"] for _, _, d in t.edges(data=True))
+            if math.isfinite(s):
+                finite_sums.append(s)
+        assert len(finite_sums) > 1
+        assert finite_sums == sorted(finite_sums, reverse=not minimum)
+
+    # (c) Decimal("Infinity") / Decimal("-Infinity") must not raise InvalidOperation
+    G_dec = nx.Graph()
+    G_dec.add_weighted_edges_from(
+        [
+            (0, 1, Decimal("Infinity")),
+            (1, 2, Decimal("-Infinity")),
+            (2, 3, Decimal("1")),
+            (0, 3, Decimal("2")),
+            (1, 3, Decimal("4")),
+            (0, 2, Decimal("8")),
+        ]
+    )
+    for minimum in (True, False):
+        trees = list(nx.SpanningTreeIterator(G_dec, minimum=minimum))
+        assert len(trees) == 16
+        assert all(nx.is_tree(t) and len(t) == 4 for t in trees)
+        finite_dec_sums = []
+        for t in trees:
+            wts = [d["weight"] for _, _, d in t.edges(data=True)]
+            if all(w.is_finite() for w in wts):
+                finite_dec_sums.append(sum(wts, Decimal("0")))
+        assert len(finite_dec_sums) > 1
+        assert finite_dec_sums == sorted(finite_dec_sums, reverse=not minimum)
+
+    # (d) NumPy uint8 overflow & int8 negation overflow: zero warnings + exact ordering
+    np = pytest.importorskip("numpy")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        G_u8 = nx.Graph()
+        G_u8.add_weighted_edges_from(
+            [(0, 1, np.uint8(200)), (1, 2, np.uint8(100)), (0, 2, np.uint8(10))]
+        )
+        u8_min = [
+            sum(int(d["weight"]) for _, _, d in t.edges(data=True))
+            for t in nx.SpanningTreeIterator(G_u8, minimum=True)
+        ]
+        u8_max = [
+            sum(int(d["weight"]) for _, _, d in t.edges(data=True))
+            for t in nx.SpanningTreeIterator(G_u8, minimum=False)
+        ]
+        assert u8_min == [110, 210, 300]
+        assert u8_max == [300, 210, 110]
+
+        G_i8 = nx.Graph()
+        G_i8.add_weighted_edges_from(
+            [(0, 1, np.int8(-128)), (1, 2, np.int8(0)), (0, 2, np.int8(10))]
+        )
+        i8_min = [
+            sum(int(d["weight"]) for _, _, d in t.edges(data=True))
+            for t in nx.SpanningTreeIterator(G_i8, minimum=True)
+        ]
+        i8_max = [
+            sum(int(d["weight"]) for _, _, d in t.edges(data=True))
+            for t in nx.SpanningTreeIterator(G_i8, minimum=False)
+        ]
+        assert i8_min == [-128, -118, 10]
+        assert i8_max == [10, -118, -128]

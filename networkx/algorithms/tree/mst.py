@@ -3,8 +3,9 @@ Algorithms for calculating min/max spanning trees/forests.
 
 """
 
+import math
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from heapq import heappop, heappush
 from itertools import count
@@ -14,6 +15,8 @@ from queue import PriorityQueue
 
 import networkx as nx
 from networkx.utils import UnionFind, not_implemented_for, py_random_state
+
+_UNWEIGHTED = object()
 
 
 def _is_nan(x):
@@ -32,6 +35,23 @@ def _negate_weight(wt):
         return -wt
     except TypeError:
         return 0 - wt
+
+
+def _tree_weight_key(t, weight, minimum):
+    total = 0
+    try:
+        for _, _, d in t.edges(data=True):
+            w = 1 if weight is None else d.get(weight, 1)
+            if isinstance(w, Integral):
+                w = int(w)
+            elif hasattr(w, "item") and callable(w.item):
+                w = w.item()
+            total = total + w
+    except InvalidOperation:
+        return (1, 0)
+    if _is_nan(total):
+        return (1, 0)
+    return (0, total if minimum else _negate_weight(total))
 
 
 __all__ = [
@@ -687,6 +707,7 @@ def minimum_spanning_tree(G, weight="weight", algorithm="kruskal", ignore_nan=Fa
     return T
 
 
+@not_implemented_for("directed")
 @nx._dispatchable(preserve_all_attrs=True, returns_graph=True)
 def partition_spanning_tree(
     G, minimum=True, weight="weight", partition="partition", ignore_nan=False
@@ -814,6 +835,7 @@ def maximum_spanning_tree(G, weight="weight", algorithm="kruskal", ignore_nan=Fa
     return T
 
 
+@not_implemented_for("directed")
 @py_random_state(3)
 @nx._dispatchable(preserve_edge_attrs=True, returns_graph=True)
 def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
@@ -892,6 +914,9 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
             merged_nodes[node] = rep
             return rep
 
+    is_multigraph = G.is_multigraph()
+    nst_weight = _UNWEIGHTED if weight is None else "weight"
+
     def prepare_graph():
         """
         For the graph `G`, remove all edges not in the set `V` and then
@@ -904,12 +929,18 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
         """
 
         # The result is a MultiGraph version of G so that parallel edges are
-        # allowed during edge contraction
-        result = nx.MultiGraph(incoming_graph_data=G)
-
-        # Remove all edges not in V
-        edges_to_remove = set(result.edges()).difference(V)
-        result.remove_edges_from(edges_to_remove)
+        # allowed during edge contraction. Copy only the validated weights so
+        # non-string edge attribute keys on G cannot break contraction.
+        result = nx.MultiGraph()
+        result.add_nodes_from(G.nodes)
+        if weight is None:
+            for edge, _ in edge_weights:
+                if edge not in rejected_edges:
+                    result.add_edge(edge[0], edge[1])
+        else:
+            for edge, w in edge_weights:
+                if edge not in rejected_edges:
+                    result.add_edge(edge[0], edge[1], weight=w)
 
         # Contract all edges in U
         #
@@ -924,18 +955,25 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
         # data structure with path compression to track how the nodes are merged.
         merged_nodes = {}
 
-        for u, v in U:
-            u_rep = find_node(merged_nodes, u)
-            v_rep = find_node(merged_nodes, v)
+        for edge in U:
+            u_rep = find_node(merged_nodes, edge[0])
+            v_rep = find_node(merged_nodes, edge[1])
             # We cannot contract a node with itself
             if u_rep == v_rep:
                 continue
-            nx.contracted_nodes(result, u_rep, v_rep, self_loops=False, copy=False)
+            nx.contracted_nodes(
+                result,
+                u_rep,
+                v_rep,
+                self_loops=False,
+                copy=False,
+                store_contraction_as=None,
+            )
             merged_nodes[v_rep] = u_rep
 
         return merged_nodes, result
 
-    def spanning_tree_total_weight(G, weight):
+    def spanning_tree_total_weight(G):
         """
         Find the sum of weights of the spanning trees of `G` using the
         appropriate `method`.
@@ -951,9 +989,6 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
         G : NetworkX Graph
             The graph to find the total weight of all spanning trees on.
 
-        weight : string
-            The key for the weight edge attribute of the graph.
-
         Returns
         -------
         float
@@ -961,84 +996,150 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
             spanning trees in the graph.
         """
         if multiplicative:
-            return number_of_spanning_trees(G, weight=weight)
+            return number_of_spanning_trees(G, weight=nst_weight)
         else:
+            if G.number_of_nodes() < 2 or not nx.is_connected(G):
+                return 0
             # There are two cases for the total spanning tree additive weight.
             # 1. There is one edge in the graph. Then the only spanning tree is
             #    that edge itself, which will have a total weight of that edge
             #    itself.
             if G.number_of_edges() == 1:
-                return G.edges(data=weight).__iter__().__next__()[2]
-            # 2. There are no edges or two or more edges in the graph. Then, we find the
+                if weight is None:
+                    return 1
+                _, _, d = next(iter(G.edges(data=True)))
+                return d.get("weight", 1)
+            # 2. There are two or more edges in the graph. Then, we find the
             #    total weight of the spanning trees using the formula in the
             #    reference paper: take the weight of each edge and multiply it by
             #    the number of spanning trees which include that edge. This
             #    can be accomplished by contracting the edge and finding the
             #    multiplicative total spanning tree weight if the weight of each edge
             #    is assumed to be 1, which is conveniently built into networkx already,
-            #    by calling number_of_spanning_trees with weight=None.
-            #    Note that with no edges the returned value is just zero.
+            #    by calling number_of_spanning_trees with an unweighted sentinel.
             else:
                 total = 0
-                for u, v, w in G.edges(data=weight):
-                    total += w * nx.number_of_spanning_trees(
-                        nx.contracted_edge(G, edge=(u, v), self_loops=False),
-                        weight=None,
+                for u, v, d in G.edges(data=True):
+                    if u == v:
+                        continue
+                    w = 1 if weight is None else d.get("weight", 1)
+                    total += w * number_of_spanning_trees(
+                        nx.contracted_edge(
+                            G,
+                            edge=(u, v),
+                            self_loops=False,
+                            store_contraction_as=None,
+                        ),
+                        weight=_UNWEIGHTED,
                     )
                 return total
 
     if G.number_of_nodes() < 2:
         # no edges in the spanning tree
-        return nx.empty_graph(G.nodes)
+        T = G.__class__()
+        T.add_nodes_from(G.nodes)
+        return T
+
+    if not nx.is_connected(G):
+        raise nx.NetworkXError("Graph is not connected.")
+
+    if is_multigraph:
+        raw_edges = [
+            (u, v, k, d) for u, v, k, d in G.edges(keys=True, data=True) if u != v
+        ]
+    else:
+        raw_edges = [(u, v, d) for u, v, d in G.edges(data=True) if u != v]
+
+    edge_weights = []
+    edge_weight_map = {}
+    shuffled_edges = []
+    has_zero_weight = False
+    pos_edges = []
+    for raw in raw_edges:
+        edge = raw[:-1]
+        d = raw[-1]
+        w = 1 if weight is None else d.get(weight, 1)
+        if w is None:
+            raise TypeError(f"None found as an edge weight. Edge {edge}")
+        if _is_nan(w) or not math.isfinite(w) or w < 0:
+            raise ValueError(
+                f"Edge weight must be a non-negative finite number, got {w!r}."
+            )
+        if w == 0:
+            has_zero_weight = True
+        elif multiplicative:
+            pos_edges.append((edge[0], edge[1]))
+        edge_weights.append((edge, w))
+        edge_weight_map[edge] = w
+        shuffled_edges.append(edge)
+
+    if multiplicative and has_zero_weight:
+        pos_G = nx.Graph()
+        pos_G.add_nodes_from(G.nodes)
+        pos_G.add_edges_from(pos_edges)
+        if not nx.is_connected(pos_G):
+            raise ValueError("Total spanning tree weight must be positive.")
 
     U = set()
+    rejected_edges = set()
     st_cached_value = 0
-    V = set(G.edges())
-    shuffled_edges = list(G.edges())
+
+    _, initial_G = prepare_graph()
+    if spanning_tree_total_weight(initial_G) <= 0:
+        raise ValueError("Total spanning tree weight must be positive.")
+
     seed.shuffle(shuffled_edges)
 
-    for u, v in shuffled_edges:
-        e_weight = G[u][v][weight] if weight is not None else 1
+    for edge in shuffled_edges:
+        u, v = edge[0], edge[1]
+        e_weight = edge_weight_map[edge]
         node_map, prepared_G = prepare_graph()
-        G_total_tree_weight = spanning_tree_total_weight(prepared_G, weight)
+        G_total_tree_weight = spanning_tree_total_weight(prepared_G)
         # Add the edge to U so that we can compute the total tree weight
-        # assuming we include that edge
-        # Now, if (u, v) cannot exist in G because it is fully contracted out
-        # of existence, then it by definition cannot influence G_e's Kirchhoff
-        # value. But, we also cannot pick it.
-        rep_edge = (find_node(node_map, u), find_node(node_map, v))
-        # Check to see if the 'representative edge' for the current edge is
-        # in prepared_G. If so, then we can pick it.
-        if rep_edge in prepared_G.edges:
+        # assuming we include that edge.
+        # If u and v are already in the same contracted component, this edge
+        # would create a cycle and cannot be picked.
+        u_rep = find_node(node_map, u)
+        v_rep = find_node(node_map, v)
+        if u_rep != v_rep and not (multiplicative and e_weight == 0):
             prepared_G_e = nx.contracted_edge(
-                prepared_G, edge=rep_edge, self_loops=False
+                prepared_G,
+                edge=(u_rep, v_rep),
+                self_loops=False,
+                store_contraction_as=None,
             )
-            G_e_total_tree_weight = spanning_tree_total_weight(prepared_G_e, weight)
+            G_e_total_tree_weight = spanning_tree_total_weight(prepared_G_e)
             if multiplicative:
                 threshold = e_weight * G_e_total_tree_weight / G_total_tree_weight
             else:
-                numerator = (st_cached_value + e_weight) * nx.number_of_spanning_trees(
-                    prepared_G_e
+                numerator = (st_cached_value + e_weight) * number_of_spanning_trees(
+                    prepared_G_e, weight=_UNWEIGHTED
                 ) + G_e_total_tree_weight
                 denominator = (
-                    st_cached_value * nx.number_of_spanning_trees(prepared_G)
+                    st_cached_value
+                    * number_of_spanning_trees(prepared_G, weight=_UNWEIGHTED)
                     + G_total_tree_weight
                 )
                 threshold = numerator / denominator
         else:
             threshold = 0.0
         z = seed.uniform(0.0, 1.0)
-        if z > threshold:
+        if threshold <= 0.0 or z >= threshold:
             # Remove the edge from V since we did not pick it.
-            V.remove((u, v))
+            rejected_edges.add(edge)
         else:
             # Add the edge to U since we picked it.
             st_cached_value += e_weight
-            U.add((u, v))
+            U.add(edge)
         # If we decide to keep an edge, it may complete the spanning tree.
         if len(U) == G.number_of_nodes() - 1:
-            spanning_tree = nx.Graph()
-            spanning_tree.add_edges_from(U)
+            if is_multigraph:
+                spanning_tree = nx.MultiGraph()
+                for eu, ev, ek in U:
+                    spanning_tree.add_edge(eu, ev, key=ek)
+            else:
+                spanning_tree = nx.Graph()
+                spanning_tree.add_edges_from(U)
             return spanning_tree
     raise Exception(f"Something went wrong! Only {len(U)} edges in the spanning tree!")
 
@@ -1102,7 +1203,7 @@ class SpanningTreeIterator:
         data and the weight of the minimum spanning tree of the partition dict.
         """
 
-        mst_weight: float
+        mst_weight: tuple
         partition_dict: dict = field(compare=False)
 
         def __copy__(self):
@@ -1117,7 +1218,7 @@ class SpanningTreeIterator:
         Parameters
         ----------
         G : nx.Graph
-            The directed graph which we need to iterate trees over
+            The undirected graph which we need to iterate trees over
 
         weight : String, default = "weight"
             The edge attribute used to store the weight of the edge
@@ -1130,6 +1231,8 @@ class SpanningTreeIterator:
             If a NaN is found as an edge weight normally an exception is raised.
             If `ignore_nan is True` then that edge is ignored instead.
         """
+        if G.is_directed():
+            raise nx.NetworkXNotImplemented("not implemented for directed type")
         self.G = G.copy()
         self.G.__networkx_cache__ = None  # Disable caching
         self.weight = weight
@@ -1140,6 +1243,7 @@ class SpanningTreeIterator:
             "SpanningTreeIterators super secret partition attribute name"
         )
         self.partition_queue = None
+        self._exhausted = False
 
     def __iter__(self):
         return self
@@ -1152,17 +1256,30 @@ class SpanningTreeIterator:
             The spanning tree of next greatest weight, which ties broken
             arbitrarily.
         """
+        if self._exhausted:
+            raise StopIteration
         if self.partition_queue is None:
-            self.partition_queue = PriorityQueue()
+            queue = PriorityQueue()
             self._clear_partition(self.G)
-            mst_weight = partition_spanning_tree(
-                self.G, self.minimum, self.weight, self.partition_key, self.ignore_nan
-            ).size(weight=self.weight)
-            self.partition_queue.put(
-                self.Partition(mst_weight if self.minimum else -mst_weight, {})
-            )
+            if len(self.G) > 0:
+                mst = partition_spanning_tree(
+                    self.G,
+                    self.minimum,
+                    self.weight,
+                    self.partition_key,
+                    self.ignore_nan,
+                )
+                if nx.is_connected(mst):
+                    queue.put(
+                        self.Partition(
+                            _tree_weight_key(mst, self.weight, self.minimum), {}
+                        )
+                    )
+            self.partition_queue = queue
         if self.partition_queue.empty():
-            del self.G, self.partition_queue
+            self._exhausted = True
+            self.G = None
+            self.partition_queue = None
             raise StopIteration
 
         partition = self.partition_queue.get()
@@ -1189,8 +1306,8 @@ class SpanningTreeIterator:
             The minimum spanning tree of the input partition.
         """
         # create two new partitions with the data from the input partition dict
-        p1 = self.Partition(0, partition.partition_dict.copy())
-        p2 = self.Partition(0, partition.partition_dict.copy())
+        p1 = self.Partition((0, 0), partition.partition_dict.copy())
+        p2 = self.Partition((0, 0), partition.partition_dict.copy())
         for e in partition_tree.edges:
             # determine if the edge was open or included
             if e not in partition.partition_dict:
@@ -1206,9 +1323,8 @@ class SpanningTreeIterator:
                     self.partition_key,
                     self.ignore_nan,
                 )
-                p1_mst_weight = p1_mst.size(weight=self.weight)
                 if nx.is_connected(p1_mst):
-                    p1.mst_weight = p1_mst_weight if self.minimum else -p1_mst_weight
+                    p1.mst_weight = _tree_weight_key(p1_mst, self.weight, self.minimum)
                     self.partition_queue.put(p1.__copy__())
                 p1.partition_dict = p2.partition_dict.copy()
 
