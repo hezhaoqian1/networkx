@@ -614,16 +614,16 @@ def _assert_dinitz_float_invariants(G, s, t, expected_value):
     flow_val = R.graph["flow_value"]
     ek_val = nx.maximum_flow_value(G, s, t, flow_func=edmonds_karp)
     pp_val = nx.maximum_flow_value(G, s, t, flow_func=preflow_push)
-    assert flow_val == pytest.approx(expected_value, abs=1e-12)
-    assert flow_val == pytest.approx(ek_val, abs=1e-12)
-    assert flow_val == pytest.approx(pp_val, abs=1e-12)
+    assert flow_val == pytest.approx(expected_value, rel=0, abs=1e-12)
+    assert flow_val == pytest.approx(ek_val, rel=0, abs=1e-12)
+    assert flow_val == pytest.approx(pp_val, rel=0, abs=1e-12)
     for u, v, d in R.edges(data=True):
         assert d["flow"] <= d["capacity"]
         assert R[v][u]["flow"] == -d["flow"]
 
     flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=dinitz)
-    assert flow_val_pub == pytest.approx(expected_value, abs=1e-12)
-    assert flow_val_pub == pytest.approx(flow_val, abs=1e-12)
+    assert flow_val_pub == pytest.approx(expected_value, rel=0, abs=1e-12)
+    assert flow_val_pub == pytest.approx(flow_val, rel=0, abs=1e-12)
     for u, nbrs in flow_dict.items():
         for v, f in nbrs.items():
             assert 0 <= f <= G[u][v]["capacity"]
@@ -632,7 +632,7 @@ def _assert_dinitz_float_invariants(G, s, t, expected_value):
             continue
         outflow = sum(flow_dict[node].values())
         inflow = sum(flow_dict[u].get(node, 0) for u in G)
-        assert outflow == pytest.approx(inflow, abs=1e-12)
+        assert outflow == pytest.approx(inflow, rel=0, abs=1e-12)
     return R
 
 
@@ -976,15 +976,32 @@ def test_flow_all_numpy_uint8_no_wraparound(flow_func, cap_sa, cap_at, expected)
 )
 def test_augment_residual_edge_large_int_capacity_no_float_downcast(big, rounds_up):
     # Verify rounding direction in IEEE-754 float64:
-    # - float(big) > big: float downcast violates af["flow"] <= af["capacity"].
-    # - float(big) < big: float downcast leaves af["flow"] < af["capacity"].
+    # - float(big) > big: big - 0.5 rounds up past remaining capacity, saturating
+    #   without float upcast above af["capacity"].
+    # - float(big) < big: big - 0.5 rounds down below remaining capacity, so it must
+    #   not falsely saturate via phantom flow; pushing the exact remaining residual
+    #   then saturates to exact int without float downcast below af["capacity"].
     assert (float(big) > big) is rounds_up
     assert (float(big) < big) is (not rounds_up)
 
     af = {"capacity": big, "flow": 0}
     ar = {"capacity": 0, "flow": 0}
-    assert not _augment_residual_edge(af, ar, 0.5)
-    assert _augment_residual_edge(af, ar, big - 0.5)
+    assert _augment_residual_edge(af, ar, 0.5) is False
+    push = big - 0.5
+    sat = _augment_residual_edge(af, ar, push)
+    if rounds_up:
+        assert sat is True
+    else:
+        expected_partial = Fraction(1, 2) + Fraction(float(push))
+        assert sat is False
+        assert af["flow"] == expected_partial
+        assert ar["flow"] == -expected_partial
+        assert af["flow"] < af["capacity"]
+        rem = af["capacity"] - af["flow"]
+        assert rem == Fraction(big) - expected_partial
+        assert _augment_residual_edge(af, ar, rem) is True
+    assert isinstance(af["flow"], Integral)
+    assert isinstance(ar["flow"], Integral)
     assert af["flow"] == big
     assert af["flow"] == af["capacity"]
     assert af["flow"] <= af["capacity"]
@@ -993,29 +1010,51 @@ def test_augment_residual_edge_large_int_capacity_no_float_downcast(big, rounds_
 
 
 @pytest.mark.parametrize(
-    ("dtype_name", "val"),
+    ("dtype_name", "val", "rounds_up"),
     [
-        pytest.param("int64", (1 << 55) + 1, id="int64_2p55_plus_1"),
-        pytest.param("int64", (1 << 55) + 5, id="int64_2p55_plus_5"),
-        pytest.param("uint64", (1 << 63) + 1, id="uint64_2p63_plus_1"),
+        pytest.param("int64", (1 << 55) + 1, False, id="int64_2p55_plus_1_rounds_down"),
+        pytest.param("int64", (1 << 55) + 5, True, id="int64_2p55_plus_5_rounds_up"),
+        pytest.param(
+            "uint64", (1 << 63) + 1, False, id="uint64_2p63_plus_1_rounds_down"
+        ),
+        pytest.param(
+            "uint64", (1 << 63) + 1025, True, id="uint64_2p63_plus_1025_rounds_up"
+        ),
     ],
 )
 def test_augment_residual_edge_numpy_large_int_capacity_no_float_downcast(
-    dtype_name, val
+    dtype_name, val, rounds_up
 ):
     np = pytest.importorskip("numpy")
 
     big = getattr(np, dtype_name)(val)
+    assert (float(big) > val) is rounds_up
+    assert (float(big) < val) is (not rounds_up)
+
     af = {"capacity": big, "flow": 0}
     ar = {"capacity": 0, "flow": 0}
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert not _augment_residual_edge(af, ar, 0.5)
-        assert _augment_residual_edge(af, ar, big - 0.5)
+        assert _augment_residual_edge(af, ar, 0.5) is False
+        push = big - 0.5
+        sat = _augment_residual_edge(af, ar, push)
+        if rounds_up:
+            assert sat is True
+        else:
+            expected_partial = Fraction(1, 2) + Fraction(float(push))
+            assert sat is False
+            assert af["flow"] == expected_partial
+            assert ar["flow"] == -expected_partial
+            assert af["flow"] < val
+            rem = af["capacity"] - af["flow"]
+            assert rem == Fraction(val) - expected_partial
+            assert _augment_residual_edge(af, ar, rem) is True
     # NumPy compares np.float64 == np.int64/int via lossy float64 casting,
     # so verify exact Integral preservation directly.
     assert isinstance(af["flow"], Integral)
     assert isinstance(ar["flow"], Integral)
+    assert af["flow"] == int(big)
+    assert ar["flow"] == -int(big)
     assert int(af["flow"]) == val
     assert int(ar["flow"]) == -val
     assert af["flow"] == af["capacity"]
@@ -1023,36 +1062,26 @@ def test_augment_residual_edge_numpy_large_int_capacity_no_float_downcast(
     assert not (af["flow"] < af["capacity"])
 
 
-@pytest.mark.parametrize(
-    ("flow_func", "kwargs"),
-    [
-        pytest.param(edmonds_karp, {}, id="edmonds_karp"),
-        pytest.param(shortest_augmenting_path, {"two_phase": False}, id="sap_1phase"),
-        pytest.param(shortest_augmenting_path, {"two_phase": True}, id="sap_2phase"),
-    ],
-)
-def test_large_int_capacity_mixed_float_terminates_and_saturates(
-    monkeypatch, flow_func, kwargs
-):
-    # big = (1 << 55) + 1 rounds down in IEEE-754 float64 (float(big) < big).
-    # Downcasting saturated flow to float leaves R["s"]["a"]["flow"] < big,
-    # causing an infinite augmentation loop in edmonds_karp and
-    # shortest_augmenting_path. Guard in-process via monkeypatch.
-    big = (1 << 55) + 1
-    assert float(big) < big
+_AUGMENTING_FLOW_FUNCS = [
+    pytest.param(edmonds_karp, {}, id="edmonds_karp"),
+    pytest.param(shortest_augmenting_path, {"two_phase": False}, id="sap_1phase"),
+    pytest.param(shortest_augmenting_path, {"two_phase": True}, id="sap_2phase"),
+    pytest.param(boykov_kolmogorov, {}, id="boykov_kolmogorov"),
+    pytest.param(dinitz, {}, id="dinitz"),
+]
 
-    G = nx.DiGraph(
-        [
-            ("s", "a", {"capacity": big}),
-            ("a", "t", {"capacity": 0.5}),
-            ("a", "b", {"capacity": big}),
-            ("b", "t", {"capacity": big}),
-        ]
-    )
 
+def _exact_fraction(val):
+    if isinstance(val, Integral):
+        return Fraction(int(val))
+    if isinstance(val, (Fraction, Decimal, float)):
+        return Fraction(val)
+    return Fraction(float(val))
+
+
+def _guard_augment_residual_edge(monkeypatch, *, max_calls=1000, timeout=2.0):
     orig_augment = _augment_residual_edge
-    deadline = time.monotonic() + 2.0
-    max_calls = 1000
+    deadline = time.monotonic() + timeout
     calls = 0
 
     def guarded_augment(attr_fwd, attr_rev, flow):
@@ -1068,36 +1097,300 @@ def test_large_int_capacity_mixed_float_terminates_and_saturates(
         "networkx.algorithms.flow.utils._augment_residual_edge",
         "networkx.algorithms.flow.edmondskarp._augment_residual_edge",
         "networkx.algorithms.flow.shortestaugmentingpath._augment_residual_edge",
+        "networkx.algorithms.flow.dinitz_alg._augment_residual_edge",
+        "networkx.algorithms.flow.boykovkolmogorov._augment_residual_edge",
     ):
         monkeypatch.setattr(target, guarded_augment)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_large_int_capacity_mixed_float_terminates_and_saturates(
+    monkeypatch, flow_func, kwargs
+):
+    # big = (1 << 55) + 1 rounds down in IEEE-754 float64 (float(big) < big).
+    # With a->t = 1.0 and a->b->t = 1 << 55, total capacity out of `a` equals
+    # `big` exactly, so s->a genuinely saturates with exact flow == big and no
+    # phantom flow. Guard against infinite augmentation loops via monkeypatch.
+    big = (1 << 55) + 1
+    assert float(big) < big
+
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "t", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1 << 55}),
+            ("b", "t", {"capacity": 1 << 55}),
+        ]
+    )
+    _guard_augment_residual_edge(monkeypatch)
 
     R = flow_func(G, "s", "t", **kwargs)
     assert R["s"]["a"]["flow"] == big
     assert R["a"]["s"]["flow"] == -big
     assert R["s"]["a"]["flow"] <= R["s"]["a"]["capacity"]
     assert not (R["s"]["a"]["flow"] < R["s"]["a"]["capacity"])
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == sum(
+        _exact_fraction(f) for f in fd["a"].values()
+    )
+    assert _exact_fraction(fd["a"]["b"]) == _exact_fraction(fd["b"]["t"])
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(big)
+    assert abs(_exact_fraction(R.graph["flow_value"]) - Fraction(big)) <= 1
 
 
-_AUGMENTING_FLOW_FUNCS = [
-    pytest.param(edmonds_karp, {}, id="edmonds_karp"),
-    pytest.param(shortest_augmenting_path, {"two_phase": False}, id="sap_1phase"),
-    pytest.param(shortest_augmenting_path, {"two_phase": True}, id="sap_2phase"),
-    pytest.param(boykov_kolmogorov, {}, id="boykov_kolmogorov"),
-    pytest.param(dinitz, {}, id="dinitz"),
-]
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_large_int_capacity_mixed_float_no_phantom_flow(monkeypatch, flow_func, kwargs):
+    # big = (1 << 55) + 3 rounds down by 3 in IEEE-754 float64.
+    # Pass 1 pushes 0.5 along s->a->t; pass 2 pushes 1 << 55 along s->a->b->t.
+    # Total flow on s->a is (1 << 55) + 0.5 < big, so s->a is NOT yet saturated:
+    # clamping s->a to `big` invents +2.5 phantom flow at `a` and starves a->c->t.
+    big = (1 << 55) + 3
+    assert float(big) < big
+
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "t", {"capacity": 0.5}),
+            ("a", "b", {"capacity": 1 << 55}),
+            ("b", "t", {"capacity": 1 << 55}),
+            ("a", "c", {"capacity": 10}),
+            ("c", "t", {"capacity": 10}),
+        ]
+    )
+    _guard_augment_residual_edge(monkeypatch)
+
+    R = flow_func(G, "s", "t", **kwargs)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    fd = build_flow_dict(G, R)
+    inflow_a = _exact_fraction(fd["s"]["a"])
+    outflow_a = sum(_exact_fraction(f) for f in fd["a"].values())
+    assert inflow_a == outflow_a
+    assert _exact_fraction(fd["a"]["b"]) == _exact_fraction(fd["b"]["t"])
+    assert _exact_fraction(fd["a"]["c"]) == _exact_fraction(fd["c"]["t"])
+    assert fd["a"]["c"] > 0
+    assert inflow_a == Fraction(big)
+    assert abs(_exact_fraction(R.graph["flow_value"]) - inflow_a) <= (
+        Fraction(math.ulp(float(big))) / 2
+    )
+
+
+@pytest.mark.parametrize(
+    ("big", "old_flow", "push"),
+    [
+        pytest.param((1 << 55) + 1, 0.0, 1 << 55, id="2p55_plus_1_old_0.0"),
+        pytest.param((1 << 55) + 3, 1.0, 1 << 55, id="2p55_plus_3_old_1.0"),
+    ],
+)
+def test_augment_residual_edge_large_int_mixed_float_not_falsely_saturated(
+    big, old_flow, push
+):
+    af = {"capacity": big, "flow": old_flow}
+    ar = {"capacity": 0, "flow": -old_flow}
+    sat = _augment_residual_edge(af, ar, push)
+    assert sat is False
+    assert type(sat) is bool
+    assert af["flow"] != big
+    assert af["flow"] < big
+    assert ar["flow"] == -af["flow"]
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "pyint_cap_npf64_flow",
+        "npi64_cap_pyflt_flow",
+        "pyflt_cap_npi64_flow",
+    ],
+)
+def test_augment_residual_edge_numpy_mixed_large_not_falsely_saturated(case_id):
+    np = pytest.importorskip("numpy")
+
+    cases = {
+        "pyint_cap_npf64_flow": ((1 << 55) + 1, np.float64(1 << 55)),
+        "npi64_cap_pyflt_flow": (np.int64((1 << 55) + 1), float(1 << 55)),
+        "pyflt_cap_npi64_flow": (float(1 << 55), np.int64((1 << 55) - 1)),
+    }
+    cap, flow = cases[case_id]
+    af = {"capacity": cap, "flow": 0}
+    ar = {"capacity": 0, "flow": 0}
+    sat = _augment_residual_edge(af, ar, flow)
+    assert sat is False
+    assert type(sat) is bool
+    assert _exact_fraction(af["flow"]) < _exact_fraction(cap)
+    assert ar["flow"] == -af["flow"]
+
+
+def test_augment_residual_edge_numpy_signed_int8_reverse_cancel():
+    np = pytest.importorskip("numpy")
+
+    af = {"capacity": np.int8(70), "flow": np.int8(-70)}
+    ar = {"capacity": np.int8(70), "flow": np.int8(70)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sat = _augment_residual_edge(af, ar, np.int8(1))
+    assert sat is False
+    assert type(sat) is bool
+    assert af["flow"] == -69
+    assert ar["flow"] == 69
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "cap_val", "flow_val", "expected_sat"),
+    [
+        pytest.param("int64", 10, 3, False, id="int64_unsaturated"),
+        pytest.param("int64", 10, 10, True, id="int64_saturated"),
+        pytest.param("float64", 10.0, 3.0, False, id="float64_unsaturated"),
+        pytest.param("float64", 10.0, 10.0, True, id="float64_saturated"),
+    ],
+)
+def test_augment_residual_edge_numpy_returns_python_bool(
+    dtype_name, cap_val, flow_val, expected_sat
+):
+    np = pytest.importorskip("numpy")
+
+    dtype = getattr(np, dtype_name)
+    af = {"capacity": dtype(cap_val), "flow": dtype(0)}
+    ar = {"capacity": dtype(0), "flow": dtype(0)}
+    sat = _augment_residual_edge(af, ar, dtype(flow_val))
+    assert type(sat) is bool
+    assert sat is expected_sat
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_numpy_signed_int8_no_overflow(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.int8(70)}),
+            ("a", "t", {"capacity": np.int8(70)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+    assert R.graph["flow_value"] == 70
+    assert R["s"]["a"]["flow"] == 70
+    assert R["a"]["s"]["flow"] == -70
+    assert R["a"]["t"]["flow"] == 70
+    assert R["t"]["a"]["flow"] == -70
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_numpy_signed_int64_large_no_overflow(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    cap = np.int64(2**62)
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": cap}),
+            ("a", "t", {"capacity": cap}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+    assert R.graph["flow_value"] == 2**62
+    assert R["s"]["a"]["flow"] == 2**62
+    assert R["a"]["s"]["flow"] == -(2**62)
+    assert R["a"]["t"]["flow"] == 2**62
+    assert R["t"]["a"]["flow"] == -(2**62)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_numpy_uint8_large_sum_no_wraparound(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    # sum(caps) == 200 -> 3 * sum wraps around uint8 in build_residual_network.
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.uint8(100)}),
+            ("a", "t", {"capacity": np.uint8(100)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+    assert R.graph["flow_value"] == 100
+    assert R["s"]["a"]["flow"] == 100
+    assert R["a"]["s"]["flow"] == -100
+    assert R["a"]["t"]["flow"] == 100
+    assert R["t"]["a"]["flow"] == -100
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_numpy_uint8_undirected_and_antiparallel(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G_undir_simple = nx.Graph(
+        [
+            ("s", "a", {"capacity": np.uint8(5)}),
+            ("a", "t", {"capacity": np.uint8(3)}),
+        ]
+    )
+    G_anti_simple = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.uint8(5)}),
+            ("a", "s", {"capacity": np.uint8(5)}),
+            ("a", "t", {"capacity": np.uint8(3)}),
+        ]
+    )
+    # Reverse-cancellation graphs force all augmenting-path solvers (including
+    # edmonds_karp and shortest_augmenting_path) to compute cap - negative_flow
+    # on a uint8 reverse edge.
+    G_undir_cancel = nx.Graph(
+        [
+            ("s", "a", {"capacity": np.uint8(3)}),
+            ("a", "b", {"capacity": np.uint8(5)}),
+            ("b", "t", {"capacity": np.uint8(3)}),
+            ("s", "x", {"capacity": np.uint8(3)}),
+            ("x", "b", {"capacity": np.uint8(3)}),
+            ("a", "y", {"capacity": np.uint8(3)}),
+            ("y", "t", {"capacity": np.uint8(3)}),
+        ]
+    )
+    G_anti_cancel = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.uint8(3)}),
+            ("a", "b", {"capacity": np.uint8(5)}),
+            ("b", "a", {"capacity": np.uint8(5)}),
+            ("b", "t", {"capacity": np.uint8(3)}),
+            ("s", "x", {"capacity": np.uint8(3)}),
+            ("x", "b", {"capacity": np.uint8(3)}),
+            ("a", "y", {"capacity": np.uint8(3)}),
+            ("y", "t", {"capacity": np.uint8(3)}),
+        ]
+    )
+    for G, expected in (
+        (G_undir_simple, 3),
+        (G_anti_simple, 3),
+        (G_undir_cancel, 6),
+        (G_anti_cancel, 6),
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R = flow_func(G, "s", "t", **kwargs)
+        assert R.graph["flow_value"] == expected
 
 
 def _assert_augmenting_flow_float_invariants(
     G, s, t, flow_func, expected_value, **kwargs
 ):
     R = flow_func(G, s, t, **kwargs)
-    assert R.graph["flow_value"] == pytest.approx(expected_value, abs=1e-12)
+    assert R.graph["flow_value"] == pytest.approx(expected_value, rel=0, abs=1e-12)
     for u, v, d in R.edges(data=True):
         assert d["flow"] <= d["capacity"]
         assert R[v][u]["flow"] == -d["flow"]
 
     flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=flow_func, **kwargs)
-    assert flow_val_pub == pytest.approx(expected_value, abs=1e-12)
+    assert flow_val_pub == pytest.approx(expected_value, rel=0, abs=1e-12)
     for u, nbrs in flow_dict.items():
         for v, f in nbrs.items():
             assert 0 <= f <= G[u][v]["capacity"]
@@ -1106,7 +1399,7 @@ def _assert_augmenting_flow_float_invariants(
             continue
         outflow = sum(flow_dict[node].values())
         inflow = sum(flow_dict[u].get(node, 0) for u in G)
-        assert outflow == pytest.approx(inflow, abs=1e-12)
+        assert outflow == pytest.approx(inflow, rel=0, abs=1e-12)
     return R
 
 
@@ -1259,6 +1552,195 @@ def test_augmenting_flow_multitype_reverse_cancel_preserves_type(flow_func, kwar
     assert type(R_f32["a"]["b"]["flow"]) is np.float32
     assert type(R_f32["b"]["a"]["flow"]) is np.float32
     assert math.copysign(1.0, float(R_f32["b"]["a"]["flow"])) > 0
+
+
+@pytest.mark.parametrize(
+    ("cap", "dtype_name"),
+    [
+        pytest.param((1 << 25) + 3, "float32", id="float32_2p25_plus_3"),
+        pytest.param((1 << 12) + 3, "float16", id="float16_2p12_plus_3"),
+        pytest.param(10**40 + 1, "float32", id="float32_1e40_plus_1"),
+    ],
+)
+def test_augment_residual_edge_numpy_narrow_float_large_int_two_step(cap, dtype_name):
+    np = pytest.importorskip("numpy")
+
+    dtype = getattr(np, dtype_name)
+    af = {"capacity": cap, "flow": 0}
+    ar = {"capacity": 0, "flow": 0}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sat1 = _augment_residual_edge(af, ar, dtype(0.5))
+        rem1 = af["capacity"] - af["flow"]
+        sat2 = _augment_residual_edge(af, ar, dtype(1.0))
+        rem2 = af["capacity"] - af["flow"]
+    assert sat1 is False
+    assert type(sat1) is bool
+    assert sat2 is False
+    assert type(sat2) is bool
+    assert af["flow"] == Fraction(3, 2)
+    assert ar["flow"] == Fraction(-3, 2)
+    assert rem1 == Fraction(cap) - Fraction(1, 2)
+    assert rem2 == Fraction(cap) - Fraction(3, 2)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_numpy_float32_mixed_large_int(monkeypatch, flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    big = (1 << 25) + 3
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "t", {"capacity": np.float32(0.5)}),
+            ("a", "b", {"capacity": 1 << 25}),
+            ("b", "t", {"capacity": 1 << 25}),
+            ("a", "c", {"capacity": np.float32(10.0)}),
+            ("c", "t", {"capacity": np.float32(10.0)}),
+        ]
+    )
+    _guard_augment_residual_edge(monkeypatch)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    fd = build_flow_dict(G, R)
+    inflow_a = _exact_fraction(fd["s"]["a"])
+    outflow_a = sum(_exact_fraction(f) for f in fd["a"].values())
+    assert inflow_a == outflow_a
+    assert _exact_fraction(fd["a"]["b"]) == _exact_fraction(fd["b"]["t"])
+    assert _exact_fraction(fd["a"]["c"]) == _exact_fraction(fd["c"]["t"])
+    assert fd["a"]["c"] == 2.5
+    assert _exact_fraction(fd["a"]["c"]) == Fraction(5, 2)
+    assert R.graph["flow_value"] == big
+    assert _exact_fraction(R.graph["flow_value"]) == Fraction(big)
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "cap_rev_val"),
+    [
+        pytest.param("int64", (1 << 55) + 1, id="int64_2p55_plus_1"),
+        pytest.param("uint64", (1 << 63) + 1, id="uint64_2p63_plus_1"),
+    ],
+)
+def test_augment_residual_edge_numpy_large_rev_cap_preserves_precision(
+    dtype_name, cap_rev_val
+):
+    np = pytest.importorskip("numpy")
+
+    af = {"capacity": 10, "flow": 0}
+    ar = {"capacity": getattr(np, dtype_name)(cap_rev_val), "flow": 0}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sat = _augment_residual_edge(af, ar, 0.5)
+    assert sat is False
+    assert type(sat) is bool
+    assert af["flow"] == Fraction(1, 2)
+    assert ar["flow"] == Fraction(-1, 2)
+    assert int(ar["capacity"]) - ar["flow"] == Fraction(2 * cap_rev_val + 1, 2)
+
+
+def test_augment_residual_edge_exact_saturation_preserves_large_rev_cap_precision():
+    af = {"capacity": 10, "flow": 0}
+    ar = {"capacity": (1 << 55) + 1, "flow": 0}
+    sat = _augment_residual_edge(af, ar, 10.0)
+    assert sat is True
+    assert type(sat) is bool
+    assert isinstance(af["flow"], Integral)
+    assert af["flow"] == 10
+    assert isinstance(ar["flow"], Integral)
+    assert ar["flow"] == -10
+    assert ar["capacity"] - ar["flow"] == (1 << 55) + 11
+
+
+def test_augment_residual_edge_float_saturation_preserves_large_rev_cap_precision():
+    np = pytest.importorskip("numpy")
+
+    for cap_rev, check_direct in (
+        ((1 << 55) + 5, True),
+        (np.int64((1 << 55) + 5), True),
+        (np.uint64((1 << 63) + 1025), False),
+    ):
+        af = {"capacity": 0.5, "flow": 0}
+        ar = {"capacity": cap_rev, "flow": 0}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            sat = _augment_residual_edge(af, ar, 0.5)
+            assert sat is True
+            assert type(sat) is bool
+            assert af["capacity"] - af["flow"] == 0
+            expected_rem = Fraction(2 * int(cap_rev) + 1, 2)
+            assert int(ar["capacity"]) - ar["flow"] == expected_rem
+            if check_direct:
+                assert ar["capacity"] - ar["flow"] == expected_rem
+
+    af_int_flt = {"capacity": 10.0, "flow": 0}
+    ar_int_flt = {"capacity": (1 << 55) + 5, "flow": 0}
+    sat = _augment_residual_edge(af_int_flt, ar_int_flt, 10.0)
+    assert sat is True
+    assert type(sat) is bool
+    assert isinstance(af_int_flt["flow"], Integral)
+    assert af_int_flt["flow"] == 10
+    assert isinstance(ar_int_flt["flow"], Integral)
+    assert ar_int_flt["flow"] == -10
+    assert ar_int_flt["capacity"] - ar_int_flt["flow"] == (1 << 55) + 15
+
+    af_zero = {"capacity": 0.0, "flow": -1.0}
+    ar_zero = {"capacity": (1 << 55) + 5, "flow": 1.0}
+    sat = _augment_residual_edge(af_zero, ar_zero, 1.0)
+    assert sat is True
+    assert type(sat) is bool
+    assert isinstance(af_zero["flow"], Integral)
+    assert af_zero["flow"] == 0
+    assert isinstance(ar_zero["flow"], Integral)
+    assert ar_zero["flow"] == 0
+    assert ar_zero["capacity"] - ar_zero["flow"] == (1 << 55) + 5
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_float_saturation_antiparallel_large_int_conservation(
+    monkeypatch, flow_func, kwargs
+):
+    big = (1 << 55) + 5
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.5}),
+            ("a", "b", {"capacity": 0.5}),
+            ("b", "t", {"capacity": 0.5}),
+            ("b", "a", {"capacity": big}),
+            ("s", "x1", {"capacity": big + 10}),
+            ("x1", "x2", {"capacity": big + 10}),
+            ("x2", "b", {"capacity": big + 10}),
+            ("a", "y1", {"capacity": big + 10}),
+            ("y1", "y2", {"capacity": big + 10}),
+            ("y2", "t", {"capacity": big + 10}),
+        ]
+    )
+    _guard_augment_residual_edge(monkeypatch)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+    fd = build_flow_dict(G, R)
+    for u, v, d in G.edges(data=True):
+        f = _exact_fraction(fd[u][v])
+        assert 0 <= f <= _exact_fraction(d["capacity"])
+    for node in ("a", "b", "x1", "x2", "y1", "y2"):
+        inflow = sum(_exact_fraction(fd[u][node]) for u in G.predecessors(node))
+        outflow = sum(_exact_fraction(f) for f in fd[node].values())
+        assert inflow == outflow
+    assert sum(_exact_fraction(f) for f in fd["s"].values()) == Fraction(big + 1)
+    assert sum(_exact_fraction(fd[u]["t"]) for u in G.predecessors("t")) == Fraction(
+        big + 1
+    )
 
 
 class TestCutoff:

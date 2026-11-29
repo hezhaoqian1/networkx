@@ -2,7 +2,10 @@
 Utility classes and functions for network flow algorithms.
 """
 
+import math
 from collections import deque
+from decimal import Decimal
+from fractions import Fraction
 from numbers import Integral
 
 import networkx as nx
@@ -132,7 +135,119 @@ def build_residual_network(G, capacity):
     # than 1/3 of inf units of flow to t, there must be an infinite-capacity
     # s-t path in G.
     inf = float("inf")
-    inf = 3 * sum(cap for u, v, cap in edge_list if cap != inf) or 1
+    has_fixed_int = False
+    has_narrow_float = False
+    has_other_finite = False
+    has_fraction = False
+    single_narrow_type = None
+    narrow_exact_int_limit = _EXACT_FLOAT_INT_LIMIT
+    narrow_max_finite = None
+    max_int_cap = 0
+    n_inf_edges = 0
+    finite_sum = 0
+    narrow_sum = 0.0
+    for _, _, cap in edge_list:
+        if cap == inf:
+            n_inf_edges += 1
+        else:
+            t_cap = type(cap)
+            if t_cap is int:
+                has_other_finite = True
+                if cap > max_int_cap:
+                    max_int_cap = cap
+                finite_sum += cap
+            elif t_cap is float:
+                has_other_finite = True
+                finite_sum += cap
+            else:
+                dtype = getattr(cap, "dtype", None)
+                if dtype is not None and dtype.kind in ("i", "u"):
+                    has_fixed_int = True
+                    has_other_finite = True
+                    cap_i = int(cap)
+                    if cap_i > max_int_cap:
+                        max_int_cap = cap_i
+                    finite_sum += cap_i
+                elif (
+                    dtype is not None
+                    and dtype.kind == "f"
+                    and not isinstance(cap, float)
+                ):
+                    if not has_narrow_float:
+                        has_narrow_float = True
+                        single_narrow_type = t_cap
+                    elif single_narrow_type is not t_cap:
+                        single_narrow_type = None
+                    narrow_sum += float(cap)
+                    if dtype.itemsize == 2:
+                        narrow_exact_int_limit = min(narrow_exact_int_limit, 1 << 11)
+                        narrow_max_finite = (
+                            _FLOAT16_MAX
+                            if narrow_max_finite is None
+                            else min(narrow_max_finite, _FLOAT16_MAX)
+                        )
+                    elif dtype.itemsize == 4:
+                        narrow_exact_int_limit = min(narrow_exact_int_limit, 1 << 24)
+                        narrow_max_finite = (
+                            _FLOAT32_MAX
+                            if narrow_max_finite is None
+                            else min(narrow_max_finite, _FLOAT32_MAX)
+                        )
+                else:
+                    has_other_finite = True
+                    if isinstance(cap, Fraction):
+                        has_fraction = True
+                    elif isinstance(cap, Integral):
+                        cap_i = int(cap)
+                        if cap_i > max_int_cap:
+                            max_int_cap = cap_i
+                    finite_sum += cap
+    if has_narrow_float:
+        try:
+            finite_sum = finite_sum + narrow_sum
+        except OverflowError:
+            finite_sum = finite_sum + math.ceil(narrow_sum)
+    inf = 3 * finite_sum or 1
+    promote_narrow_float = False
+    if has_fixed_int or has_narrow_float:
+        edge_mult = 1 if G.is_directed() else 2
+        safe_bound = (
+            2 * (finite_sum + edge_mult * n_inf_edges * inf) if n_inf_edges else inf
+        )
+        if has_narrow_float:
+            promote_narrow_float = (
+                max_int_cap > narrow_exact_int_limit
+                or (max_int_cap > 0 and safe_bound > narrow_exact_int_limit)
+                or has_fraction
+                or (narrow_max_finite is not None and safe_bound > narrow_max_finite)
+            )
+            if (
+                not promote_narrow_float
+                and not has_other_finite
+                and single_narrow_type is not None
+            ):
+                inf = single_narrow_type(inf)
+        if has_fixed_int or promote_narrow_float:
+            normalized = []
+            for u, v, cap in edge_list:
+                t_cap = type(cap)
+                if t_cap is not int and t_cap is not float:
+                    dtype = getattr(cap, "dtype", None)
+                    if dtype is not None:
+                        if has_fixed_int and dtype.kind == "u":
+                            cap = int(cap)
+                        elif has_fixed_int and dtype.kind == "i":
+                            max_val = (1 << (8 * dtype.itemsize - 1)) - 1
+                            if safe_bound > max_val:
+                                cap = int(cap)
+                        elif (
+                            promote_narrow_float
+                            and dtype.kind == "f"
+                            and not isinstance(cap, float)
+                        ):
+                            cap = float(cap)
+                normalized.append((u, v, cap))
+            edge_list = normalized
     if G.is_directed():
         for u, v, cap in edge_list:
             r = min(cap, inf)
@@ -232,6 +347,86 @@ def _capacity_function(G, capacity):
     return lambda u, v, data: data.get(capacity, inf)
 
 
+_EXACT_FLOAT_INT_LIMIT = 1 << 53
+_FLOAT16_MAX = 65504
+_FLOAT32_MAX = 0xFFFFFF << 104
+_FLOAT64_MAX = 0x1FFFFFFFFFFFFF << 971
+
+
+def _is_non_builtin_float(val):
+    """Return True if `val` is a floating-point scalar not subclassing Python `float`."""
+    if type(val) is int or isinstance(val, float):
+        return False
+    dtype = getattr(val, "dtype", None)
+    return dtype is not None and dtype.kind == "f"
+
+
+def _exceeds_float_max(val, flt):
+    """Return True if converting `val` to the float type of `flt` would overflow."""
+    dtype = getattr(flt, "dtype", None)
+    if dtype is not None and dtype.kind == "f":
+        if dtype.itemsize == 2:
+            max_val = _FLOAT16_MAX
+        elif dtype.itemsize == 4:
+            max_val = _FLOAT32_MAX
+        elif dtype.itemsize == 8:
+            max_val = _FLOAT64_MAX
+        else:
+            return False
+    elif type(flt) is float:
+        max_val = _FLOAT64_MAX
+    else:
+        return False
+    t_val = type(val)
+    if t_val is int or t_val is Fraction:
+        return abs(val) > max_val
+    if isinstance(val, Integral):
+        return abs(int(val)) > max_val
+    if t_val is float:
+        return abs(val) > float(max_val)
+    val_dtype = getattr(val, "dtype", None)
+    if val_dtype is not None and val_dtype.kind == "f":
+        if dtype is not None and val_dtype.itemsize <= dtype.itemsize:
+            return False
+        if type(flt) is float and val_dtype.itemsize <= 8:
+            return False
+        return abs(float(val)) > float(max_val)
+    return bool(abs(val) > max_val)
+
+
+def _is_finite_number(val):
+    """Return True if `val` is a finite real number."""
+    t_val = type(val)
+    if t_val is int or t_val is Fraction:
+        return True
+    if t_val is float:
+        return math.isfinite(val)
+    if isinstance(val, Integral):
+        return True
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    try:
+        return math.isfinite(float(val))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _to_fraction(val):
+    """Convert a finite numeric value to an exact `Fraction`."""
+    t_val = type(val)
+    if t_val is int:
+        return Fraction(val)
+    if t_val is float:
+        return Fraction(val)
+    if t_val is Fraction:
+        return val
+    if isinstance(val, Integral):
+        return Fraction(int(val))
+    if isinstance(val, Decimal):
+        return Fraction(val)
+    return Fraction(float(val))
+
+
 def _equals_exact_int(val, target):
     """Return True if `val` equals the Python int `target` without lossy coercion."""
     t_val = type(val)
@@ -243,8 +438,8 @@ def _equals_exact_int(val, target):
             int_val = int(val)
         except (OverflowError, ValueError):
             return False
-        return int_val == target and val == int_val
-    return val == target
+        return int_val == target and bool(val == int_val)
+    return bool(val == target)
 
 
 def _exact_int_pair_as_type(cap_int, template):
@@ -255,7 +450,7 @@ def _exact_int_pair_as_type(cap_int, template):
     """
     neg_cap = -cap_int
     target_type = type(template)
-    if target_type is int:
+    if target_type is int or target_type is bool:
         return cap_int, neg_cap
     if target_type is float:
         try:
@@ -269,11 +464,16 @@ def _exact_int_pair_as_type(cap_int, template):
     if dtype is not None:
         if dtype.kind == "u":
             return cap_int, neg_cap
+        if dtype.kind == "i":
+            limit = 1 << (8 * dtype.itemsize - 1)
+            if -limit <= cap_int < limit and -limit <= neg_cap < limit:
+                return target_type(cap_int), target_type(neg_cap)
+            return cap_int, neg_cap
         if dtype.kind == "f":
             # Guard narrow IEEE-754 NumPy floats against RuntimeWarning on overflow cast.
-            if dtype.itemsize == 2 and abs(cap_int) > 65504:
+            if dtype.itemsize == 2 and abs(cap_int) > _FLOAT16_MAX:
                 return cap_int, neg_cap
-            if dtype.itemsize == 4 and abs(cap_int) > 0xFFFFFF << 104:
+            if dtype.itemsize == 4 and abs(cap_int) > _FLOAT32_MAX:
                 return cap_int, neg_cap
     try:
         converted = target_type(cap_int)
@@ -287,6 +487,45 @@ def _exact_int_pair_as_type(cap_int, template):
     return cap_int, neg_cap
 
 
+def _int_pair_as_signed_type(fwd_int, rev_int, template):
+    """Return `(fwd_int, rev_int)` in `type(template)` if signed and exact."""
+    target_type = type(template)
+    if target_type is int or target_type is bool:
+        return fwd_int, rev_int
+    dtype = getattr(template, "dtype", None)
+    if dtype is not None:
+        if dtype.kind == "u":
+            return fwd_int, rev_int
+        if dtype.kind == "i":
+            limit = 1 << (8 * dtype.itemsize - 1)
+            if -limit <= fwd_int < limit and -limit <= rev_int < limit:
+                return target_type(fwd_int), target_type(rev_int)
+            return fwd_int, rev_int
+    try:
+        cf = target_type(fwd_int)
+        cr = target_type(rev_int)
+    except (OverflowError, TypeError, ValueError):
+        return fwd_int, rev_int
+    if int(cf) == fwd_int and int(cr) == rev_int:
+        return cf, cr
+    return fwd_int, rev_int
+
+
+def _pick_signed_int_template(a, b):
+    """Choose a non-builtin signed Integral template from `(a, b)`, preferring wider dtype."""
+    ta = type(a)
+    tb = type(b)
+    if ta is int:
+        return b
+    if tb is int:
+        return a
+    da = getattr(a, "dtype", None)
+    db = getattr(b, "dtype", None)
+    if da is not None and db is not None and db.itemsize > da.itemsize:
+        return b
+    return a
+
+
 def _augment_residual_edge(attr_fwd, attr_rev, flow):
     """Push `flow` along a residual edge pair and clamp saturation on float drift.
 
@@ -295,32 +534,410 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
     cap = attr_fwd["capacity"]
     old_flow = attr_fwd["flow"]
     old_rev = attr_rev["flow"]
+    t_cap = type(cap)
+    t_old = type(old_flow)
+    t_rev = type(old_rev)
     t_flow = type(flow)
+
+    # Fast path 1: pure builtin Python int (always exact, arbitrary precision).
+    if t_cap is int and t_old is int and t_rev is int and t_flow is int:
+        saturated = cap - old_flow <= flow
+        new_flow = old_flow + flow
+        new_rev = old_rev - flow
+        if saturated and (new_flow != cap or new_rev != -cap):
+            attr_fwd["flow"] = cap
+            attr_rev["flow"] = -cap
+            return True
+        attr_fwd["flow"] = new_flow
+        attr_rev["flow"] = new_rev
+        return saturated
+
+    # Fast path 2: builtin int/float with all int operands exactly representable in float64.
+    if (
+        (t_cap is int or t_cap is float)
+        and (t_old is int or t_old is float)
+        and (t_rev is int or t_rev is float)
+        and (t_flow is int or t_flow is float)
+    ):
+        cap_rev = attr_rev.get("capacity")
+        t_cap_rev = type(cap_rev)
+        if not (
+            (
+                t_cap is int
+                and (cap > _EXACT_FLOAT_INT_LIMIT or cap < -_EXACT_FLOAT_INT_LIMIT)
+            )
+            or (
+                t_old is int
+                and (
+                    old_flow > _EXACT_FLOAT_INT_LIMIT
+                    or old_flow < -_EXACT_FLOAT_INT_LIMIT
+                )
+            )
+            or (
+                t_rev is int
+                and (
+                    old_rev > _EXACT_FLOAT_INT_LIMIT
+                    or old_rev < -_EXACT_FLOAT_INT_LIMIT
+                )
+            )
+            or (
+                t_flow is int
+                and (flow > _EXACT_FLOAT_INT_LIMIT or flow < -_EXACT_FLOAT_INT_LIMIT)
+            )
+            or (
+                cap_rev is not None
+                and t_cap_rev is not float
+                and (
+                    t_cap_rev is not int
+                    or cap_rev > _EXACT_FLOAT_INT_LIMIT
+                    or cap_rev < -_EXACT_FLOAT_INT_LIMIT
+                )
+            )
+        ):
+            saturated = cap - old_flow <= flow
+            new_flow = old_flow + flow
+            new_rev = old_rev - flow
+            if not saturated:
+                saturated = new_flow >= cap
+            if saturated:
+                if t_cap is int:
+                    if new_flow != cap or new_rev != -cap:
+                        if type(new_flow) is float and type(new_rev) is float:
+                            converted = float(cap)
+                            attr_fwd["flow"] = converted
+                            attr_rev["flow"] = converted if cap == 0 else -converted
+                        else:
+                            attr_fwd["flow"] = cap
+                            attr_rev["flow"] = -cap
+                        return True
+                elif new_flow != cap or new_rev != -cap:
+                    attr_fwd["flow"] = cap
+                    attr_rev["flow"] = cap if cap == 0 else -cap
+                    return True
+            attr_fwd["flow"] = new_flow
+            attr_rev["flow"] = new_rev
+            return saturated
+
+    # Slow path: >2**53 mixed int/float or non-builtin numeric types (NumPy, Decimal, Fraction).
     if t_flow is not int and t_flow is not float:
         dtype = getattr(flow, "dtype", None)
         if dtype is not None and dtype.kind == "u":
             flow = int(flow)
-    t_old = type(old_flow)
+            t_flow = int
     if t_old is not int and t_old is not float:
         dtype = getattr(old_flow, "dtype", None)
         if dtype is not None and dtype.kind == "u":
             old_flow = int(old_flow)
-    t_rev = type(old_rev)
+            t_old = int
     if t_rev is not int and t_rev is not float:
         dtype = getattr(old_rev, "dtype", None)
         if dtype is not None and dtype.kind == "u":
             old_rev = int(old_rev)
-    t_cap = type(cap)
+            t_rev = int
     if t_cap is not int and t_cap is not float:
         dtype = getattr(cap, "dtype", None)
         if dtype is not None and dtype.kind == "u":
             cap = int(cap)
             t_cap = int
-    saturated = cap - old_flow <= flow
-    new_flow = old_flow + flow
-    new_rev = old_rev - flow
+
+    cap_is_int = t_cap is int or isinstance(cap, Integral)
+    old_is_int = t_old is int or isinstance(old_flow, Integral)
+    rev_is_int = t_rev is int or isinstance(old_rev, Integral)
+    flow_is_int = t_flow is int or isinstance(flow, Integral)
+
+    # All-Integral slow path (e.g. NumPy signed int8/int64): exact Python int arithmetic
+    # prevents fixed-width subtraction/addition overflow while preserving safe dtypes.
+    if cap_is_int and old_is_int and rev_is_int and flow_is_int:
+        cap_i = int(cap)
+        old_i = int(old_flow)
+        rev_i = int(old_rev)
+        flow_i = int(flow)
+        saturated = cap_i - old_i <= flow_i
+        template = _pick_signed_int_template(old_flow, flow)
+        if saturated:
+            attr_fwd["flow"], attr_rev["flow"] = _int_pair_as_signed_type(
+                cap_i, -cap_i, template
+            )
+            return True
+        attr_fwd["flow"], attr_rev["flow"] = _int_pair_as_signed_type(
+            old_i + flow_i, rev_i - flow_i, template
+        )
+        return False
+
+    # Exact Fraction path when mixing large Integral (above floating-point exact int
+    # limit) with non-Decimal floats/Fractions.
+    has_decimal = (
+        isinstance(cap, Decimal)
+        or isinstance(old_flow, Decimal)
+        or isinstance(old_rev, Decimal)
+        or isinstance(flow, Decimal)
+    )
+    cap_rev = attr_rev.get("capacity")
+    if cap_rev is not None:
+        t_cap_rev = type(cap_rev)
+        if t_cap_rev is not int and t_cap_rev is not float:
+            dtype = getattr(cap_rev, "dtype", None)
+            if dtype is not None and dtype.kind == "u":
+                cap_rev = int(cap_rev)
+                t_cap_rev = int
+        cap_rev_is_int = t_cap_rev is int or isinstance(cap_rev, Integral)
+    else:
+        cap_rev_is_int = False
+    exact_int_limit = _EXACT_FLOAT_INT_LIMIT
+    for val in (cap, old_flow, old_rev, flow, cap_rev):
+        dtype = getattr(val, "dtype", None)
+        if dtype is not None and dtype.kind == "f":
+            if dtype.itemsize == 2:
+                exact_int_limit = min(exact_int_limit, 1 << 11)
+            elif dtype.itemsize == 4:
+                exact_int_limit = min(exact_int_limit, 1 << 24)
+    has_large_int = (
+        (cap_is_int and abs(int(cap)) > exact_int_limit)
+        or (old_is_int and abs(int(old_flow)) > exact_int_limit)
+        or (rev_is_int and abs(int(old_rev)) > exact_int_limit)
+        or (flow_is_int and abs(int(flow)) > exact_int_limit)
+        or (cap_rev_is_int and abs(int(cap_rev)) > exact_int_limit)
+    )
+    if (
+        has_large_int
+        and not has_decimal
+        and _is_finite_number(cap)
+        and _is_finite_number(old_flow)
+        and _is_finite_number(old_rev)
+        and _is_finite_number(flow)
+    ):
+        cap_q = _to_fraction(cap)
+        old_q = _to_fraction(old_flow)
+        rev_q = _to_fraction(old_rev)
+        flow_q = _to_fraction(flow)
+        saturated = cap_q - old_q <= flow_q
+        if saturated:
+            if cap_is_int:
+                cap_i = int(cap)
+                if (t_old is Fraction or t_flow is Fraction) and abs(
+                    cap_i
+                ) > exact_int_limit:
+                    fwd_val, rev_val = cap_i, -cap_i
+                else:
+                    template = old_flow if not old_is_int else flow
+                    fwd_val, rev_val = _exact_int_pair_as_type(cap_i, template)
+                if cap_rev_is_int and not isinstance(rev_val, Integral):
+                    rev_exact = False
+                    cap_rev_q = _to_fraction(cap_rev)
+                    if not _exceeds_float_max(
+                        cap_rev, rev_val
+                    ) and not _exceeds_float_max(cap_rev_q + cap_i, rev_val):
+                        try:
+                            rem_rev = cap_rev - rev_val
+                        except (OverflowError, TypeError):
+                            rem_rev = None
+                        if rem_rev is not None:
+                            rev_exact = (
+                                _is_finite_number(rem_rev)
+                                and _to_fraction(rem_rev) == cap_rev_q + cap_i
+                            )
+                    if not rev_exact:
+                        fwd_val, rev_val = cap_i, -cap_i
+                attr_fwd["flow"] = fwd_val
+                attr_rev["flow"] = rev_val
+            else:
+                fwd_val = cap
+                rev_val = cap if cap == 0 else -cap
+                if cap_rev_is_int:
+                    rev_exact = False
+                    cap_rev_q = _to_fraction(cap_rev)
+                    if not _exceeds_float_max(
+                        cap_rev, rev_val
+                    ) and not _exceeds_float_max(cap_rev_q + cap_q, rev_val):
+                        try:
+                            rem_rev = cap_rev - rev_val
+                        except (OverflowError, TypeError):
+                            rem_rev = None
+                        if rem_rev is not None:
+                            rev_exact = (
+                                _is_finite_number(rem_rev)
+                                and _to_fraction(rem_rev) == cap_rev_q + cap_q
+                            )
+                    if not rev_exact:
+                        if cap_q.denominator == 1:
+                            fwd_val = cap_q.numerator
+                            rev_val = -cap_q.numerator
+                        elif _is_non_builtin_float(cap):
+                            try:
+                                fwd_f = float(cap_q)
+                            except OverflowError:
+                                fwd_f = None
+                            if (
+                                fwd_f is not None
+                                and math.isfinite(fwd_f)
+                                and Fraction(fwd_f) == cap_q
+                                and not _exceeds_float_max(cap_rev, -fwd_f)
+                                and not _exceeds_float_max(cap_rev_q + cap_q, -fwd_f)
+                            ):
+                                rev_f = -fwd_f
+                                rem_rev = int(cap_rev) - rev_f
+                                if (
+                                    math.isfinite(rem_rev)
+                                    and Fraction(rem_rev) == cap_rev_q + cap_q
+                                ):
+                                    fwd_val = fwd_f
+                                    rev_val = rev_f
+                                else:
+                                    fwd_val = cap_q
+                                    rev_val = -cap_q
+                            else:
+                                fwd_val = cap_q
+                                rev_val = -cap_q
+                        else:
+                            fwd_val = cap_q
+                            rev_val = -cap_q
+                attr_fwd["flow"] = fwd_val
+                attr_rev["flow"] = rev_val
+            return True
+
+        exact_fwd = old_q + flow_q
+        exact_rev = rev_q - flow_q
+        if not (
+            _exceeds_float_max(old_flow, flow)
+            or _exceeds_float_max(flow, old_flow)
+            or _exceeds_float_max(exact_fwd, old_flow)
+            or _exceeds_float_max(exact_fwd, flow)
+            or _exceeds_float_max(old_rev, flow)
+            or _exceeds_float_max(flow, old_rev)
+            or _exceeds_float_max(exact_rev, old_rev)
+            or _exceeds_float_max(exact_rev, flow)
+        ):
+            try:
+                new_flow = (
+                    int(old_flow) + int(flow)
+                    if old_is_int and flow_is_int
+                    else old_flow + flow
+                )
+                new_rev = (
+                    int(old_rev) - int(flow)
+                    if rev_is_int and flow_is_int
+                    else old_rev - flow
+                )
+                precise = (
+                    _is_finite_number(new_flow)
+                    and _is_finite_number(new_rev)
+                    and _to_fraction(new_flow) == exact_fwd
+                    and _to_fraction(new_rev) == exact_rev
+                )
+                if precise and cap_is_int and not isinstance(new_flow, Integral):
+                    if _exceeds_float_max(cap, new_flow) or _exceeds_float_max(
+                        cap_q - exact_fwd, new_flow
+                    ):
+                        precise = False
+                    else:
+                        rem_fwd = cap - new_flow
+                        precise = _is_finite_number(rem_fwd) and _to_fraction(
+                            rem_fwd
+                        ) == (cap_q - exact_fwd)
+                if precise and cap_rev_is_int and not isinstance(new_rev, Integral):
+                    cap_rev_q = _to_fraction(cap_rev)
+                    if _exceeds_float_max(cap_rev, new_rev) or _exceeds_float_max(
+                        cap_rev_q - exact_rev, new_rev
+                    ):
+                        precise = False
+                    else:
+                        rem_rev = cap_rev - new_rev
+                        precise = _is_finite_number(rem_rev) and _to_fraction(
+                            rem_rev
+                        ) == (cap_rev_q - exact_rev)
+            except (OverflowError, TypeError):
+                precise = False
+            if precise:
+                attr_fwd["flow"] = new_flow
+                attr_rev["flow"] = new_rev
+                return False
+
+        if exact_fwd.denominator == 1 and exact_rev.denominator == 1:
+            attr_fwd["flow"] = exact_fwd.numerator
+            attr_rev["flow"] = exact_rev.numerator
+            return False
+
+        has_narrow_float = (
+            _is_non_builtin_float(cap)
+            or _is_non_builtin_float(old_flow)
+            or _is_non_builtin_float(old_rev)
+            or _is_non_builtin_float(flow)
+            or (cap_rev is not None and _is_non_builtin_float(cap_rev))
+        )
+        if has_narrow_float:
+            try:
+                fwd_f = float(exact_fwd)
+                rev_f = float(exact_rev)
+            except OverflowError:
+                fwd_f = rev_f = None
+            if (
+                fwd_f is not None
+                and rev_f is not None
+                and math.isfinite(fwd_f)
+                and math.isfinite(rev_f)
+                and Fraction(fwd_f) == exact_fwd
+                and Fraction(rev_f) == exact_rev
+            ):
+                use_float = True
+                if cap_is_int:
+                    if _exceeds_float_max(cap, fwd_f) or _exceeds_float_max(
+                        cap_q - exact_fwd, fwd_f
+                    ):
+                        use_float = False
+                    else:
+                        rem_fwd = int(cap) - fwd_f
+                        use_float = math.isfinite(rem_fwd) and (
+                            Fraction(rem_fwd) == cap_q - exact_fwd
+                        )
+                if use_float and cap_rev_is_int:
+                    cap_rev_q = _to_fraction(cap_rev)
+                    if _exceeds_float_max(cap_rev, rev_f) or _exceeds_float_max(
+                        cap_rev_q - exact_rev, rev_f
+                    ):
+                        use_float = False
+                    else:
+                        rem_rev = int(cap_rev) - rev_f
+                        use_float = math.isfinite(rem_rev) and (
+                            Fraction(rem_rev) == cap_rev_q - exact_rev
+                        )
+                if use_float:
+                    attr_fwd["flow"] = fwd_f
+                    attr_rev["flow"] = rev_f
+                    return False
+
+        attr_fwd["flow"] = exact_fwd
+        attr_rev["flow"] = exact_rev
+        return False
+
+    # General non-builtin path (Decimal, Fraction, np.float*, small NumPy int + float).
+    if (
+        isinstance(cap, Fraction)
+        or isinstance(old_flow, Fraction)
+        or isinstance(old_rev, Fraction)
+        or isinstance(flow, Fraction)
+    ):
+        if _is_non_builtin_float(cap):
+            cap = float(cap)
+            t_cap = float
+        if _is_non_builtin_float(old_flow):
+            old_flow = float(old_flow)
+            t_old = float
+        if _is_non_builtin_float(old_rev):
+            old_rev = float(old_rev)
+            t_rev = float
+        if _is_non_builtin_float(flow):
+            flow = float(flow)
+            t_flow = float
+    if cap_is_int and old_is_int:
+        saturated = bool(int(cap) - int(old_flow) <= flow)
+    else:
+        saturated = bool(cap - old_flow <= flow)
+    new_flow = (
+        int(old_flow) + int(flow) if old_is_int and flow_is_int else old_flow + flow
+    )
+    new_rev = int(old_rev) - int(flow) if rev_is_int and flow_is_int else old_rev - flow
     if not saturated:
-        saturated = new_flow >= cap
+        saturated = bool(new_flow >= cap)
     if saturated:
         if t_cap is int:
             t_new = type(new_flow)
@@ -362,19 +979,19 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 fwd_exact = (
                     cap == int(new_flow)
                     if isinstance(new_flow, Integral)
-                    else new_flow == cap
+                    else bool(new_flow == cap)
                 )
                 neg_cap = cap if cap == 0 else -cap
                 rev_exact = (
                     neg_cap == int(new_rev)
                     if isinstance(new_rev, Integral)
-                    else new_rev == neg_cap
+                    else bool(new_rev == neg_cap)
                 )
                 if not (fwd_exact and rev_exact):
                     attr_fwd["flow"] = cap
                     attr_rev["flow"] = neg_cap
                     return True
-        elif isinstance(cap, Integral):
+        elif cap_is_int:
             cap_int = int(cap)
             if not (
                 _equals_exact_int(new_flow, cap_int)
@@ -388,13 +1005,13 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             fwd_exact = (
                 _equals_exact_int(cap, int(new_flow))
                 if isinstance(new_flow, Integral)
-                else new_flow == cap
+                else bool(new_flow == cap)
             )
             neg_cap = cap if cap == 0 else -cap
             rev_exact = (
                 _equals_exact_int(neg_cap, int(new_rev))
                 if isinstance(new_rev, Integral)
-                else new_rev == neg_cap
+                else bool(new_rev == neg_cap)
             )
             if not (fwd_exact and rev_exact):
                 attr_fwd["flow"] = cap
@@ -402,4 +1019,4 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 return True
     attr_fwd["flow"] = new_flow
     attr_rev["flow"] = new_rev
-    return saturated
+    return bool(saturated)

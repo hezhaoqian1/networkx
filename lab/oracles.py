@@ -21,6 +21,7 @@ from lab.generators import GraphCase, resolve_edge_weight, total_order_key
 from networkx.algorithms import flow as nx_flow
 
 FLOAT_TOL = 1e-9
+FLOAT_ABS_TOL = 1e-15
 
 FLOW_ALGOS: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("edmonds_karp", nx_flow.edmonds_karp),
@@ -88,7 +89,7 @@ _Number = int | float | Decimal | Fraction
 
 def _is_nan(x: _Number) -> bool:
     """Return True if ``x`` is NaN without OverflowError or sNaN ValueError."""
-    if isinstance(x, (int, Fraction)):
+    if isinstance(x, (Integral, Fraction)):
         return False
     if isinstance(x, Decimal):
         return x.is_nan()
@@ -97,7 +98,7 @@ def _is_nan(x: _Number) -> bool:
 
 def _is_inf(x: _Number) -> bool:
     """Return True if ``x`` is ±inf without OverflowError or Decimal overflow."""
-    if isinstance(x, (int, Fraction)):
+    if isinstance(x, (Integral, Fraction)):
         return False
     if isinstance(x, Decimal):
         return x.is_infinite()
@@ -106,7 +107,7 @@ def _is_inf(x: _Number) -> bool:
 
 def _is_finite(x: _Number) -> bool:
     """Return True if ``x`` is finite without OverflowError or Decimal overflow."""
-    if isinstance(x, (int, Fraction)):
+    if isinstance(x, (Integral, Fraction)):
         return True
     if isinstance(x, Decimal):
         return x.is_finite()
@@ -124,31 +125,49 @@ def _to_fraction(x: _Number) -> Fraction:
     return Fraction(float(x))
 
 
+def _strictly_gt(a: _Number, b: _Number) -> bool:
+    """Return True if finite ``a`` is strictly greater than ``b`` without lossy coercion."""
+    if _is_nan(b):
+        return False
+    if _is_inf(b):
+        return bool(b < 0)
+    if type(a) in (int, float) and type(b) in (int, float):
+        return a > b
+    return bool(_to_fraction(a) > _to_fraction(b))
+
+
 def _num_close(
     a: _Number,
     b: _Number,
     *,
     tol: float = FLOAT_TOL,
+    abs_tol: float | None = None,
     exact: bool = False,
 ) -> bool:
     """Return True if two numbers (possibly infinite) agree within tolerance."""
     if _is_nan(a) or _is_nan(b):
         return False
     if _is_inf(a) or _is_inf(b):
-        return _is_inf(a) and _is_inf(b) and (a > 0) == (b > 0)
+        return _is_inf(a) and _is_inf(b) and bool((a > 0) == (b > 0))
     if exact:
-        return a == b
-    if a == b:
+        if type(a) in (int, float) and type(b) in (int, float):
+            return a == b
+        return bool(_to_fraction(a) == _to_fraction(b))
+    if type(a) in (int, float) and type(b) in (int, float) and a == b:
         return True
+    if type(a) is type(b) and isinstance(a, (Decimal, Fraction)) and a == b:
+        return True
+    eff_abs_tol = min(FLOAT_ABS_TOL, tol) if abs_tol is None else abs_tol
     if not (isinstance(a, Decimal) or isinstance(b, Decimal)):
         try:
-            return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+            return math.isclose(a, b, rel_tol=tol, abs_tol=eff_abs_tol)
         except OverflowError:
             pass
     fa = _to_fraction(a)
     fb = _to_fraction(b)
     ftol = Fraction(tol)
-    return abs(fa - fb) <= max(ftol * max(abs(fa), abs(fb)), ftol)
+    fabs_tol = Fraction(eff_abs_tol)
+    return abs(fa - fb) <= max(ftol * max(abs(fa), abs(fb)), fabs_tol)
 
 
 def _zero_heuristic(_u: Any, _v: Any) -> int:
@@ -284,7 +303,7 @@ def _ref_bellman_ford_single(
         return {k: (inf if val is None else val) for k, val in dist_i.items()}, False
 
     edges_f: list[tuple[Any, Any, Fraction]] = [
-        (u, v, Fraction(w)) for u, v, w in finite_edges
+        (u, v, _to_fraction(w)) for u, v, w in finite_edges
     ]
 
     neg_inf_nodes: set[Any] = set()
@@ -450,7 +469,7 @@ def _validate_negative_cycle(
             else:
                 has_neg_inf = True
         else:
-            total += Fraction(w)
+            total += _to_fraction(w)
     if has_pos_inf:
         return f"cycle contains +inf edge weight in cycle {cycle!r}"
     if has_neg_inf:
@@ -1216,7 +1235,6 @@ def _check_flow_invariants(
 ) -> str | None:
     """Verify capacity bounds, flow conservation, and max-flow == min-cut."""
     bound_tol: float = 0 if (exact or strict_bounds) else FLOAT_TOL
-    cons_tol: float = 0 if exact else FLOAT_TOL
 
     if not _num_close(flow_val, cut_val, exact=exact):
         return f"flow_value={flow_val} != cut_value={cut_val}"
@@ -1242,15 +1260,20 @@ def _check_flow_invariants(
             if cap is None:
                 if abs(f) > bound_tol:
                     return f"nonzero flow {f} on hidden edge ({u!r}, {v!r})"
-            elif f > cap + bound_tol:
+            elif (
+                _strictly_gt(f, cap)
+                if bound_tol == 0
+                else (not (_is_inf(cap) and cap > 0) and f > cap + bound_tol)
+            ):
                 return f"capacity exceeded on ({u!r}, {v!r}): flow={f} > cap={cap}"
-            outflow[u] += f
-            inflow[v] += f
+            f_acc = int(f) if isinstance(f, Integral) else f
+            outflow[u] += f_acc
+            inflow[v] += f_acc
 
     for v in G.nodes():
         if v in (s, t):
             continue
-        if abs(inflow[v] - outflow[v]) > cons_tol:
+        if not _num_close(inflow[v], outflow[v], exact=exact):
             return f"conservation violated at {v!r}: in={inflow[v]}, out={outflow[v]}"
 
     net_s = outflow[s] - inflow[s]
@@ -1271,13 +1294,13 @@ def _check_flow_invariants(
             if u in S and v in T:
                 cap = _effective_cap(G, u, v, cap_arg)
                 if cap is not None:
-                    recomputed_cut += cap
+                    recomputed_cut += int(cap) if isinstance(cap, Integral) else cap
     else:
         for u, v in G.edges():
             if (u in S and v in T) or (v in S and u in T):
                 cap = _effective_cap(G, u, v, cap_arg)
                 if cap is not None:
-                    recomputed_cut += cap
+                    recomputed_cut += int(cap) if isinstance(cap, Integral) else cap
 
     if not _num_close(recomputed_cut, cut_val, exact=exact):
         return f"recomputed cut capacity {recomputed_cut} != cut_value {cut_val}"
@@ -1340,12 +1363,13 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                         pass
             continue
 
-        sp_val: float | None = None
+        exact = case.exact_weights
+        sp_val: int | float | None = None
         if csr is not None:
-            sp_val = float(csgraph.maximum_flow(csr, idx[s], idx[t]).flow_value)
+            raw_sp_val = csgraph.maximum_flow(csr, idx[s], idx[t]).flow_value
+            sp_val = int(raw_sp_val) if exact else float(raw_sp_val)
 
         baseline_val: float | None = None
-        exact = case.exact_weights
         for alg_name, alg in FLOW_ALGOS:
             val, flow_dict = nx.maximum_flow(G, s, t, capacity=cap_arg, flow_func=alg)
             val_only = nx.maximum_flow_value(G, s, t, capacity=cap_arg, flow_func=alg)
@@ -1966,18 +1990,17 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
     # SciPy min_weight_full_bipartite_matching (weight-shifted to keep explicit 0-weight edges).
     full_size = min(len(U), len(V))
     sp_full_feasible: bool
-    sp_full_wt: float | None = None
+    sp_full_wt: int | float | None = None
     if full_size == 0:
         sp_full_feasible = True
-        sp_full_wt = 0.0
+        sp_full_wt = 0 if case.exact_weights else 0.0
     elif not raw_wts:
         sp_full_feasible = False
     else:
         min_w = min(raw_wts)
-        shift = -min_w + 1.0
         csr_wt = csr_array(
             (
-                np.array([w + shift for w in raw_wts], dtype=np.float64),
+                np.array([float(w - min_w) + 1.0 for w in raw_wts], dtype=np.float64),
                 (np.array(rows, dtype=np.int64), np.array(cols, dtype=np.int64)),
             ),
             shape=(len(U), len(V)),
@@ -1986,12 +2009,19 @@ def check_matching(case: GraphCase) -> list[OracleDiscrepancy]:
         try:
             r_ind, c_ind = csgraph.min_weight_full_bipartite_matching(csr_wt)
             sp_full_feasible = True
-            sp_full_wt = float(
-                sum(
+            total_wt: Any = sum(
+                int(w) if isinstance(w, Integral) else w
+                for w in (
                     G[U[r]][V[c]].get(w_key, 1)
                     for r, c in zip(r_ind, c_ind, strict=True)
                 )
             )
+            if case.exact_weights:
+                sp_full_wt = (
+                    int(total_wt) if isinstance(total_wt, Integral) else total_wt
+                )
+            else:
+                sp_full_wt = float(total_wt)
         except ValueError:
             sp_full_feasible = False
 
