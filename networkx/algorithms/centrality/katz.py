@@ -173,7 +173,9 @@ def katz_centrality(
         # do the multiplication y^T = Alpha * x^T A + Beta
         for n in x:
             for nbr in G[n]:
-                x[nbr] += xlast[n] * G[n][nbr].get(weight, 1)
+                x[nbr] += xlast[n] * (
+                    G[n][nbr].get(weight, 1) if weight is not None else 1
+                )
         for n in x:
             x[n] = alpha * x[n] + b[n]
 
@@ -318,14 +320,23 @@ def katz_centrality_numpy(G, alpha=0.1, beta=1.0, normalized=True, weight=None):
     except AttributeError:
         nodelist = list(G)
         try:
-            b = np.ones((len(nodelist), 1)) * beta
+            b = np.full(len(nodelist), float(beta), dtype=float)
         except (TypeError, ValueError, AttributeError) as err:
             raise nx.NetworkXError("beta must be a number") from err
 
     A = nx.adjacency_matrix(G, nodelist=nodelist, weight=weight).todense().T
     n = A.shape[0]
-    centrality = np.linalg.solve(np.eye(n, n) - (alpha * A), b).squeeze()
+    centrality = np.linalg.solve(np.eye(n, n) - (alpha * A), b)
 
-    # Normalize: rely on truediv to cast to float, then tolist to make Python numbers
-    norm = np.sign(np.sum(centrality)) * np.linalg.norm(centrality) if normalized else 1
-    return dict(zip(nodelist, (centrality / norm).tolist()))
+    if normalized:
+        norm = np.linalg.norm(centrality)
+        if norm > 0:
+            if (
+                np.real(alpha) >= 0
+                and np.all(b >= 0)
+                and np.all(A >= 0)
+                and np.sum(centrality).real < 0
+            ):
+                norm = -norm
+            centrality = centrality / norm
+    return dict(zip(nodelist, centrality.tolist()))

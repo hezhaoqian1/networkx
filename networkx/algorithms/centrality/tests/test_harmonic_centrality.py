@@ -120,3 +120,25 @@ class TestClosenessCentrality:
         d = {2: 1.5, 3: 0.8333333}
         for n in [2, 3]:
             assert c[n] == pytest.approx(d[n], abs=1e-3)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.DiGraph, nx.MultiDiGraph, nx.Graph, nx.MultiGraph]
+    )
+    def test_callable_distance_subset_nbunch(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 1, w=2)
+        if G.is_multigraph():
+            G.add_edge(0, 1, w=10)
+        G.add_edge(1, 2, w=3)
+
+        def weight(u, v, d):
+            if G.is_multigraph():
+                base = min(edge_attr["w"] for edge_attr in d.values())
+            else:
+                base = d["w"]
+            return base if u < v else base * 10
+
+        full = harmonic_centrality(G, distance=weight)
+        for n in G:
+            sub = harmonic_centrality(G, nbunch=[n], distance=weight)
+            assert sub[n] == pytest.approx(full[n])

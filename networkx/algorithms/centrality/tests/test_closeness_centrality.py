@@ -296,3 +296,149 @@ class TestIncrementalClosenessCentrality:
             assert set(test_cc.items()) == set(real_cc.items())
 
             prev_cc = test_cc
+
+    def test_prev_cc_none_preserves_graph_and_wf_improved(self):
+        G = nx.union(nx.path_graph(3), nx.path_graph([3, 4]))
+        G[1][2]["weight"] = 7
+
+        # Edge insertion with prev_cc=None and wf_improved=False
+        H_ins = G.copy()
+        H_ins.add_edge(0, 2)
+        expected_ins = nx.closeness_centrality(H_ins, wf_improved=False)
+        got_ins = nx.incremental_closeness_centrality(
+            G, (0, 2), prev_cc=None, insertion=True, wf_improved=False
+        )
+        assert not G.has_edge(0, 2)
+        assert got_ins == pytest.approx(expected_ins)
+
+        # Edge removal with prev_cc=None and wf_improved=False
+        H_rem = G.copy()
+        H_rem.remove_edge(1, 2)
+        expected_rem = nx.closeness_centrality(H_rem, wf_improved=False)
+        got_rem = nx.incremental_closeness_centrality(
+            G, (1, 2), prev_cc=None, insertion=False, wf_improved=False
+        )
+        assert G.has_edge(1, 2)
+        assert G[1][2] == {"weight": 7}
+        assert got_rem == pytest.approx(expected_rem)
+
+    def test_insertion_existing_edge_preserves_graph(self):
+        G = nx.union(nx.path_graph(3), nx.path_graph([3, 4]))
+        G[0][1]["weight"] = 5
+        prev_cc = nx.closeness_centrality(G)
+
+        got = nx.incremental_closeness_centrality(
+            G, (0, 1), prev_cc=prev_cc, insertion=True
+        )
+        assert G.has_edge(0, 1)
+        assert G[0][1] == {"weight": 5}
+        assert got == prev_cc
+        assert got is not prev_cc
+
+        got_no_prev = nx.incremental_closeness_centrality(
+            G, (0, 1), prev_cc=None, insertion=True, wf_improved=False
+        )
+        assert G.has_edge(0, 1)
+        assert G[0][1] == {"weight": 5}
+        assert got_no_prev == pytest.approx(
+            nx.closeness_centrality(G, wf_improved=False)
+        )
+
+        for missing_edge in [(99, 0), (0, 99)]:
+            for prev in (prev_cc, None):
+                with pytest.raises(nx.NodeNotFound):
+                    nx.incremental_closeness_centrality(
+                        G, missing_edge, prev_cc=prev, insertion=True
+                    )
+                assert 99 not in G
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key="k0", weight=5)
+        MG.add_edge(1, 2, key="k1", weight=2)
+        mg_prev = nx.closeness_centrality(MG)
+        mg_got = nx.incremental_closeness_centrality(
+            MG, (0, 1), prev_cc=mg_prev, insertion=True
+        )
+        assert dict(MG[0][1]) == {"k0": {"weight": 5}}
+        assert mg_got == mg_prev
+
+    def test_removal_preserves_edge_attrs_and_missing_raises(self):
+        G = nx.path_graph(4)
+        G[1][2]["color"] = "blue"
+        G[1][2]["weight"] = 3
+        prev_cc = nx.closeness_centrality(G)
+
+        got = nx.incremental_closeness_centrality(
+            G, (1, 2), prev_cc=prev_cc, insertion=False
+        )
+        assert G.has_edge(1, 2)
+        assert G[1][2] == {"color": "blue", "weight": 3}
+
+        H = G.copy()
+        H.remove_edge(1, 2)
+        assert got == pytest.approx(nx.closeness_centrality(H))
+
+        with pytest.raises(nx.NetworkXError):
+            nx.incremental_closeness_centrality(
+                G, (0, 3), prev_cc=prev_cc, insertion=False
+            )
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key="k0", label="a")
+        MG.add_edge(1, 2, key="k1", label="b")
+        MG.add_edge(1, 2, key="k2", label="c")
+        MG.add_edge(2, 3, key="k3", label="d")
+        mg_prev = nx.closeness_centrality(MG)
+
+        # Single edge with custom key and attributes
+        got_single = nx.incremental_closeness_centrality(
+            MG, (0, 1), prev_cc=mg_prev, insertion=False
+        )
+        assert dict(MG[0][1]) == {"k0": {"label": "a"}}
+        MH = MG.copy()
+        MH.remove_edge(0, 1, key="k0")
+        assert got_single == pytest.approx(nx.closeness_centrality(MH))
+
+        # Parallel edge removal preserves both keys and attrs
+        got_par = nx.incremental_closeness_centrality(
+            MG, (1, 2), prev_cc=mg_prev, insertion=False
+        )
+        assert dict(MG[1][2]) == {"k1": {"label": "b"}, "k2": {"label": "c"}}
+        assert got_par == pytest.approx(mg_prev)
+
+        # Non-existing edge insertion on MultiGraph restores cleanly
+        got_ins = nx.incremental_closeness_centrality(
+            MG, (0, 3), prev_cc=mg_prev, insertion=True
+        )
+        assert not MG.has_edge(0, 3)
+        MH2 = MG.copy()
+        MH2.add_edge(0, 3)
+        assert got_ins == pytest.approx(nx.closeness_centrality(MH2))
+
+        with pytest.raises(nx.NetworkXError):
+            nx.incremental_closeness_centrality(
+                MG, (0, 3), prev_cc=mg_prev, insertion=False
+            )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+def test_directed_callable_distance(graph_cls):
+    G = graph_cls()
+    G.add_edge(0, 1, w=2)
+    if G.is_multigraph():
+        G.add_edge(0, 1, w=10)
+    G.add_edge(1, 2, w=3)
+
+    def weight(u, v, d):
+        if G.is_multigraph():
+            base = min(edge_attr["w"] for edge_attr in d.values())
+        else:
+            base = d["w"]
+        return base if (u, v) in {(0, 1), (1, 2)} else 100
+
+    expected = nx.closeness_centrality(
+        G, sp=dict(nx.all_pairs_dijkstra_path_length(G, weight=weight))
+    )
+    assert expected == pytest.approx({0: 0.0, 1: 0.25, 2: 0.25})
+    assert nx.closeness_centrality(G, distance=weight) == pytest.approx(expected)
+    assert nx.closeness_centrality(G, u=2, distance=weight) == pytest.approx(0.25)

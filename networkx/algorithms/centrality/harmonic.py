@@ -3,6 +3,7 @@
 from functools import partial
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.generic import _reversed_weight
 
 __all__ = ["harmonic_centrality"]
 
@@ -76,6 +77,8 @@ def harmonic_centrality(G, nbunch=None, distance=None, sources=None):
         nbunch, sources = sources, nbunch
         if nx.is_directed(G):
             G = nx.reverse(G, copy=False)
+        if callable(distance):
+            distance = _reversed_weight(distance)
 
     spl = partial(nx.shortest_path_length, G, weight=distance)
     for v in sources:

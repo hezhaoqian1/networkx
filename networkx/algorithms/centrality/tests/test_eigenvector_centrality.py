@@ -184,3 +184,37 @@ class TestEigenvectorCentralityExceptions:
             nx.NetworkXException, match="initial vector cannot have all zero values"
         ):
             nx.eigenvector_centrality(G, nstart={v: 0 for v in G})
+
+    def test_zero_sum_nstart(self):
+        G = nx.path_graph(2)
+        with pytest.raises(
+            nx.NetworkXError, match="initial vector cannot have zero sum"
+        ):
+            nx.eigenvector_centrality(G, nstart={0: 1, 1: -1})
+
+
+def test_small_graphs_numpy():
+    # K_1 without edges
+    G1 = nx.complete_graph(1)
+    assert nx.eigenvector_centrality_numpy(G1) == {0: pytest.approx(1.0)}
+
+    # K_1 with self-loop
+    G1_loop = nx.Graph([(0, 0)])
+    assert nx.eigenvector_centrality_numpy(G1_loop) == {0: pytest.approx(1.0)}
+
+    # K_2
+    G2 = nx.complete_graph(2)
+    expected_k2 = {0: math.sqrt(0.5), 1: math.sqrt(0.5)}
+    assert nx.eigenvector_centrality_numpy(G2) == pytest.approx(expected_k2, abs=1e-7)
+
+    # Directed weighted 2-cycle
+    D2 = nx.DiGraph()
+    D2.add_weighted_edges_from([(0, 1, 4.0), (1, 0, 1.0)])
+    expected_d2 = {0: 1.0 / math.sqrt(5.0), 1: 2.0 / math.sqrt(5.0)}
+    assert nx.eigenvector_centrality_numpy(D2, weight="weight") == pytest.approx(
+        expected_d2, abs=1e-7
+    )
+
+    # 2-node MultiGraph
+    MG2 = nx.MultiGraph([(0, 1), (0, 1)])
+    assert nx.eigenvector_centrality_numpy(MG2) == pytest.approx(expected_k2, abs=1e-7)

@@ -158,6 +158,49 @@ class TestKatzCentralityNumpy:
         for n in sorted(G):
             assert b[n] == pytest.approx(b_answer[n], abs=1e-4)
 
+    def test_single_node(self):
+        G = nx.complete_graph(1)
+        assert nx.katz_centrality_numpy(G) == {0: pytest.approx(1.0)}
+        assert nx.katz_centrality_numpy(G, beta={0: 2.0}) == {0: pytest.approx(1.0)}
+        assert nx.katz_centrality_numpy(G, beta=2.0, normalized=False) == {
+            0: pytest.approx(2.0)
+        }
+        G.add_edge(0, 0)
+        expected = nx.katz_centrality(G, alpha=0.1, normalized=False)
+        got = nx.katz_centrality_numpy(G, alpha=0.1, normalized=False)
+        assert got == pytest.approx(expected, abs=1e-6)
+
+    def test_beta_zero(self):
+        import warnings
+
+        G = nx.path_graph(3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for beta in (0, 0.0, {0: 0.0, 1: 0.0, 2: 0.0}):
+                for normalized in (True, False):
+                    got = nx.katz_centrality_numpy(
+                        G, alpha=0.1, beta=beta, normalized=normalized
+                    )
+                    assert got == {0: 0.0, 1: 0.0, 2: 0.0}
+
+    def test_beta_negative_and_mixed_sign(self):
+        import warnings
+
+        G3 = nx.path_graph(3)
+        alpha = 0.1
+        expected_neg = nx.katz_centrality(G3, alpha=alpha, beta=-1.0)
+        got_neg = nx.katz_centrality_numpy(G3, alpha=alpha, beta=-1.0)
+        assert got_neg == pytest.approx(expected_neg, abs=1e-6)
+        assert all(v < 0 for v in got_neg.values())
+
+        G2 = nx.path_graph(2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for beta in ({0: 1.0, 1: -1.0}, {0: 1.0, 1: -2.0}):
+                expected = nx.katz_centrality(G2, alpha=alpha, beta=beta)
+                got = nx.katz_centrality_numpy(G2, alpha=alpha, beta=beta)
+                assert got == pytest.approx(expected, abs=1e-6)
+
     def test_multiple_alpha(self):
         alpha_list = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
         for alpha in alpha_list:

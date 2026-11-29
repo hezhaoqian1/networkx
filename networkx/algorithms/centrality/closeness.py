@@ -6,6 +6,7 @@ import functools
 from collections import defaultdict
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.generic import _reversed_weight
 from networkx.utils.decorators import not_implemented_for
 
 __all__ = ["closeness_centrality", "incremental_closeness_centrality"]
@@ -117,6 +118,8 @@ def closeness_centrality(G, u=None, distance=None, wf_improved=True, *, sp=None)
     """
     if G.is_directed():
         G = G.reverse()  # create a reversed graph view
+        if callable(distance):
+            distance = _reversed_weight(distance)
 
         if sp is not None:
             # reverse the sp
@@ -263,44 +266,72 @@ def incremental_closeness_centrality(
     (u, v) = edge
     path_length = nx.single_source_shortest_path_length
 
+    edge_key = None
+    edge_data = {}
+    du = dv = {}
     if insertion:
-        # For edge insertion, we want shortest paths before the edge is inserted
-        du = path_length(G, u)
-        dv = path_length(G, v)
-
-        G.add_edge(u, v)
+        if u not in G:
+            raise nx.NodeNotFound(f"Node {u} is not in G.")
+        if v not in G:
+            raise nx.NodeNotFound(f"Node {v} is not in G.")
+        if G.has_edge(u, v):
+            if prev_cc is None:
+                return nx.closeness_centrality(G, wf_improved=wf_improved)
+            return prev_cc.copy()
+        if prev_cc is not None:
+            # For edge insertion, we want shortest paths before the edge is inserted
+            du = path_length(G, u)
+            dv = path_length(G, v)
+        edge_key = G.add_edge(u, v)
     else:
-        G.remove_edge(u, v)
-
-        # For edge removal, we want shortest paths after the edge is removed
-        du = path_length(G, u)
-        dv = path_length(G, v)
-
-    if prev_cc is None:
-        return nx.closeness_centrality(G)
-
-    nodes = G.nodes()
-    closeness_dict = {}
-    for n in nodes:
-        if n in du and n in dv and abs(du[n] - dv[n]) <= 1:
-            closeness_dict[n] = prev_cc[n]
+        if not G.has_edge(u, v):
+            raise nx.NetworkXError(f"The edge {u}-{v} is not in the graph.")
+        if G.is_multigraph():
+            edge_key = list(G[u][v])[-1]
+            edge_data = G[u][v][edge_key].copy()
+            G.remove_edge(u, v, key=edge_key)
         else:
-            sp = path_length(G, n)
-            totsp = sum(sp.values())
-            len_G = len(G)
-            _closeness_centrality = 0.0
-            if totsp > 0.0 and len_G > 1:
-                _closeness_centrality = (len(sp) - 1.0) / totsp
-                # normalize to number of nodes-1 in connected part
-                if wf_improved:
-                    s = (len(sp) - 1.0) / (len_G - 1)
-                    _closeness_centrality *= s
-            closeness_dict[n] = _closeness_centrality
+            edge_data = G[u][v].copy()
+            G.remove_edge(u, v)
 
-    # Leave the graph as we found it
-    if insertion:
-        G.remove_edge(u, v)
-    else:
-        G.add_edge(u, v)
+    try:
+        if prev_cc is None:
+            return nx.closeness_centrality(G, wf_improved=wf_improved)
 
-    return closeness_dict
+        if not insertion:
+            # For edge removal, we want shortest paths after the edge is removed
+            du = path_length(G, u)
+            dv = path_length(G, v)
+
+        nodes = G.nodes()
+        closeness_dict = {}
+        for n in nodes:
+            if n in du and n in dv and abs(du[n] - dv[n]) <= 1:
+                closeness_dict[n] = prev_cc[n]
+            else:
+                sp = path_length(G, n)
+                totsp = sum(sp.values())
+                len_G = len(G)
+                _closeness_centrality = 0.0
+                if totsp > 0.0 and len_G > 1:
+                    _closeness_centrality = (len(sp) - 1.0) / totsp
+                    # normalize to number of nodes-1 in connected part
+                    if wf_improved:
+                        s = (len(sp) - 1.0) / (len_G - 1)
+                        _closeness_centrality *= s
+                closeness_dict[n] = _closeness_centrality
+        return closeness_dict
+    finally:
+        # Leave the graph as we found it
+        if insertion:
+            if G.is_multigraph():
+                G.remove_edge(u, v, key=edge_key)
+            else:
+                G.remove_edge(u, v)
+        else:
+            if G.is_multigraph():
+                G.add_edge(u, v, key=edge_key)
+                G[u][v][edge_key].update(edge_data)
+            else:
+                G.add_edge(u, v)
+                G[u][v].update(edge_data)
