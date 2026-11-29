@@ -461,3 +461,74 @@ def test_cpm_node_weights_on_G():
     assert len(Plist) == 2
     assert {frozenset(c) for c in Plist[0]} == {frozenset(c) for c in P_expected}
     assert {frozenset(c) for c in Plist[1]} == {frozenset(c) for c in P_expected}
+
+
+@pytest.mark.parametrize("metric", _metrics())
+def test_zero_and_cancelling_total_weight(metric):
+    graphs = [
+        nx.Graph([(0, 1, {"weight": 0}), (1, 2, {"weight": 0})]),
+        nx.DiGraph([(0, 1, {"weight": 0}), (1, 2, {"weight": 0})]),
+        nx.MultiGraph([(0, 1, {"weight": 1}), (0, 1, {"weight": -1})]),
+        nx.MultiDiGraph([(0, 1, {"weight": 1}), (0, 1, {"weight": -1})]),
+        nx.Graph([(0, 0, {"weight": 0})]),
+        nx.DiGraph([(0, 0, {"weight": 0})]),
+    ]
+    for G in graphs:
+        expected = [{u} for u in G]
+        part = comm.leiden_communities(G, metric=metric, seed=1)
+        assert comm.is_partition(G, part)
+        assert {frozenset(c) for c in part} == {frozenset(c) for c in expected}
+        parts = list(comm.leiden_partitions(G, metric=metric, seed=1))
+        assert len(parts) == 1
+        assert {frozenset(c) for c in parts[0]} == {frozenset(c) for c in expected}
+
+
+@pytest.mark.parametrize("metric", _metrics())
+def test_weight_none_ignores_none_keyed_attr(metric):
+    for cls in (nx.Graph, nx.MultiGraph):
+        base = cls(nx.barbell_graph(4, 1))
+        G = cls(nx.barbell_graph(4, 1))
+        if G.is_multigraph():
+            G[0][1][0][None] = 1000.0
+        else:
+            G[0][1][None] = 1000.0
+        assert comm.leiden_communities(
+            G, weight=None, metric=metric, seed=42
+        ) == comm.leiden_communities(base, weight=None, metric=metric, seed=42)
+
+
+@pytest.mark.parametrize("metric", _metrics())
+def test_narrow_numpy_weights_no_overflow(metric):
+    np = pytest.importorskip("numpy")
+
+    MG_np = nx.MultiGraph(
+        [
+            (0, 1, {"weight": np.int8(100)}),
+            (0, 1, {"weight": np.int8(100)}),
+            (1, 2, {"weight": np.int8(50)}),
+            (2, 3, {"weight": np.int8(100)}),
+            (2, 3, {"weight": np.int8(100)}),
+        ]
+    )
+    MG_py = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 100}),
+            (0, 1, {"weight": 100}),
+            (1, 2, {"weight": 50}),
+            (2, 3, {"weight": 100}),
+            (2, 3, {"weight": 100}),
+        ]
+    )
+    assert comm.leiden_communities(
+        MG_np, metric=metric, seed=1
+    ) == comm.leiden_communities(MG_py, metric=metric, seed=1)
+
+    G_f32 = nx.Graph(
+        [
+            (0, 1, {"weight": np.float32(1.5)}),
+            (1, 2, {"weight": np.float32(0.5)}),
+            (2, 3, {"weight": np.float32(1.5)}),
+        ]
+    )
+    part = comm.leiden_communities(G_f32, metric=metric, seed=1)
+    assert comm.is_partition(G_f32, part)

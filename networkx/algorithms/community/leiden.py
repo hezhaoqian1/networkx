@@ -5,12 +5,23 @@ import itertools
 import math
 import random
 from collections import deque
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.community.quality import constant_potts_model, modularity
 from networkx.utils import not_implemented_for, py_random_state
 
 __all__ = ["leiden_communities", "leiden_partitions"]
+
+
+def _to_native_weight(wt):
+    """Promote narrow external numeric scalars to native Python int/float."""
+    t = type(wt)
+    if t is int or t is float:
+        return wt
+    if isinstance(wt, Integral):
+        return int(wt)
+    return float(wt)
 
 
 @py_random_state("seed")
@@ -245,14 +256,27 @@ def leiden_partitions(
     G = nx.DiGraph() if is_directed else nx.Graph()
     G.add_nodes_from(orig_G)
     # Add edges (including selfloops)
-    if orig_G.is_multigraph():
+    if weight is None:
+        if orig_G.is_multigraph():
+            for u, v in orig_G.edges():
+                if G.has_edge(u, v):
+                    G[u][v]["weight"] += 1
+                else:
+                    G.add_edge(u, v, weight=1)
+        else:
+            G.add_edges_from(orig_G.edges(), weight=1)
+    elif orig_G.is_multigraph():
         for u, v, wt in orig_G.edges(data=weight, default=1):
+            wt = _to_native_weight(wt)
             if G.has_edge(u, v):
                 G[u][v]["weight"] += wt
             else:
                 G.add_edge(u, v, weight=wt)
     else:
-        G.add_weighted_edges_from(orig_G.edges(data=weight, default=1))
+        G.add_weighted_edges_from(
+            (u, v, _to_native_weight(wt))
+            for u, v, wt in orig_G.edges(data=weight, default=1)
+        )
 
     # Compute edge_wts as dict-of-dicts (ignoring selfloops)
     edge_wts = {
@@ -372,6 +396,9 @@ def leiden_partitions(
             node_attributes = {"in_degree": in_degrees, "out_degree": out_degrees}
 
             m = sum(out_degrees.values())
+            if m == 0:
+                yield partition
+                return
             gamma = resolution / m
 
             # Note: delta_func uses objects in defining namespace:
@@ -420,6 +447,9 @@ def leiden_partitions(
             node_attributes = {"degree": degrees}
 
             two_m = sum(degrees.values())
+            if two_m == 0:
+                yield partition
+                return
             gamma = resolution / two_m
 
             # Note: delta_func uses objects in defining namespace:

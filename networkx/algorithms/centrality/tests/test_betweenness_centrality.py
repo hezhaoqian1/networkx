@@ -1,5 +1,6 @@
 import math
 from collections import namedtuple
+from decimal import Decimal
 from enum import Enum
 
 import pytest
@@ -1212,3 +1213,138 @@ class TestWeightedEdgeBetweennessCentrality:
                 )
                 == expected_w
             )
+
+
+class TestHiddenNanNoneWeights:
+    @pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize(
+        ("bad_w", "good_w"),
+        [
+            (float("nan"), 1),
+            (None, 1),
+            (Decimal("NaN"), Decimal("1")),
+            (Decimal("sNaN"), Decimal("1")),
+        ],
+    )
+    def test_multigraph_parallel_order_invariance(self, graph_cls, bad_w, good_w):
+        # Parallel [bad, good] vs [good, bad] must yield identical node and edge BC
+        one = Decimal("1") if isinstance(good_w, Decimal) else 1
+        five = Decimal("5") if isinstance(good_w, Decimal) else 5
+
+        G1 = graph_cls()
+        G1.add_edge(0, 1, key="bad", weight=bad_w)
+        G1.add_edge(0, 1, key="good", weight=good_w)
+        G1.add_edge(1, 2, key="e12", weight=one)
+        G1.add_edge(0, 2, key="e02", weight=five)
+
+        G2 = graph_cls()
+        G2.add_edge(0, 1, key="good", weight=good_w)
+        G2.add_edge(0, 1, key="bad", weight=bad_w)
+        G2.add_edge(1, 2, key="e12", weight=one)
+        G2.add_edge(0, 2, key="e02", weight=five)
+
+        expected_node = {0: 0.0, 1: 1.0, 2: 0.0}
+        assert nx.betweenness_centrality(
+            G1, weight="weight", normalized=False
+        ) == pytest.approx(expected_node)
+        assert nx.betweenness_centrality(
+            G2, weight="weight", normalized=False
+        ) == pytest.approx(expected_node)
+
+        # Also check k=1 fallback path (_single_source_dijkstra_path_basic)
+        assert nx.betweenness_centrality(
+            G1, k=1, seed=1, weight="weight", normalized=False
+        ) == pytest.approx(
+            nx.betweenness_centrality(
+                G2, k=1, seed=1, weight="weight", normalized=False
+            ),
+            nan_ok=True,
+        )
+
+        # Edge betweenness: bad key gets 0.0, good key gets full shortest-path flow
+        eb1 = nx.edge_betweenness_centrality(G1, weight="weight", normalized=False)
+        eb2 = nx.edge_betweenness_centrality(G2, weight="weight", normalized=False)
+        assert eb1[(0, 1, "bad")] == 0.0
+        assert eb2[(0, 1, "bad")] == 0.0
+        assert eb1[(0, 1, "good")] == pytest.approx(2.0)
+        assert eb2[(0, 1, "good")] == pytest.approx(2.0)
+        assert eb1[(1, 2, "e12")] == pytest.approx(2.0)
+        assert eb2[(1, 2, "e12")] == pytest.approx(2.0)
+        assert eb1[(0, 2, "e02")] == 0.0
+        assert eb2[(0, 2, "e02")] == 0.0
+
+        # Also check k=2 fallback path for edge betweenness
+        assert nx.edge_betweenness_centrality(
+            G1, k=2, seed=1, weight="weight", normalized=False
+        ) == pytest.approx(
+            nx.edge_betweenness_centrality(
+                G2, k=2, seed=1, weight="weight", normalized=False
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "bad_w", [float("nan"), None, Decimal("NaN"), Decimal("sNaN")]
+    )
+    def test_all_hidden_multigraph_edge_no_zerodivision(self, bad_w):
+        G = nx.MultiGraph([(0, 1, {"weight": bad_w}), (1, 2, {"weight": 1})])
+        assert nx.betweenness_centrality(G, weight="weight", normalized=False) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+        eb = nx.edge_betweenness_centrality(G, weight="weight", normalized=False)
+        assert eb == {(0, 1, 0): 0.0, (1, 2, 0): 1.0}
+
+        # Simple graph with hidden edge
+        SG = nx.Graph([(0, 1, {"weight": bad_w}), (1, 2, {"weight": 1})])
+        assert nx.betweenness_centrality(SG, weight="weight", normalized=False) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+        assert nx.edge_betweenness_centrality(
+            SG, weight="weight", normalized=False
+        ) == {
+            (0, 1): 0.0,
+            (1, 2): 1.0,
+        }
+
+    @pytest.mark.parametrize(
+        "hidden_ret", [None, float("nan"), Decimal("NaN"), Decimal("sNaN")]
+    )
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_callable_weight_returning_hidden_value(self, graph_cls, hidden_ret):
+        G = graph_cls()
+        G.add_edge(0, 1, weight=1)
+        G.add_edge(1, 2, weight=1)
+        G.add_edge(0, 2, weight=1)
+
+        def wf(u, v, d):
+            # Hide direct shortcut (0, 2) so shortest 0->2 path goes through 1
+            if {u, v} == {0, 2}:
+                return hidden_ret
+            return 1
+
+        bc = nx.betweenness_centrality(G, weight=wf, normalized=False)
+        assert bc == pytest.approx({0: 0.0, 1: 1.0, 2: 0.0})
+
+        eb = nx.edge_betweenness_centrality(G, weight=wf, normalized=False)
+        if G.is_multigraph():
+            assert eb[(0, 2, 0)] == 0.0
+            assert eb[(0, 1, 0)] == pytest.approx(2.0)
+            assert eb[(1, 2, 0)] == pytest.approx(2.0)
+        else:
+            assert eb[(0, 2)] == 0.0
+            assert eb[(0, 1)] == pytest.approx(2.0)
+            assert eb[(1, 2)] == pytest.approx(2.0)
+
+    def test_edge_betweenness_multigraph_weight_none_ignores_none_attr(self):
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1)
+        MG.add_edge(0, 1)
+        MG[0][1][0][None] = 100.0
+        MG.add_edge(1, 2)
+        eb = nx.edge_betweenness_centrality(MG, weight=None, normalized=False)
+        assert eb == pytest.approx({(0, 1, 0): 1.0, (0, 1, 1): 1.0, (1, 2, 0): 2.0})

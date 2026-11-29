@@ -1,13 +1,33 @@
 """Current-flow betweenness centrality measures for subsets of nodes."""
 
 import networkx as nx
-from networkx.algorithms.centrality.flow_matrix import flow_matrix_row
+from networkx.algorithms.centrality.flow_matrix import _edge_weight, flow_matrix_row
 from networkx.utils import not_implemented_for, reverse_cuthill_mckee_ordering
 
 __all__ = [
     "current_flow_betweenness_centrality_subset",
     "edge_current_flow_betweenness_centrality_subset",
 ]
+
+
+def _check_weighted_connected(G, weight):
+    """Raise NetworkXError if nonzero-conductance edges do not connect G."""
+    if weight is None or G.number_of_nodes() < 2:
+        return
+    is_multigraph = G.is_multigraph()
+    start = next(iter(G))
+    visited = {start}
+    stack = [start]
+    adj = G._adj
+    while stack:
+        u = stack.pop()
+        for v, ed in adj[u].items():
+            if v != u and v not in visited:
+                if _edge_weight(ed, weight, is_multigraph) != 0:
+                    visited.add(v)
+                    stack.append(v)
+    if len(visited) != G.number_of_nodes():
+        raise nx.NetworkXError("Graph not connected.")
 
 
 @not_implemented_for("directed")
@@ -91,31 +111,47 @@ def current_flow_betweenness_centrality_subset(
     .. [2] A measure of betweenness centrality based on random walks,
        M. E. J. Newman, Social Networks 27, 39-54 (2005).
     """
-    from networkx.utils import reverse_cuthill_mckee_ordering
-
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
+    sources = list(sources)
+    targets = list(targets)
+    for s in sources:
+        if s not in G:
+            raise KeyError(s)
+    for t in targets:
+        if t not in G:
+            raise KeyError(t)
+    sources = list(dict.fromkeys(sources))
+    targets = list(dict.fromkeys(targets))
     N = G.number_of_nodes()
+    if N < 3:
+        return dict.fromkeys(G, 0.0)
     ordering = list(reverse_cuthill_mckee_ordering(G))
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
     mapping = dict(zip(ordering, range(N)))
     H = nx.relabel_nodes(G, mapping)
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
     betweenness = dict.fromkeys(H, 0.0)  # b[n]=0 for n in H
+    source_idx = [mapping[s] for s in sources]
+    target_idx = [mapping[t] for t in targets]
     for row, (s, t) in flow_matrix_row(H, weight=weight, dtype=dtype, solver=solver):
-        for ss in sources:
-            i = mapping[ss]
-            for tt in targets:
-                j = mapping[tt]
-                betweenness[s] += 0.5 * abs(row.item(i) - row.item(j))
-                betweenness[t] += 0.5 * abs(row.item(i) - row.item(j))
+        for i in source_idx:
+            ri = row.item(i)
+            for j in target_idx:
+                if i == j:
+                    continue
+                flow = 0.5 * abs(ri - row.item(j))
+                if s != i and s != j:
+                    betweenness[s] += flow
+                if t != i and t != j:
+                    betweenness[t] += flow
     if normalized:
         nb = (N - 1.0) * (N - 2.0)  # normalization factor
     else:
         nb = 2.0
-    for node in H:
-        betweenness[node] = betweenness[node] / nb + 1.0 / (2 - N)
-    return {ordering[node]: value for node, value in betweenness.items()}
+    return {ordering[node]: value / nb for node, value in betweenness.items()}
 
 
 @not_implemented_for("directed")
@@ -146,7 +182,7 @@ def edge_current_flow_betweenness_centrality_subset(
 
     normalized : bool, optional (default=True)
       If True the betweenness values are normalized by b=b/(n-1)(n-2) where
-      n is the number of nodes in G.
+      n is the number of nodes in G (for ``n == 2``, normalization factor is 1).
 
     weight : string or None, optional (default=None)
       Key for edge data used as the edge weight.
@@ -201,7 +237,20 @@ def edge_current_flow_betweenness_centrality_subset(
     """
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
+    sources = list(sources)
+    targets = list(targets)
+    for s in sources:
+        if s not in G:
+            raise KeyError(s)
+    for t in targets:
+        if t not in G:
+            raise KeyError(t)
+    sources = list(dict.fromkeys(sources))
+    targets = list(dict.fromkeys(targets))
     N = G.number_of_nodes()
+    if N == 1:
+        return {(u, v): 0.0 for u, v in G.edges()}
     ordering = list(reverse_cuthill_mckee_ordering(G))
     # make a copy with integer labels according to rcm ordering
     # this could be done without a copy if we really wanted to
@@ -209,15 +258,19 @@ def edge_current_flow_betweenness_centrality_subset(
     H = nx.relabel_nodes(G, mapping)
     edges = (tuple(sorted((u, v))) for u, v in H.edges())
     betweenness = dict.fromkeys(edges, 0.0)
+    H.remove_edges_from(list(nx.selfloop_edges(H)))
+    source_idx = [mapping[s] for s in sources]
+    target_idx = [mapping[t] for t in targets]
     if normalized:
-        nb = (N - 1.0) * (N - 2.0)  # normalization factor
+        nb = (N - 1.0) * (N - 2.0) if N > 2 else 1.0  # normalization factor
     else:
         nb = 2.0
-    for row, (e) in flow_matrix_row(H, weight=weight, dtype=dtype, solver=solver):
-        for ss in sources:
-            i = mapping[ss]
-            for tt in targets:
-                j = mapping[tt]
-                betweenness[e] += 0.5 * abs(row.item(i) - row.item(j))
+    for row, e in flow_matrix_row(H, weight=weight, dtype=dtype, solver=solver):
+        for i in source_idx:
+            ri = row.item(i)
+            for j in target_idx:
+                if i == j:
+                    continue
+                betweenness[e] += 0.5 * abs(ri - row.item(j))
         betweenness[e] /= nb
     return {(ordering[s], ordering[t]): value for (s, t), value in betweenness.items()}

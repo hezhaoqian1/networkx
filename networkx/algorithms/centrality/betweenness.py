@@ -4,7 +4,7 @@ import math
 from heapq import heappop, heappush
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _weight_function
+from networkx.algorithms.shortest_paths.weighted import _is_nan, _weight_function
 from networkx.utils import py_random_state
 from networkx.utils.decorators import not_implemented_for
 
@@ -447,18 +447,39 @@ def edge_betweenness_centrality(G, k=None, normalized=True, weight=None, seed=No
 
 
 def _build_weighted_adj_row(G_adj_v, node_to_idx, weight, is_multigraph):
+    row = []
+    row_append = row.append
     if is_multigraph:
-        row = []
         for w, d in G_adj_v.items():
-            it = iter(d.values())
-            wt = next(it).get(weight, 1)
-            for attr in it:
+            best = None
+            has_best = False
+            for attr in d.values():
                 w_val = attr.get(weight, 1)
-                if w_val < wt:
-                    wt = w_val
-            row.append((node_to_idx[w], wt))
+                t = type(w_val)
+                if t is int:
+                    pass
+                elif t is float:
+                    if w_val != w_val:
+                        continue
+                elif w_val is None or _is_nan(w_val):
+                    continue
+                if not has_best or w_val < best:
+                    best = w_val
+                    has_best = True
+            if has_best:
+                row_append((node_to_idx[w], best))
         return row
-    return [(node_to_idx[w], d.get(weight, 1)) for w, d in G_adj_v.items()]
+    for w, d in G_adj_v.items():
+        wt = d.get(weight, 1)
+        t = type(wt)
+        if t is int:
+            row_append((node_to_idx[w], wt))
+        elif t is float:
+            if wt == wt:
+                row_append((node_to_idx[w], wt))
+        elif wt is not None and not _is_nan(wt):
+            row_append((node_to_idx[w], wt))
+    return row
 
 
 def _has_node_edge_collision(G, nodes_list, node_to_idx):
@@ -898,7 +919,16 @@ def _single_source_dijkstra_path_basic(G, s, weight):
         D[v] = dist
         if is_callable:
             for w, edgedata in G_adj[v].items():
-                vw_dist = dist + weight(v, w, edgedata)
+                wt = weight(v, w, edgedata)
+                t = type(wt)
+                if t is int:
+                    pass
+                elif t is float:
+                    if wt != wt:
+                        continue
+                elif wt is None or _is_nan(wt):
+                    continue
+                vw_dist = dist + wt
                 seen_w = seen_get(w)
                 if seen_w is None:
                     seen[w] = vw_dist
@@ -917,13 +947,24 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     P[w].append(v)
         elif is_multigraph:
             for w, edgedata in G_adj[v].items():
-                it = iter(edgedata.values())
-                wt = next(it).get(weight, 1)
-                for attr in it:
+                best = None
+                has_best = False
+                for attr in edgedata.values():
                     w_val = attr.get(weight, 1)
-                    if w_val < wt:
-                        wt = w_val
-                vw_dist = dist + wt
+                    t = type(w_val)
+                    if t is int:
+                        pass
+                    elif t is float:
+                        if w_val != w_val:
+                            continue
+                    elif w_val is None or _is_nan(w_val):
+                        continue
+                    if not has_best or w_val < best:
+                        best = w_val
+                        has_best = True
+                if not has_best:
+                    continue
+                vw_dist = dist + best
                 seen_w = seen_get(w)
                 if seen_w is None:
                     seen[w] = vw_dist
@@ -942,7 +983,16 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     P[w].append(v)
         else:
             for w, edgedata in G_adj[v].items():
-                vw_dist = dist + edgedata.get(weight, 1)
+                wt = edgedata.get(weight, 1)
+                t = type(wt)
+                if t is int:
+                    pass
+                elif t is float:
+                    if wt != wt:
+                        continue
+                elif wt is None or _is_nan(wt):
+                    continue
+                vw_dist = dist + wt
                 seen_w = seen_get(w)
                 if seen_w is None:
                     seen[w] = vw_dist
@@ -1086,13 +1136,28 @@ def _add_edge_keys(G, betweenness, weight=None):
 
     The BC value is divided among edges of equal weight.
     """
-    _weight = _weight_function(G, weight)
-
     edge_bc = dict.fromkeys(G.edges, 0.0)
+    if weight is None:
+        for u, v in betweenness:
+            d = G[u][v]
+            bc = betweenness[(u, v)] / len(d)
+            for k in d:
+                edge_bc[(u, v, k)] = bc
+        return edge_bc
+
+    _weight = _weight_function(G, weight)
     for u, v in betweenness:
         d = G[u][v]
         wt = _weight(u, v, d)
-        keys = [k for k in d if _weight(u, v, {k: d[k]}) == wt]
+        if wt is None or _is_nan(wt):
+            continue
+        keys = []
+        for k, attr in d.items():
+            kw = _weight(u, v, {k: attr})
+            if kw is not None and not _is_nan(kw) and kw == wt:
+                keys.append(k)
+        if not keys:
+            continue
         bc = betweenness[(u, v)] / len(keys)
         for k in keys:
             edge_bc[(u, v, k)] = bc

@@ -363,6 +363,7 @@ class EdgeComponentAuxGraph:
         # A is the auxiliary graph to be constructed
         # It is a weighted undirected tree
         A = nx.Graph()
+        A.add_nodes_from(H.nodes())
 
         # Pick an arbitrary node as the source
         if H.number_of_nodes() > 0:

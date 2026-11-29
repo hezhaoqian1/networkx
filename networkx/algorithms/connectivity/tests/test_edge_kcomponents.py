@@ -158,6 +158,36 @@ def test_empty_input():
     assert [] == list(nx.k_edge_subgraphs(G, k=5))
 
 
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize("with_selfloop", [False, True])
+def test_single_node_input(graph_cls, with_selfloop):
+    G = graph_cls()
+    G.add_node(0)
+    if with_selfloop:
+        G.add_edge(0, 0)
+
+    aux_graph = EdgeComponentAuxGraph.construct(G)
+    for k in (1, 2, 3, 4):
+        assert list(nx.k_edge_components(G, k=k)) == [{0}]
+        assert list(nx.k_edge_subgraphs(G, k=k)) == [{0}]
+        assert list(aux_graph.k_edge_components(k=k)) == [{0}]
+        assert list(aux_graph.k_edge_subgraphs(k=k)) == [{0}]
+
+    _check_edge_connectivity(G)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+def test_single_node_multigraph_not_implemented(graph_cls):
+    G = graph_cls()
+    G.add_node(0)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        EdgeComponentAuxGraph.construct(G)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.k_edge_components(G, k=2)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.k_edge_subgraphs(G, k=2)
+
+
 def test_not_implemented():
     G = nx.MultiGraph()
     pytest.raises(nx.NetworkXNotImplemented, EdgeComponentAuxGraph.construct, G)
