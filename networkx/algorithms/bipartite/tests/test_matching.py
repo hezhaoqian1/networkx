@@ -1,6 +1,7 @@
 """Unit tests for the :mod:`networkx.algorithms.bipartite.matching` module."""
 
 import itertools
+from decimal import Decimal
 
 import pytest
 
@@ -200,6 +201,77 @@ class TestMatching:
         for u, v in G.edges():
             assert u in vertex_cover or v in vertex_cover
 
+    def test_matching_and_vertex_cover_directed_and_multigraph(self):
+        top_nodes = {0, 1, 2}
+        graphs = [
+            nx.DiGraph([(3, 0), (3, 1), (4, 1), (3, 2)]),
+            nx.MultiGraph([(0, 3), (0, 3), (1, 3), (1, 4), (2, 3)]),
+            nx.MultiDiGraph([(3, 0), (0, 3), (3, 1), (4, 1), (3, 2), (3, 2)]),
+        ]
+        for G in graphs:
+            for algo in (hopcroft_karp_matching, eppstein_matching):
+                matching = algo(G, top_nodes)
+                assert len(matching) == 4
+                assert all(matching[matching[u]] == u for u in matching)
+                assert all(
+                    G.has_edge(u, v) or G.has_edge(v, u) for u, v in matching.items()
+                )
+                vc = to_vertex_cover(G, matching, top_nodes)
+                assert len(vc) == 2
+                assert all(u in vc or v in vc for u, v in G.edges())
+
+    def test_matching_and_vertex_cover_invalid_and_empty(self):
+        for cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            empty = cls()
+            assert hopcroft_karp_matching(empty) == {}
+            assert eppstein_matching(empty) == {}
+            assert to_vertex_cover(empty, {}) == set()
+
+            isolated = cls()
+            isolated.add_node(0)
+            assert hopcroft_karp_matching(isolated) == {}
+            assert eppstein_matching(isolated) == {}
+            assert to_vertex_cover(isolated, {}) == set()
+
+        invalid_cases = [
+            (nx.complete_graph(3), None),
+            (nx.Graph([(0, 0), (0, 1)]), None),
+            (nx.path_graph(4), [0, 1]),
+            (nx.path_graph(4), [0, 2, 99]),
+        ]
+        for G, top in invalid_cases:
+            with pytest.raises(nx.NetworkXError):
+                hopcroft_karp_matching(G, top)
+            with pytest.raises(nx.NetworkXError):
+                eppstein_matching(G, top)
+            with pytest.raises(nx.NetworkXError):
+                to_vertex_cover(G, {}, top)
+
+    def test_deep_augmenting_path_no_recursion_error(self):
+        n = 1250
+        G = nx.Graph()
+        for i in range(n - 1):
+            G.add_edge(i, 2000 + i)
+            G.add_edge(i, 2000 + i + 1)
+        G.add_edge(n - 1, 2000)
+        top_nodes = range(n)
+
+        for algo in (hopcroft_karp_matching, eppstein_matching):
+            matching = algo(G, top_nodes)
+            assert len(matching) == 2 * n
+            assert all(
+                matching[matching[u]] == u and G.has_edge(u, matching[u])
+                for u in matching
+            )
+
+        G_odd = G.copy()
+        G_odd.remove_node(2000 + n - 1)
+        matching_odd = hopcroft_karp_matching(G_odd, top_nodes)
+        assert len(matching_odd) == 2 * (n - 1)
+        vc = to_vertex_cover(G_odd, matching_odd, top_nodes)
+        assert len(vc) == n - 1
+        assert all(u in vc or v in vc for u, v in G_odd.edges())
+
 
 def test_eppstein_matching():
     """Test in accordance to issue #1927"""
@@ -321,3 +393,158 @@ class TestMinimumWeightFullMatching:
         G.add_edge(1, 3, mass=2)
         matching = minimum_weight_full_matching(G, weight="mass")
         assert matching == {0: 3, 1: 2, 2: 1, 3: 0}
+
+    def test_minimum_weight_full_matching_multigraph_min_weight_both_orders(self):
+        expected = {0: 2, 1: 3, 2: 0, 3: 1}
+        for pair in ((100, 1), (1, 100)):
+            MG = nx.MultiGraph()
+            MG.add_edge(0, 2, weight=pair[0])
+            MG.add_edge(0, 2, weight=pair[1])
+            MG.add_edge(0, 3, weight=10)
+            MG.add_edge(1, 2, weight=10)
+            MG.add_edge(1, 3, weight=pair[0])
+            MG.add_edge(1, 3, weight=pair[1])
+            assert minimum_weight_full_matching(MG, top_nodes=[0, 1]) == expected
+
+            MD = nx.MultiDiGraph()
+            MD.add_edge(0, 2, weight=pair[0])
+            MD.add_edge(2, 0, weight=pair[1])
+            MD.add_edge(0, 3, weight=10)
+            MD.add_edge(1, 2, weight=10)
+            MD.add_edge(1, 3, weight=pair[0])
+            MD.add_edge(3, 1, weight=pair[1])
+            assert minimum_weight_full_matching(MD, top_nodes=[0, 1]) == expected
+
+    def test_minimum_weight_full_matching_digraph_reverse_and_bidirectional_edges(self):
+        expected = {0: 2, 1: 3, 2: 0, 3: 1}
+
+        D_rev = nx.DiGraph()
+        D_rev.add_edge(2, 0, weight=5)
+        D_rev.add_edge(3, 1, weight=5)
+        assert minimum_weight_full_matching(D_rev, top_nodes=[0, 1]) == expected
+
+        D_mix = nx.DiGraph()
+        D_mix.add_edge(2, 0, weight=1)
+        D_mix.add_edge(3, 1, weight=1)
+        D_mix.add_edge(0, 3, weight=50)
+        D_mix.add_edge(1, 2, weight=50)
+        assert minimum_weight_full_matching(D_mix, top_nodes=[0, 1]) == expected
+
+        D_bi = nx.DiGraph()
+        D_bi.add_edge(0, 2, weight=100)
+        D_bi.add_edge(2, 0, weight=1)
+        D_bi.add_edge(0, 3, weight=10)
+        D_bi.add_edge(1, 2, weight=10)
+        D_bi.add_edge(1, 3, weight=100)
+        D_bi.add_edge(3, 1, weight=1)
+        assert minimum_weight_full_matching(D_bi, top_nodes=[0, 1]) == expected
+
+    def test_minimum_weight_full_matching_weight_none_and_empty_or_one_sided(self):
+        for cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            assert minimum_weight_full_matching(cls()) == {}
+
+        single = nx.Graph()
+        single.add_node(0)
+        assert minimum_weight_full_matching(single) == {}
+
+        one_sided = nx.Graph()
+        one_sided.add_nodes_from([0, 1])
+        assert minimum_weight_full_matching(one_sided, top_nodes=[0, 1]) == {}
+
+        G = nx.Graph()
+        G.add_edge(0, 2)
+        G.add_edge(1, 3)
+        G[0][2][None] = "not_a_number"
+        G[1][3][None] = float("nan")
+        assert minimum_weight_full_matching(G, top_nodes=[0, 1], weight=None) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+    def test_minimum_weight_full_matching_zero_numpy_and_bool_weights(self):
+        import numpy as np
+
+        G_zero = nx.Graph()
+        G_zero.add_edge(0, 1, weight=0)
+        assert minimum_weight_full_matching(G_zero) == {0: 1, 1: 0}
+
+        G = nx.Graph()
+        G.add_edge(0, 3, weight=0)
+        G.add_edge(0, 4, weight=np.int64(2))
+        G.add_edge(0, 5, weight=-3.5)
+        G.add_edge(1, 3, weight=np.uint8(4))
+        G.add_edge(1, 4, weight=np.bool_(False))
+        G.add_edge(1, 5, weight=np.float32(10.0))
+        G.add_edge(2, 4, weight=np.bool_(True))
+        G.add_edge(2, 5, weight=Decimal("0.5"))
+        assert minimum_weight_full_matching(G, top_nodes=[0, 1, 2]) == {
+            0: 3,
+            1: 4,
+            2: 5,
+            3: 0,
+            4: 1,
+            5: 2,
+        }
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 2, weight=np.int64(0))
+        MG.add_edge(0, 2, weight=np.int64(10))
+        MG.add_edge(0, 3, weight=np.int64(5))
+        MG.add_edge(1, 2, weight=np.int64(5))
+        MG.add_edge(1, 3, weight=np.bool_(False))
+        MG.add_edge(1, 3, weight=np.int64(10))
+        assert minimum_weight_full_matching(MG, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+    def test_minimum_weight_full_matching_invalid_weights(self):
+        bad_weights = (
+            float("nan"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            None,
+            float("-inf"),
+            10**400,
+        )
+        for bad_w in bad_weights:
+            G = nx.Graph()
+            G.add_edge(0, 2, weight=bad_w)
+            G.add_edge(1, 3, weight=1.0)
+            with pytest.raises(ValueError):
+                minimum_weight_full_matching(G, top_nodes=[0, 1])
+
+            for first_w, second_w in ((5.0, bad_w), (bad_w, 5.0)):
+                MG = nx.MultiGraph()
+                MG.add_edge(0, 2, weight=first_w)
+                MG.add_edge(0, 2, weight=second_w)
+                MG.add_edge(1, 3, weight=1.0)
+                with pytest.raises(ValueError):
+                    minimum_weight_full_matching(MG, top_nodes=[0, 1])
+
+        G_inf_req = nx.Graph()
+        G_inf_req.add_edge(0, 2, weight=float("inf"))
+        with pytest.raises(ValueError):
+            minimum_weight_full_matching(G_inf_req, top_nodes=[0])
+
+        for first_w, second_w in ((float("inf"), 1.0), (1.0, float("inf"))):
+            MG_inf = nx.MultiGraph()
+            MG_inf.add_edge(0, 2, weight=first_w)
+            MG_inf.add_edge(0, 2, weight=second_w)
+            assert minimum_weight_full_matching(MG_inf, top_nodes=[0]) == {0: 2, 2: 0}
+
+        G_inf_opt = nx.Graph()
+        G_inf_opt.add_edge(0, 2, weight=1)
+        G_inf_opt.add_edge(1, 3, weight=1)
+        G_inf_opt.add_edge(0, 3, weight=float("inf"))
+        G_inf_opt.add_edge(1, 2, weight=float("inf"))
+        assert minimum_weight_full_matching(G_inf_opt, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }

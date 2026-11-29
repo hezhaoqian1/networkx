@@ -39,10 +39,11 @@ edges included in the matching is minimal.
 
 import collections
 import itertools
+import math
+from decimal import Decimal
 
 import networkx as nx
 from networkx.algorithms.bipartite import sets as bipartite_sets
-from networkx.algorithms.bipartite.matrix import biadjacency_matrix
 
 __all__ = [
     "maximum_matching",
@@ -135,26 +136,48 @@ def hopcroft_karp_matching(G, top_nodes=None):
         while queue:
             v = queue.popleft()
             if distances[v] < distances[None]:
-                for u in G[v]:
+                for u in adj[v]:
                     if distances[rightmatches[u]] is INFINITY:
                         distances[rightmatches[u]] = distances[v] + 1
                         queue.append(rightmatches[u])
         return distances[None] is not INFINITY
 
-    def depth_first_search(v):
-        if v is not None:
-            for u in G[v]:
-                if distances[rightmatches[u]] == distances[v] + 1:
-                    if depth_first_search(rightmatches[u]):
+    def depth_first_search(start):
+        stack = [(start, iter(adj[start]))]
+        path = []
+        while stack:
+            v, nbrs = stack[-1]
+            target_dist = distances[v] + 1
+            for u in nbrs:
+                next_v = rightmatches[u]
+                if distances[next_v] == target_dist:
+                    if next_v is None:
                         rightmatches[u] = v
                         leftmatches[v] = u
+                        distances[v] = INFINITY
+                        for pv, pu in reversed(path):
+                            rightmatches[pu] = pv
+                            leftmatches[pv] = pu
+                            distances[pv] = INFINITY
                         return True
-            distances[v] = INFINITY
-            return False
-        return True
+                    if target_dist < distances[None]:
+                        path.append((v, u))
+                        stack.append((next_v, iter(adj[next_v])))
+                        break
+            else:
+                distances[v] = INFINITY
+                stack.pop()
+                if path:
+                    path.pop()
+        return False
 
     # Initialize the "global" variables that maintain state during the search.
     left, right = bipartite_sets(G, top_nodes)
+    adj = (
+        {v: tuple(dict.fromkeys(itertools.chain(G.succ[v], G.pred[v]))) for v in left}
+        if G.is_directed()
+        else G
+    )
     leftmatches = {v: None for v in left}
     rightmatches = {v: None for v in right}
     distances = {}
@@ -230,14 +253,16 @@ def eppstein_matching(G, top_nodes=None):
     hopcroft_karp_matching
 
     """
-    # Due to its original implementation, a directed graph is needed
-    # so that the two sets of bipartite nodes can be distinguished
-    left, right = bipartite_sets(G, top_nodes)
-    G = nx.DiGraph(G.edges(left))
+    left, _ = bipartite_sets(G, top_nodes)
+    adj = (
+        {u: tuple(dict.fromkeys(itertools.chain(G.succ[u], G.pred[u]))) for u in left}
+        if G.is_directed()
+        else G
+    )
     # initialize greedy matching (redundant, but faster than full search)
     matching = {}
-    for u in G:
-        for v in G[u]:
+    for u in left:
+        for v in adj[u]:
             if v not in matching:
                 matching[v] = u
                 break
@@ -250,7 +275,7 @@ def eppstein_matching(G, top_nodes=None):
         # layer
         preds = {}
         unmatched = []
-        pred = {u: unmatched for u in G}
+        pred = dict.fromkeys(left, unmatched)
         for v in matching:
             del pred[matching[v]]
         layer = list(pred)
@@ -259,7 +284,7 @@ def eppstein_matching(G, top_nodes=None):
         while layer and not unmatched:
             newLayer = {}
             for u in layer:
-                for v in G[u]:
+                for v in adj[u]:
                     if v not in preds:
                         newLayer.setdefault(v, []).append(u)
             layer = []
@@ -273,152 +298,36 @@ def eppstein_matching(G, top_nodes=None):
 
         # did we finish layering without finding any alternating paths?
         if not unmatched:
-            # TODO - The lines between --- were unused and were thus commented
-            # out. This whole commented chunk should be reviewed to determine
-            # whether it should be built upon or completely removed.
-            # ---
-            # unlayered = {}
-            # for u in G:
-            #     # TODO Why is extra inner loop necessary?
-            #     for v in G[u]:
-            #         if v not in preds:
-            #             unlayered[v] = None
-            # ---
-            # TODO Originally, this function returned a three-tuple:
-            #
-            #     return (matching, list(pred), list(unlayered))
-            #
-            # For some reason, the documentation for this function
-            # indicated that the second and third elements of the returned
-            # three-tuple would be the vertices in the left and right vertex
-            # sets, respectively, that are also in the maximum independent set.
-            # However, what I think the author meant was that the second
-            # element is the list of vertices that were unmatched and the third
-            # element was the list of vertices that were matched. Since that
-            # seems to be the case, they don't really need to be returned,
-            # since that information can be inferred from the matching
-            # dictionary.
-
             # All the matched nodes must be a key in the dictionary
             for key in matching.copy():
                 matching[matching[key]] = key
             return matching
 
-        # recursively search backward through layers to find alternating paths
-        # recursion returns true if found path, false otherwise
-        def recurse(v):
-            if v in preds:
-                L = preds.pop(v)
-                for u in L:
+        # iteratively search backward through layers to find alternating paths
+        for start_v in unmatched:
+            if start_v not in preds:
+                continue
+            stack = [(start_v, iter(preds.pop(start_v)))]
+            path = []
+            while stack:
+                v, u_iter = stack[-1]
+                for u in u_iter:
                     if u in pred:
                         pu = pred.pop(u)
-                        if pu is unmatched or recurse(pu):
+                        if pu is unmatched:
                             matching[v] = u
-                            return True
-            return False
-
-        for v in unmatched:
-            recurse(v)
-
-
-def _is_connected_by_alternating_path(G, v, matched_edges, unmatched_edges, targets):
-    """Returns True if and only if the vertex `v` is connected to one of
-    the target vertices by an alternating path in `G`.
-
-    An *alternating path* is a path in which every other edge is in the
-    specified maximum matching (and the remaining edges in the path are not in
-    the matching). An alternating path may have matched edges in the even
-    positions or in the odd positions, as long as the edges alternate between
-    'matched' and 'unmatched'.
-
-    `G` is an undirected bipartite NetworkX graph.
-
-    `v` is a vertex in `G`.
-
-    `matched_edges` is a set of edges present in a maximum matching in `G`.
-
-    `unmatched_edges` is a set of edges not present in a maximum
-    matching in `G`.
-
-    `targets` is a set of vertices.
-
-    """
-
-    def _alternating_dfs(u, along_matched=True):
-        """Returns True if and only if `u` is connected to one of the
-        targets by an alternating path.
-
-        `u` is a vertex in the graph `G`.
-
-        If `along_matched` is True, this step of the depth-first search
-        will continue only through edges in the given matching. Otherwise, it
-        will continue only through edges *not* in the given matching.
-
-        """
-        visited = set()
-        # Follow matched edges when depth is even,
-        # and follow unmatched edges when depth is odd.
-        initial_depth = 0 if along_matched else 1
-        stack = [(u, iter(G[u]), initial_depth)]
-        while stack:
-            parent, children, depth = stack[-1]
-            valid_edges = matched_edges if depth % 2 else unmatched_edges
-            try:
-                child = next(children)
-                if child not in visited:
-                    if (parent, child) in valid_edges or (child, parent) in valid_edges:
-                        if child in targets:
-                            return True
-                        visited.add(child)
-                        stack.append((child, iter(G[child]), depth + 1))
-            except StopIteration:
-                stack.pop()
-        return False
-
-    # Check for alternating paths starting with edges in the matching, then
-    # check for alternating paths starting with edges not in the
-    # matching.
-    return _alternating_dfs(v, along_matched=True) or _alternating_dfs(
-        v, along_matched=False
-    )
-
-
-def _connected_by_alternating_paths(G, matching, targets):
-    """Returns the set of vertices that are connected to one of the target
-    vertices by an alternating path in `G` or are themselves a target.
-
-    An *alternating path* is a path in which every other edge is in the
-    specified maximum matching (and the remaining edges in the path are not in
-    the matching). An alternating path may have matched edges in the even
-    positions or in the odd positions, as long as the edges alternate between
-    'matched' and 'unmatched'.
-
-    `G` is an undirected bipartite NetworkX graph.
-
-    `matching` is a dictionary representing a maximum matching in `G`, as
-    returned by, for example, :func:`maximum_matching`.
-
-    `targets` is a set of vertices.
-
-    """
-    # Get the set of matched edges and the set of unmatched edges. Only include
-    # one version of each undirected edge (for example, include edge (1, 2) but
-    # not edge (2, 1)). Using frozensets as an intermediary step we do not
-    # require nodes to be orderable.
-    edge_sets = {frozenset((u, v)) for u, v in matching.items()}
-    matched_edges = {tuple(edge) for edge in edge_sets}
-    unmatched_edges = {
-        (u, v) for (u, v) in G.edges() if frozenset((u, v)) not in edge_sets
-    }
-
-    return {
-        v
-        for v in G
-        if v in targets
-        or _is_connected_by_alternating_path(
-            G, v, matched_edges, unmatched_edges, targets
-        )
-    }
+                            for pv, pu_node in reversed(path):
+                                matching[pv] = pu_node
+                            stack.clear()
+                            break
+                        if pu in preds:
+                            path.append((v, u))
+                            stack.append((pu, iter(preds.pop(pu))))
+                            break
+                else:
+                    stack.pop()
+                    if path:
+                        path.pop()
 
 
 @nx._dispatchable
@@ -486,11 +395,22 @@ def to_vertex_cover(G, matching, top_nodes=None):
     # <https://en.wikipedia.org/wiki/K%C3%B6nig%27s_theorem_%28graph_theory%29#Proof>.
     L, R = bipartite_sets(G, top_nodes)
     # Let U be the set of unmatched vertices in the left vertex set.
-    unmatched_vertices = set(G) - set(matching)
-    U = unmatched_vertices & L
+    U = {v for v in L if v not in matching}
     # Let Z be the set of vertices that are either in U or are connected to U
     # by alternating paths.
-    Z = _connected_by_alternating_paths(G, matching, U)
+    Z = set(U)
+    queue = list(U)
+    is_directed = G.is_directed()
+    while queue:
+        u = queue.pop()
+        nbrs = itertools.chain(G.succ[u], G.pred[u]) if is_directed else G[u]
+        for v in nbrs:
+            if v not in Z and matching.get(u) != v:
+                Z.add(v)
+                w = matching.get(v)
+                if w is not None and w not in Z:
+                    Z.add(w)
+                    queue.append(w)
     # At this point, every edge either has a right endpoint in Z or a left
     # endpoint not in Z. This gives us the vertex cover.
     return (L - Z) | (R & Z)
@@ -571,17 +491,47 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
     import numpy as np
     import scipy as sp
 
-    left, right = nx.bipartite.sets(G, top_nodes)
+    left, right = bipartite_sets(G, top_nodes)
     U = list(left)
     V = list(right)
-    # We explicitly create the biadjacency matrix having infinities
-    # where edges are missing (as opposed to zeros, which is what one would
-    # get by using toarray on the sparse matrix).
-    weights_sparse = biadjacency_matrix(
-        G, row_order=U, column_order=V, weight=weight, format="coo"
-    )
-    weights = np.full(weights_sparse.shape, np.inf)
-    weights[weights_sparse.row, weights_sparse.col] = weights_sparse.data
+    if not U or not V:
+        return {}
+
+    def _edge_weight(data):
+        if weight is None:
+            return 1.0
+        val = data.get(weight, 1)
+        if val is None:
+            raise ValueError(f"Edge weight for {weight!r} cannot be None.")
+        if isinstance(val, Decimal) and val.is_nan():
+            raise ValueError("Edge weight cannot be NaN.")
+        try:
+            w = float(val)
+        except OverflowError as err:
+            raise ValueError("Edge weight overflows float.") from err
+        if math.isnan(w):
+            raise ValueError("Edge weight cannot be NaN.")
+        return w
+
+    is_multigraph = G.is_multigraph()
+    is_directed = G.is_directed()
+    v_index = {v: j for j, v in enumerate(V)}
+    weights = np.full((len(U), len(V)), np.inf, dtype=float)
+    for i, u in enumerate(U):
+        adj_maps = (G.succ[u], G.pred[u]) if is_directed else (G.adj[u],)
+        for adj_map in adj_maps:
+            for v, edata in adj_map.items():
+                j = v_index[v]
+                if is_multigraph:
+                    for data in edata.values():
+                        w = _edge_weight(data)
+                        if w < weights[i, j]:
+                            weights[i, j] = w
+                else:
+                    w = _edge_weight(edata)
+                    if w < weights[i, j]:
+                        weights[i, j] = w
+
     left_matches = sp.optimize.linear_sum_assignment(weights)
     d = {U[u]: V[v] for u, v in zip(*left_matches)}
     # d will contain the matching from edges in left to right; we need to

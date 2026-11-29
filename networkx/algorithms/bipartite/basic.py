@@ -5,7 +5,6 @@ Bipartite Graph Algorithms
 """
 
 import networkx as nx
-from networkx.algorithms.components import connected_components
 
 __all__ = [
     "is_bipartite",
@@ -135,23 +134,22 @@ def is_bipartite_node_set(G, nodes):
     For connected graphs the bipartite sets are unique.  This function handles
     disconnected graphs.
     """
-    S = set(nodes)
-
-    if len(S) < len(nodes):
-        # this should maybe just return False?
-        raise nx.AmbiguousSolution(
-            "The input node set contains duplicates.\n"
-            "This may lead to incorrect results when using it in bipartite algorithms.\n"
-            "Consider using set(nodes) as the input"
-        )
-
-    for CC in (G.subgraph(c).copy() for c in connected_components(G)):
-        X, Y = sets(CC)
-        if not (
-            (X.issubset(S) and Y.isdisjoint(S)) or (Y.issubset(S) and X.isdisjoint(S))
-        ):
-            return False
-    return True
+    if isinstance(nodes, (set, frozenset)):
+        S = nodes
+    else:
+        S = set()
+        for n in nodes:
+            if n in S:
+                msg = (
+                    "The input node set contains duplicates.\n"
+                    "This may lead to incorrect results when using it in bipartite algorithms.\n"
+                    "Consider using set(nodes) as the input"
+                )
+                raise nx.AmbiguousSolution(msg)
+            S.add(n)
+    if not all(n in G for n in S):
+        return False
+    return all((u in S) != (v in S) for u, nbrs in G.adj.items() for v in nbrs)
 
 
 @nx._dispatchable
@@ -203,18 +201,21 @@ def sets(G, top_nodes=None):
     color
 
     """
-    if G.is_directed():
-        is_connected = nx.is_weakly_connected
-    else:
-        is_connected = nx.is_connected
     if top_nodes is not None:
         X = set(top_nodes)
+        if not all(n in G for n in X):
+            raise nx.NetworkXError("top_nodes contains nodes not in G.")
+        if any((u in X) == (v in X) for u, nbrs in G.adj.items() for v in nbrs):
+            raise nx.NetworkXError("Graph is not bipartite with respect to top_nodes.")
         Y = set(G) - X
     else:
+        if len(G) == 0:
+            return set(), set()
+        c = color(G)
+        is_connected = nx.is_weakly_connected if G.is_directed() else nx.is_connected
         if not is_connected(G):
             msg = "Disconnected graph: Ambiguous solution for bipartite sets."
             raise nx.AmbiguousSolution(msg)
-        c = color(G)
         X = {n for n, is_top in c.items() if is_top}
         Y = {n for n, is_top in c.items() if not is_top}
     return (X, Y)
@@ -256,18 +257,15 @@ def density(B, nodes):
     --------
     color
     """
-    n = len(B)
+    bottom, top = sets(B, nodes)
     m = nx.number_of_edges(B)
-    nb = len(nodes)
-    nt = n - nb
     if m == 0:  # includes cases n==0 and n==1
-        d = 0.0
-    else:
-        if B.is_directed():
-            d = m / (2 * nb * nt)
-        else:
-            d = m / (nb * nt)
-    return d
+        return 0.0
+    nb = len(bottom)
+    nt = len(top)
+    if B.is_directed():
+        return m / (2 * nb * nt)
+    return m / (nb * nt)
 
 
 @nx._dispatchable(graphs="B", edge_attrs="weight")
