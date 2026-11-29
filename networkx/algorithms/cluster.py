@@ -1,6 +1,10 @@
 """Algorithms to characterize the number of triangles in a graph."""
 
+import math
+import sys
 from collections import Counter
+from decimal import Decimal
+from fractions import Fraction
 from itertools import chain
 
 import networkx as nx
@@ -65,11 +69,11 @@ def triangles(G, nodes=None):
     if nodes is not None:
         # If `nodes` represents a single node, return only its number of triangles
         if nodes in G:
-            return next(_triangles_and_degree_iter(G, nodes))[2] // 2
+            return _node_triangles(G, nodes)
 
         # if `nodes` is a container of nodes, then return a
         # dictionary mapping node to number of triangles.
-        return {v: t // 2 for v, d, t, _ in _triangles_and_degree_iter(G, nodes)}
+        return {v: _node_triangles(G, v) for v in G.nbunch_iter(nodes)}
 
     # if nodes is None, then compute triangles for the complete graph
 
@@ -93,6 +97,87 @@ def triangles(G, nodes=None):
             triangle_counts.update(third_nodes)
 
     return dict(triangle_counts)
+
+
+def _node_triangles(G, v):
+    """Return the number of triangles containing node ``v``."""
+    vs = G._adj[v].keys() - {v}
+    return sum(len(vs & G._adj[w].keys()) - (w in G._adj[w]) for w in vs) // 2
+
+
+def _unwrap_weight(w):
+    item = getattr(w, "item", None)
+    if callable(item):
+        w = item()
+    if isinstance(w, bool):
+        return int(w)
+    return w
+
+
+def _is_nan(w):
+    if isinstance(w, Decimal):
+        return w.is_nan()
+    return bool(w != w)
+
+
+def _is_finite(w):
+    if isinstance(w, (int, Fraction)):
+        return True
+    if isinstance(w, Decimal):
+        return w.is_finite()
+    return math.isfinite(w)
+
+
+def _validate_weight(w):
+    w = _unwrap_weight(w)
+    if w is None:
+        raise nx.NetworkXError("Edge weight cannot be None.")
+    if _is_nan(w):
+        raise nx.NetworkXError("Edge weight cannot be NaN.")
+    if not _is_finite(w):
+        raise nx.NetworkXError("Edge weight must be finite.")
+    return w
+
+
+def _max_abs_edge_weight(G, weight):
+    """Validate non-self-loop edge weights and return max(abs(w)), or None."""
+    max_weight = None
+    for u, v, d in G.edges(data=True):
+        if u == v:
+            continue
+        aw = abs(_validate_weight(d.get(weight, 1)))
+        if max_weight is None or aw > max_weight:
+            max_weight = aw
+    return max_weight
+
+
+def _normalize_weight(w, max_weight):
+    w = _unwrap_weight(w)
+    if (isinstance(w, Fraction) and isinstance(max_weight, float)) or (
+        isinstance(w, float) and isinstance(max_weight, Fraction)
+    ):
+        return float(Fraction(w) / Fraction(max_weight))
+    try:
+        return float(w / max_weight)
+    except (TypeError, OverflowError):
+        if isinstance(w, Decimal) and isinstance(max_weight, float):
+            return float(w / Decimal.from_float(max_weight))
+        if isinstance(w, float) and isinstance(max_weight, Decimal):
+            return float(Decimal.from_float(w) / max_weight)
+        try:
+            return float(Fraction(w) / Fraction(max_weight))
+        except TypeError:
+            return float(w) / float(max_weight)
+
+
+_FLOAT_MIN = sys.float_info.min
+
+
+def _cbrt_prod(a, b, c):
+    p = a * b * c
+    if abs(p) < _FLOAT_MIN and a != 0.0 and b != 0.0 and c != 0.0:
+        return math.cbrt(a) * math.cbrt(b) * math.cbrt(c)
+    return math.cbrt(p)
 
 
 @not_implemented_for("multigraph")
@@ -125,23 +210,28 @@ def _weighted_triangles_and_degree_iter(G, nodes=None, weight="weight"):
     So you may want to divide by 2.
 
     """
-    import numpy as np
-
-    if weight is None or G.number_of_edges() == 0:
-        max_weight = 1
-    else:
-        max_weight = max(d.get(weight, 1) for u, v, d in G.edges(data=True))
     if nodes is None:
         nodes_nbrs = G.adj.items()
     else:
         nodes_nbrs = ((n, G[n]) for n in G.nbunch_iter(nodes))
 
+    if weight is None:
+        max_weight = 1
+    else:
+        max_weight = _max_abs_edge_weight(G, weight)
+        if max_weight is None or max_weight == 0:
+            for i, nbrs in nodes_nbrs:
+                yield (i, len(nbrs) - (i in nbrs), 0.0)
+            return
+
     def wt(u, v):
-        return G[u][v].get(weight, 1) / max_weight
+        if weight is None:
+            return 1.0
+        return _normalize_weight(G[u][v].get(weight, 1), max_weight)
 
     for i, nbrs in nodes_nbrs:
         inbrs = set(nbrs) - {i}
-        weighted_triangles = 0
+        weighted_triangles = 0.0
         seen = set()
         for j in inbrs:
             seen.add(j)
@@ -150,10 +240,10 @@ def _weighted_triangles_and_degree_iter(G, nodes=None, weight="weight"):
             # Only compute the edge weight once, before the inner inner
             # loop.
             wij = wt(i, j)
-            weighted_triangles += np.cbrt(
-                [(wij * wt(j, k) * wt(k, i)) for k in inbrs & jnbrs]
-            ).sum()
-        yield (i, len(inbrs), 2 * float(weighted_triangles))
+            weighted_triangles += sum(
+                _cbrt_prod(wij, wt(j, k), wt(k, i)) for k in inbrs & jnbrs
+            )
+        yield (i, len(inbrs), 2 * weighted_triangles)
 
 
 @not_implemented_for("multigraph")
@@ -200,58 +290,66 @@ def _directed_weighted_triangles_and_degree_iter(G, nodes=None, weight="weight")
     directed triangles so does not count triangles twice.
 
     """
-    import numpy as np
-
-    if weight is None or G.number_of_edges() == 0:
-        max_weight = 1
-    else:
-        max_weight = max(d.get(weight, 1) for u, v, d in G.edges(data=True))
-
     nodes_nbrs = ((n, G._pred[n], G._succ[n]) for n in G.nbunch_iter(nodes))
 
+    if weight is None:
+        max_weight = 1
+    else:
+        max_weight = _max_abs_edge_weight(G, weight)
+        if max_weight is None or max_weight == 0:
+            for i, preds, succs in nodes_nbrs:
+                ipreds = set(preds) - {i}
+                isuccs = set(succs) - {i}
+                yield (i, len(ipreds) + len(isuccs), len(ipreds & isuccs), 0.0)
+            return
+
     def wt(u, v):
-        return G[u][v].get(weight, 1) / max_weight
+        if weight is None:
+            return 1.0
+        return _normalize_weight(G[u][v].get(weight, 1), max_weight)
 
     for i, preds, succs in nodes_nbrs:
         ipreds = set(preds) - {i}
         isuccs = set(succs) - {i}
 
-        directed_triangles = 0
+        directed_triangles = 0.0
         for j in ipreds:
             jpreds = set(G._pred[j]) - {j}
             jsuccs = set(G._succ[j]) - {j}
-            directed_triangles += np.cbrt(
-                [(wt(j, i) * wt(k, i) * wt(k, j)) for k in ipreds & jpreds]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(j, i) * wt(k, i) * wt(j, k)) for k in ipreds & jsuccs]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(j, i) * wt(i, k) * wt(k, j)) for k in isuccs & jpreds]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(j, i) * wt(i, k) * wt(j, k)) for k in isuccs & jsuccs]
-            ).sum()
+            wji = wt(j, i)
+            directed_triangles += sum(
+                _cbrt_prod(wji, wt(k, i), wt(k, j)) for k in ipreds & jpreds
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wji, wt(k, i), wt(j, k)) for k in ipreds & jsuccs
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wji, wt(i, k), wt(k, j)) for k in isuccs & jpreds
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wji, wt(i, k), wt(j, k)) for k in isuccs & jsuccs
+            )
 
         for j in isuccs:
             jpreds = set(G._pred[j]) - {j}
             jsuccs = set(G._succ[j]) - {j}
-            directed_triangles += np.cbrt(
-                [(wt(i, j) * wt(k, i) * wt(k, j)) for k in ipreds & jpreds]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(i, j) * wt(k, i) * wt(j, k)) for k in ipreds & jsuccs]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(i, j) * wt(i, k) * wt(k, j)) for k in isuccs & jpreds]
-            ).sum()
-            directed_triangles += np.cbrt(
-                [(wt(i, j) * wt(i, k) * wt(j, k)) for k in isuccs & jsuccs]
-            ).sum()
+            wij = wt(i, j)
+            directed_triangles += sum(
+                _cbrt_prod(wij, wt(k, i), wt(k, j)) for k in ipreds & jpreds
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wij, wt(k, i), wt(j, k)) for k in ipreds & jsuccs
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wij, wt(i, k), wt(k, j)) for k in isuccs & jpreds
+            )
+            directed_triangles += sum(
+                _cbrt_prod(wij, wt(i, k), wt(j, k)) for k in isuccs & jsuccs
+            )
 
         dtotal = len(ipreds) + len(isuccs)
         dbidirectional = len(ipreds & isuccs)
-        yield (i, dtotal, dbidirectional, float(directed_triangles))
+        yield (i, dtotal, dbidirectional, directed_triangles)
 
 
 @not_implemented_for("directed")
@@ -374,10 +472,11 @@ def average_clustering(G, nodes=None, weight=None, count_zeros=True):
        nodes and leafs on clustering measures for small-world networks.
        https://arxiv.org/abs/0802.2512
     """
-    c = clustering(G, nodes, weight=weight).values()
+    c = clustering(G, nodes, weight=weight)
+    vals = c.values() if isinstance(c, dict) else [c]
     if not count_zeros:
-        c = [v for v in c if abs(v) > 0]
-    return sum(c) / len(c)
+        vals = [v for v in vals if v != 0]
+    return sum(vals) / len(vals)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -538,6 +637,7 @@ def transitivity(G):
     return 0 if triangles == 0 else triangles / contri
 
 
+@not_implemented_for("directed")
 @nx._dispatchable
 def square_clustering(G, nodes=None):
     r"""Compute the squares clustering coefficient for nodes.

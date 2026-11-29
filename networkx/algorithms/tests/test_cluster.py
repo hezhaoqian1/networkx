@@ -1,3 +1,8 @@
+import math
+import warnings
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
@@ -676,3 +681,342 @@ class TestGeneralizedDegree:
             3: {2: 2, 3: 2},
             4: {2: 2, 3: 2},
         }
+
+
+def test_triangles_multigraph_nodes_parity():
+    MG = nx.MultiGraph()
+    MG.add_edges_from(
+        [
+            (0, 1),
+            (0, 1),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (0, 2),
+            (0, 3),
+            (0, 3),
+            (1, 3),
+            (0, 0),
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+        ]
+    )
+    MG.add_node(5)
+
+    expected = nx.triangles(MG)
+    assert expected == {0: 2, 1: 2, 2: 1, 3: 1, 4: 0, 5: 0}
+
+    for n, count in expected.items():
+        assert nx.triangles(MG, n) == count
+    assert nx.triangles(MG, [0, 1, 4]) == {0: 2, 1: 2, 4: 0}
+    assert nx.triangles(MG, (n for n in [0, 2, 5])) == {0: 2, 2: 1, 5: 0}
+    assert nx.triangles(MG, []) == {}
+
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.clustering(MG)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.transitivity(MG)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.generalized_degree(MG)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_zero_weights(graph_cls):
+    G = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G.edges(data=True):
+        d["weight"] = 0
+    assert nx.clustering(G, weight="weight") == {0: 0, 1: 0, 2: 0}
+    assert nx.clustering(G, 0, weight="weight") == 0
+
+    G_single = graph_cls()
+    G_single.add_edge(0, 1, weight=0)
+    assert nx.clustering(G_single, weight="weight") == {0: 0, 1: 0}
+
+    G_bool = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_bool.edges(data=True):
+        d["weight"] = False
+    assert nx.clustering(G_bool, weight="weight") == {0: 0, 1: 0, 2: 0}
+
+    G_signed_zero = graph_cls()
+    G_signed_zero.add_edge(0, 1, weight=-2)
+    G_signed_zero.add_edge(1, 2, weight=-1)
+    G_signed_zero.add_edge(2, 0, weight=0)
+    assert nx.clustering(G_signed_zero, weight="weight") == {0: 0, 1: 0, 2: 0}
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_signed_normalization(graph_cls):
+    for val in (-1, -2):
+        G = nx.complete_graph(3, create_using=graph_cls)
+        for _, _, d in G.edges(data=True):
+            d["weight"] = val
+        assert nx.clustering(G, weight="weight") == {0: -1.0, 1: -1.0, 2: -1.0}
+
+    G_mixed = graph_cls()
+    G_mixed.add_edge(0, 1, weight=-2)
+    G_mixed.add_edge(1, 2, weight=1)
+    G_mixed.add_edge(2, 0, weight=1)
+    expected = -math.cbrt(0.25) if graph_cls is nx.Graph else -0.5 * math.cbrt(0.25)
+    res = nx.clustering(G_mixed, weight="weight")
+    for n in (0, 1, 2):
+        assert res[n] == pytest.approx(expected)
+        assert -1.0 <= res[n] <= 1.0
+
+    np = pytest.importorskip("numpy")
+    G_int8 = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_int8.edges(data=True):
+        d["weight"] = np.int8(-128)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert nx.clustering(G_int8, weight="weight") == {0: -1.0, 1: -1.0, 2: -1.0}
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize(
+    "loop_weight", [1000, float("inf"), None, Decimal("NaN"), Decimal("sNaN")]
+)
+def test_weighted_clustering_ignores_self_loop_weights(graph_cls, loop_weight):
+    G = nx.complete_graph(3, create_using=graph_cls)
+    G.add_edge(0, 0, weight=loop_weight)
+    assert nx.clustering(G, weight="weight") == {0: 1.0, 1: 1.0, 2: 1.0}
+
+    G_only_loop = graph_cls()
+    G_only_loop.add_edge(0, 0, weight=loop_weight)
+    assert nx.clustering(G_only_loop, weight="weight") == {0: 0}
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_decimal_fraction_and_underflow(graph_cls):
+    G_dec = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_dec.edges(data=True):
+        d["weight"] = Decimal("3.0")
+    G_dec[0][1]["weight"] = Decimal("1.5")
+    if graph_cls is nx.DiGraph:
+        G_dec[1][0]["weight"] = Decimal("1.5")
+    expected_dec = math.cbrt(0.5)
+    assert nx.clustering(G_dec, 0, weight="weight") == pytest.approx(expected_dec)
+
+    G_frac = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_frac.edges(data=True):
+        d["weight"] = Fraction(2, 3)
+    G_frac[0][1]["weight"] = Fraction(1, 3)
+    if graph_cls is nx.DiGraph:
+        G_frac[1][0]["weight"] = Fraction(1, 3)
+    assert nx.clustering(G_frac, 0, weight="weight") == pytest.approx(expected_dec)
+
+    G_huge = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_huge.edges(data=True):
+        d["weight"] = 10**400
+    assert nx.clustering(G_huge, weight="weight") == {0: 1.0, 1: 1.0, 2: 1.0}
+    G_huge.add_edge(3, 4, weight=1.0)
+    assert nx.clustering(G_huge, 0, weight="weight") == 1.0
+
+    G_underflow = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_underflow.edges(data=True):
+        d["weight"] = 1e-120
+    G_underflow.add_edge(3, 4, weight=1.0)
+    assert nx.clustering(G_underflow, 0, weight="weight") == pytest.approx(
+        1e-120, rel=1e-12, abs=0
+    )
+
+    np = pytest.importorskip("numpy")
+    G_f16 = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_f16.edges(data=True):
+        d["weight"] = np.float16(1e-3)
+    G_f16.add_edge(3, 4, weight=np.float16(1.0))
+    assert nx.clustering(G_f16, 0, weight="weight") == pytest.approx(
+        float(np.float16(1e-3)), rel=1e-12, abs=0
+    )
+
+    G_f32 = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_f32.edges(data=True):
+        d["weight"] = np.float32(1e-20)
+    G_f32.add_edge(3, 4, weight=np.float32(1.0))
+    assert nx.clustering(G_f32, 0, weight="weight") == pytest.approx(
+        float(np.float32(1e-20)), rel=1e-12, abs=0
+    )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_subnormal_precision(graph_cls):
+    for w in (2e-108, -2e-108):
+        G_sub = nx.complete_graph(3, create_using=graph_cls)
+        for _, _, d in G_sub.edges(data=True):
+            d["weight"] = w
+        G_sub.add_edge(2, 3, weight=1.0)
+        assert nx.clustering(G_sub, 0, weight="weight") == pytest.approx(
+            w, rel=1e-12, abs=0
+        )
+
+    G_asym = nx.complete_graph(3, create_using=graph_cls)
+    for u, v in [(0, 1), (1, 2)]:
+        G_asym[u][v]["weight"] = 1e-160
+        if graph_cls is nx.DiGraph:
+            G_asym[v][u]["weight"] = 1e-160
+    G_asym[2][0]["weight"] = 1.0
+    if graph_cls is nx.DiGraph:
+        G_asym[0][2]["weight"] = 1.0
+    assert nx.clustering(G_asym, 0, weight="weight") == pytest.approx(
+        10.0 ** (-320 / 3), rel=1e-12, abs=0
+    )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_mixed_decimal_fraction_float(graph_cls):
+    for first, rest in [
+        (Decimal("1e400"), Fraction(10**400, 1)),
+        (Fraction(10**400, 1), Decimal("1e400")),
+    ]:
+        G = graph_cls()
+        G.add_edge(0, 1, weight=first)
+        G.add_edge(1, 2, weight=rest)
+        G.add_edge(2, 0, weight=rest)
+        if graph_cls is nx.DiGraph:
+            G.add_edge(1, 0, weight=first)
+            G.add_edge(2, 1, weight=rest)
+            G.add_edge(0, 2, weight=rest)
+        assert nx.clustering(G, weight="weight") == {0: 1.0, 1: 1.0, 2: 1.0}
+
+    G_large_dec = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_large_dec.edges(data=True):
+        d["weight"] = 1e308
+    G_large_dec.add_edge(2, 3, weight=Decimal("1e400"))
+    assert nx.clustering(G_large_dec, 0, weight="weight") == pytest.approx(
+        1e-92, rel=1e-12, abs=0
+    )
+
+    G_tiny_subnormal = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_tiny_subnormal.edges(data=True):
+        d["weight"] = Decimal("1e-400")
+    G_tiny_subnormal.add_edge(2, 3, weight=1e-320)
+    res_tiny = nx.clustering(G_tiny_subnormal, 0, weight="weight")
+    expected_tiny = float(Decimal("1e-400") / Decimal.from_float(1e-320))
+    assert res_tiny == pytest.approx(expected_tiny, rel=1e-12, abs=0)
+    assert res_tiny == pytest.approx(1e-80, rel=1e-4, abs=0)
+
+    G_tiny_normal = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_tiny_normal.edges(data=True):
+        d["weight"] = Decimal("1e-400")
+    G_tiny_normal.add_edge(2, 3, weight=1e-300)
+    assert nx.clustering(G_tiny_normal, 0, weight="weight") == pytest.approx(
+        1e-100, rel=1e-12, abs=0
+    )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize("zero_weight", [0.0, -0.0])
+def test_weighted_clustering_fraction_underflow_with_zero_float(graph_cls, zero_weight):
+    G = graph_cls()
+    tiny = Fraction(1, 10**400)
+    G.add_edge(0, 1, weight=tiny)
+    G.add_edge(1, 2, weight=tiny)
+    G.add_edge(2, 0, weight=zero_weight)
+    if graph_cls is nx.DiGraph:
+        G.add_edge(1, 0, weight=tiny)
+        G.add_edge(2, 1, weight=tiny)
+        G.add_edge(0, 2, weight=zero_weight)
+    assert nx.clustering(G, weight="weight") == {0: 0.0, 1: 0.0, 2: 0.0}
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_mixed_fraction_float_precision(graph_cls):
+    G_tiny = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_tiny.edges(data=True):
+        d["weight"] = Fraction(1, 10**400)
+    G_tiny.add_edge(2, 3, weight=1e-300)
+    expected_tiny = float(Fraction(1, 10**400) / Fraction(1e-300))
+    assert nx.clustering(G_tiny, 0, weight="weight") == pytest.approx(
+        expected_tiny, rel=1e-12, abs=0
+    )
+
+    G_sub_max = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_sub_max.edges(data=True):
+        d["weight"] = Fraction(1, 10**324)
+    G_sub_max.add_edge(2, 3, weight=5e-324)
+    expected_sub_max = float(Fraction(1, 10**324) / Fraction(5e-324))
+    assert nx.clustering(G_sub_max, 0, weight="weight") == pytest.approx(
+        expected_sub_max, rel=1e-12, abs=0
+    )
+
+    G_frac_max = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G_frac_max.edges(data=True):
+        d["weight"] = 5e-324
+    G_frac_max.add_edge(2, 3, weight=Fraction(1, 10**323))
+    expected_frac_max = float(Fraction(5e-324) / Fraction(1, 10**323))
+    assert nx.clustering(G_frac_max, 0, weight="weight") == pytest.approx(
+        expected_frac_max, rel=1e-12, abs=0
+    )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_empty_string_weight_attr(graph_cls):
+    G = nx.complete_graph(3, create_using=graph_cls)
+    for _, _, d in G.edges(data=True):
+        d[""] = 1.0
+    G[0][1][""] = 2.0
+    if graph_cls is nx.DiGraph:
+        G[1][0][""] = 2.0
+    expected = math.cbrt(0.25)
+    assert nx.clustering(G, 0, weight="") == pytest.approx(expected, rel=1e-12, abs=0)
+    assert nx.average_clustering(G, weight="") == pytest.approx(
+        expected, rel=1e-12, abs=0
+    )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize(
+    "bad_weight",
+    [
+        None,
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        float("inf"),
+        float("-inf"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ],
+)
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_weighted_clustering_none_nan_inf(graph_cls, bad_weight, bad_first):
+    G = graph_cls()
+    edges = [(0, 1, bad_weight), (1, 2, 1.0), (2, 0, 1.0)]
+    if not bad_first:
+        edges = [(1, 2, 1.0), (2, 0, 1.0), (0, 1, bad_weight)]
+    for u, v, w in edges:
+        G.add_edge(u, v, weight=w)
+    with pytest.raises(nx.NetworkXError):
+        nx.clustering(G, weight="weight")
+
+
+def test_average_clustering_singleton_and_nan_count_zeros(monkeypatch):
+    G = nx.cycle_graph(3)
+    assert nx.average_clustering(G, 0) == 1.0
+    assert nx.average_clustering(G, 0, count_zeros=False) == 1.0
+
+    DG = nx.complete_graph(3, create_using=nx.DiGraph)
+    assert nx.average_clustering(DG, 0) == 1.0
+
+    P = nx.path_graph(3)
+    assert nx.average_clustering(P, 0) == 0.0
+    with pytest.raises(ZeroDivisionError):
+        nx.average_clustering(P, 0, count_zeros=False)
+
+    monkeypatch.setattr(
+        nx.algorithms.cluster,
+        "clustering",
+        lambda G, nodes=None, weight=None: {0: 1.0, 1: float("nan"), 2: 0.0},
+    )
+    assert math.isnan(nx.average_clustering(G, count_zeros=False))
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+def test_square_clustering_directed_raises(graph_cls):
+    G = graph_cls([(0, 1), (0, 2), (1, 3), (2, 3), (1, 0), (2, 0), (3, 1), (3, 2)])
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.square_clustering(G)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.square_clustering(graph_cls())
