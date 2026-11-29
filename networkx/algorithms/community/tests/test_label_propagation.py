@@ -239,3 +239,108 @@ class TestFastLabelPropagationCommunities:
         self._check_communities(G, truth, seed=2023)
         # smoke test that seed=None works
         C = nx.community.fast_label_propagation_communities(G, seed=None)
+
+    def test_directed_selfloop_no_double_count(self):
+        from networkx.algorithms.community.label_propagation import _fast_label_count
+
+        comms = {0: 0, 1: 1}
+
+        D = nx.DiGraph([(0, 0), (0, 1)])
+        assert dict(_fast_label_count(D, comms, 0, weight=None)) == {0: 1, 1: 1}
+
+        D_w = nx.DiGraph()
+        D_w.add_edge(0, 0, weight=2.0)
+        D_w.add_edge(0, 1, weight=3.0)
+        assert dict(_fast_label_count(D_w, comms, 0, weight="weight")) == {
+            0: 2.0,
+            1: 3.0,
+        }
+
+        MD = nx.MultiDiGraph([(0, 0), (0, 0), (0, 1), (0, 1), (0, 1)])
+        assert dict(_fast_label_count(MD, comms, 0, weight=None)) == {0: 2, 1: 3}
+        assert dict(_fast_label_count(MD, comms, 0, weight="weight")) == {
+            0: 2.0,
+            1: 3.0,
+        }
+
+        # End-to-end deterministic community test on weighted DiGraph
+        D_e2e = nx.complete_graph([1, 2, 3, 4], create_using=nx.DiGraph())
+        for _, _, d in D_e2e.edges(data=True):
+            d["weight"] = 10.0
+        D_e2e.add_edge(0, 0, weight=2.0)
+        D_e2e.add_edge(0, 1, weight=3.0)
+        self._check_communities(D_e2e, {frozenset(range(5))}, weight="weight", seed=42)
+
+        # End-to-end unweighted DiGraph across seeds
+        D_unw = nx.complete_graph([1, 2, 3, 4], create_using=nx.DiGraph())
+        D_unw.add_edges_from([(0, 0), (0, 1), (0, 2)])
+        for seed in range(10):
+            self._check_communities(D_unw, {frozenset(range(5))}, seed=seed)
+
+        # End-to-end deterministic community test on MultiDiGraph (unweighted & weighted)
+        MD_e2e = nx.MultiDiGraph()
+        for u in range(1, 5):
+            for v in range(1, 5):
+                if u != v:
+                    for _ in range(5):
+                        MD_e2e.add_edge(u, v)
+        for _ in range(2):
+            MD_e2e.add_edge(0, 0)
+        for _ in range(3):
+            MD_e2e.add_edge(0, 1)
+        self._check_communities(MD_e2e, {frozenset(range(5))}, weight=None, seed=42)
+        self._check_communities(MD_e2e, {frozenset(range(5))}, weight="weight", seed=42)
+
+
+def test_asyn_lpa_multigraph_multiplicity():
+    MG = nx.MultiGraph()
+    for clique in ((0, 1, 2), (4, 5, 6)):
+        for u, v in combinations(clique, 2):
+            for _ in range(10):
+                MG.add_edge(u, v)
+    for _ in range(4):
+        MG.add_edge(2, 3)
+    MG.add_edge(3, 4)
+    MG.add_edge(3, 5)
+
+    MDG = nx.MultiDiGraph()
+    for clique in ((0, 1, 2), (4, 5, 6)):
+        for u in clique:
+            for v in clique:
+                if u != v:
+                    for _ in range(10):
+                        MDG.add_edge(u, v)
+    for _ in range(4):
+        MDG.add_edge(3, 2)
+    MDG.add_edge(3, 4)
+    MDG.add_edge(3, 5)
+
+    for G in (MG, MDG):
+        for seed in range(10):
+            unweighted = [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(G, weight=None, seed=seed)
+            ]
+            weighted = [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G, weight="weight", seed=seed
+                )
+            ]
+            assert unweighted == weighted
+            assert set(unweighted) == {frozenset({0, 1, 2, 3}), frozenset({4, 5, 6})}
+
+
+def test_label_propagation_multigraph_multiplicity():
+    M = nx.MultiGraph()
+    for clique in ((0, 1, 2), (4, 5, 6)):
+        for u, v in combinations(clique, 2):
+            for _ in range(10):
+                M.add_edge(u, v)
+    for _ in range(4):
+        M.add_edge(2, 3)
+    M.add_edge(3, 4)
+    M.add_edge(3, 5)
+
+    result = {frozenset(c) for c in nx.community.label_propagation_communities(M)}
+    assert result == {frozenset({0, 1, 2, 3}), frozenset({4, 5, 6})}

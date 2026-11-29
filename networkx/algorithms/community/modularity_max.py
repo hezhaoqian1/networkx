@@ -74,16 +74,29 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
 
     # Count edges (or the sum of edge-weights for weighted graphs)
     m = G.size(weight)
+    if m == 0:
+        yield {n: frozenset([n]) for n in G}.values()
+        return
     q0 = 1 / m
+
+    node_to_idx = {node: i for i, node in enumerate(G)}
 
     # Calculate degrees (notation from the papers)
     # a : the fraction of (weighted) out-degree for each node
     # b : the fraction of (weighted) in-degree for each node
     if directed:
-        a = {node: deg_out * q0 for node, deg_out in G.out_degree(weight=weight)}
-        b = {node: deg_in * q0 for node, deg_in in G.in_degree(weight=weight)}
+        a = {
+            node_to_idx[node]: deg_out * q0
+            for node, deg_out in G.out_degree(weight=weight)
+        }
+        b = {
+            node_to_idx[node]: deg_in * q0
+            for node, deg_in in G.in_degree(weight=weight)
+        }
     else:
-        a = b = {node: deg * q0 * 0.5 for node, deg in G.degree(weight=weight)}
+        a = b = {
+            node_to_idx[node]: deg * q0 * 0.5 for node, deg in G.degree(weight=weight)
+        }
 
     # this preliminary step collects the edge weights for each node pair
     # It handles multigraph and digraph and works fine for graph.
@@ -91,8 +104,9 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
     for u, v, wt in G.edges(data=weight, default=1):
         if u == v:
             continue
-        dq_dict[u][v] += wt
-        dq_dict[v][u] += wt
+        iu, iv = node_to_idx[u], node_to_idx[v]
+        dq_dict[iu][iv] += wt
+        dq_dict[iv][iu] += wt
 
     # now scale and subtract the expected edge-weights term
     for u, nbrdict in dq_dict.items():
@@ -101,12 +115,14 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
 
     # Use -dq to get a max_heap instead of a min_heap
     # dq_heap holds a heap for each node's neighbors
-    dq_heap = {u: MappedQueue({(u, v): -dq for v, dq in dq_dict[u].items()}) for u in G}
+    dq_heap = {
+        u: MappedQueue({(u, v): -dq for v, dq in dq_dict[u].items()}) for u in range(N)
+    }
     # H -> all_dq_heap holds a heap with the best items for each node
-    H = MappedQueue([dq_heap[n].heap[0] for n in G if len(dq_heap[n]) > 0])
+    H = MappedQueue([dq_heap[n].heap[0] for n in range(N) if len(dq_heap[n]) > 0])
 
     # Initialize single-node communities
-    communities = {n: frozenset([n]) for n in G}
+    communities = {i: frozenset([node]) for i, node in enumerate(G)}
     yield communities.values()
 
     # Merge the two communities that lead to the largest modularity
@@ -308,8 +324,8 @@ def greedy_modularity_communities(
     .. [4] Newman, M. E. J."Analysis of weighted networks"
        Physical Review E 70(5 Pt 2):056131, 2004.
     """
-    if not G.size():
-        return [{n} for n in G]
+    if len(G) == 0:
+        return []
 
     if (cutoff < 1) or (cutoff > G.number_of_nodes()):
         raise ValueError(f"cutoff must be between 1 and {len(G)}. Got {cutoff}.")
@@ -319,7 +335,7 @@ def greedy_modularity_communities(
         if best_n < cutoff:
             raise ValueError(f"Must have best_n >= cutoff. Got {best_n} < {cutoff}")
         if best_n == 1:
-            return [set(G)]
+            return [frozenset(G)]
     else:
         best_n = G.number_of_nodes()
 
@@ -346,7 +362,7 @@ def greedy_modularity_communities(
             return communities
 
         # keep going unless max_mod is reached or best_n says to merge more
-        if dq < 0 and len(communities) <= best_n:
+        if not (dq >= 0) and len(communities) <= best_n:
             break
         communities = next(community_gen)
 

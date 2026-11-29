@@ -1,3 +1,4 @@
+import math
 from itertools import permutations
 
 import pytest
@@ -6,6 +7,7 @@ import networkx as nx
 from networkx.algorithms.community import (
     greedy_node_swap_bipartition,
     kernighan_lin_bisection,
+    spectral_modularity_bipartition,
 )
 
 
@@ -155,3 +157,194 @@ def test_greedy_node_swap_too_many_blocks():
 def test_greedy_multigraph_disallowed():
     with pytest.raises(nx.NetworkXNotImplemented):
         nx.community.greedy_node_swap_bipartition(nx.MultiGraph())
+
+
+def test_kernighan_lin_empty_and_singleton():
+    assert kernighan_lin_bisection(nx.empty_graph(0)) == (set(), set())
+    assert kernighan_lin_bisection(nx.empty_graph(1)) == ({0}, set())
+
+    G = nx.path_graph(3)
+    assert_partition_equal(
+        kernighan_lin_bisection(G, partition=(set(), {0, 1, 2})),
+        [set(), {0, 1, 2}],
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(G, partition=({0, 1, 2}, set())),
+        [{0, 1, 2}, set()],
+    )
+
+
+def test_kernighan_lin_selfloops():
+    G = nx.Graph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 10),
+            (2, 3, 10),
+            (0, 2, 1),
+            (0, 0, 100),
+            (1, 1, 100),
+            (2, 2, 100),
+            (3, 3, 100),
+        ]
+    )
+    split = kernighan_lin_bisection(G, partition=({0, 2}, {1, 3}))
+    assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    M = nx.MultiGraph()
+    for _ in range(3):
+        M.add_edge(0, 1)
+        M.add_edge(2, 3)
+    M.add_edge(0, 2)
+    for u in range(4):
+        for _ in range(10):
+            M.add_edge(u, u)
+    split_m = kernighan_lin_bisection(M, partition=({0, 2}, {1, 3}))
+    assert_partition_equal(split_m, [{0, 1}, {2, 3}])
+
+
+def test_kernighan_lin_generator_partition():
+    G = nx.barbell_graph(3, 0)
+    gen_blocks = (iter(b) for b in ([0, 1, 2], [3, 4, 5]))
+    assert_partition_equal(
+        kernighan_lin_bisection(G, partition=gen_blocks),
+        [{0, 1, 2}, {3, 4, 5}],
+    )
+
+    tuple_of_gens = ((n for n in [0, 1, 2]), (n for n in [3, 4, 5]))
+    assert_partition_equal(
+        kernighan_lin_bisection(G, partition=tuple_of_gens),
+        [{0, 1, 2}, {3, 4, 5}],
+    )
+
+    dup_gen = ((n for n in [0, 0, 1]), (n for n in [2, 3, 4, 5]))
+    with pytest.raises(nx.NetworkXError):
+        kernighan_lin_bisection(G, partition=dup_gen)
+
+    with pytest.raises(nx.NetworkXError):
+        kernighan_lin_bisection(G, partition=(0, 1))
+
+
+def test_kernighan_lin_multigraph_none_weights():
+    M = nx.MultiGraph()
+    M.add_edge(0, 1, weight=10)
+    M.add_edge(0, 1, weight=None)
+    M.add_edge(2, 3, weight=10)
+    M.add_edge(2, 3, weight=None)
+    M.add_edge(0, 2, weight=None)
+    M.add_edge(0, 2, weight=None)
+    M.add_edge(1, 3, weight=1)
+    split = kernighan_lin_bisection(M, partition=({0, 2}, {1, 3}), weight="weight")
+    assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    M2 = nx.MultiGraph()
+    for _ in range(3):
+        M2.add_edges_from([(0, 1, {None: 0}), (2, 3, {None: 0})])
+    M2.add_edges_from([(0, 2, {None: 1000})])
+    split2 = kernighan_lin_bisection(M2, partition=({0, 2}, {1, 3}), weight=None)
+    assert_partition_equal(split2, [{0, 1}, {2, 3}])
+
+    G = nx.barbell_graph(3, 0)
+    for _, _, d in G.edges(data=True):
+        d[None] = "non_numeric"
+    split_g = kernighan_lin_bisection(G, partition=({0, 1, 3}, {2, 4, 5}), weight=None)
+    assert_partition_equal(split_g, [{0, 1, 2}, {3, 4, 5}])
+
+
+def test_spectral_bipartition_empty_and_edgeless():
+    assert spectral_modularity_bipartition(nx.empty_graph(0)) == (set(), set())
+    assert spectral_modularity_bipartition(nx.empty_graph(4)) == (set(), {0, 1, 2, 3})
+
+
+def test_greedy_node_swap_edgeless():
+    assert greedy_node_swap_bipartition(nx.empty_graph(0)) == (set(), set())
+
+    G = nx.empty_graph(4)
+    split = greedy_node_swap_bipartition(G)
+    assert len(split) == 2
+    assert nx.community.is_partition(G, split)
+
+    init = ({0, 1}, {2, 3})
+    assert_partition_equal(greedy_node_swap_bipartition(G, init_split=init), init)
+
+    with pytest.raises(nx.NetworkXError):
+        greedy_node_swap_bipartition(G, init_split=({0}, {1}))
+
+
+def test_greedy_node_swap_directed_disallowed():
+    with pytest.raises(nx.NetworkXNotImplemented):
+        greedy_node_swap_bipartition(nx.DiGraph([(0, 1), (1, 2)]))
+    with pytest.raises(nx.NetworkXNotImplemented):
+        greedy_node_swap_bipartition(nx.DiGraph())
+
+
+def test_greedy_node_swap_init_split_types():
+    G = nx.barbell_graph(3, 0)
+    expected = [{0, 1, 2}, {3, 4, 5}]
+
+    split_fs = greedy_node_swap_bipartition(
+        G, init_split=(frozenset({0, 1, 3}), frozenset({2, 4, 5}))
+    )
+    assert all(isinstance(c, set) for c in split_fs)
+    assert_partition_equal(split_fs, expected)
+
+    split_list = greedy_node_swap_bipartition(G, init_split=[[0, 1, 3], [2, 4, 5]])
+    assert_partition_equal(split_list, expected)
+
+    gen_split = ((n for n in b) for b in ([0, 1, 3], [2, 4, 5]))
+    assert_partition_equal(
+        greedy_node_swap_bipartition(G, init_split=gen_split), expected
+    )
+
+    with pytest.raises(nx.NetworkXError):
+        greedy_node_swap_bipartition(G, init_split=[[0, 0, 1], [2, 3, 4, 5]])
+
+    with pytest.raises(nx.NetworkXError):
+        greedy_node_swap_bipartition(G, init_split=42)
+
+    with pytest.raises(nx.NetworkXError):
+        greedy_node_swap_bipartition(G, init_split=(0, 1))
+
+
+def test_greedy_node_swap_selfloops_and_weight_attr():
+    G = nx.path_graph(4)
+    G.add_edges_from([(u, u) for u in G])
+    init = ({0, 2}, {1, 3})
+
+    # Verify exact single-node swap delta modularity parity with self-loops
+    m = G.number_of_edges()
+    G_degree = dict(G.degree)
+    left, right = init
+    leftd = sum(G_degree[n] for n in left)
+    rightd = sum(G_degree[n] for n in right)
+    base_mod = nx.community.modularity(G, init, weight=None)
+    for n in G:
+        if n in left:
+            in_comm, out_comm, in_deg, out_deg = left, right, leftd, rightd
+        else:
+            in_comm, out_comm, in_deg, out_deg = right, left, rightd, leftd
+        d_eii = -(len(G[n].keys() & in_comm) - (n in G[n])) / m
+        d_ejj = len(G[n].keys() & out_comm) / m
+        deg = G_degree[n]
+        d_sum_ai = (deg / (2 * m**2)) * (in_deg - out_deg - deg)
+        swapped = (in_comm - {n}, out_comm | {n})
+        exact_delta = nx.community.modularity(G, swapped, weight=None) - base_mod
+        assert math.isclose(
+            d_eii + d_ejj + d_sum_ai, exact_delta, rel_tol=0, abs_tol=1e-12
+        )
+
+    # Without the self-loop fix, d_eii drifts by -1/m and stays stuck at init
+    split = greedy_node_swap_bipartition(G, init_split=init)
+    assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    # Unweighted greedy_node_swap_bipartition must ignore edge "weight" attributes
+    H_nan = nx.barbell_graph(3, 0)
+    for _, _, d in H_nan.edges(data=True):
+        d["weight"] = float("nan")
+    split_nan = greedy_node_swap_bipartition(H_nan, init_split=({0, 1, 3}, {2, 4, 5}))
+    assert_partition_equal(split_nan, [{0, 1, 2}, {3, 4, 5}])
+
+    H_str = nx.barbell_graph(3, 0)
+    for _, _, d in H_str.edges(data=True):
+        d["weight"] = "heavy"
+    split_str = greedy_node_swap_bipartition(H_str, init_split=({0, 1, 3}, {2, 4, 5}))
+    assert_partition_equal(split_str, [{0, 1, 2}, {3, 4, 5}])

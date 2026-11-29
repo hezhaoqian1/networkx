@@ -1,7 +1,6 @@
 """Functions for splitting a network into two communities (finding a bipartition)."""
 
 import random
-from copy import deepcopy
 
 import networkx as nx
 
@@ -132,29 +131,58 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
     else:
         try:
             A, B = partition
+            A, B = list(A), list(B)
         except (TypeError, ValueError) as err:
             raise nx.NetworkXError("partition must be two sets") from err
         if not nx.community.is_partition(G, [A, B]):
             raise nx.NetworkXError("partition invalid")
 
+    A = set(A)
     side = {node: (node in A) for node in nodes}
 
-    # ruff: noqa: E731   skips check for no lambda functions
     # Using shortest_paths _weight_function with sum instead of min on multiedges
-    if callable(weight):
+    if weight is None:
+        if G.is_multigraph():
+
+            def _multigraph_unweighted(u, v, d):
+                return len(d)
+
+            sum_weight = _multigraph_unweighted
+        else:
+
+            def _unweighted(u, v, d):
+                return 1
+
+            sum_weight = _unweighted
+    elif callable(weight):
         sum_weight = weight
     elif G.is_multigraph():
-        sum_weight = lambda u, v, d: sum(dd.get(weight, 1) for dd in d.values())
+
+        def _multigraph_weight(u, v, d):
+            wts = [wt for dd in d.values() if (wt := dd.get(weight, 1)) is not None]
+            return sum(wts) if wts else None
+
+        sum_weight = _multigraph_weight
     else:
-        sum_weight = lambda u, v, d: d.get(weight, 1)
+
+        def _simple_weight(u, v, d):
+            return d.get(weight, 1)
+
+        sum_weight = _simple_weight
 
     edge_info = {
-        u: {v: wt for v, d in nbrs.items() if (wt := sum_weight(u, v, d)) is not None}
+        u: {
+            v: wt
+            for v, d in nbrs.items()
+            if v != u and (wt := sum_weight(u, v, d)) is not None
+        }
         for u, nbrs in G._adj.items()
     }
 
     for i in range(max_iter):
         costs = list(_kernighan_lin_sweep(edge_info, side))
+        if not costs:
+            break
         # find out how many edges to update: min_i
         min_cost, min_i, _ = min(costs)
         if min_cost >= 0:
@@ -219,12 +247,14 @@ def spectral_modularity_bipartition(G):
        https://doi.org/10.1073/pnas.0601602103
 
     """
+    if G.size() == 0:
+        return set(), set(G)
+
     import numpy as np
 
     B = nx.linalg.modularity_matrix(G)
-    eigenvalues, eigenvectors = np.linalg.eig(B)
-    index = np.argsort(eigenvalues)[-1]
-    v2 = zip(np.real(eigenvectors[:, index]), G)
+    _, eigenvectors = np.linalg.eigh(B)
+    v2 = zip(eigenvectors[:, -1], G)
     left, right = set(), set()
     for u, n in v2:
         if u < 0:
@@ -234,6 +264,7 @@ def spectral_modularity_bipartition(G):
     return left, right
 
 
+@nx.utils.not_implemented_for("directed")
 @nx.utils.not_implemented_for("multigraph")
 def greedy_node_swap_bipartition(G, *, init_split=None, max_iter=10):
     """Split the nodes into two communities based on greedy
@@ -291,32 +322,38 @@ def greedy_node_swap_bipartition(G, *, init_split=None, max_iter=10):
     """
     if init_split is None:
         m1 = len(G) // 2
-        m2 = len(G) - m1
         some_nodes = set(random.sample(list(G), m1))
         other_nodes = {n for n in G if n not in some_nodes}
         best_split_so_far = (some_nodes, other_nodes)
     else:
+        try:
+            init_split = [list(c) for c in init_split]
+        except TypeError as err:
+            raise nx.NetworkXError("init_split is not a partition of G") from err
         if not nx.community.is_partition(G, init_split):
             raise nx.NetworkXError("init_split is not a partition of G")
-        if not len(init_split) == 2:
+        if len(init_split) != 2:
             raise nx.NetworkXError("init_split must be a bipartition")
-        best_split_so_far = deepcopy(init_split)
+        best_split_so_far = (set(init_split[0]), set(init_split[1]))
 
-    best_mod = nx.community.modularity(G, best_split_so_far)
+    m = G.number_of_edges()
+    if m == 0:
+        return best_split_so_far
+
+    best_mod = nx.community.modularity(G, best_split_so_far, weight=None)
 
     max_split, max_mod = best_split_so_far, best_mod
     its = 0
-    m = G.number_of_edges()
     G_degree = dict(G.degree)
 
     while max_mod >= best_mod and its < max_iter:
         best_split_so_far = max_split
         best_mod = max_mod
-        next_split = deepcopy(max_split)
+        next_split = (max_split[0].copy(), max_split[1].copy())
         next_mod = max_mod
         nodes = set(G)
         while nodes:
-            max_swap = -1
+            max_swap = float("-inf")
             max_node = None
             max_node_comm = None
             left, right = next_split
@@ -330,7 +367,7 @@ def greedy_node_swap_bipartition(G, *, init_split=None, max_iter=10):
                     in_comm, out_comm = right, left
                     in_deg, out_deg = rightd, leftd
 
-                d_eii = -len(G[n].keys() & in_comm) / m
+                d_eii = -(len(G[n].keys() & in_comm) - (n in G[n])) / m
                 d_ejj = len(G[n].keys() & out_comm) / m
                 deg = G_degree[n]
                 d_sum_ai = (deg / (2 * m**2)) * (in_deg - out_deg - deg)
@@ -345,9 +382,10 @@ def greedy_node_swap_bipartition(G, *, init_split=None, max_iter=10):
             max_node_comm.remove(max_node)
             non_max_node_comm.add(max_node)
             next_mod += max_swap
-            # deepcopy next_split each time it reaches a high (might go lower later)
+            # copy next_split each time it reaches a high (might go lower later)
             if next_mod > max_mod:
-                max_split, max_mod = deepcopy(next_split), next_mod
+                max_split = (next_split[0].copy(), next_split[1].copy())
+                max_mod = next_mod
             nodes.remove(max_node)
         its += 1
     return best_split_so_far

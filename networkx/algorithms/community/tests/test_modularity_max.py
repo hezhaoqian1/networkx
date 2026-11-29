@@ -338,3 +338,86 @@ def test_greedy_modularity_communities_corner_cases():
     assert nx.community.greedy_modularity_communities(G) == []
     G.add_nodes_from(range(3))
     assert nx.community.greedy_modularity_communities(G) == [{0}, {1}, {2}]
+
+
+def test_greedy_modularity_communities_zero_and_canceling_weights():
+    G_zero = nx.path_graph(3)
+    for _, _, d in G_zero.edges(data=True):
+        d["weight"] = 0.0
+    res_zero = greedy_modularity_communities(G_zero, weight="weight")
+    assert res_zero == [frozenset({0}), frozenset({1}), frozenset({2})]
+    assert all(isinstance(c, frozenset) for c in res_zero)
+
+    res_zero_b2 = greedy_modularity_communities(G_zero, weight="weight", best_n=2)
+    assert len(res_zero_b2) == 2
+    assert all(isinstance(c, frozenset) for c in res_zero_b2)
+    assert nx.community.is_partition(G_zero, res_zero_b2)
+
+    res_zero_b1 = greedy_modularity_communities(G_zero, weight="weight", best_n=1)
+    assert res_zero_b1 == [frozenset({0, 1, 2})]
+    assert all(isinstance(c, frozenset) for c in res_zero_b1)
+
+    G_cancel = nx.Graph([(0, 1, {"weight": 1.0}), (1, 2, {"weight": -1.0})])
+    res_cancel = greedy_modularity_communities(G_cancel, weight="weight")
+    assert res_cancel == [frozenset({0}), frozenset({1}), frozenset({2})]
+
+    res_cancel_b2 = greedy_modularity_communities(G_cancel, weight="weight", best_n=2)
+    assert len(res_cancel_b2) == 2
+    assert all(isinstance(c, frozenset) for c in res_cancel_b2)
+    assert nx.community.is_partition(G_cancel, res_cancel_b2)
+
+    G_edgeless = nx.empty_graph(3)
+    res_edgeless_b2 = greedy_modularity_communities(G_edgeless, best_n=2)
+    assert len(res_edgeless_b2) == 2
+    assert all(isinstance(c, frozenset) for c in res_edgeless_b2)
+    assert nx.community.is_partition(G_edgeless, res_edgeless_b2)
+
+    with pytest.raises(ValueError):
+        greedy_modularity_communities(G_edgeless, cutoff=0)
+    with pytest.raises(ValueError):
+        greedy_modularity_communities(G_edgeless, best_n=4)
+
+
+def test_greedy_modularity_communities_returns_frozenset():
+    G_empty = nx.empty_graph(3)
+    res_empty = greedy_modularity_communities(G_empty)
+    assert res_empty == [frozenset({0}), frozenset({1}), frozenset({2})]
+    assert all(isinstance(c, frozenset) for c in res_empty)
+
+    G_barbell = nx.barbell_graph(3, 0)
+    res_best1 = greedy_modularity_communities(G_barbell, best_n=1)
+    assert res_best1 == [frozenset(range(6))]
+    assert all(isinstance(c, frozenset) for c in res_best1)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph])
+def test_greedy_modularity_communities_non_comparable_nodes(graph_cls):
+    G = graph_cls(
+        [
+            (0, "a"),
+            ("a", 1),
+            (1, 0),
+            (1, 2),
+            (2, "b"),
+            ("b", 3),
+            (3, 2),
+        ]
+    )
+    res = greedy_modularity_communities(G)
+    assert set(res) == {frozenset({0, "a", 1}), frozenset({2, "b", 3})}
+    assert all(isinstance(c, frozenset) for c in res)
+
+
+def test_greedy_modularity_communities_nan_and_inf_weights():
+    G_nan = nx.barbell_graph(3, 0)
+    G_nan[0][1]["weight"] = float("nan")
+    res_nan = greedy_modularity_communities(G_nan, weight="weight")
+    assert len(res_nan) == len(G_nan)
+    assert set(res_nan) == {frozenset([n]) for n in G_nan}
+
+    G_inf = nx.path_graph(3)
+    for _, _, d in G_inf.edges(data=True):
+        d["weight"] = float("inf")
+    res_inf = greedy_modularity_communities(G_inf, weight="weight")
+    assert len(res_inf) == len(G_inf)
+    assert set(res_inf) == {frozenset([n]) for n in G_inf}

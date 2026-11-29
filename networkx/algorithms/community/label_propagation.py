@@ -2,6 +2,7 @@
 Label propagation community detection algorithms.
 """
 
+import itertools
 from collections import Counter, defaultdict, deque
 
 import networkx as nx
@@ -111,7 +112,13 @@ def _fast_label_count(G, comms, node, weight=None):
     if weight is None:
         # Unweighted (un)directed simple graph.
         if not G.is_multigraph():
-            label_freqs = Counter(map(comms.get, nx.all_neighbors(G, node)))
+            if G.is_directed():
+                nbrs = itertools.chain(
+                    (nbr for nbr in G.pred[node] if nbr != node), G.succ[node]
+                )
+                label_freqs = Counter(map(comms.get, nbrs))
+            else:
+                label_freqs = Counter(map(comms.get, G[node]))
 
         # Unweighted (un)directed multigraph.
         else:
@@ -121,7 +128,8 @@ def _fast_label_count(G, comms, node, weight=None):
 
             if G.is_directed():
                 for nbr in G.pred[node]:
-                    label_freqs[comms[nbr]] += len(G.pred[node][nbr])
+                    if nbr != node:
+                        label_freqs[comms[nbr]] += len(G.pred[node][nbr])
 
     else:
         # Weighted undirected simple/multigraph.
@@ -132,7 +140,8 @@ def _fast_label_count(G, comms, node, weight=None):
         # Weighted directed simple/multigraph.
         if G.is_directed():
             for nbr, _, w in G.in_edges(node, data=weight, default=1):
-                label_freqs[comms[nbr]] += w
+                if nbr != node:
+                    label_freqs[comms[nbr]] += w
 
     return label_freqs
 
@@ -206,9 +215,14 @@ def asyn_lpa_communities(G, weight=None, seed=None):
             # some nodes will be in iteration t and others in t-1,
             # making the algorithm asynchronous.
             if weight is None:
-                # initialising a Counter from an iterator of labels is
-                # faster for getting unweighted label frequencies
-                label_freq = Counter(map(labels.get, G[node]))
+                if G.is_multigraph():
+                    label_freq = defaultdict(int)
+                    for v, edges in G[node].items():
+                        label_freq[labels[v]] += len(edges)
+                else:
+                    # initialising a Counter from an iterator of labels is
+                    # faster for getting unweighted label frequencies
+                    label_freq = Counter(map(labels.get, G[node]))
             else:
                 # updating a defaultdict is substantially faster
                 # for getting weighted label frequencies
@@ -318,7 +332,12 @@ def _most_frequent_labels(node, labeling, G):
         return {labeling[node]}
 
     # Compute the frequencies of all neighbors of node
-    freqs = Counter(labeling[q] for q in G[node])
+    if G.is_multigraph():
+        freqs = defaultdict(int)
+        for q, edges in G[node].items():
+            freqs[labeling[q]] += len(edges)
+    else:
+        freqs = Counter(labeling[q] for q in G[node])
     max_freq = max(freqs.values())
     return {label for label, freq in freqs.items() if freq == max_freq}
 
