@@ -210,8 +210,8 @@ def shortest_path(G, source=None, target=None, weight=None, method="dijkstra"):
             # Find paths from all nodes co-accessible to the target.
             if G.is_directed():
                 G = G.reverse(copy=False)
-                if callable(weight):
-                    weight = _reversed_weight(weight)
+            if callable(weight):
+                weight = _reversed_weight(weight)
             if method == "unweighted":
                 paths = nx.single_source_shortest_path(G, target)
             elif method == "dijkstra":
@@ -353,8 +353,8 @@ def shortest_path_length(G, source=None, target=None, weight=None, method="dijks
             # Find paths from all nodes co-accessible to the target.
             if G.is_directed():
                 G = G.reverse(copy=False)
-                if callable(weight):
-                    weight = _reversed_weight(weight)
+            if callable(weight):
+                weight = _reversed_weight(weight)
             if method == "unweighted":
                 path_length = nx.single_source_shortest_path_length
                 paths = path_length(G, target)

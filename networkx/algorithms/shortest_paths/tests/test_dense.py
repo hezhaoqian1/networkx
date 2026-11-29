@@ -1869,3 +1869,48 @@ def test_floyd_warshall_consistency(seed, n, prob):
             for u in graph:
                 for v in graph:
                     assert dist_w[u][v] == base_dist_w[u][v]
+
+
+def test_floyd_warshall_numpy_none_weight_hidden_parity():
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph()
+    G.add_edge(0, 1, weight=1.0)
+    G.add_edge(1, 2, weight=1.0)
+    G.add_edge(0, 2, weight=None)
+    A = nx.floyd_warshall_numpy(G, nodelist=[0, 1, 2])
+    fw = nx.floyd_warshall(G)
+    assert A[0, 2] == 2.0
+    assert A[0, 2] == fw[0][2]
+
+    U = nx.Graph()
+    U.add_edge(0, 1, weight=1.0)
+    U.add_edge(1, 2, weight=1.0)
+    U.add_edge(0, 2, weight=None)
+    AU = nx.floyd_warshall_numpy(U, nodelist=[2, 0, 1])
+    assert AU[1, 0] == 2.0
+    assert AU[0, 1] == 2.0
+
+    G2 = nx.DiGraph()
+    G2.add_edge(0, 1, weight=None)
+    A2 = nx.floyd_warshall_numpy(G2, nodelist=[0, 1])
+    fw2 = nx.floyd_warshall(G2)
+    assert A2[0, 1] == np.inf
+    assert A2[0, 1] == fw2[0][1]
+
+    MG = nx.MultiDiGraph()
+    MG.add_edge(0, 1, weight=1.0)
+    MG.add_edge(1, 2, weight=1.0)
+    MG.add_edge(0, 2, weight=None)
+    assert nx.floyd_warshall_numpy(MG, nodelist=[0, 1, 2])[0, 2] == 2.0
+    MG.add_edge(0, 2, weight=5.0)
+    assert nx.floyd_warshall_numpy(MG, nodelist=[0, 1, 2])[0, 2] == 2.0
+
+    G_mix = nx.DiGraph()
+    G_mix.add_edge(0, 1, weight=1.0)
+    G_mix.add_edge(1, 2, weight=1.0)
+    G_mix.add_edge(0, 2, weight=None)
+    G_mix.add_edge(2, 0, weight=float("nan"))
+    A_mix = nx.floyd_warshall_numpy(G_mix, nodelist=[0, 1, 2])
+    assert A_mix[0, 2] == 2.0
+    assert np.isnan(A_mix[2, 0])

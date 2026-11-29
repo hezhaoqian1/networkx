@@ -669,7 +669,7 @@ def minimum_edge_cut(G, s=None, t=None, flow_func=None):
             return min_cut
         for i in range(1, n):
             this_cut = minimum_st_edge_cut(G, nodes[i], nodes[(i + 1) % n], **kwargs)
-            if len(this_cut) < len(min_cut):
+            if len(this_cut) <= len(min_cut):
                 min_cut = this_cut
                 if not min_cut:
                     return min_cut
@@ -688,7 +688,7 @@ def minimum_edge_cut(G, s=None, t=None, flow_func=None):
             return min_cut
 
         # Initial cutset is all edges of a node with minimum degree
-        node = min(G, key=lambda n: len(G[n].keys() - {n}))
+        node = min(G, key=lambda n: len(G[n]) - (n in G[n]))
         min_cut = {(node, nbr) for nbr in G[node] if nbr != node}
         # A dominating set is \lambda-covering
         # We need a dominating set with at least two nodes

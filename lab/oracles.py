@@ -1278,7 +1278,9 @@ def _check_flow_invariants(
                 else (
                     not (_is_inf(cap) and cap > 0)
                     and f > cap
-                    and not _num_close(f, cap, exact=False)
+                    and not _num_close(
+                        f, cap, tol=1e-12, abs_tol=FLOAT_ABS_TOL, exact=False
+                    )
                 )
             ):
                 return f"capacity exceeded on ({u!r}, {v!r}): flow={f} > cap={cap}"

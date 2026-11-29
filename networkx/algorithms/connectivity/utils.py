@@ -84,9 +84,14 @@ def build_auxiliary_edge_connectivity(G):
             for v, keydict in nbrs.items()
             if u != v and keydict
         )
-    else:
+    elif G.is_directed():
         H.add_edges_from(
-            ((u, v) for u, nbrs in G.adj.items() for v in nbrs if u != v),
+            ((u, v) for u, v in G.edges() if u != v),
             capacity=1,
         )
+    else:
+        for s, t in G.edges():
+            if s != t:
+                H.add_edge(s, t, capacity=1)
+                H.add_edge(t, s, capacity=1)
     return H

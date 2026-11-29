@@ -305,3 +305,27 @@ def test_disjoint_paths_same_source_target_raises(flow_func):
         list(nx.edge_disjoint_paths(G_loop, 0, 0, flow_func=flow_func))
     with pytest.raises(nx.NetworkXError):
         list(nx.node_disjoint_paths(G_loop, 0, 0, flow_func=flow_func))
+
+
+def test_edge_disjoint_paths_lifo_tie_breaking_and_aux_order():
+    G = nx.Graph(
+        [
+            ("s", "a"),
+            ("s", "b"),
+            ("a", "u"),
+            ("b", "u"),
+            ("u", "c"),
+            ("u", "d"),
+            ("c", "t"),
+            ("d", "t"),
+        ]
+    )
+    assert list(nx.edge_disjoint_paths(G, "s", "t")) == [
+        ["s", "a", "u", "d", "t"],
+        ["s", "b", "u", "c", "t"],
+    ]
+
+    H = nx.algorithms.connectivity.build_auxiliary_edge_connectivity(
+        nx.Graph([(0, 1), (2, 1), (2, 0)])
+    )
+    assert list(H[2]) == [0, 1]

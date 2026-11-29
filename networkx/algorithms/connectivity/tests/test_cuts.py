@@ -415,3 +415,8 @@ def test_minimum_node_cut_same_source_target_raises(flow_func, graph_cls):
         nx.minimum_node_cut(G, 0, 0, flow_func=flow_func)
     with pytest.raises(nx.NetworkXError):
         minimum_st_node_cut(G, 0, 0, flow_func=flow_func)
+
+
+def test_minimum_edge_cut_directed_cycle_tie_breaking():
+    G = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+    assert nx.minimum_edge_cut(G) == {(2, 0)}

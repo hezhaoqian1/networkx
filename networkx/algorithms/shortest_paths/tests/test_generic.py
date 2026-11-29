@@ -829,3 +829,33 @@ class TestAverageShortestPathLengthNumpy:
                 weight=lambda u, v, d: 1 if u < v else None,
                 method="floyd-warshall-numpy",
             )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+@pytest.mark.parametrize("method", ["dijkstra", "bellman-ford"])
+def test_shortest_path_target_only_undirected_asymmetric_callable_weight(
+    graph_cls, method
+):
+    G = graph_cls([(0, 1), (1, 2)])
+
+    def asym(u, v, d):
+        return 1 if u < v else 10
+
+    assert nx.shortest_path_length(G, target=2, weight=asym, method=method)[0] == 2
+    assert nx.shortest_path(G, target=2, weight=asym, method=method)[0] == [0, 1, 2]
+
+    H = graph_cls([(0, 1), (1, 2), (0, 3), (3, 2)])
+
+    def asym_path(u, v, d):
+        if (u, v) in {(0, 1), (1, 2)}:
+            return 1
+        if (u, v) in {(2, 3), (3, 0)}:
+            return 2
+        return 10
+
+    assert nx.shortest_path(H, target=2, weight=asym_path, method=method)[0] == [
+        0,
+        1,
+        2,
+    ]
+    assert nx.shortest_path_length(H, target=2, weight=asym_path, method=method)[0] == 2

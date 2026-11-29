@@ -92,40 +92,39 @@ def _dist_to_float(d):
         return -math.inf if d < 0 else math.inf
 
 
-def _multigraph_min_ignore_nan(ws):
+def _multigraph_min_ignore_nan(ws, nonedge=math.inf):
     """Return the minimum non-NaN, non-None weight from parallel edge weights."""
     best = None
+    saw_nan = False
     for w in ws:
-        if w is None or _is_nan(w):
+        if w is None:
+            continue
+        if _is_nan(w):
+            saw_nan = True
             continue
         if best is None or w < best:
             best = w
-    return math.nan if best is None else best
+    if best is not None:
+        return best
+    return math.nan if saw_nan else nonedge
 
 
-def _none_to_nan_weight(G, weight):
-    """Return a weight function for ``floyd_warshall_numpy`` mapping ``None`` to ``NaN``."""
+def _floyd_numpy_weight(G, weight):
+    """Return a weight function for ``floyd_warshall_numpy`` exact fallbacks."""
     if weight is None:
         return lambda u, v, d: 1
-    if callable(weight):
-
-        def _wrapped_callable(u, v, d):
-            w = weight(u, v, d)
-            return math.nan if w is None else w
-
-        return _wrapped_callable
     if G.is_multigraph():
 
         def _wrapped_multi(u, v, d):
             return _multigraph_min_ignore_nan(
-                [attr.get(weight, 1) for attr in d.values()]
+                [attr.get(weight, 1) for attr in d.values()],
+                nonedge=None,
             )
 
         return _wrapped_multi
 
     def _wrapped_simple(u, v, d):
-        w = d.get(weight, 1)
-        return math.nan if w is None else w
+        return d.get(weight, 1)
 
     return _wrapped_simple
 
@@ -747,13 +746,22 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             nonedge=np.inf,
         )
     except OverflowError:
-        weight_fn = _none_to_nan_weight(G, weight)
+        weight_fn = _floyd_numpy_weight(G, weight)
         _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
         nodes = list(G) if nodelist is None else nodelist
         return np.array(
             [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
             dtype=float,
         )
+    has_nan = bool(np.any(np.isnan(A)))
+    if has_nan and weight is not None and not G.is_multigraph():
+        nodes = list(G) if nodelist is None else nodelist
+        idx = {u: i for i, u in enumerate(nodes)}
+        for u, nbrs in G._adj.items():
+            iu = idx[u]
+            for v, attr in nbrs.items():
+                if attr.get(weight, 1) is None:
+                    A[iu, idx[v]] = np.inf
     n, m = A.shape
     if np.any(np.diag(A) < 0):
         raise nx.NetworkXUnbounded("Negative cycle detected.")
@@ -764,7 +772,8 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             if not G.is_directed() or np.any(A + A.T < 0):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     np.fill_diagonal(A, 0)  # diagonal elements should be zero
-    has_nan = bool(np.any(np.isnan(A)))
+    if has_nan:
+        has_nan = bool(np.any(np.isnan(A)))
     if has_neg:
         max_safe_float = sys.float_info.max / (2 * max(n, 1))
         if (
@@ -795,7 +804,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
-            weight_fn = _none_to_nan_weight(G, weight)
+            weight_fn = _floyd_numpy_weight(G, weight)
             if nx.negative_edge_cycle(G, weight=weight_fn):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
@@ -808,7 +817,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     elif (has_neg or has_neg_zero) and _has_inexact_or_large_int_weight(G, weight):
         nodes = list(G) if nodelist is None else nodelist
-        weight_fn = _none_to_nan_weight(G, weight)
+        weight_fn = _floyd_numpy_weight(G, weight)
         if _has_overflowing_finite_weight(G, weight):
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
             A = np.array(

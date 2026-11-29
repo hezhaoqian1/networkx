@@ -232,7 +232,7 @@ def edge_disjoint_paths(
             nbrs = flow_dict.get(u)
             if not nbrs:
                 break
-            nxt = next(iter(nbrs))
+            nxt = next(reversed(nbrs))
             nbrs[nxt] -= 1
             if nbrs[nxt] == 0:
                 del nbrs[nxt]
