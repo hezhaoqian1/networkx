@@ -121,7 +121,10 @@ def build_residual_network(G, capacity):
     edge_list = [
         (u, v, cap)
         for u, v, attr in G.edges(data=True)
-        if u != v and (cap := capacity(u, v, attr)) is not None and cap > 0
+        if u != v
+        and (cap := capacity(u, v, attr)) is not None
+        and not (isinstance(cap, Decimal) and cap.is_nan())
+        and cap > 0
     ]
 
     # Simulate infinity with three times the sum of the finite edge capacities

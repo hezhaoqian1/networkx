@@ -11,6 +11,7 @@ from networkx.algorithms.flow import (
     edmonds_karp,
     shortest_augmenting_path,
 )
+from networkx.utils import not_implemented_for
 
 from .utils import build_auxiliary_node_connectivity
 
@@ -20,6 +21,7 @@ default_flow_func = edmonds_karp
 __all__ = ["all_node_cuts"]
 
 
+@not_implemented_for("directed")
 @nx._dispatchable
 def all_node_cuts(G, k=None, flow_func=None):
     r"""Returns all minimum k cutsets of an undirected graph G.
@@ -90,10 +92,16 @@ def all_node_cuts(G, k=None, flow_func=None):
     if not nx.is_connected(G):
         raise nx.NetworkXError("Input graph is disconnected.")
 
+    if k is not None and k < 0:
+        raise nx.NetworkXError("k must be non-negative.")
+
     # Address some corner cases first.
-    # For complete Graphs
-    if nx.density(G) == 1:
-        yield from ()
+    # For complete graphs (and 1-node graphs), ignoring self-loops and parallel edges.
+    n = len(G)
+    if all(len(G._adj[u]) - (u in G._adj[u]) == n - 1 for u in G):
+        return
+
+    if k is not None and (k == 0 or k >= n - 1):
         return
 
     # Initialize data structures.
@@ -125,8 +133,15 @@ def all_node_cuts(G, k=None, flow_func=None):
     if k is None:
         k = nx.node_connectivity(G, flow_func=flow_func)
     # step 2:
-    # Find k nodes with top degree, call it X:
-    X = {n for n, d in sorted(G.degree(), key=itemgetter(1), reverse=True)[:k]}
+    # Find k nodes with top simple degree, call it X:
+    X = {
+        u
+        for u, _ in sorted(
+            ((u, len(G._adj[u]) - (u in G._adj[u])) for u in G),
+            key=itemgetter(1),
+            reverse=True,
+        )[:k]
+    }
     # Check if X is a k-node-cutset
     if _is_separating_set(G, X):
         seen.append(X)

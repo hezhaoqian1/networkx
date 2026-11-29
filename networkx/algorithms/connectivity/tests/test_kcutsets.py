@@ -276,3 +276,66 @@ def test_all_node_cuts_sap():
     for cut in itertools.islice(all_cuts, MAX_CUTSETS_TO_TEST):
         assert node_conn == len(cut)
         assert not nx.is_connected(nx.restricted_view(G, cut, []))
+
+
+def test_all_node_cuts_self_loops_and_multigraph():
+    # Non-complete graphs whose density reaches 1 via self-loops or parallel edges.
+    p3_sl = nx.path_graph(3)
+    p3_sl.add_edge(0, 0)
+
+    k4_minus_e_sl = nx.complete_graph(4)
+    k4_minus_e_sl.remove_edge(0, 1)
+    k4_minus_e_sl.add_edge(0, 0)
+
+    c5_sl = nx.cycle_graph(5)
+    c5_sl.add_edges_from((u, u) for u in c5_sl)
+
+    mg_p3_par = nx.MultiGraph([(0, 1), (0, 1), (1, 2)])
+
+    mg_c5_par = nx.MultiGraph(nx.cycle_graph(5))
+    mg_c5_par.add_edges_from(nx.cycle_graph(5).edges())
+
+    c5_expected = [{0, 2}, {0, 3}, {1, 3}, {1, 4}, {2, 4}]
+    non_complete_cases = [
+        (p3_sl, [{1}]),
+        (k4_minus_e_sl, [{2, 3}]),
+        (c5_sl, c5_expected),
+        (mg_p3_par, [{1}]),
+        (mg_c5_par, c5_expected),
+    ]
+    for G, expected in non_complete_cases:
+        assert nx.density(G) == 1
+        actual = list(nx.all_node_cuts(G))
+        assert len(actual) == len(expected)
+        assert {frozenset(c) for c in actual} == {frozenset(c) for c in expected}
+
+    # Complete (and 1-node) graphs with self-loops or parallel edges have no cuts.
+    k1 = nx.complete_graph(1)
+    k2_sl = nx.complete_graph(2)
+    k2_sl.add_edge(0, 0)
+    k3_sl = nx.complete_graph(3)
+    k3_sl.add_edge(0, 0)
+    mg_k3_par = nx.MultiGraph(nx.complete_graph(3))
+    mg_k3_par.add_edge(0, 1)
+
+    for G in (k1, k2_sl, k3_sl, mg_k3_par):
+        assert list(nx.all_node_cuts(G)) == []
+
+
+def test_all_node_cuts_invalid_k():
+    G = nx.cycle_graph(4)
+    with pytest.raises(nx.NetworkXError):
+        list(nx.all_node_cuts(G, k=-1))
+    with pytest.raises(nx.NetworkXError):
+        list(nx.all_node_cuts(nx.complete_graph(4), k=-1))
+    for k in (0, 3, 10):
+        assert list(nx.all_node_cuts(G, k=k)) == []
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+def test_all_node_cuts_directed_raises_immediately(graph_cls):
+    G = graph_cls([(0, 1), (1, 2)])
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.all_node_cuts(G)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.all_node_cuts(graph_cls())

@@ -1,3 +1,4 @@
+from decimal import Decimal
 from itertools import combinations
 
 import pytest
@@ -126,3 +127,38 @@ class TestGomoryHuTree:
         with pytest.raises(nx.NetworkXError):
             G = nx.empty_graph()
             T = nx.gomory_hu_tree(G)
+
+    @pytest.mark.parametrize("nan_val", [Decimal("NaN"), Decimal("sNaN")])
+    def test_gomory_hu_decimal_nan_snan(self, nan_val):
+        G_ref = nx.Graph()
+        G_ref.add_edge(0, 1, capacity=Decimal("3"))
+        G_ref.add_edge(1, 2, capacity=Decimal("2"))
+        G_ref.add_edge(0, 2, capacity=float("nan"))
+
+        G = nx.Graph()
+        G.add_edge(0, 1, capacity=Decimal("3"))
+        G.add_edge(1, 2, capacity=Decimal("2"))
+        G.add_edge(0, 2, capacity=nan_val)
+
+        for flow_func in flow_funcs:
+            T_ref = nx.gomory_hu_tree(G_ref, flow_func=flow_func)
+            T = nx.gomory_hu_tree(G, flow_func=flow_func)
+            assert nx.is_tree(T)
+            for u, v in combinations(G, 2):
+                cut_val, _ = self.minimum_edge_weight(T, u, v)
+                ref_val, _ = self.minimum_edge_weight(T_ref, u, v)
+                mc_val, _ = nx.minimum_cut(G, u, v, flow_func=flow_func)
+                mc_ref, _ = nx.minimum_cut(G_ref, u, v, flow_func=flow_func)
+                assert cut_val == ref_val == mc_val == mc_ref
+
+        G_only = nx.Graph()
+        G_only.add_edge(0, 1, capacity=nan_val)
+        T_only = nx.gomory_hu_tree(G_only)
+        assert nx.is_tree(T_only)
+        assert T_only[0][1]["weight"] == 0
+        assert nx.minimum_cut(G_only, 0, 1)[0] == 0
+
+    def test_gomory_hu_non_callable_flow_func_single_node(self):
+        G = nx.path_graph(1)
+        with pytest.raises(nx.NetworkXError, match="flow_func has to be callable"):
+            nx.gomory_hu_tree(G, flow_func=123)

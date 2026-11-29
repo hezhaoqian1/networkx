@@ -439,3 +439,38 @@ def test_generate_partition_keeps_cut_adjacent_low_degree_nodes():
     }
     for part in parts:
         assert nx.is_connected(G.subgraph(part))
+
+
+@pytest.mark.parametrize("flow_func", FLOW_FUNCS)
+def test_k_components_self_loops_and_multigraph_density_one(flow_func):
+    # Two K_4 cliques sharing {2, 3} have 11 simple edges on 6 nodes;
+    # adding 4 self-loops or 4 parallel edges brings density to 1.0 without
+    # making the graph complete, so level-3 components must still be found.
+    base_edges = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 2),
+        (1, 3),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (3, 4),
+        (3, 5),
+        (4, 5),
+    ]
+    G_sl = nx.Graph(base_edges)
+    G_sl.add_edges_from([(0, 0), (1, 1), (4, 4), (5, 5)])
+    assert nx.density(G_sl) == 1
+
+    G_mg = nx.MultiGraph(base_edges)
+    G_mg.add_edges_from([(0, 1), (0, 2), (4, 5), (2, 3)])
+    assert nx.density(G_mg) == 1
+
+    expected_3 = {frozenset({0, 1, 2, 3}), frozenset({2, 3, 4, 5})}
+    for G in (G_sl, G_mg):
+        result = nx.k_components(G, flow_func=flow_func)
+        assert result[1] == [{0, 1, 2, 3, 4, 5}]
+        assert result[2] == [{0, 1, 2, 3, 4, 5}]
+        assert {frozenset(c) for c in result[3]} == expected_3
+        assert 4 not in result

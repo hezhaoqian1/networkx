@@ -143,6 +143,9 @@ def gomory_hu_tree(G, capacity="capacity", flow_func=None):
     if flow_func is None:
         flow_func = default_flow_func
 
+    if not callable(flow_func):
+        raise nx.NetworkXError("flow_func has to be callable.")
+
     if len(G) == 0:  # empty graph
         msg = "Empty Graph does not have a Gomory-Hu tree representation"
         raise nx.NetworkXError(msg)
