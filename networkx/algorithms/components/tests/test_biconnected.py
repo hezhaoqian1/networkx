@@ -1,3 +1,5 @@
+from collections import Counter
+
 import pytest
 
 import networkx as nx
@@ -246,3 +248,94 @@ def test_connected_raise():
     with pytest.raises(NetworkXNotImplemented):
         next(nx.articulation_points(DG))
     pytest.raises(NetworkXNotImplemented, nx.is_biconnected, DG)
+
+
+def _normalize_edge_components(comps):
+    return sorted(sorted((min(u, v), max(u, v)) for u, v in comp) for comp in comps)
+
+
+def test_selfloops_node_order_invariance():
+    # Path 0-1-2 with self-loop (1, 1) across different node insertion orders
+    expected_edges = [[(0, 1)], [(1, 2)]]
+    expected_nodes = [{0, 1}, {1, 2}]
+    for order in ([0, 1, 2], [1, 0, 2], [2, 1, 0]):
+        G = nx.Graph()
+        G.add_nodes_from(order)
+        G.add_edges_from([(0, 1), (1, 2), (1, 1)])
+        comps_edges = list(nx.biconnected_component_edges(G))
+        assert all(u != v for comp in comps_edges for u, v in comp)
+        assert _normalize_edge_components(comps_edges) == expected_edges
+        assert_components_equal(list(nx.biconnected_components(G)), expected_nodes)
+        assert set(nx.articulation_points(G)) == {1}
+        assert not nx.is_biconnected(G)
+
+    # Triangle C_3 with self-loop (0, 0) across different node insertion orders
+    expected_c3_edges = [[(0, 1), (0, 2), (1, 2)]]
+    expected_c3_nodes = [{0, 1, 2}]
+    for order in ([0, 1, 2], [1, 0, 2], [2, 1, 0]):
+        G = nx.Graph()
+        G.add_nodes_from(order)
+        G.add_edges_from([(0, 1), (1, 2), (2, 0), (0, 0)])
+        comps_edges = list(nx.biconnected_component_edges(G))
+        assert all(u != v for comp in comps_edges for u, v in comp)
+        assert _normalize_edge_components(comps_edges) == expected_c3_edges
+        assert_components_equal(list(nx.biconnected_components(G)), expected_c3_nodes)
+        assert list(nx.articulation_points(G)) == []
+        assert nx.is_biconnected(G)
+
+
+def test_multigraph_parallel_edges():
+    # Path with parallel edge on (0, 1)
+    for order in ([0, 1, 2], [1, 0, 2], [2, 1, 0]):
+        G = nx.MultiGraph()
+        G.add_nodes_from(order)
+        G.add_edges_from([(0, 1), (0, 1), (1, 2)])
+        comps_edges = list(nx.biconnected_component_edges(G))
+        assert sum(len(c) for c in comps_edges) == G.number_of_edges()
+        assert _normalize_edge_components(comps_edges) == [
+            [(0, 1), (0, 1)],
+            [(1, 2)],
+        ]
+        assert_components_equal(list(nx.biconnected_components(G)), [{0, 1}, {1, 2}])
+        assert set(nx.articulation_points(G)) == {1}
+        assert not nx.is_biconnected(G)
+
+    # Triangle with parallel edge on (0, 1)
+    for order in ([0, 1, 2], [1, 0, 2], [2, 1, 0]):
+        G = nx.MultiGraph()
+        G.add_nodes_from(order)
+        G.add_edges_from([(0, 1), (0, 1), (1, 2), (2, 0)])
+        comps_edges = list(nx.biconnected_component_edges(G))
+        assert sum(len(c) for c in comps_edges) == G.number_of_edges()
+        assert len(comps_edges) == 1
+        assert Counter(frozenset(e) for e in comps_edges[0]) == Counter(
+            [frozenset((0, 1)), frozenset((0, 1)), frozenset((1, 2)), frozenset((2, 0))]
+        )
+        assert_components_equal(list(nx.biconnected_components(G)), [{0, 1, 2}])
+        assert list(nx.articulation_points(G)) == []
+        assert nx.is_biconnected(G)
+
+    # Triangle with parallel edges on (2, 0), traversed as a back edge for [0, 1, 2]
+    for order in ([0, 1, 2], [1, 0, 2], [2, 1, 0]):
+        G = nx.MultiGraph()
+        G.add_nodes_from(order)
+        G.add_edges_from([(0, 1), (1, 2), (2, 0), (2, 0)])
+        comps_edges = list(nx.biconnected_component_edges(G))
+        assert sum(len(c) for c in comps_edges) == 4
+        assert len(comps_edges) == 1
+        assert Counter(frozenset(e) for e in comps_edges[0]) == {
+            frozenset((0, 1)): 1,
+            frozenset((1, 2)): 1,
+            frozenset((2, 0)): 2,
+        }
+        assert list(nx.biconnected_components(G)) == [{0, 1, 2}]
+        assert list(nx.articulation_points(G)) == []
+        assert nx.is_biconnected(G) is True
+
+    # Parallel dyad
+    G = nx.MultiGraph([(0, 1), (0, 1)])
+    comps_edges = list(nx.biconnected_component_edges(G))
+    assert _normalize_edge_components(comps_edges) == [[(0, 1), (0, 1)]]
+    assert list(nx.biconnected_components(G)) == [{0, 1}]
+    assert list(nx.articulation_points(G)) == []
+    assert nx.is_biconnected(G) is True

@@ -660,8 +660,10 @@ def chordless_cycles(G, length_bound=None):
         # predecessors of v with successors of v.
         def stems(C, v):
             for u, w in product(C.pred[v], C.succ[v]):
-                if not G.has_edge(u, w):  # omit stems with acyclic chords
-                    yield [u, v, w], F.has_edge(w, u)
+                if F.has_edge(w, u):
+                    yield [u, v, w], True
+                elif not B.has_edge(u, w):  # omit stems with chords
+                    yield [u, v, w], False
 
     else:
         separate = nx.biconnected_components
@@ -669,7 +671,11 @@ def chordless_cycles(G, length_bound=None):
         # Undirected stems look like (u ~ v ~ w), but we must not also search
         # (w ~ v ~ u), so we use combinations of v's neighbors of length 2.
         def stems(C, v):
-            yield from (([u, v, w], F.has_edge(w, u)) for u, w in combinations(C[v], 2))
+            for u, w in combinations(C[v], 2):
+                if F.has_edge(w, u):
+                    yield [u, v, w], True
+                elif B is None or not B.has_edge(u, w):
+                    yield [u, v, w], False
 
     components = [c for c in separate(F) if len(c) > 2]
     while components:
@@ -1118,7 +1124,7 @@ def _min_cycle(G, orth, weight):
     """
     Computes the minimum weight cycle in G,
     orthogonal to the vector orth as per [p. 338, 1]
-    Use (u, 1) to indicate the lifted copy of u (denoted u' in paper).
+    Use (0, u) and (1, u) to indicate the two lifted copies of u.
     """
     Gi = nx.Graph()
 
@@ -1126,22 +1132,23 @@ def _min_cycle(G, orth, weight):
     # If edge is in orth, add cross edge; otherwise in-plane edge
     for u, v, wt in G.edges(data=weight, default=1):
         if (u, v) in orth or (v, u) in orth:
-            Gi.add_edges_from([(u, (v, 1)), ((u, 1), v)], Gi_weight=wt)
+            Gi.add_edges_from([((0, u), (1, v)), ((1, u), (0, v))], Gi_weight=wt)
         else:
-            Gi.add_edges_from([(u, v), ((u, 1), (v, 1))], Gi_weight=wt)
+            Gi.add_edges_from([((0, u), (0, v)), ((1, u), (1, v))], Gi_weight=wt)
 
-    # find the shortest length in Gi between n and (n, 1) for each n
+    # find the shortest length in Gi between (0, n) and (1, n) for each n
     # Note: Use "Gi_weight" for name of weight attribute
     spl = nx.shortest_path_length
-    lift = {n: spl(Gi, source=n, target=(n, 1), weight="Gi_weight") for n in G}
+    lift = {n: spl(Gi, source=(0, n), target=(1, n), weight="Gi_weight") for n in G}
 
     # Now compute that short path in Gi, which translates to a cycle in G
     start = min(lift, key=lift.get)
-    end = (start, 1)
-    min_path_i = nx.shortest_path(Gi, source=start, target=end, weight="Gi_weight")
+    min_path_i = nx.shortest_path(
+        Gi, source=(0, start), target=(1, start), weight="Gi_weight"
+    )
 
     # Now we obtain the actual path, re-map nodes in Gi to those in G
-    min_path = [n if n in G else n[0] for n in min_path_i]
+    min_path = [n for _, n in min_path_i]
 
     # Now remove the edges that occur two times
     # two passes: flag which edges get kept, then build it

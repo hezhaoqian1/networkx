@@ -142,3 +142,36 @@ class TestLocalBridges:
         expected = {(u, v, 6) for u, v in G.edges}
         lb = nx.local_bridges(G, weight=lambda u, v, d: 2)
         assert set(lb) == expected
+
+    def test_selfloops(self):
+        inf = float("inf")
+        G1 = nx.Graph([(0, 0), (0, 1)])
+        assert {frozenset(e) for e in nx.local_bridges(G1, with_span=False)} == {
+            frozenset((0, 1))
+        }
+        res1 = list(nx.local_bridges(G1, with_span=True))
+        assert len(res1) == 1
+        assert frozenset(res1[0][:2]) == frozenset((0, 1))
+        assert res1[0][2] == inf
+
+        G2 = nx.Graph([(0, 1), (1, 2), (1, 1)])
+        assert {frozenset(e) for e in nx.local_bridges(G2, with_span=False)} == {
+            frozenset((0, 1)),
+            frozenset((1, 2)),
+        }
+        res2 = list(nx.local_bridges(G2, with_span=True))
+        assert {(frozenset((u, v)), span) for u, v, span in res2} == {
+            (frozenset((0, 1)), inf),
+            (frozenset((1, 2)), inf),
+        }
+
+        # Isolated self-loop must never be yielded
+        G3 = nx.Graph([(0, 0)])
+        assert list(nx.local_bridges(G3, with_span=False)) == []
+        assert list(nx.local_bridges(G3, with_span=True)) == []
+
+    def test_weight_none_ignores_none_edge_attr(self):
+        G = nx.cycle_graph(4)
+        G.edges[0, 1][None] = 99
+        expected = {(u, v, 3) for u, v in G.edges}
+        assert set(nx.local_bridges(G, with_span=True, weight=None)) == expected

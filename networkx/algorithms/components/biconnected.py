@@ -338,6 +338,7 @@ def articulation_points(G):
 def _biconnected_dfs(G, components=True):
     # depth-first search algorithm to generate articulation points
     # and biconnected components
+    is_multigraph = G.is_multigraph()
     visited = set()
     for start in G:
         if start in visited:
@@ -353,21 +354,28 @@ def _biconnected_dfs(G, components=True):
             grandparent, parent, children = stack[-1]
             try:
                 child = next(children)
-                if grandparent == child:
+                if child in (grandparent, parent):
                     continue
                 if child in visited:
-                    if discovery[child] <= discovery[parent]:  # back edge
+                    if discovery[child] < discovery[parent]:  # back edge
                         low[parent] = min(low[parent], discovery[child])
                         if components:
-                            edge_index[parent, child] = len(edge_stack)
-                            edge_stack.append((parent, child))
+                            if is_multigraph:
+                                edge_stack.extend(
+                                    [(parent, child)] * len(G[parent][child])
+                                )
+                            else:
+                                edge_stack.append((parent, child))
                 else:
                     low[child] = discovery[child] = len(discovery)
                     visited.add(child)
                     stack.append((parent, child, iter(G[child])))
                     if components:
                         edge_index[parent, child] = len(edge_stack)
-                        edge_stack.append((parent, child))
+                        if is_multigraph:
+                            edge_stack.extend([(parent, child)] * len(G[parent][child]))
+                        else:
+                            edge_stack.append((parent, child))
 
             except StopIteration:
                 stack.pop()

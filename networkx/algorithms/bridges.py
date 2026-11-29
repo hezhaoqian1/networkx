@@ -185,12 +185,18 @@ def local_bridges(G, with_span=True, weight=None):
     """
     if with_span is not True:
         for u, v in G.edges:
-            if not (set(G[u]) & set(G[v])):
+            if u != v and not ((set(G[u]) & set(G[v])) - {u, v}):
                 yield u, v
     else:
-        wt = nx.weighted._weight_function(G, weight)
+        if weight is None:
+
+            def wt(u, v, d):
+                return 1
+
+        else:
+            wt = nx.weighted._weight_function(G, weight)
         for u, v in G.edges:
-            if not (set(G[u]) & set(G[v])):
+            if u != v and not ((set(G[u]) & set(G[v])) - {u, v}):
                 enodes = {u, v}
 
                 def hide_edge(n, nbr, d):

@@ -520,6 +520,20 @@ class TestCycleEnumeration:
         nx.add_cycle(g, range(5))
         self.check_cycle_algorithm(g, [], chordless=True)
 
+    def test_chordless_cycles_parallel_chord_stem(self):
+        # Parallel chord between stem endpoints u and w must block extending [u, v, w]
+        mg = nx.MultiGraph([(10, 0), (0, 20), (20, 30), (30, 10), (10, 20), (10, 20)])
+        cycles = list(nx.chordless_cycles(mg))
+        assert len(cycles) == 1
+        assert set(cycles[0]) == {10, 20}
+        self.check_cycle_algorithm(mg, [[10, 20]], chordless=True)
+
+        mdg = nx.MultiDiGraph(
+            [(10, 0), (0, 20), (20, 30), (30, 10), (20, 10), (20, 10)]
+        )
+        assert list(nx.chordless_cycles(mdg)) == []
+        self.check_cycle_algorithm(mdg, [], chordless=True)
+
     def test_chordless_cycles_graph(self):
         G = nx.Graph()
         nx.add_cycle(G, range(5))
@@ -944,6 +958,26 @@ class TestMinimumCycleBasis:
         mcb = list(nx.minimum_cycle_basis(G))
         assert len(mcb) == len(expected)
         assert all(c in expected for c in mcb)
+
+    def test_tuple_node_collision(self):
+        # Node (0, 1) must not collide with lifted copy of node 0
+        G = nx.Graph([(0, (0, 1)), ((0, 1), 2), (2, 0)])
+        mcb = nx.minimum_cycle_basis(G)
+        assert len(mcb) == 1
+        assert len(mcb[0]) == 3
+        assert set(mcb[0]) == {0, (0, 1), 2}
+        assert all(G.has_edge(u, v) for u, v in nx.utils.pairwise(mcb[0], cyclic=True))
+
+        # Weighted variant
+        Gw = nx.Graph()
+        Gw.add_weighted_edges_from([(0, (0, 1), 2), ((0, 1), 2, 3), (2, 0, 4)])
+        mcb_w = nx.minimum_cycle_basis(Gw, weight="weight")
+        assert len(mcb_w) == 1
+        assert len(mcb_w[0]) == 3
+        assert set(mcb_w[0]) == {0, (0, 1), 2}
+        assert all(
+            Gw.has_edge(u, v) for u, v in nx.utils.pairwise(mcb_w[0], cyclic=True)
+        )
 
 
 class TestGirth:
