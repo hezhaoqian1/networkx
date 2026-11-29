@@ -42,33 +42,64 @@ def trophic_levels(G, weight="weight"):
     .. [1] Stephen Levine (1980) J. theor. Biol. 83, 195-207
     """
 
-    basal_nodes = [n for n, deg in G.in_degree if deg == 0]
-    if not basal_nodes:
+    import numpy as np
+
+    nodelist = list(G)
+    if not nodelist:
         raise nx.NetworkXError(
             "This graph has no basal nodes (nodes with no incoming edges)."
             "Trophic levels are not defined without at least one basal node."
         )
 
-    reachable_nodes = {
-        node for layer in nx.bfs_layers(G, sources=basal_nodes) for node in layer
-    }
+    # find adjacency matrix (transposed so row i has incoming weights to node i)
+    try:
+        a = nx.to_numpy_array(
+            G,
+            nodelist=nodelist,
+            weight=weight,
+            dtype=float,
+            multigraph_weight=lambda ws: sum(map(float, ws)),
+        ).T
+    except (TypeError, ValueError, OverflowError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
 
-    if len(reachable_nodes) != len(G.nodes):
+    if not np.all(np.isfinite(a)):
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
+
+    row_max = np.max(np.abs(a), axis=1)
+    mask = (row_max > 1e150) | ((row_max > 0) & (row_max < 1e-150))
+    if np.any(mask):
+        _, exps = np.frexp(row_max[mask])
+        a[mask] = np.ldexp(a[mask], -exps[:, None])
+
+    # classify basal vs non-basal nodes from weighted in-degree
+    rowsum = np.sum(a, axis=1)
+    basal_mask = rowsum == 0
+    if not np.any(basal_mask):
+        raise nx.NetworkXError(
+            "This graph has no basal nodes (nodes with no incoming edges)."
+            "Trophic levels are not defined without at least one basal node."
+        )
+
+    # every node must be reachable from a basal node via nonzero-weight edges
+    visited = basal_mask.copy()
+    frontier = np.flatnonzero(basal_mask)
+    while frontier.size:
+        neighbors = np.any(a[:, frontier] != 0, axis=1) & ~visited
+        visited |= neighbors
+        frontier = np.flatnonzero(neighbors)
+
+    if not np.all(visited):
         raise nx.NetworkXError(
             "Trophic levels are only defined for graphs where every node has a path "
             "from a basal node (basal nodes are nodes with no incoming edges)."
         )
 
-    import numpy as np
-
-    # find adjacency matrix
-    a = nx.adjacency_matrix(G, weight=weight).T.toarray()
-
-    # drop rows/columns where in-degree is zero
-    rowsum = np.sum(a, axis=1)
-    p = a[rowsum != 0][:, rowsum != 0]
+    # drop rows/columns where weighted in-degree is zero
+    nonbasal_mask = ~basal_mask
+    p = a[nonbasal_mask][:, nonbasal_mask]
     # normalise so sum of in-degree weights is 1 along each row
-    p = p / rowsum[rowsum != 0][:, np.newaxis]
+    p = p / rowsum[nonbasal_mask][:, np.newaxis]
 
     # calculate trophic levels
     nn = p.shape[0]
@@ -86,16 +117,13 @@ def trophic_levels(G, weight="weight"):
     y = n.sum(axis=1) + 1
 
     levels = {}
-
-    # all nodes with in-degree zero have trophic level == 1
-    zero_node_ids = (node_id for node_id, degree in G.in_degree if degree == 0)
-    for node_id in zero_node_ids:
-        levels[node_id] = 1
-
-    # all other nodes have levels as calculated
-    nonzero_node_ids = (node_id for node_id, degree in G.in_degree if degree != 0)
-    for i, node_id in enumerate(nonzero_node_ids):
-        levels[node_id] = y.item(i)
+    nonbasal_idx = 0
+    for node_id, is_basal in zip(nodelist, basal_mask):
+        if is_basal:
+            levels[node_id] = 1
+        else:
+            levels[node_id] = y.item(nonbasal_idx)
+            nonbasal_idx += 1
 
     return levels
 
@@ -130,8 +158,8 @@ def trophic_differences(G, weight="weight"):
     """
     levels = trophic_levels(G, weight=weight)
     diffs = {}
-    for u, v in G.edges:
-        diffs[(u, v)] = levels[v] - levels[u]
+    for e in G.edges:
+        diffs[e] = levels[e[1]] - levels[e[0]]
     return diffs
 
 
@@ -169,7 +197,10 @@ def trophic_incoherence_parameter(G, weight="weight", cannibalism=False):
         diffs = trophic_differences(G, weight=weight)
     else:
         # If no cannibalism, remove self-edges
-        self_loops = list(nx.selfloop_edges(G))
+        if G.is_multigraph():
+            self_loops = list(nx.selfloop_edges(G, keys=True))
+        else:
+            self_loops = list(nx.selfloop_edges(G))
         if self_loops:
             # Make a copy so we do not change G's edges in memory
             G_2 = G.copy()

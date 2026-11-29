@@ -1,5 +1,8 @@
 """Unit tests for the :mod:`networkx.algorithms.centrality.reaching` module."""
 
+import warnings
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -91,6 +94,84 @@ class TestGlobalReachingCentrality:
         with pytest.raises(nx.NetworkXError, match="local_reaching_centrality"):
             nx.global_reaching_centrality(G, weight="weight")
 
+    def test_missing_weight_attribute_defaults_to_one(self):
+        G_missing = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2)])
+        G_explicit = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2, {"weight": 1})])
+        for normalized in (True, False):
+            assert nx.global_reaching_centrality(
+                G_missing, weight="weight", normalized=normalized
+            ) == pytest.approx(
+                nx.global_reaching_centrality(
+                    G_explicit, weight="weight", normalized=normalized
+                ),
+                abs=1e-12,
+            )
+
+    @pytest.mark.parametrize(
+        "bad_weight",
+        [
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            None,
+            Decimal("sNaN"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            "2.5",
+        ],
+    )
+    def test_invalid_weights_mixed_with_positive(self, bad_weight):
+        G = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2, {"weight": bad_weight})])
+        with pytest.raises(nx.NetworkXError):
+            nx.global_reaching_centrality(G, weight="weight")
+
+    def test_decimal_weights(self):
+        G_dec = nx.DiGraph(
+            [(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": Decimal("2.5")})]
+        )
+        G_flt = nx.DiGraph([(0, 1, {"weight": 1.5}), (1, 2, {"weight": 2.5})])
+        for normalized in (True, False):
+            assert nx.global_reaching_centrality(
+                G_dec, weight="weight", normalized=normalized
+            ) == pytest.approx(
+                nx.global_reaching_centrality(
+                    G_flt, weight="weight", normalized=normalized
+                ),
+                abs=1e-12,
+            )
+
+    def test_float16_no_overflow(self):
+        np = pytest.importorskip("numpy")
+        w = np.float16(40000)
+        G_f16 = nx.DiGraph([(0, 1, {"weight": w}), (1, 2, {"weight": w})])
+        G_flt = nx.DiGraph([(0, 1, {"weight": float(w)}), (1, 2, {"weight": float(w)})])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for normalized in (True, False):
+                assert nx.global_reaching_centrality(
+                    G_f16, weight="weight", normalized=normalized
+                ) == pytest.approx(
+                    nx.global_reaching_centrality(
+                        G_flt, weight="weight", normalized=normalized
+                    ),
+                    rel=1e-12,
+                )
+
+    def test_multidigraph_weighted(self):
+        MG = nx.MultiDiGraph([(0, 1, {"weight": 2})])
+        DG = nx.DiGraph([(0, 1, {"weight": 2})])
+        for normalized in (True, False):
+            assert nx.global_reaching_centrality(
+                MG, weight="weight", normalized=normalized
+            ) == pytest.approx(
+                nx.global_reaching_centrality(
+                    DG, weight="weight", normalized=normalized
+                ),
+                abs=1e-12,
+            )
+
 
 class TestLocalReachingCentrality:
     """Unit tests for the local reaching centrality function."""
@@ -138,3 +219,111 @@ class TestLocalReachingCentrality:
         G.add_weighted_edges_from([(1, 1, 2)])
         with pytest.raises(nx.NetworkXError, match="local_reaching_centrality"):
             nx.local_reaching_centrality(G, 1, weight="weight")
+
+    def test_missing_weight_attribute_defaults_to_one(self):
+        G_missing = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2)])
+        G_explicit = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2, {"weight": 1})])
+        for normalized in (True, False):
+            assert nx.local_reaching_centrality(
+                G_missing, 0, weight="weight", normalized=normalized
+            ) == pytest.approx(
+                nx.local_reaching_centrality(
+                    G_explicit, 0, weight="weight", normalized=normalized
+                ),
+                abs=1e-12,
+            )
+
+    @pytest.mark.parametrize(
+        "bad_weight",
+        [
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            None,
+            Decimal("sNaN"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            "2.5",
+        ],
+    )
+    def test_invalid_weights_mixed_with_positive(self, bad_weight):
+        G = nx.DiGraph([(0, 1, {"weight": 2}), (1, 2, {"weight": bad_weight})])
+        with pytest.raises(nx.NetworkXError):
+            nx.local_reaching_centrality(G, 0, weight="weight")
+
+    def test_decimal_and_float16_weights(self):
+        G_dec = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (0, 1, {"weight": Decimal("2.5")}),
+                (1, 2, {"weight": Decimal("1.5")}),
+            ]
+        )
+        G_flt = nx.MultiDiGraph(
+            [(0, 1, {"weight": 1.5}), (0, 1, {"weight": 2.5}), (1, 2, {"weight": 1.5})]
+        )
+        for normalized in (True, False):
+            assert nx.local_reaching_centrality(
+                G_dec, 0, weight="weight", normalized=normalized
+            ) == pytest.approx(
+                nx.local_reaching_centrality(
+                    G_flt, 0, weight="weight", normalized=normalized
+                ),
+                abs=1e-12,
+            )
+
+        np = pytest.importorskip("numpy")
+        w = np.float16(40000)
+        MG_f16 = nx.MultiDiGraph(
+            [(0, 1, {"weight": w}), (0, 1, {"weight": w}), (1, 2, {"weight": w})]
+        )
+        MG_flt = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": float(w)}),
+                (0, 1, {"weight": float(w)}),
+                (1, 2, {"weight": float(w)}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for normalized in (True, False):
+                assert nx.local_reaching_centrality(
+                    MG_f16, 0, weight="weight", normalized=normalized
+                ) == pytest.approx(
+                    nx.local_reaching_centrality(
+                        MG_flt, 0, weight="weight", normalized=normalized
+                    ),
+                    rel=1e-12,
+                )
+
+    def test_multigraph_weighted(self):
+        MG = nx.MultiDiGraph([(0, 1, {"weight": 2})])
+        assert nx.local_reaching_centrality(
+            MG, 0, weight="weight", normalized=True
+        ) == pytest.approx(1.0, abs=1e-12)
+        assert nx.local_reaching_centrality(
+            MG, 0, weight="weight", normalized=False
+        ) == pytest.approx(2.0, abs=1e-12)
+
+        # Parallel edges: shortest path uses strongest (weight=4) edge; missing defaults to 1
+        MG2 = nx.MultiDiGraph([(0, 1, {"weight": 1}), (0, 1, {"weight": 4}), (1, 2)])
+        # paths from 0: [0] -> 0, [0, 1] -> 4, [0, 1, 2] -> (4 + 1) / 2 = 2.5
+        # unnormalized lrc = (4 + 2.5) / 2 = 3.25
+        # norm = (1 + 4 + 1) / 3 = 2.0 -> normalized lrc = 3.25 / 2.0 = 1.625
+        assert nx.local_reaching_centrality(
+            MG2, 0, weight="weight", normalized=False
+        ) == pytest.approx(3.25, abs=1e-12)
+        assert nx.local_reaching_centrality(
+            MG2, 0, weight="weight", normalized=True
+        ) == pytest.approx(1.625, abs=1e-12)
+
+        # Undirected MultiGraph with parallel edges
+        UG = nx.MultiGraph([(0, 1, {"weight": 1}), (0, 1, {"weight": 3})])
+        assert nx.local_reaching_centrality(
+            UG, 0, weight="weight", normalized=False
+        ) == pytest.approx(3.0, abs=1e-12)
+        assert nx.local_reaching_centrality(
+            UG, 0, weight="weight", normalized=True
+        ) == pytest.approx(1.5, abs=1e-12)

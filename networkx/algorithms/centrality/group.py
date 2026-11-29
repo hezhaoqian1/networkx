@@ -151,6 +151,7 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
 
     # Run the algorithm for each group
     for group in C:
+        group = set(group)
         # initialize the matrices sigma_m and PB_m (path betweenness)
         GBC_group = 0
         sigma_m = deepcopy(sigma)
@@ -697,8 +698,11 @@ def group_degree_centrality(G, S):
        Journal of Mathematical Sociology. 23(3): 181-201. 1999.
        http://www.analytictech.com/borgatti/group_centrality.htm
     """
-    centrality = len(set().union(*[set(G.neighbors(i)) for i in S]) - set(S))
-    centrality /= len(G.nodes()) - len(S)
+    S = set(S)
+    if S - G.nodes:
+        raise nx.NetworkXError(f"The node(s) {S - G.nodes} are in S but not in G.")
+    centrality = len(set().union(*(G.neighbors(i) for i in S)) - S)
+    centrality /= len(G) - len(S)
     return centrality
 
 

@@ -1,5 +1,8 @@
 """Test trophic levels, trophic differences and trophic coherence"""
 
+import warnings
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -300,3 +303,108 @@ def test_no_basal_node():
     G.add_node(4)  # add basal node, but not connected
     with pytest.raises(nx.NetworkXError, match="every node .* path from a basal node"):
         nx.trophic_levels(G)
+
+
+def test_trophic_levels_zero_and_cancelling_weights():
+    G = nx.DiGraph([(0, 1, {"weight": 0}), (0, 2, {"weight": 1})])
+    levels = nx.trophic_levels(G)
+    assert levels == {0: 1, 1: 1, 2: pytest.approx(2.0, abs=1e-12)}
+    diffs = nx.trophic_differences(G)
+    assert diffs == {(0, 1): 0, (0, 2): pytest.approx(1.0, abs=1e-12)}
+    assert nx.trophic_incoherence_parameter(G) == pytest.approx(0.5, abs=1e-12)
+
+    MG = nx.MultiDiGraph(
+        [(0, 1, {"weight": 1}), (0, 1, {"weight": -1}), (0, 2, {"weight": 1})]
+    )
+    mg_levels = nx.trophic_levels(MG)
+    assert mg_levels == {0: 1, 1: 1, 2: pytest.approx(2.0, abs=1e-12)}
+    mg_diffs = nx.trophic_differences(MG)
+    assert mg_diffs == {
+        (0, 1, 0): 0,
+        (0, 1, 1): 0,
+        (0, 2, 0): pytest.approx(1.0, abs=1e-12),
+    }
+    assert nx.trophic_incoherence_parameter(MG) == pytest.approx(
+        np.std([0.0, 0.0, 1.0]), abs=1e-12
+    )
+
+    # Zero-weight back edge leaves node 0 with zero weighted in-degree (basal)
+    G_back_zero = nx.DiGraph([(0, 1, {"weight": 1}), (1, 0, {"weight": 0})])
+    assert nx.trophic_levels(G_back_zero) == {0: 1, 1: pytest.approx(2.0, abs=1e-12)}
+
+    # Cycle only reachable via zero-weight edge is effectively unreachable
+    G_unreachable_zero = nx.DiGraph(
+        [(0, 1, {"weight": 0}), (1, 2, {"weight": 1}), (2, 1, {"weight": 1})]
+    )
+    with pytest.raises(nx.NetworkXError, match="every node .* path from a basal node"):
+        nx.trophic_levels(G_unreachable_zero)
+
+    # Empty graph has no basal nodes
+    with pytest.raises(nx.NetworkXError, match="no basal node"):
+        nx.trophic_levels(nx.DiGraph())
+
+
+def test_trophic_levels_narrow_dtypes_and_invalid_weights():
+    for dtype, val in [(np.int8, 100), (np.uint8, 200), (np.float16, 1.5)]:
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": dtype(val)}),
+                (0, 2, {"weight": dtype(val)}),
+                (1, 2, {"weight": dtype(val)}),
+            ]
+        )
+        levels = nx.trophic_levels(G)
+        assert levels[0] == 1
+        assert levels[1] == pytest.approx(2.0, abs=1e-12)
+        assert levels[2] == pytest.approx(2.5, abs=1e-12)
+
+        MG = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": dtype(val)}),
+                (0, 1, {"weight": dtype(val)}),
+                (1, 2, {"weight": dtype(val)}),
+            ]
+        )
+        mg_levels = nx.trophic_levels(MG)
+        assert mg_levels[0] == 1
+        assert mg_levels[1] == pytest.approx(2.0, abs=1e-12)
+        assert mg_levels[2] == pytest.approx(3.0, abs=1e-12)
+
+    for bad_weight in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        Decimal("sNaN"),
+    ):
+        G_bad = nx.DiGraph([(0, 1, {"weight": bad_weight})])
+        with pytest.raises(nx.NetworkXError):
+            nx.trophic_levels(G_bad)
+
+
+def test_trophic_levels_extreme_scales_and_decimal():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for val in (1e308, 1e-200, 1e-320, 5e-324, Decimal("1.5")):
+            G = nx.DiGraph(
+                [
+                    (0, 2, {"weight": val}),
+                    (1, 2, {"weight": val}),
+                    (2, 2, {"weight": val}),
+                ]
+            )
+            levels = nx.trophic_levels(G)
+            assert levels[0] == 1
+            assert levels[1] == 1
+            assert levels[2] == pytest.approx(2.5, abs=1e-12)
+
+        # Mixed-scale rows must be prescaled independently per row
+        for small_val in (1e-100, 5e-324):
+            G_mixed = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 2, {"weight": small_val}),
+                ]
+            )
+            levels = nx.trophic_levels(G_mixed)
+            assert levels == {0: 1, 1: 2.0, 2: 2.0}

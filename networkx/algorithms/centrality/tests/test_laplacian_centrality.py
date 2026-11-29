@@ -1,3 +1,6 @@
+import warnings
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -218,3 +221,210 @@ def test_laplacian_centrality_DG():
     dnn = nx.laplacian_centrality(DG, normalized=False)
     for n, dc in dnn.items():
         assert exact[n] * full_energy == pytest.approx(dc, abs=1e-4)
+
+
+def test_laplacian_centrality_self_loops_only():
+    G = nx.Graph([(0, 0), (1, 1)])
+    with pytest.raises(ZeroDivisionError):
+        nx.laplacian_centrality(G, normalized=True)
+    assert nx.laplacian_centrality(G, normalized=False) == {0: 0.0, 1: 0.0}
+
+
+def test_laplacian_centrality_cancelling_multigraph_weights():
+    MG = nx.MultiGraph([(0, 1, {"weight": 1}), (0, 1, {"weight": -1})])
+    with pytest.raises(ZeroDivisionError):
+        nx.laplacian_centrality(MG, normalized=True)
+    assert nx.laplacian_centrality(MG, normalized=False) == {0: 0.0, 1: 0.0}
+
+    # With a self-loop so G.size(weight="weight") != 0 while full Laplacian energy == 0
+    MG.add_edge(0, 0, weight=1)
+    with pytest.raises(ZeroDivisionError):
+        nx.laplacian_centrality(MG, normalized=True)
+    assert nx.laplacian_centrality(MG, normalized=False) == {0: 0.0, 1: 0.0}
+
+
+def test_laplacian_centrality_zero_sum_nonzero_energy():
+    # Edge weights sum to 0 globally, but Laplacian matrix is non-zero (full_energy = 6)
+    G = nx.Graph([(0, 1, {"weight": 1}), (1, 2, {"weight": -1})])
+    unnorm = nx.laplacian_centrality(G, normalized=False)
+    norm = nx.laplacian_centrality(G, normalized=True)
+    assert unnorm[0] == pytest.approx(2.0, abs=1e-12)
+    assert unnorm[1] == pytest.approx(6.0, abs=1e-12)
+    assert unnorm[2] == pytest.approx(2.0, abs=1e-12)
+    for node in G:
+        assert norm[node] == pytest.approx(unnorm[node] / 6.0, abs=1e-12)
+
+
+def test_laplacian_centrality_nodelist_and_invalid_weights():
+    G_empty = nx.empty_graph(3)
+    assert nx.laplacian_centrality(G_empty, normalized=False, nodelist=[0, 1]) == {
+        0: 0.0,
+        1: 0.0,
+    }
+    with pytest.raises(nx.NetworkXError):
+        nx.laplacian_centrality(G_empty, normalized=False, nodelist=[99])
+
+    # Large integer weights must not overflow int64 when squared
+    G_big = nx.Graph([(0, 1, {"weight": 10**10})])
+    assert nx.laplacian_centrality(G_big, normalized=True) == {
+        0: pytest.approx(1.0, abs=1e-12),
+        1: pytest.approx(1.0, abs=1e-12),
+    }
+
+    for bad_weight in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        Decimal("sNaN"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        "2.5",
+    ):
+        G_bad = nx.Graph([(0, 1, {"weight": bad_weight})])
+        with pytest.raises(nx.NetworkXError):
+            nx.laplacian_centrality(G_bad)
+        DG_bad = nx.DiGraph([(0, 1, {"weight": bad_weight})])
+        with pytest.raises(nx.NetworkXError):
+            nx.laplacian_centrality(DG_bad)
+
+
+def test_laplacian_centrality_narrow_dtypes_decimal_and_extreme_scales():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # uint8 must not wrap around when computing Laplacian diagonal/squares
+        G_u8 = nx.Graph(
+            [
+                (0, 1, {"weight": np.uint8(10)}),
+                (1, 2, {"weight": np.uint8(10)}),
+            ]
+        )
+        assert nx.laplacian_centrality(G_u8, normalized=True) == {
+            0: pytest.approx(0.6, abs=1e-12),
+            1: pytest.approx(1.0, abs=1e-12),
+            2: pytest.approx(0.6, abs=1e-12),
+        }
+        assert nx.laplacian_centrality(G_u8, normalized=False) == {
+            0: pytest.approx(600.0, abs=1e-12),
+            1: pytest.approx(1000.0, abs=1e-12),
+            2: pytest.approx(600.0, abs=1e-12),
+        }
+
+        # MultiGraph int8 parallel edges must not wrap (100 + 100 == 200, not -56)
+        MG_i8 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(100)}),
+            ]
+        )
+        G_ref = nx.Graph([(0, 1, {"weight": 200.0}), (1, 2, {"weight": 100.0})])
+        for normalized in (True, False):
+            expected = nx.laplacian_centrality(G_ref, normalized=normalized)
+            actual = nx.laplacian_centrality(MG_i8, normalized=normalized)
+            for node in G_ref:
+                assert actual[node] == pytest.approx(expected[node], rel=1e-12)
+
+        # float16, 10**19, and Decimal weights on undirected graphs
+        for val in (np.float16(1.5), 10**19, Decimal("1.5")):
+            G = nx.Graph([(0, 1, {"weight": val}), (1, 2, {"weight": val})])
+            assert nx.laplacian_centrality(G, normalized=True) == {
+                0: pytest.approx(0.6, abs=1e-12),
+                1: pytest.approx(1.0, abs=1e-12),
+                2: pytest.approx(0.6, abs=1e-12),
+            }
+            unnorm = nx.laplacian_centrality(G, normalized=False)
+            scale2 = float(val) ** 2
+            assert unnorm[0] == pytest.approx(6.0 * scale2, rel=1e-12)
+            assert unnorm[1] == pytest.approx(10.0 * scale2, rel=1e-12)
+            assert unnorm[2] == pytest.approx(6.0 * scale2, rel=1e-12)
+
+        # Extreme scales (1e308 and 1e-200) must not overflow/underflow when normalized
+        for val in (1e308, 1e-200):
+            G2 = nx.Graph([(0, 1, {"weight": val})])
+            assert nx.laplacian_centrality(G2, normalized=True) == {
+                0: pytest.approx(1.0, abs=1e-12),
+                1: pytest.approx(1.0, abs=1e-12),
+            }
+            G3 = nx.Graph([(0, 1, {"weight": val}), (1, 2, {"weight": val})])
+            assert nx.laplacian_centrality(G3, normalized=True) == {
+                0: pytest.approx(0.6, abs=1e-12),
+                1: pytest.approx(1.0, abs=1e-12),
+                2: pytest.approx(0.6, abs=1e-12),
+            }
+
+        # Unnormalized 1e308 overflows Laplacian energy cleanly without RuntimeWarning/NaN
+        with pytest.raises(nx.NetworkXError):
+            nx.laplacian_centrality(
+                nx.Graph([(0, 1, {"weight": 1e308})]), normalized=False
+            )
+
+        # Directed branch: narrow dtypes, Decimal, 10**19, and extreme scales
+        edges = [(0, 1), (0, 2), (1, 2), (2, 0)]
+        DG_ref = nx.DiGraph([(u, v, {"weight": 1.0}) for u, v in edges])
+        for normalized in (True, False):
+            expected_dg = nx.laplacian_centrality(DG_ref, normalized=normalized)
+            for val in (
+                np.uint8(10),
+                np.float16(1.5),
+                10**19,
+                Decimal("1.5"),
+                1e308,
+                1e-200,
+            ):
+                DG = nx.DiGraph([(u, v, {"weight": val}) for u, v in edges])
+                actual_dg = nx.laplacian_centrality(DG, normalized=normalized)
+                for node in DG_ref:
+                    assert actual_dg[node] == pytest.approx(expected_dg[node], abs=1e-7)
+
+
+def test_laplacian_centrality_subnormal_and_mixed_row_scales():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Subnormal weights (< 2**-1024) must not raise OverflowError in ldexp scaling
+        for val in (1e-320, 5e-324):
+            G2 = nx.Graph([(0, 1, {"weight": val})])
+            assert nx.laplacian_centrality(G2, normalized=True) == {
+                0: pytest.approx(1.0, abs=1e-12),
+                1: pytest.approx(1.0, abs=1e-12),
+            }
+            G3 = nx.Graph([(0, 1, {"weight": val}), (1, 2, {"weight": val})])
+            assert nx.laplacian_centrality(G3, normalized=True) == {
+                0: pytest.approx(0.6, abs=1e-12),
+                1: pytest.approx(1.0, abs=1e-12),
+                2: pytest.approx(0.6, abs=1e-12),
+            }
+
+        edges = [(0, 1), (0, 2), (1, 2), (2, 0)]
+        DG_ref = nx.DiGraph([(u, v, {"weight": 1.0}) for u, v in edges])
+        for normalized in (True, False):
+            expected_dg = nx.laplacian_centrality(DG_ref, normalized=normalized)
+            for val in (1e-320, 5e-324):
+                DG = nx.DiGraph([(u, v, {"weight": val}) for u, v in edges])
+                actual_dg = nx.laplacian_centrality(DG, normalized=normalized)
+                for node in DG_ref:
+                    assert actual_dg[node] == pytest.approx(expected_dg[node], abs=1e-7)
+
+        # Mixed-scale rows in a strongly connected directed graph must scale per row
+        cycle_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 1.0}),
+            ]
+        )
+        for small_val in (1e-100, 5e-324):
+            cycle_mixed = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": small_val}),
+                    (2, 0, {"weight": small_val}),
+                ]
+            )
+            for normalized in (True, False):
+                expected = nx.laplacian_centrality(cycle_ref, normalized=normalized)
+                actual = nx.laplacian_centrality(cycle_mixed, normalized=normalized)
+                for node in cycle_ref:
+                    assert actual[node] == pytest.approx(expected[node], abs=1e-7)

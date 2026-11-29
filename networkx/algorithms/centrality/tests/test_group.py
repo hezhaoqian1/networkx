@@ -579,3 +579,32 @@ class TestGroupDegreeCentrality:
         """
         with pytest.raises(nx.NetworkXError):
             nx.group_degree_centrality(nx.path_graph(5), [6, 7, 8])
+
+    def test_group_degree_centrality_duplicate_nodes(self):
+        G = nx.path_graph(3)
+        assert nx.group_degree_centrality(G, [0, 0]) == 0.5
+        assert nx.group_degree_centrality(G, [0, 0, 0]) == 0.5
+        assert nx.group_degree_centrality(G, [0, 0, 0, 0]) == 0.5
+        assert nx.group_degree_centrality(G, (n for n in [0, 0])) == 0.5
+
+        with pytest.raises(ZeroDivisionError):
+            nx.group_degree_centrality(G, [0, 1, 2])
+        with pytest.raises(nx.NetworkXError):
+            nx.group_degree_centrality(G, [0, 0, 99])
+
+        DG = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+        assert nx.group_in_degree_centrality(
+            DG, [0, 0, 0]
+        ) == nx.group_in_degree_centrality(DG, [0])
+        assert nx.group_out_degree_centrality(
+            DG, [0, 0, 0]
+        ) == nx.group_out_degree_centrality(DG, [0])
+
+    def test_group_betweenness_centrality_duplicate_nodes(self):
+        G = nx.path_graph(5)
+        assert nx.group_betweenness_centrality(
+            G, [1, 1], normalized=False
+        ) == nx.group_betweenness_centrality(G, [1], normalized=False)
+        assert nx.group_betweenness_centrality(
+            G, [[1, 1], [1, 2, 1]], normalized=False
+        ) == nx.group_betweenness_centrality(G, [[1], [1, 2]], normalized=False)

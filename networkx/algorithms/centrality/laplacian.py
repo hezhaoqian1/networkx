@@ -2,6 +2,8 @@
 Laplacian centrality measures.
 """
 
+import math
+
 import networkx as nx
 
 __all__ = ["laplacian_centrality"]
@@ -100,29 +102,114 @@ def laplacian_centrality(
     :func:`~networkx.linalg.laplacianmatrix.laplacian_matrix`
     """
     import numpy as np
-    import scipy as sp
 
     if len(G) == 0:
         raise nx.NetworkXPointlessConcept("null graph has no centrality defined")
-    if G.size(weight=weight) == 0:
-        if normalized:
-            raise ZeroDivisionError("graph with no edges has zero full energy")
-        return {n: 0 for n in G}
 
     if nodelist is not None:
         nodeset = set(G.nbunch_iter(nodelist))
         if len(nodeset) != len(nodelist):
             raise nx.NetworkXError("nodelist has duplicate nodes or nodes not in G")
-        nodes = nodelist + [n for n in G if n not in nodeset]
+        nodes = list(nodelist) + [n for n in G if n not in nodeset]
     else:
         nodelist = nodes = list(G)
 
-    if G.is_directed():
-        lap_matrix = nx.directed_laplacian_matrix(G, nodes, weight, walk_type, alpha)
-    else:
-        lap_matrix = nx.laplacian_matrix(G, nodes, weight).toarray()
+    row_max = {}
+    needs_directed_float_copy = False
+    if weight is not None:
+        is_directed = G.is_directed()
+        for u, _, w in G.edges(data=weight, default=1):
+            if w is None:
+                raise nx.NetworkXError("Edge weights must be finite numbers.")
+            try:
+                is_finite = math.isfinite(w)
+            except (TypeError, ValueError, OverflowError) as err:
+                raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+            if not is_finite:
+                raise nx.NetworkXError("Edge weights must be finite numbers.")
+            if is_directed:
+                fw = abs(float(w))
+                if fw > row_max.get(u, 0.0):
+                    row_max[u] = fw
+                if type(w) not in (int, float):
+                    needs_directed_float_copy = True
 
-    full_energy = np.sum(lap_matrix**2)
+    if G.number_of_edges() == 0:
+        if normalized:
+            raise ZeroDivisionError("graph with no edges has zero full energy")
+        return dict.fromkeys(nodelist, 0.0)
+
+    if G.is_directed():
+        row_shifts = {
+            u: -math.frexp(m)[1]
+            for u, m in row_max.items()
+            if m > 1e150 or (0 < m < 1e-150)
+        }
+        if (
+            weight is not None
+            and not G.is_multigraph()
+            and (needs_directed_float_copy or row_shifts)
+        ):
+            directed_graph = nx.DiGraph()
+            directed_graph.add_nodes_from(nodes)
+            directed_graph.add_weighted_edges_from(
+                (
+                    (
+                        u,
+                        v,
+                        math.ldexp(float(w), row_shifts[u])
+                        if u in row_shifts
+                        else float(w),
+                    )
+                    for u, v, w in G.edges(data=weight, default=1)
+                ),
+                weight=weight,
+            )
+            lap_matrix = nx.directed_laplacian_matrix(
+                directed_graph, nodes, weight, walk_type, alpha
+            )
+        else:
+            lap_matrix = nx.directed_laplacian_matrix(
+                G, nodes, weight, walk_type, alpha
+            )
+    else:
+        try:
+            A = nx.to_numpy_array(
+                G,
+                nodelist=nodes,
+                weight=weight,
+                dtype=float,
+                multigraph_weight=lambda ws: sum(map(float, ws)),
+            )
+        except (TypeError, ValueError, OverflowError) as err:
+            raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+        if not np.all(np.isfinite(A)):
+            raise nx.NetworkXError("Edge weights must be finite numbers.")
+        np.fill_diagonal(A, 0.0)
+        if normalized:
+            max_abs = float(np.max(np.abs(A)))
+            if max_abs > 1e150 or (0 < max_abs < 1e-150):
+                A = np.ldexp(A, -math.frexp(max_abs)[1])
+        with np.errstate(over="ignore", invalid="ignore"):
+            diag = A.sum(axis=1)
+        lap_matrix = -A
+        np.fill_diagonal(lap_matrix, diag)
+
+    lap_matrix = np.asarray(lap_matrix, dtype=float)
+    if not np.all(np.isfinite(lap_matrix)):
+        raise nx.NetworkXError("Laplacian matrix contains non-finite values.")
+    if normalized:
+        max_abs = float(np.max(np.abs(lap_matrix)))
+        if max_abs > 1e150 or (0 < max_abs < 1e-150):
+            lap_matrix = np.ldexp(lap_matrix, -math.frexp(max_abs)[1])
+    with np.errstate(over="ignore", invalid="ignore"):
+        full_energy = float(np.sum(lap_matrix**2))
+    if not math.isfinite(full_energy):
+        raise nx.NetworkXError("Laplacian energy overflowed floating-point limits.")
+    if full_energy == 0:
+        if normalized:
+            raise ZeroDivisionError("graph has zero full Laplacian energy")
+        return dict.fromkeys(nodelist, 0.0)
 
     # calculate laplacian centrality
     laplace_centralities_dict = {}
@@ -133,11 +220,20 @@ def laplacian_centrality(
         A_2 = lap_matrix[all_but_i, :][:, all_but_i]
 
         # Adjust diagonal for removed row
-        new_diag = lap_matrix.diagonal() - abs(lap_matrix[:, i])
+        with np.errstate(over="ignore", invalid="ignore"):
+            if G.is_directed():
+                new_diag = lap_matrix.diagonal() - np.abs(lap_matrix[:, i])
+            else:
+                new_diag = lap_matrix.diagonal() + lap_matrix[:, i]
         np.fill_diagonal(A_2, new_diag[all_but_i])
 
         if len(all_but_i) > 0:  # catches degenerate case of single node
-            new_energy = np.sum(A_2**2)
+            with np.errstate(over="ignore", invalid="ignore"):
+                new_energy = float(np.sum(A_2**2))
+            if not math.isfinite(new_energy):
+                raise nx.NetworkXError(
+                    "Laplacian energy overflowed floating-point limits."
+                )
         else:
             new_energy = 0.0
 

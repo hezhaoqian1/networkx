@@ -108,3 +108,116 @@ class TestSubgraph:
         answer = 1041.2470334195475
         result = estrada_index(nx.karate_club_graph())
         assert answer == pytest.approx(result, abs=1e-7)
+
+    def test_subgraph_centrality_normalized(self):
+        # Estrada (2005) 8-node example from docstrings
+        G = nx.Graph(
+            [
+                (1, 2),
+                (1, 5),
+                (1, 8),
+                (2, 3),
+                (2, 8),
+                (3, 4),
+                (3, 6),
+                (4, 5),
+                (4, 7),
+                (5, 6),
+                (6, 7),
+                (7, 8),
+            ]
+        )
+        sc = subgraph_centrality(G, normalized=True)
+        sc_exp = subgraph_centrality_exp(G, normalized=True)
+        assert list(sc_exp) == list(G)
+        for k in G:
+            assert sc_exp[k] == pytest.approx(sc[k], abs=1e-12)
+        assert [f"{node} {sc_exp[node]:0.3f}" for node in sorted(sc_exp)] == [
+            "1 0.194",
+            "2 0.194",
+            "3 0.181",
+            "4 0.184",
+            "5 0.181",
+            "6 0.184",
+            "7 0.181",
+            "8 0.194",
+        ]
+
+        for H in [
+            nx.empty_graph(1),
+            nx.Graph([(0, 0)]),
+            nx.path_graph(5),
+            nx.Graph([(0, 1), (2, 3)]),
+            nx.complete_graph(200),
+        ]:
+            h_sc = subgraph_centrality(H, normalized=True)
+            h_sc_exp = subgraph_centrality_exp(H, normalized=True)
+            for k in H:
+                assert h_sc_exp[k] == pytest.approx(h_sc[k], abs=1e-12)
+
+    def test_subgraph_centrality_empty_graph(self):
+        G = nx.Graph()
+        assert subgraph_centrality(G, normalized=False) == {}
+        assert subgraph_centrality(G, normalized=True) == {}
+        assert subgraph_centrality_exp(G, normalized=False) == {}
+        assert subgraph_centrality_exp(G, normalized=True) == {}
+        assert estrada_index(G) == 0
+
+    def test_communicability_betweenness_centrality_disconnected(self):
+        G = nx.Graph([(0, 1), (2, 3)])
+        assert communicability_betweenness_centrality(G) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+            3: 0.0,
+        }
+
+        assert communicability_betweenness_centrality(nx.empty_graph(2)) == {
+            0: 0.0,
+            1: 0.0,
+        }
+        assert communicability_betweenness_centrality(nx.empty_graph(3)) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+
+        # P3 plus an isolated node: scale changes from 1/2 to 1/6
+        P3 = nx.path_graph(3)
+        cbc_p3 = communicability_betweenness_centrality(P3)
+        H = nx.path_graph(3)
+        H.add_node(3)
+        cbc_h = communicability_betweenness_centrality(H)
+        assert cbc_h[3] == 0.0
+        for node in P3:
+            assert cbc_h[node] == pytest.approx(cbc_p3[node] / 3.0, abs=1e-12)
+
+    def test_subgraph_algorithms_ignore_edge_weights(self):
+        G_plain = nx.path_graph(4)
+        G_attrs = nx.Graph(
+            [
+                (0, 1, {"weight": 0}),
+                (1, 2, {"weight": 5}),
+                (2, 3, {"weight": "ignored"}),
+            ]
+        )
+
+        for normalized in (False, True):
+            sc_plain = subgraph_centrality(G_plain, normalized=normalized)
+            sc_attrs = subgraph_centrality(G_attrs, normalized=normalized)
+            sc_exp_plain = subgraph_centrality_exp(G_plain, normalized=normalized)
+            sc_exp_attrs = subgraph_centrality_exp(G_attrs, normalized=normalized)
+            for node in G_plain:
+                assert sc_attrs[node] == pytest.approx(sc_plain[node], abs=1e-12)
+                assert sc_exp_attrs[node] == pytest.approx(
+                    sc_exp_plain[node], abs=1e-12
+                )
+
+        cbc_plain = communicability_betweenness_centrality(G_plain)
+        cbc_attrs = communicability_betweenness_centrality(G_attrs)
+        for node in G_plain:
+            assert cbc_attrs[node] == pytest.approx(cbc_plain[node], abs=1e-12)
+
+        assert estrada_index(G_attrs) == pytest.approx(
+            estrada_index(G_plain), abs=1e-12
+        )

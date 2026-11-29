@@ -80,7 +80,7 @@ def subgraph_centrality_exp(G, *, normalized=False):
     >>> sc = nx.subgraph_centrality_exp(G)
     >>> print([f"{node} {sc[node]:0.2f}" for node in sorted(sc)])
     ['1 3.90', '2 3.90', '3 3.64', '4 3.71', '5 3.64', '6 3.71', '7 3.64', '8 3.90']
-    >>> sc = nx.subgraph_centrality(G, normalized=True)
+    >>> sc = nx.subgraph_centrality_exp(G, normalized=True)
     >>> print([f"{node} {sc[node]:0.3f}" for node in sorted(sc)])
     ['1 0.194', '2 0.194', '3 0.181', '4 0.184', '5 0.181', '6 0.184', '7 0.181', '8 0.194']
 
@@ -93,16 +93,20 @@ def subgraph_centrality_exp(G, *, normalized=False):
 
     """
     # alternative implementation that calculates the matrix exponential
+    import numpy as np
     import scipy as sp
 
     nodelist = list(G)  # ordering of nodes in matrix
-    A = nx.to_numpy_array(G, nodelist)
-    # convert to 0-1 matrix
-    A[A != 0.0] = 1
+    if not nodelist:
+        return {}
+    A = nx.to_numpy_array(G, nodelist, weight=None)
+    if normalized:
+        largest_eigval = sp.linalg.eigvalsh(
+            A, subset_by_index=[len(nodelist) - 1, len(nodelist) - 1]
+        )[0]
+        np.fill_diagonal(A, A.diagonal() - largest_eigval)
     expA = sp.linalg.expm(A)
     values = map(float, expA.diagonal())
-    if normalized:
-        values = values / values.max()
     # convert diagonal to dictionary keyed by node
     sc = dict(zip(nodelist, values))
     return sc
@@ -194,9 +198,9 @@ def subgraph_centrality(G, *, normalized=False):
     import numpy as np
 
     nodelist = list(G)  # ordering of nodes in matrix
-    A = nx.to_numpy_array(G, nodelist)
-    # convert to 0-1 matrix
-    A[np.nonzero(A)] = 1
+    if not nodelist:
+        return {}
+    A = nx.to_numpy_array(G, nodelist, weight=None)
     w, v = np.linalg.eigh(A)
     vsquare = np.array(v) ** 2
     if normalized:
@@ -282,33 +286,36 @@ def communicability_betweenness_centrality(G):
 
     nodelist = list(G)  # ordering of nodes in matrix
     n = len(nodelist)
-    A = nx.to_numpy_array(G, nodelist)
-    # convert to 0-1 matrix
-    A[np.nonzero(A)] = 1
+    if n <= 2:
+        return dict.fromkeys(nodelist, 0.0)
+    A = nx.to_numpy_array(G, nodelist, weight=None)
     expA = sp.linalg.expm(A)
     mapping = dict(zip(nodelist, range(n)))
     cbc = {}
-    for v in G:
+    for v in nodelist:
         # remove row and col of node v
         i = mapping[v]
         row = A[i, :].copy()
         col = A[:, i].copy()
         A[i, :] = 0
         A[:, i] = 0
-        B = (expA - sp.linalg.expm(A)) / expA
+        B = np.divide(
+            expA - sp.linalg.expm(A),
+            expA,
+            out=np.zeros_like(expA),
+            where=expA != 0,
+        )
         # sum with row/col of node v and diag set to zero
         B[i, :] = 0
         B[:, i] = 0
-        B -= np.diag(np.diag(B))
+        np.fill_diagonal(B, 0)
         cbc[v] = float(B.sum())
         # put row and col back
         A[i, :] = row
         A[:, i] = col
     # rescale when more than two nodes
-    order = len(cbc)
-    if order > 2:
-        scale = 1.0 / ((order - 1.0) ** 2 - (order - 1.0))
-        cbc = {node: value * scale for node, value in cbc.items()}
+    scale = 1.0 / ((n - 1.0) ** 2 - (n - 1.0))
+    cbc = {node: value * scale for node, value in cbc.items()}
     return cbc
 
 
