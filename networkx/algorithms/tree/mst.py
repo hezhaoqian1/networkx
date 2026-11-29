@@ -4,15 +4,35 @@ Algorithms for calculating min/max spanning trees/forests.
 """
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from heapq import heappop, heappush
 from itertools import count
-from math import isnan
+from numbers import Integral
 from operator import itemgetter
 from queue import PriorityQueue
 
 import networkx as nx
 from networkx.utils import UnionFind, not_implemented_for, py_random_state
+
+
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
+
+
+def _negate_weight(wt):
+    t = type(wt)
+    if t is int or t is float:
+        return -wt
+    if isinstance(wt, Integral):
+        return -int(wt)
+    try:
+        return -wt
+    except TypeError:
+        return 0 - wt
+
 
 __all__ = [
     "minimum_spanning_edges",
@@ -87,28 +107,24 @@ def boruvka_mst_edges(
         A return value of ``None`` indicates an empty boundary.
 
         """
-        sign = 1 if minimum else -1
-        minwt = float("inf")
+        best_wt = None
         boundary = None
         for e in nx.edge_boundary(G, component, data=True):
-            wt = e[-1].get(weight, 1) * sign
-            if isnan(wt):
+            wt = 1 if weight is None else e[-1].get(weight, 1)
+            if wt is None:
+                msg = f"None found as an edge weight. Edge {e}"
+                raise TypeError(msg)
+            if _is_nan(wt):
                 if ignore_nan:
                     continue
                 msg = f"NaN found as an edge weight. Edge {e}"
                 raise ValueError(msg)
-            if wt < minwt:
-                minwt = wt
+            if boundary is None or (wt < best_wt if minimum else wt > best_wt):
+                best_wt = wt
                 boundary = e
         return boundary
 
-    # Determine the optimum edge in the edge boundary of each component
-    # in the forest.
-    best_edges = (best_edge(component) for component in forest.to_sets())
-    best_edges = [edge for edge in best_edges if edge is not None]
-    # If each entry was ``None``, that means the graph was disconnected,
-    # so we are done generating the forest.
-    while best_edges:
+    while True:
         # Determine the optimum edge in the edge boundary of each
         # component in the forest.
         #
@@ -123,9 +139,13 @@ def boruvka_mst_edges(
         #
         # TODO This can be parallelized, both in the outer loop over
         # each component in the forest and in the computation of the
-        # minimum. (Same goes for the identical lines outside the loop.)
+        # minimum.
         best_edges = (best_edge(component) for component in forest.to_sets())
         best_edges = [edge for edge in best_edges if edge is not None]
+        # If each entry was ``None``, that means no more components can be
+        # merged, so we are done generating the forest.
+        if not best_edges:
+            break
         # Join trees in the forest using the best edges, and yield that
         # edge, since it is part of the spanning tree.
         #
@@ -201,15 +221,21 @@ def kruskal_mst_edges(
     included_edges = []
     open_edges = []
     for e in edges:
+        if e[0] == e[1]:
+            continue
         d = e[-1]
-        wt = d.get(weight, 1)
-        if isnan(wt):
+        wt = 1 if weight is None else d.get(weight, 1)
+        if wt is None:
+            raise TypeError(f"None found as an edge weight. Edge {e}")
+        if _is_nan(wt):
             if ignore_nan:
                 continue
             raise ValueError(f"NaN found as an edge weight. Edge {e}")
 
         edge = (wt,) + e
-        if d.get(partition) == EdgePartition.INCLUDED:
+        if partition is None:
+            open_edges.append(edge)
+        elif d.get(partition) == EdgePartition.INCLUDED:
             included_edges.append(edge)
         elif d.get(partition) == EdgePartition.EXCLUDED:
             continue
@@ -294,31 +320,45 @@ def prim_mst_edges(G, minimum, weight="weight", keys=True, data=True, ignore_nan
     nodes = set(G)
     c = count()
 
-    sign = 1 if minimum else -1
-
     while nodes:
         u = nodes.pop()
         frontier = []
         visited = {u}
         if is_multigraph:
             for v, keydict in G.adj[u].items():
+                if v == u:
+                    continue
                 for k, d in keydict.items():
-                    wt = d.get(weight, 1) * sign
-                    if isnan(wt):
+                    wt = 1 if weight is None else d.get(weight, 1)
+                    if wt is None:
+                        msg = f"None found as an edge weight. Edge {(u, v, k, d)}"
+                        raise TypeError(msg)
+                    if _is_nan(wt):
                         if ignore_nan:
                             continue
                         msg = f"NaN found as an edge weight. Edge {(u, v, k, d)}"
                         raise ValueError(msg)
-                    heappush(frontier, (wt, next(c), u, v, k, d))
+                    heappush(
+                        frontier,
+                        (wt if minimum else _negate_weight(wt), next(c), u, v, k, d),
+                    )
         else:
             for v, d in G.adj[u].items():
-                wt = d.get(weight, 1) * sign
-                if isnan(wt):
+                if v == u:
+                    continue
+                wt = 1 if weight is None else d.get(weight, 1)
+                if wt is None:
+                    msg = f"None found as an edge weight. Edge {(u, v, d)}"
+                    raise TypeError(msg)
+                if _is_nan(wt):
                     if ignore_nan:
                         continue
                     msg = f"NaN found as an edge weight. Edge {(u, v, d)}"
                     raise ValueError(msg)
-                heappush(frontier, (wt, next(c), u, v, d))
+                heappush(
+                    frontier,
+                    (wt if minimum else _negate_weight(wt), next(c), u, v, d),
+                )
         while nodes and frontier:
             if is_multigraph:
                 W, _, u, v, k, d = heappop(frontier)
@@ -345,24 +385,49 @@ def prim_mst_edges(G, minimum, weight="weight", keys=True, data=True, ignore_nan
                     if w in visited:
                         continue
                     for k2, d2 in keydict.items():
-                        new_weight = d2.get(weight, 1) * sign
-                        if isnan(new_weight):
+                        new_weight = 1 if weight is None else d2.get(weight, 1)
+                        if new_weight is None:
+                            msg = f"None found as an edge weight. Edge {(v, w, k2, d2)}"
+                            raise TypeError(msg)
+                        if _is_nan(new_weight):
                             if ignore_nan:
                                 continue
                             msg = f"NaN found as an edge weight. Edge {(v, w, k2, d2)}"
                             raise ValueError(msg)
-                        heappush(frontier, (new_weight, next(c), v, w, k2, d2))
+                        heappush(
+                            frontier,
+                            (
+                                new_weight if minimum else _negate_weight(new_weight),
+                                next(c),
+                                v,
+                                w,
+                                k2,
+                                d2,
+                            ),
+                        )
             else:
                 for w, d2 in G.adj[v].items():
                     if w in visited:
                         continue
-                    new_weight = d2.get(weight, 1) * sign
-                    if isnan(new_weight):
+                    new_weight = 1 if weight is None else d2.get(weight, 1)
+                    if new_weight is None:
+                        msg = f"None found as an edge weight. Edge {(v, w, d2)}"
+                        raise TypeError(msg)
+                    if _is_nan(new_weight):
                         if ignore_nan:
                             continue
                         msg = f"NaN found as an edge weight. Edge {(v, w, d2)}"
                         raise ValueError(msg)
-                    heappush(frontier, (new_weight, next(c), v, w, d2))
+                    heappush(
+                        frontier,
+                        (
+                            new_weight if minimum else _negate_weight(new_weight),
+                            next(c),
+                            v,
+                            w,
+                            d2,
+                        ),
+                    )
 
 
 ALGORITHMS = {

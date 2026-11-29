@@ -1,8 +1,14 @@
 """Unit tests for the :mod:`networkx.algorithms.tree.mst` module."""
 
+import math
+import warnings
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
+from networkx.algorithms.tree.mst import EdgePartition, kruskal_mst_edges
 from networkx.utils import edges_equal, nodes_equal
 
 
@@ -940,3 +946,237 @@ class TestNumberSpanningTrees:
         assert np.isclose(Nst, 0)
         Nst = nx.number_of_spanning_trees(G, root=3, weight="weight")
         assert np.isclose(Nst, 0)
+
+
+def test_boruvka_inf_bridge_and_disconnected_selfloop():
+    G_min = nx.Graph()
+    G_min.add_weighted_edges_from([(0, 1, 1.0), (1, 2, math.inf), (0, 0, 0.0)])
+    G_min.add_node(99)
+
+    G_max = nx.Graph()
+    G_max.add_weighted_edges_from([(0, 1, 1.0), (1, 2, -math.inf), (0, 0, 0.0)])
+    G_max.add_node(99)
+
+    for algo in ("boruvka", "kruskal", "prim"):
+        T_min = nx.minimum_spanning_tree(G_min, algorithm=algo)
+        assert nodes_equal(T_min.nodes(), [0, 1, 2, 99])
+        assert edges_equal(T_min.edges(), [(0, 1), (1, 2)])
+
+        T_max = nx.maximum_spanning_tree(G_max, algorithm=algo)
+        assert nodes_equal(T_max.nodes(), [0, 1, 2, 99])
+        assert edges_equal(T_max.edges(), [(0, 1), (1, 2)])
+
+
+def test_large_int_and_fraction_weights():
+    for base in (10**400, Fraction(10**400, 1)):
+        G = nx.Graph()
+        G.add_weighted_edges_from([(0, 1, base), (1, 2, base + 1), (0, 2, base + 2)])
+        for algo in ("kruskal", "prim", "boruvka"):
+            T_min = nx.minimum_spanning_tree(G, algorithm=algo)
+            assert edges_equal(T_min.edges(), [(0, 1), (1, 2)])
+            T_max = nx.maximum_spanning_tree(G, algorithm=algo)
+            assert edges_equal(T_max.edges(), [(1, 2), (0, 2)])
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key="lo", weight=base)
+        MG.add_edge(0, 1, key="hi", weight=base + 2)
+        MG.add_edge(1, 2, key="mid", weight=base + 1)
+        for algo in ("kruskal", "prim"):
+            min_edges = list(nx.minimum_spanning_edges(MG, algorithm=algo, data=False))
+            assert edges_equal(min_edges, [(0, 1, "lo"), (1, 2, "mid")])
+            max_edges = list(nx.maximum_spanning_edges(MG, algorithm=algo, data=False))
+            assert edges_equal(max_edges, [(0, 1, "hi"), (1, 2, "mid")])
+
+
+def test_numpy_fixed_width_int_max_spanning_tree():
+    np = pytest.importorskip("numpy")
+
+    cases = [
+        (np.int64(-(2**63)), np.int64(0), np.int64(5)),
+        (np.int8(-128), np.int8(0), np.int8(10)),
+        (np.uint64(1), np.uint64(5), np.uint64(10)),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for w_lo, w_mid, w_hi in cases:
+            G = nx.Graph()
+            G.add_weighted_edges_from([(0, 1, w_lo), (1, 2, w_mid), (0, 2, w_hi)])
+            for algo in ("boruvka", "kruskal", "prim"):
+                min_wts = sorted(
+                    d["weight"]
+                    for _, _, d in nx.minimum_spanning_edges(G, algorithm=algo)
+                )
+                assert min_wts == [w_lo, w_mid]
+                max_wts = sorted(
+                    d["weight"]
+                    for _, _, d in nx.maximum_spanning_edges(G, algorithm=algo)
+                )
+                assert max_wts == [w_mid, w_hi]
+
+
+def test_numpy_bool_weights():
+    np = pytest.importorskip("numpy")
+
+    G_bool = nx.Graph()
+    G_bool.add_weighted_edges_from(
+        [
+            (0, 1, np.bool_(False)),
+            (1, 2, np.bool_(False)),
+            (0, 2, np.bool_(True)),
+        ]
+    )
+    G_adj = nx.from_numpy_array(np.array([[False, True], [True, False]], dtype=bool))
+
+    for algo in ("boruvka", "kruskal", "prim"):
+        min_edges = list(nx.minimum_spanning_edges(G_bool, algorithm=algo, data=False))
+        assert edges_equal(min_edges, [(0, 1), (1, 2)])
+
+        max_edges = list(nx.maximum_spanning_edges(G_bool, algorithm=algo))
+        assert sorted(d["weight"] for _, _, d in max_edges) == [
+            np.bool_(False),
+            np.bool_(True),
+        ]
+
+        for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+            adj_edges = list(fn(G_adj, algorithm=algo, data=False))
+            assert edges_equal(adj_edges, [(0, 1)])
+
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key="lo", weight=np.bool_(False))
+    MG.add_edge(0, 1, key="hi", weight=np.bool_(True))
+    MG.add_edge(1, 2, key="mid", weight=np.bool_(True))
+
+    MG_adj = nx.from_numpy_array(
+        np.array([[False, True], [True, False]], dtype=bool),
+        create_using=nx.MultiGraph,
+    )
+
+    for algo in ("kruskal", "prim"):
+        min_edges = list(nx.minimum_spanning_edges(MG, algorithm=algo, data=False))
+        assert edges_equal(min_edges, [(0, 1, "lo"), (1, 2, "mid")])
+
+        max_edges = list(nx.maximum_spanning_edges(MG, algorithm=algo, data=False))
+        assert edges_equal(max_edges, [(0, 1, "hi"), (1, 2, "mid")])
+
+        for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+            adj_edges = list(fn(MG_adj, algorithm=algo, keys=False, data=False))
+            assert edges_equal(adj_edges, [(0, 1)])
+
+
+def test_decimal_snan_and_qnan_weights():
+    for nan_val in (Decimal("sNaN"), Decimal("NaN")):
+        G = nx.Graph()
+        G.add_weighted_edges_from(
+            [(0, 1, Decimal("1")), (1, 2, Decimal("2")), (0, 2, nan_val)]
+        )
+        for algo in ("boruvka", "kruskal", "prim"):
+            for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+                edges = list(fn(G, algorithm=algo, data=False, ignore_nan=True))
+                assert edges_equal(edges, [(0, 1), (1, 2)])
+                with pytest.raises(ValueError):
+                    list(fn(G, algorithm=algo, data=False, ignore_nan=False))
+
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key="good", weight=Decimal("1"))
+        MG.add_edge(0, 1, key="bad", weight=nan_val)
+        MG.add_edge(1, 2, key="mid", weight=Decimal("2"))
+        for algo in ("kruskal", "prim"):
+            for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+                edges = list(fn(MG, algorithm=algo, data=False, ignore_nan=True))
+                assert edges_equal(edges, [(0, 1, "good"), (1, 2, "mid")])
+                with pytest.raises(ValueError):
+                    list(fn(MG, algorithm=algo, data=False, ignore_nan=False))
+
+
+def test_nan_selfloop_order_independence():
+    for cls, algos in (
+        (nx.Graph, ("boruvka", "kruskal", "prim")),
+        (nx.MultiGraph, ("kruskal", "prim")),
+    ):
+        for node_order in ([0, 1], [1, 0]):
+            for loop_node in (1, 0):
+                G = cls()
+                G.add_nodes_from(node_order)
+                G.add_weighted_edges_from(
+                    [(0, 1, 1.0), (loop_node, loop_node, math.nan)]
+                )
+                for algo in algos:
+                    for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+                        edges = list(
+                            fn(
+                                G,
+                                algorithm=algo,
+                                keys=False,
+                                data=False,
+                                ignore_nan=False,
+                            )
+                        )
+                        assert edges_equal(edges, [(0, 1)])
+
+        G_iso = cls()
+        G_iso.add_edge(0, 0, weight=math.nan)
+        for algo in algos:
+            for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+                edges = list(
+                    fn(G_iso, algorithm=algo, keys=False, data=False, ignore_nan=False)
+                )
+                assert edges == []
+
+
+def test_kruskal_partition_none_literal_key():
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=1)
+    G[0][1][None] = EdgePartition.EXCLUDED
+    edges = list(kruskal_mst_edges(G, minimum=True, partition=None, data=False))
+    assert edges_equal(edges, [(0, 1)])
+
+    G2 = nx.Graph()
+    G2.add_weighted_edges_from([(0, 1, 1), (1, 2, 2), (0, 2, 10)])
+    G2[0][2][None] = EdgePartition.INCLUDED
+    edges2 = list(kruskal_mst_edges(G2, minimum=True, partition=None, data=False))
+    assert edges_equal(edges2, [(0, 1), (1, 2)])
+
+
+def test_weight_none_param_and_none_attr():
+    # (a) weight=None must not read edge attribute key None
+    G = nx.Graph()
+    G.add_edge(0, 1)
+    G.add_edge(1, 2)
+    G.add_edge(0, 2)
+    G[0][1][None] = 100
+
+    G_nan = nx.Graph()
+    G_nan.add_edge(0, 1)
+    G_nan[0][1][None] = math.nan
+
+    for algo in ("boruvka", "kruskal", "prim"):
+        edges = list(
+            nx.minimum_spanning_edges(G, algorithm=algo, weight=None, data=False)
+        )
+        normalized = {(min(u, v), max(u, v)) for u, v in edges}
+        assert len(normalized) == 2
+        assert (0, 1) in normalized
+
+        for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+            edges_nan = list(
+                fn(G_nan, algorithm=algo, weight=None, data=False, ignore_nan=False)
+            )
+            assert edges_equal(edges_nan, [(0, 1)])
+
+    # (b) {"weight": None} must consistently raise TypeError
+    G_single = nx.Graph([(0, 1, {"weight": None})])
+    G_p3 = nx.Graph([(0, 1, {"weight": 1}), (1, 2, {"weight": None})])
+    for graph in (G_single, G_p3):
+        for algo in ("boruvka", "kruskal", "prim"):
+            for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+                with pytest.raises(TypeError):
+                    list(fn(graph, algorithm=algo))
+
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key="a", weight=1)
+    MG.add_edge(0, 1, key="b", weight=None)
+    for algo in ("kruskal", "prim"):
+        for fn in (nx.minimum_spanning_edges, nx.maximum_spanning_edges):
+            with pytest.raises(TypeError):
+                list(fn(MG, algorithm=algo))
