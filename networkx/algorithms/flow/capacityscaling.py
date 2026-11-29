@@ -4,12 +4,38 @@ Capacity scaling minimum cost flow algorithm.
 
 __all__ = ["capacity_scaling"]
 
+import math
+from decimal import Decimal
 from itertools import chain
-from math import log
 
 import networkx as nx
 
 from ...utils import BinaryHeap, arbitrary_element, not_implemented_for
+
+
+def _normalize_number(val):
+    t = type(val)
+    if t is int or t is float:
+        return val
+    dtype = getattr(val, "dtype", None)
+    if dtype is not None:
+        kind = getattr(dtype, "kind", None)
+        if kind in ("i", "u", "b"):
+            return int(val)
+        if kind == "f":
+            return float(val)
+    return val
+
+
+def _is_nan(val):
+    t = type(val)
+    if t is int:
+        return False
+    if t is float:
+        return math.isnan(val)
+    if isinstance(val, Decimal):
+        return val.is_nan()
+    return bool(val != val)
 
 
 def _detect_unboundedness(R):
@@ -41,56 +67,78 @@ def _detect_unboundedness(R):
 @not_implemented_for("undirected")
 def _build_residual_network(G, demand, capacity, weight):
     """Build a residual network and initialize a zero flow."""
-    if sum(G.nodes[u].get(demand, 0) for u in G) != 0:
+    if len(G) == 0:
+        raise nx.NetworkXError("graph has no nodes")
+
+    f_inf = float("inf")
+
+    nodes = []
+    demand_sum = 0
+    for u in G:
+        d = _normalize_number(G.nodes[u].get(demand, 0))
+        if d is None or _is_nan(d):
+            raise nx.NetworkXError(f"node {u!r} has invalid demand {d!r}")
+        if d == f_inf or d == -f_inf:
+            raise nx.NetworkXUnfeasible(f"node {u!r} has infinite demand")
+        demand_sum += d
+        nodes.append((u, {"excess": -d, "potential": 0}))
+    if demand_sum != 0:
         raise nx.NetworkXUnfeasible("Sum of the demands should be 0.")
 
     R = nx.MultiDiGraph()
-    R.add_nodes_from(
-        (u, {"excess": -G.nodes[u].get(demand, 0), "potential": 0}) for u in G
+    R.add_nodes_from(nodes)
+
+    edges = (
+        G.edges(data=True, keys=True)
+        if G.is_multigraph()
+        else ((u, v, 0, e) for u, v, e in G.edges(data=True))
     )
 
-    inf = float("inf")
-    # Detect selfloops with infinite capacities and negative weights.
-    for u, v, e in nx.selfloop_edges(G, data=True):
-        if e.get(weight, 0) < 0 and e.get(capacity, inf) == inf:
-            raise nx.NetworkXUnbounded(
-                "Negative cost cycle of infinite capacity found. "
-                "Min cost flow may be unbounded below."
+    edge_list = []
+    finite_cap_sum = 0
+    has_unbounded_selfloop = False
+    for u, v, k, e in edges:
+        cap = _normalize_number(e.get(capacity, f_inf))
+        if cap is None or _is_nan(cap):
+            raise nx.NetworkXError(f"edge ({u!r}, {v!r}) has invalid capacity {cap!r}")
+        if cap < 0:
+            raise nx.NetworkXUnfeasible(f"edge ({u!r}, {v!r}) has negative capacity")
+
+        w = _normalize_number(e.get(weight, 0))
+        if w is None or _is_nan(w):
+            raise nx.NetworkXError(f"edge ({u!r}, {v!r}) has invalid weight {w!r}")
+        if w == f_inf:
+            raise nx.NetworkXError(f"edge ({u!r}, {v!r}) has infinite weight")
+        if w == -f_inf:
+            raise nx.NetworkXUnfeasible(
+                f"edge ({u!r}, {v!r}) has negative infinite weight"
             )
 
-    # Extract edges with positive capacities. Self loops excluded.
-    if G.is_multigraph():
-        edge_list = [
-            (u, v, k, e)
-            for u, v, k, e in G.edges(data=True, keys=True)
-            if u != v and e.get(capacity, inf) > 0
-        ]
-    else:
-        edge_list = [
-            (u, v, 0, e)
-            for u, v, e in G.edges(data=True)
-            if u != v and e.get(capacity, inf) > 0
-        ]
+        if u == v:
+            has_unbounded_selfloop |= w < 0 and cap == f_inf
+        elif cap > 0:
+            edge_list.append((u, v, k, cap, w))
+            if cap != f_inf:
+                finite_cap_sum += cap
+
+    if has_unbounded_selfloop:
+        raise nx.NetworkXUnbounded(
+            "Negative cost cycle of infinite capacity found. "
+            "Min cost flow may be unbounded below."
+        )
+
     # Simulate infinity with the larger of the sum of absolute node imbalances
     # the sum of finite edge capacities or any positive value if both sums are
     # zero. This allows the infinite-capacity edges to be distinguished for
     # unboundedness detection and directly participate in residual capacity
     # calculation.
-    inf = (
-        max(
-            sum(abs(R.nodes[u]["excess"]) for u in R),
-            2
-            * sum(
-                e[capacity]
-                for u, v, k, e in edge_list
-                if capacity in e and e[capacity] != inf
-            ),
+    inf = max(sum(abs(d["excess"]) for _, d in nodes), 2 * finite_cap_sum) or 1
+    if inf == f_inf:
+        raise nx.NetworkXError(
+            "sum of node demands or finite capacities overflows to infinity"
         )
-        or 1
-    )
-    for u, v, k, e in edge_list:
-        r = min(e.get(capacity, inf), inf)
-        w = e.get(weight, 0)
+    for u, v, k, cap, w in edge_list:
+        r = inf if cap == f_inf else min(cap, inf)
         # Add both (u, v) and (v, u) into the residual network marked with the
         # original key. (key[1] == True) indicates the (u, v) is in the
         # original network.
@@ -118,9 +166,11 @@ def _build_flow_dict(G, R, capacity, weight):
                     k: (
                         0
                         if (
-                            u != v or e.get(capacity, inf) <= 0 or e.get(weight, 0) >= 0
+                            u != v
+                            or _normalize_number(e.get(capacity, inf)) <= 0
+                            or _normalize_number(e.get(weight, 0)) >= 0
                         )
-                        else e[capacity]
+                        else _normalize_number(e[capacity])
                     )
                     for k, e in es.items()
                 }
@@ -135,8 +185,12 @@ def _build_flow_dict(G, R, capacity, weight):
                 # Always saturate negative selfloops.
                 v: (
                     0
-                    if (u != v or e.get(capacity, inf) <= 0 or e.get(weight, 0) >= 0)
-                    else e[capacity]
+                    if (
+                        u != v
+                        or _normalize_number(e.get(capacity, inf)) <= 0
+                        or _normalize_number(e.get(weight, 0)) >= 0
+                    )
+                    else _normalize_number(e[capacity])
                 )
                 for v, e in G[u].items()
             }
@@ -286,12 +340,12 @@ def capacity_scaling(
 
     inf = float("inf")
     # Account cost of negative selfloops.
-    flow_cost = sum(
-        0
-        if e.get(capacity, inf) <= 0 or e.get(weight, 0) >= 0
-        else e[capacity] * e[weight]
-        for u, v, e in nx.selfloop_edges(G, data=True)
-    )
+    flow_cost = 0
+    for u, v, e in nx.selfloop_edges(G, data=True):
+        cap = _normalize_number(e.get(capacity, inf))
+        w = _normalize_number(e.get(weight, 0))
+        if cap > 0 and w < 0:
+            flow_cost += cap * w
 
     # Determine the maximum edge capacity.
     wmax = max(chain([-inf], (e["capacity"] for u, v, e in R.edges(data=True))))
@@ -305,7 +359,7 @@ def capacity_scaling(
     R_nodes = R.nodes
     R_succ = R.succ
 
-    delta = 2 ** int(log(wmax, 2))
+    delta = 1 << (int(wmax).bit_length() - 1) if wmax >= 1 else 0
     while delta >= 1:
         # Saturate Δ-residual edges with negative reduced costs to achieve
         # Δ-optimality.
@@ -313,7 +367,6 @@ def capacity_scaling(
             p_u = R_nodes[u]["potential"]
             for v, es in R_succ[u].items():
                 for k, e in es.items():
-                    flow = e["capacity"] - e["flow"]
                     if e["weight"] - p_u + R_nodes[v]["potential"] < 0:
                         flow = e["capacity"] - e["flow"]
                         if flow >= delta:

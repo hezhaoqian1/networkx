@@ -461,7 +461,7 @@ class TestMinCostFlow:
         pytest.raises(nx.NetworkXNotImplemented, nx.capacity_scaling, G)
         G = nx.DiGraph()
         pytest.raises(nx.NetworkXError, nx.network_simplex, G)
-        # pytest.raises(nx.NetworkXError, nx.capacity_scaling, G)
+        pytest.raises(nx.NetworkXError, nx.capacity_scaling, G)
         G.add_node(0, demand=float("inf"))
         pytest.raises(nx.NetworkXError, nx.network_simplex, G)
         pytest.raises(nx.NetworkXUnfeasible, nx.capacity_scaling, G)
@@ -473,15 +473,15 @@ class TestMinCostFlow:
         G[0][1]["weight"] = 0
         G.add_edge(0, 0, weight=float("inf"))
         pytest.raises(nx.NetworkXError, nx.network_simplex, G)
-        # pytest.raises(nx.NetworkXError, nx.capacity_scaling, G)
+        pytest.raises(nx.NetworkXError, nx.capacity_scaling, G)
         G[0][0]["weight"] = 0
         G[0][1]["capacity"] = -1
         pytest.raises(nx.NetworkXUnfeasible, nx.network_simplex, G)
-        # pytest.raises(nx.NetworkXUnfeasible, nx.capacity_scaling, G)
+        pytest.raises(nx.NetworkXUnfeasible, nx.capacity_scaling, G)
         G[0][1]["capacity"] = 0
         G[0][0]["capacity"] = -1
         pytest.raises(nx.NetworkXUnfeasible, nx.network_simplex, G)
-        # pytest.raises(nx.NetworkXUnfeasible, nx.capacity_scaling, G)
+        pytest.raises(nx.NetworkXUnfeasible, nx.capacity_scaling, G)
 
     def test_large(self):
         fname = (
@@ -685,3 +685,225 @@ class TestMinCostFlow:
         G.add_edge(0, 1, capacity=2, weight=1)
         with pytest.raises(nx.NetworkXNotImplemented):
             nx.max_flow_min_cost(G, 0, 1)
+
+
+class TestCapacityScalingHardening:
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    def test_empty_graph_rejected(self, graph_cls):
+        G = graph_cls()
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize("edge", [(0, 1), (0, 0)])
+    def test_positive_inf_weight_rejected(self, edge):
+        G = nx.DiGraph()
+        G.add_edge(*edge, capacity=5, weight=float("inf"))
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize("cap", [-1, -float("inf")])
+    @pytest.mark.parametrize("edge", [(0, 1), (0, 0)])
+    def test_negative_capacity_rejected(self, edge, cap):
+        G = nx.DiGraph()
+        G.add_edge(*edge, capacity=cap, weight=1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize("cap", [-1, -float("inf")])
+    def test_negative_capacity_multidigraph_parallel_edge(self, cap):
+        G = nx.MultiDiGraph()
+        G.add_edge(0, 1, key="ok", capacity=5, weight=1)
+        G.add_edge(0, 1, key="bad", capacity=cap, weight=1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize(
+        "bad_val", [float("nan"), Decimal("NaN"), Decimal("sNaN"), None]
+    )
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "demand",
+            "edge_capacity",
+            "selfloop_capacity",
+            "edge_weight",
+            "selfloop_weight_uncapped",
+            "selfloop_weight_capped",
+        ],
+    )
+    def test_nan_and_none_rejected(self, case, bad_val):
+        G = nx.DiGraph()
+        if case == "demand":
+            G.add_node(0, demand=bad_val)
+            G.add_node(1, demand=0)
+            G.add_edge(0, 1, capacity=1, weight=1)
+        elif case == "edge_capacity":
+            G.add_edge(0, 1, capacity=bad_val, weight=1)
+        elif case == "selfloop_capacity":
+            G.add_edge(0, 0, capacity=bad_val, weight=-1)
+        elif case == "edge_weight":
+            G.add_edge(0, 1, capacity=1, weight=bad_val)
+        elif case == "selfloop_weight_uncapped":
+            G.add_edge(0, 0, weight=bad_val)
+        elif case == "selfloop_weight_capped":
+            G.add_edge(0, 0, capacity=2, weight=bad_val)
+
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+    def test_finite_cap_neg_inf_weight_selfloop_unfeasible(self):
+        G = nx.DiGraph()
+        G.add_edge(0, 0, capacity=2, weight=-float("inf"))
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G)
+
+    def test_invalid_edge_after_unbounded_selfloop_fails_deterministically(self):
+        G = nx.DiGraph()
+        G.add_edge(0, 0, weight=-1)
+        G.add_edge(0, 1, weight=float("nan"))
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+        G2 = nx.DiGraph()
+        G2.add_edge(0, 0, weight=-1)
+        G2.add_edge(0, 1, capacity=-1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G2)
+
+    def test_numpy_fixed_width_ints_and_bool(self):
+        np = pytest.importorskip("numpy")
+
+        # np.uint8 capacities & weights whose sums/products exceed 255
+        G_u8 = nx.DiGraph()
+        G_u8.add_node(0, demand=-200)
+        G_u8.add_node(1, demand=200)
+        G_u8.add_edge(0, 1, capacity=np.uint8(200), weight=np.uint8(200))
+        G_u8.add_edge(1, 0, capacity=np.uint8(200), weight=np.uint8(1))
+        cost, flow = nx.capacity_scaling(G_u8)
+        assert cost == 40000
+        assert type(cost) is int
+        assert flow == {0: {1: 200}, 1: {0: 0}}
+        assert type(flow[0][1]) is int
+
+        # np.int8 demand sum overflow: 100 + 100 + 56 == 256 (wraps to 0 in int8)
+        G_ovf = nx.DiGraph()
+        G_ovf.add_node(0, demand=np.int8(100))
+        G_ovf.add_node(1, demand=np.int8(100))
+        G_ovf.add_node(2, demand=np.int8(56))
+        G_ovf.add_edge(0, 1, capacity=100, weight=1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G_ovf)
+
+        # np.int8(-128) where -val / abs(val) overflows in NumPy,
+        # and np.int8(50) * np.int8(-50) selfloop cost overflow
+        G_i8 = nx.DiGraph()
+        G_i8.add_node(0, demand=np.int8(-128))
+        G_i8.add_node(1, demand=np.int16(128))
+        G_i8.add_edge(0, 1, capacity=np.uint8(200), weight=np.int8(-128))
+        G_i8.add_edge(0, 0, capacity=np.int8(50), weight=np.int8(-50))
+        cost, flow = nx.capacity_scaling(G_i8)
+        assert cost == 128 * (-128) + 50 * (-50)
+        assert type(cost) is int
+        assert flow == {0: {1: 128, 0: 50}, 1: {}}
+        assert type(flow[0][1]) is int
+        assert type(flow[0][0]) is int
+
+        # MultiDiGraph negative selfloop normalization
+        MG = nx.MultiDiGraph()
+        MG.add_edge(0, 0, key="loop", capacity=np.int8(50), weight=np.int8(-50))
+        cost, flow = nx.capacity_scaling(MG)
+        assert cost == -2500
+        assert type(cost) is int
+        assert flow == {0: {0: {"loop": 50}}}
+        assert type(flow[0][0]["loop"]) is int
+
+        # np.int64(2**62) capacity where 2 * finite_cap_sum overflows int64
+        cap62 = 2**62
+        G_i64 = nx.DiGraph()
+        G_i64.add_node(0, demand=np.int64(-cap62))
+        G_i64.add_node(1, demand=np.int64(cap62))
+        G_i64.add_edge(0, 1, capacity=np.int64(cap62), weight=1)
+        cost, flow = nx.capacity_scaling(G_i64)
+        assert cost == cap62
+        assert type(cost) is int
+        assert flow == {0: {1: cap62}, 1: {}}
+        assert type(flow[0][1]) is int
+
+        # np.bool_(True) on demands, capacities, weights, and selfloop
+        G_bool = nx.DiGraph()
+        G_bool.add_node(0, demand=-2)
+        G_bool.add_node(1, demand=np.bool_(True))
+        G_bool.add_node(2, demand=np.bool_(True))
+        G_bool.add_edge(0, 1, capacity=np.bool_(True), weight=np.bool_(True))
+        G_bool.add_edge(0, 2, capacity=np.bool_(True), weight=np.bool_(True))
+        G_bool.add_edge(0, 0, capacity=np.bool_(True), weight=np.int8(-3))
+        cost, flow = nx.capacity_scaling(G_bool)
+        assert cost == -1
+        assert type(cost) is int
+        assert flow == {0: {1: 1, 2: 1, 0: 1}, 1: {}, 2: {}}
+        assert type(flow[0][1]) is int
+        assert type(flow[0][0]) is int
+
+    @pytest.mark.parametrize("cap", [2**29, 2**100 + 7, 2**1025 + 3])
+    def test_large_int_capacities(self, cap):
+        G = nx.DiGraph()
+        G.add_node(0, demand=-cap)
+        G.add_node(1, demand=cap)
+        G.add_edge(0, 1, capacity=cap, weight=1)
+        cost, flow = nx.capacity_scaling(G)
+        assert cost == cap
+        assert flow == {0: {1: cap}, 1: {}}
+
+    def test_fractional_capacity_below_one(self):
+        G = nx.DiGraph()
+        G.add_edge(0, 1, capacity=0.5, weight=1)
+        cost, flow = nx.capacity_scaling(G)
+        assert cost == 0
+        assert flow == {0: {1: 0}, 1: {}}
+
+    def test_disconnected_infeasible(self):
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1)
+        G.add_node(1, demand=0)
+        G.add_edge(0, 1, capacity=5, weight=1)
+        G.add_node(2, demand=0)
+        G.add_node(3, demand=1)
+        G.add_edge(2, 3, capacity=5, weight=1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.capacity_scaling(G)
+
+    def test_huge_finite_capacity_overflow_rejected(self):
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1)
+        G.add_node(2, demand=1)
+        G.add_edge(0, 1, capacity=1e308, weight=1)
+        G.add_edge(1, 2, weight=1)
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+    def test_huge_demands_overflow_rejected(self):
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1e308)
+        G.add_node(1, demand=1e308)
+        G.add_edge(0, 1, weight=1)
+        with pytest.raises(nx.NetworkXError):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize("cap_spec", [("float16", 40000), ("float32", 2e38)])
+    def test_numpy_narrow_float_capacities_no_overflow(self, cap_spec):
+        import warnings
+
+        np = pytest.importorskip("numpy")
+        dtype_name, value = cap_spec
+        cap = getattr(np, dtype_name)(value)
+
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1)
+        G.add_node(2, demand=1)
+        G.add_edge(0, 1, capacity=cap, weight=1)
+        G.add_edge(1, 2, weight=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cost, flow = nx.capacity_scaling(G)
+        assert cost == 2
+        assert flow == {0: {1: 1}, 1: {2: 1}, 2: {}}
