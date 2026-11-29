@@ -6,6 +6,28 @@ from networkx.utils import not_implemented_for, pairwise
 __all__ = ["metric_closure", "steiner_tree"]
 
 
+def _edge_weight_for_min_key(data, weight):
+    if weight is None:
+        return (0, 1)
+    w = data.get(weight, 1)
+    return (1, 0) if w is None else (0, w)
+
+
+def _min_edge_weight(G, u, v, weight):
+    if weight is None:
+        return 1
+    if G.is_multigraph():
+        return min(
+            (
+                d.get(weight, 1)
+                for d in G[u][v].values()
+                if d.get(weight, 1) is not None
+            ),
+            default=None,
+        )
+    return G[u][v].get(weight, 1)
+
+
 @not_implemented_for("directed")
 @nx._dispatchable(edge_attrs="weight", returns_graph=True)
 def metric_closure(G, weight="weight"):
@@ -75,8 +97,11 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
     G_1_prime = nx.Graph()
     # iterate over all edges to complete d1
     for u, v, data in G.edges(data=True):
+        w = 1 if weight is None else data.get(weight, 1)
+        if w is None:
+            continue
         su, sv = s[u], s[v]
-        weight_here = d_1[(u, su)] + data.get(weight, 1) + d_1[(v, sv)]
+        weight_here = d_1[(u, su)] + w + d_1[(v, sv)]
         if not G_1_prime.has_edge(su, sv):
             G_1_prime.add_edge(su, sv, weight_d1=weight_here)
         else:
@@ -89,12 +114,22 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
     for u, v, _ in G_2:
         path = nx.shortest_path(G, u, v, weight=weight)
         for n1, n2 in pairwise(path):
-            G_3.add_edge(n1, n2, weight=G[n1][n2].get(weight, 1))
+            w = _min_edge_weight(G, n1, n2, weight)
+            if w is None:
+                continue
+            G_3.add_edge(n1, n2, weight=w)
 
-    G_3_mst = list(nx.minimum_spanning_edges(G_3, data=False, weight=weight))
+    G_3_mst = list(nx.minimum_spanning_edges(G_3, data=False, weight="weight"))
     if G.is_multigraph():
         G_3_mst = (
-            (u, v, min(G[u][v], key=lambda k: G[u][v][k].get(weight, 1)))
+            (
+                u,
+                v,
+                min(
+                    G[u][v],
+                    key=lambda k: _edge_weight_for_min_key(G[u][v][k], weight),
+                ),
+            )
             for u, v in G_3_mst
         )
     G_4 = G.edge_subgraph(G_3_mst).copy()
@@ -131,13 +166,20 @@ def _kou_steiner_tree(G, terminal_nodes, weight):
     mst_all_edges = chain.from_iterable(pairwise(d["path"]) for u, v, d in mst_edges)
     if G.is_multigraph():
         mst_all_edges = (
-            (u, v, min(G[u][v], key=lambda k: G[u][v][k].get(weight, 1)))
+            (
+                u,
+                v,
+                min(
+                    G[u][v],
+                    key=lambda k: _edge_weight_for_min_key(G[u][v][k], weight),
+                ),
+            )
             for u, v in mst_all_edges
         )
 
     # Find the MST again, over this new set of edges
     G_S = G.edge_subgraph(mst_all_edges)
-    T_S = nx.minimum_spanning_edges(G_S, weight="weight", data=False)
+    T_S = nx.minimum_spanning_edges(G_S, weight=weight, data=False)
 
     # Leaf nodes that are not terminal might still remain; remove them here
     T_H = G.edge_subgraph(T_S).copy()
@@ -264,11 +306,32 @@ def steiner_tree(G, terminal_nodes, weight="weight", method=None):
     except KeyError as e:
         raise ValueError(f"{method} is not a valid choice for an algorithm.") from e
 
+    terminal_nodes = set(terminal_nodes)
+    missing = terminal_nodes - G.nodes
+    if missing:
+        raise nx.NodeNotFound(f"Terminal node(s) {missing} not in G")
+
+    if len(terminal_nodes) <= 1:
+        if method == "kou" and len(G) > 0 and not nx.is_connected(G):
+            raise nx.NetworkXError("G is not a connected graph.")
+        T = G.__class__()
+        T.graph.update(G.graph)
+        T.add_nodes_from((n, G.nodes[n].copy()) for n in terminal_nodes)
+        return T
+
     edges = algo(G, terminal_nodes, weight)
     # For multigraph we should add the minimal weight edge keys
     if G.is_multigraph():
         edges = (
-            (u, v, min(G[u][v], key=lambda k: G[u][v][k][weight])) for u, v in edges
+            (
+                u,
+                v,
+                min(
+                    G[u][v],
+                    key=lambda k: _edge_weight_for_min_key(G[u][v][k], weight),
+                ),
+            )
+            for u, v in edges
         )
     T = G.edge_subgraph(edges)
     return T

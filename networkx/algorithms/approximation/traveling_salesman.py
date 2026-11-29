@@ -330,15 +330,16 @@ def traveling_salesman_problem(
         GG = nx.DiGraph()
     else:
         GG = nx.Graph()
+    weight_key = "weight" if weight is None else weight
     for u in nodes:
         for v in nodes:
             if u == v:
                 continue
             # Ensure that the weight attribute on GG has the
             # same name as the input graph
-            GG.add_edge(u, v, **{weight: dist[u][v]})
+            GG.add_edge(u, v, **{weight_key: dist[u][v]})
 
-    best_GG = method(GG, weight=weight, **kwargs)
+    best_GG = method(GG, weight=weight_key, **kwargs)
 
     if not cycle:
         # find and remove the biggest edge
@@ -462,54 +463,92 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
         # returned from eulerian_circuit to a list of nodes
         return _shortcutting(nx.eulerian_circuit(z_star, source=source))
 
+    def _edge_weight(u, v):
+        if weight is None:
+            return 1
+        w = G[u][v].get(weight, 1)
+        return math.inf if w is None else w
+
     # Create the undirected support of z_star
     z_support = nx.MultiGraph()
     for u, v in z_star:
         if (u, v) not in z_support.edges:
-            edge_weight = min(G[u][v][weight], G[v][u][weight])
-            z_support.add_edge(u, v, **{weight: edge_weight})
+            edge_weight = min(_edge_weight(u, v), _edge_weight(v, u))
+            if weight is None:
+                z_support.add_edge(u, v)
+            else:
+                z_support.add_edge(u, v, **{weight: edge_weight})
 
     # Create the exponential distribution of spanning trees
     gamma = spanning_tree_distribution(z_support, z_star)
 
-    # Write the lambda values to the edges of z_support
+    # Write the lambda values to the edges of z_support under a distinct key
     z_support = nx.Graph(z_support)
-    lambda_dict = {(u, v): exp(gamma[(u, v)]) for u, v in z_support.edges()}
-    nx.set_edge_attributes(z_support, lambda_dict, "weight")
+    lambda_key = "_asadpour_lambda"
+    while lambda_key == weight:
+        lambda_key += "_"
+    lambda_dict = {
+        (u, v): exp(gamma[(u, v)] if (u, v) in gamma else gamma[(v, u)])
+        for u, v in z_support.edges()
+    }
+    nx.set_edge_attributes(z_support, lambda_dict, lambda_key)
     del gamma, lambda_dict
 
     # Sample 2 * ceil( ln(n) ) spanning trees and record the minimum one
     minimum_sampled_tree = None
     minimum_sampled_tree_weight = math.inf
     for _ in range(2 * ceil(ln(G.number_of_nodes()))):
-        sampled_tree = random_spanning_tree(z_support, "weight", seed=seed)
-        sampled_tree_weight = sampled_tree.size(weight)
-        if sampled_tree_weight < minimum_sampled_tree_weight:
+        sampled_tree = random_spanning_tree(z_support, lambda_key, seed=seed)
+        sampled_tree_weight = sum(
+            1 if weight is None else z_support[u][v][weight]
+            for u, v in sampled_tree.edges()
+        )
+        if (
+            minimum_sampled_tree is None
+            or sampled_tree_weight < minimum_sampled_tree_weight
+        ):
             minimum_sampled_tree = sampled_tree.copy()
             minimum_sampled_tree_weight = sampled_tree_weight
 
+    if minimum_sampled_tree is None:
+        raise nx.NetworkXError("Unable to sample spanning tree from z_support.")
+
     # Orient the edges in that tree to keep the cost of the tree the same.
     t_star = nx.MultiDiGraph()
-    for u, v, d in minimum_sampled_tree.edges(data=weight):
-        if d == G[u][v][weight]:
-            t_star.add_edge(u, v, **{weight: d})
+    for u, v in minimum_sampled_tree.edges():
+        w_uv = _edge_weight(u, v)
+        w_vu = _edge_weight(v, u)
+        if w_uv <= w_vu:
+            if weight is None:
+                t_star.add_edge(u, v)
+            else:
+                t_star.add_edge(u, v, **{weight: w_uv})
         else:
-            t_star.add_edge(v, u, **{weight: d})
+            if weight is None:
+                t_star.add_edge(v, u)
+            else:
+                t_star.add_edge(v, u, **{weight: w_vu})
 
     # Find the node demands needed to neutralize the flow of t_star in G
     node_demands = {n: t_star.out_degree(n) - t_star.in_degree(n) for n in t_star}
-    nx.set_node_attributes(G, node_demands, "demand")
+    flow_G = nx.DiGraph()
+    for n, demand in node_demands.items():
+        flow_G.add_node(n, demand=demand)
+    for u, v, d in G.edges(data=True):
+        if u != v:
+            w = 1 if weight is None else d.get(weight, 1)
+            if w is not None and math.isfinite(w):
+                flow_G.add_edge(u, v, weight=w)
 
     # Find the min_cost_flow
-    flow_dict = nx.min_cost_flow(G, "demand")
+    flow_dict = nx.min_cost_flow(flow_G, demand="demand", weight="weight")
 
     # Build the flow into t_star
-    for source, values in flow_dict.items():
-        for target in values:
-            if (source, target) not in t_star.edges and values[target] > 0:
-                # IF values[target] > 0 we have to add that many edges
-                for _ in range(values[target]):
-                    t_star.add_edge(source, target)
+    for u, values in flow_dict.items():
+        for v, flow in values.items():
+            if flow > 0:
+                for _ in range(flow):
+                    t_star.add_edge(u, v)
 
     # Return the shortcut eulerian circuit
     circuit = nx.eulerian_circuit(t_star, source=source)
@@ -565,89 +604,173 @@ def held_karp_ascent(G, weight="weight"):
     import numpy as np
     import scipy as sp
 
+    if len(G) < 2:
+        raise nx.NetworkXError("G must have at least two nodes")
+
+    if len(G) == 2:
+        u, v = G.nodes()
+        if not (G.has_edge(u, v) and G.has_edge(v, u)):
+            raise nx.NetworkXError("G is not a complete DiGraph")
+        w_uv = 1 if weight is None else G[u][v].get(weight, 1)
+        w_vu = 1 if weight is None else G[v][u].get(weight, 1)
+        if (
+            w_uv is None
+            or w_vu is None
+            or not (math.isfinite(w_uv) and math.isfinite(w_vu))
+        ):
+            raise nx.NetworkXError("No minimum 1-arborescence found in G.")
+        tour = nx.DiGraph()
+        if weight is None:
+            tour.add_edge(u, v)
+            tour.add_edge(v, u)
+        else:
+            tour.add_edge(u, v, **{weight: w_uv})
+            tour.add_edge(v, u, **{weight: w_vu})
+        return float(w_uv + w_vu), tour
+
+    w_key = weight if weight is not None else "_held_karp_weight"
+
+    # Build a working copy without self-loops or hidden (weight=None) edges
+    # so the input graph G is never mutated.
+    H = nx.DiGraph()
+    H.add_nodes_from(G)
+    original_edge_weights = {}
+    for u, v, d in G.edges(data=True):
+        if u == v:
+            continue
+        w = 1 if weight is None else d.get(weight, 1)
+        if w is None:
+            continue
+        original_edge_weights[(u, v)] = w
+        H.add_edge(u, v, **{w_key: w})
+
+    # Map each node to its dual variable pi[n], even for non-integer node labels.
+    pi_dict = {n: 0 for n in H}
+
+    def _edge_scale(u, v):
+        orig = original_edge_weights[(u, v)]
+        p = pi_dict[u]
+        if not (math.isfinite(orig) and math.isfinite(p)):
+            return 0.0
+        return abs(orig) + abs(p)
+
     def k_pi():
         """
-        Find the set of minimum 1-Arborescences for G at point pi.
+        Find the set of minimum 1-Arborescences for H at point pi.
 
         Returns
         -------
         Set
             The set of minimum 1-Arborescences
         """
-        # Create a copy of G without vertex 1.
-        G_1 = G.copy()
-        minimum_1_arborescences = set()
+        # Create a copy of H without vertex 1.
+        G_1 = H.copy()
+        candidates = []
         minimum_1_arborescence_weight = math.inf
+        minimum_1_arborescence_scale = 0.0
 
         # node is node '1' in the Held and Karp paper
-        n = next(G.__iter__())
+        n = next(iter(H))
         G_1.remove_node(n)
 
-        # Iterate over the spanning arborescences of the graph until we know
-        # that we have found the minimum 1-arborescences. My proposed strategy
-        # is to find the most extensive root to connect to from 'node 1' and
-        # the least expensive one. We then iterate over arborescences until
-        # the cost of the basic arborescence is the cost of the minimum one
-        # plus the difference between the most and least expensive roots,
-        # that way the cost of connecting 'node 1' will by definition not by
-        # minimum
-        min_root = {"node": None, weight: math.inf}
-        max_root = {"node": None, weight: -math.inf}
-        for u, v, d in G.edges(n, data=True):
-            if d[weight] < min_root[weight]:
-                min_root = {"node": v, weight: d[weight]}
-            if d[weight] > max_root[weight]:
-                max_root = {"node": v, weight: d[weight]}
+        out_weights = [d[w_key] for _, _, d in H.edges(n, data=True)]
+        in_weights = [d[w_key] for _, _, d in H.in_edges(n, data=True)]
+        if not out_weights or not in_weights:
+            return set()
+        min_out_w = min(out_weights)
+        min_in_w = min(in_weights)
+        if not (math.isfinite(min_out_w) and math.isfinite(min_in_w)):
+            return set()
 
-        min_in_edge = min(G.in_edges(n, data=True), key=lambda x: x[2][weight])
-        min_root[weight] = min_root[weight] + min_in_edge[2][weight]
-        max_root[weight] = max_root[weight] + min_in_edge[2][weight]
+        has_float = any(
+            isinstance(w, (float, np.floating)) for _, _, w in H.edges(data=w_key)
+        )
+        pi_scale = max((abs(p) for p in pi_dict.values()), default=0)
 
-        min_arb_weight = math.inf
-        for arb in nx.ArborescenceIterator(G_1):
-            arb_weight = arb.size(weight)
-            if min_arb_weight == math.inf:
-                min_arb_weight = arb_weight
-            elif arb_weight > min_arb_weight + max_root[weight] - min_root[weight]:
+        def _tol(scale):
+            if not has_float or not math.isfinite(scale):
+                return 0
+            return 1e-12 * scale
+
+        for arb in nx.ArborescenceIterator(G_1, weight=w_key):
+            arb_weight = arb.size(w_key)
+            if math.isnan(arb_weight):
+                continue
+            if arb_weight == math.inf:
                 break
+            arb_scale = sum(_edge_scale(u, v) for u, v in arb.edges())
+            if math.isfinite(minimum_1_arborescence_weight):
+                break_scale = max(
+                    minimum_1_arborescence_scale,
+                    arb_scale + abs(min_out_w) + abs(min_in_w) + 4 * pi_scale,
+                )
+                if arb_weight + min_out_w + min_in_w > (
+                    minimum_1_arborescence_weight + _tol(break_scale)
+                ):
+                    break
             # We have to pick the root node of the arborescence for the out
             # edge of the first vertex as that is the only node without an
             # edge directed into it.
+            root = None
             for N, deg in arb.in_degree:
                 if deg == 0:
-                    # root found
-                    arb.add_edge(n, N, **{weight: G[n][N][weight]})
-                    arb_weight += G[n][N][weight]
+                    root = N
                     break
+            if root is None or not H.has_edge(n, root):
+                continue
+            out_w = H[n][root][w_key]
+            if not math.isfinite(out_w):
+                continue
+            arb.add_edge(n, root, **{w_key: out_w})
+            arb_weight += out_w
+            arb_scale += _edge_scale(n, root)
 
-            # We can pick the minimum weight in-edge for the vertex with
-            # a cycle. If there are multiple edges with the same, minimum
-            # weight, We need to add all of them.
-            #
-            # Delete the edge (N, v) so that we cannot pick it.
-            edge_data = G[N][n]
-            G.remove_edge(N, n)
-            min_weight = min(G.in_edges(n, data=weight), key=lambda x: x[2])[2]
-            min_edges = [
-                (u, v, d) for u, v, d in G.in_edges(n, data=weight) if d == min_weight
+            # Pick the minimum weight in-edge for n, excluding (root, n).
+            in_edges = [
+                (u, v, d[w_key], _edge_scale(u, v))
+                for u, v, d in H.in_edges(n, data=True)
+                if u != root and math.isfinite(d[w_key])
             ]
-            for u, v, d in min_edges:
+            if not in_edges:
+                continue
+            _, _, min_weight, min_in_scale = min(in_edges, key=lambda x: x[2])
+            min_edges = [
+                (u, v, w, e_scale)
+                for u, v, w, e_scale in in_edges
+                if w <= min_weight + _tol(max(min_in_scale, e_scale))
+            ]
+            for u, v, w, e_scale in min_edges:
                 new_arb = arb.copy()
-                new_arb.add_edge(u, v, **{weight: d})
-                new_arb_weight = arb_weight + d
-                # Check to see the weight of the arborescence, if it is a
-                # new minimum, clear all of the old potential minimum
-                # 1-arborescences and add this is the only one. If its
-                # weight is above the known minimum, do not add it.
-                if new_arb_weight < minimum_1_arborescence_weight:
-                    minimum_1_arborescences.clear()
+                new_arb.add_edge(u, v, **{w_key: w})
+                new_arb_weight = arb_weight + w
+                new_arb_scale = arb_scale + e_scale
+                if not math.isfinite(new_arb_weight):
+                    continue
+                if not math.isfinite(minimum_1_arborescence_weight):
+                    candidates = [(new_arb_weight, new_arb_scale, new_arb)]
                     minimum_1_arborescence_weight = new_arb_weight
-                # We have a 1-arborescence, add it to the set
-                if new_arb_weight == minimum_1_arborescence_weight:
-                    minimum_1_arborescences.add(new_arb)
-            G.add_edge(N, n, **edge_data)
+                    minimum_1_arborescence_scale = new_arb_scale
+                else:
+                    cur_tol = _tol(max(minimum_1_arborescence_scale, new_arb_scale))
+                    if new_arb_weight < minimum_1_arborescence_weight - cur_tol:
+                        candidates = [(new_arb_weight, new_arb_scale, new_arb)]
+                        minimum_1_arborescence_weight = new_arb_weight
+                        minimum_1_arborescence_scale = new_arb_scale
+                    elif new_arb_weight <= minimum_1_arborescence_weight + cur_tol:
+                        candidates.append((new_arb_weight, new_arb_scale, new_arb))
+                        if new_arb_weight < minimum_1_arborescence_weight:
+                            minimum_1_arborescence_weight = new_arb_weight
+                            minimum_1_arborescence_scale = new_arb_scale
 
-        return minimum_1_arborescences
+        if not candidates:
+            return set()
+        return {
+            arb
+            for arb_w, cand_scale, arb in candidates
+            if arb_w
+            <= minimum_1_arborescence_weight
+            + _tol(max(minimum_1_arborescence_scale, cand_scale))
+        }
 
     def direction_of_ascent():
         """
@@ -668,12 +791,11 @@ def held_karp_ascent(G, weight="weight"):
            pp.1138-1162
         """
         # 1. Set d equal to the zero n-vector.
-        d = {}
-        for n in G:
-            d[n] = 0
-        del n
+        d = {n: 0 for n in H}
         # 2. Find a 1-Arborescence T^k such that k is in K(pi, d).
         minimum_1_arborescences = k_pi()
+        if not minimum_1_arborescences:
+            raise nx.NetworkXError("No minimum 1-arborescence found in G.")
         while True:
             # Reduce K(pi) to K(pi, d)
             # Find the arborescence in K(pi) which increases the lest in
@@ -688,6 +810,9 @@ def held_karp_ascent(G, weight="weight"):
                     min_k_d_weight = weighted_cost
                     min_k_d = arborescence
 
+            if min_k_d is None:
+                raise nx.NetworkXError("No minimum 1-arborescence found in G.")
+
             # 3. If sum of d_i * v_{i, k} is greater than zero, terminate
             if min_k_d_weight > 0:
                 return d, min_k_d
@@ -698,15 +823,15 @@ def held_karp_ascent(G, weight="weight"):
             # of ascent does not exist. This is done with linear
             # programming.
             c = np.full(len(minimum_1_arborescences), -1, dtype=int)
-            a_eq = np.empty((len(G) + 1, len(minimum_1_arborescences)), dtype=int)
-            b_eq = np.zeros(len(G) + 1, dtype=int)
-            b_eq[len(G)] = 1
+            a_eq = np.empty((len(H) + 1, len(minimum_1_arborescences)), dtype=int)
+            b_eq = np.zeros(len(H) + 1, dtype=int)
+            b_eq[len(H)] = 1
             for arb_count, arborescence in enumerate(minimum_1_arborescences):
-                n_count = len(G) - 1
+                n_count = len(H) - 1
                 for n, deg in arborescence.degree:
                     a_eq[n_count][arb_count] = deg - 2
                     n_count -= 1
-                a_eq[len(G)][arb_count] = 1
+                a_eq[len(H)][arb_count] = 1
             program_result = sp.optimize.linprog(
                 c, A_eq=a_eq, b_eq=b_eq, method="highs-ipm"
             )
@@ -737,8 +862,11 @@ def held_karp_ascent(G, weight="weight"):
             The distance we can travel in direction `d`
         """
         min_epsilon = math.inf
-        for e_u, e_v, e_w in G.edges(data=weight):
-            if (e_u, e_v) in k.edges:
+        has_float = any(
+            isinstance(w, (float, np.floating)) for _, _, w in H.edges(data=w_key)
+        )
+        for e_u, e_v, e_w in H.edges(data=w_key):
+            if (e_u, e_v) in k.edges or not math.isfinite(e_w):
                 continue
             # Now, I have found a condition which MUST be true for the edges to
             # be a valid substitute. The edge in the graph which is the
@@ -748,50 +876,46 @@ def held_karp_ascent(G, weight="weight"):
             # Find the edge within k which is the substitute. Because k is a
             # 1-arborescence, we know that they is only one such edges
             # leading into every vertex.
-            if len(k.in_edges(e_v, data=weight)) > 1:
+            if len(k.in_edges(e_v, data=w_key)) > 1:
                 raise Exception
-            sub_u, sub_v, sub_w = next(k.in_edges(e_v, data=weight).__iter__())
-            k.add_edge(e_u, e_v, **{weight: e_w})
+            sub_u, sub_v, sub_w = next(iter(k.in_edges(e_v, data=w_key)))
+            if d[e_u] >= d[sub_u]:
+                continue
+            edge_scale = _edge_scale(e_u, e_v) + _edge_scale(sub_u, sub_v)
+            edge_tol = (
+                1e-12 * edge_scale if has_float and math.isfinite(edge_scale) else 0
+            )
+            if e_w <= sub_w + edge_tol:
+                continue
+            k.add_edge(e_u, e_v, **{w_key: e_w})
             k.remove_edge(sub_u, sub_v)
             if (
-                max(d for n, d in k.in_degree()) <= 1
-                and len(G) == k.number_of_edges()
+                max(deg for _, deg in k.in_degree()) <= 1
+                and len(H) == k.number_of_edges()
                 and nx.is_weakly_connected(k)
             ):
                 # Ascent method calculation
-                if d[sub_u] == d[e_u] or sub_w == e_w:
-                    # Revert to the original graph
-                    k.remove_edge(e_u, e_v)
-                    k.add_edge(sub_u, sub_v, **{weight: sub_w})
-                    continue
                 epsilon = (sub_w - e_w) / (d[e_u] - d[sub_u])
                 if 0 < epsilon < min_epsilon:
                     min_epsilon = epsilon
             # Revert to the original graph
             k.remove_edge(e_u, e_v)
-            k.add_edge(sub_u, sub_v, **{weight: sub_w})
+            k.add_edge(sub_u, sub_v, **{w_key: sub_w})
 
         return min_epsilon
 
-    # I have to know that the elements in pi correspond to the correct elements
-    # in the direction of ascent, even if the node labels are not integers.
-    # Thus, I will use dictionaries to made that mapping.
-    pi_dict = {}
-    for n in G:
-        pi_dict[n] = 0
-    del n
-    original_edge_weights = {}
-    for u, v, d in G.edges(data=True):
-        original_edge_weights[(u, v)] = d[weight]
     dir_ascent, k_d = direction_of_ascent()
     while dir_ascent is not None:
         max_distance = find_epsilon(k_d, dir_ascent)
+        if not math.isfinite(max_distance):
+            k_d = {k_d}
+            break
         for n, v in dir_ascent.items():
             pi_dict[n] += max_distance * v
-        for u, v, d in G.edges(data=True):
-            d[weight] = original_edge_weights[(u, v)] + pi_dict[u]
+        for u, v, d in H.edges(data=True):
+            d[w_key] = original_edge_weights[(u, v)] + pi_dict[u]
         dir_ascent, k_d = direction_of_ascent()
-    nx._clear_cache(G)
+
     # k_d is no longer an individual 1-arborescence but rather a set of
     # minimal 1-arborescences at the maximum point of the polytope and should
     # be reflected as such
@@ -800,35 +924,47 @@ def held_karp_ascent(G, weight="weight"):
     # Search for a cycle within k_max. If a cycle exists, return it as the
     # solution
     for k in k_max:
-        if len([n for n in k if k.degree(n) == 2]) == G.order():
-            # Tour found
-            # TODO: this branch does not restore original_edge_weights of G!
-            return k.size(weight), k
+        if len([n for n in k if k.degree(n) == 2]) == H.order():
+            # Tour found: restore original edge weights on k before returning
+            for u, v, d in k.edges(data=True):
+                if weight is None:
+                    d.pop(w_key, None)
+                else:
+                    d[weight] = original_edge_weights[(u, v)]
+            return float(k.size(weight)), k
 
-    # Write the original edge weights back to G and every member of k_max at
-    # the maximum point. Also average the number of times that edge appears in
-    # the set of minimal 1-arborescences.
+    # Capture the Held-Karp dual bound at pi before overwriting edge weights
+    # on k_max with the unshifted original weights.
+    opt_hk = float(next(iter(k_max)).size(w_key))
+
+    # Restore original edge weights on every member of k_max at the maximum
+    # point. Also average the number of times each edge appears in the set
+    # of minimal 1-arborescences.
     x_star = {}
     size_k_max = len(k_max)
-    for u, v, d in G.edges(data=True):
+    for u, v in H.edges():
         edge_count = 0
-        d[weight] = original_edge_weights[(u, v)]
         for k in k_max:
             if (u, v) in k.edges():
                 edge_count += 1
-                k[u][v][weight] = original_edge_weights[(u, v)]
+                if weight is None:
+                    k[u][v].pop(w_key, None)
+                else:
+                    k[u][v][weight] = original_edge_weights[(u, v)]
         x_star[(u, v)] = edge_count / size_k_max
     # Now symmetrize the edges in x_star and scale them according to (5) in
     # reference [1]
     z_star = {}
-    scale_factor = (G.order() - 1) / G.order()
+    scale_factor = (H.order() - 1) / H.order()
     for u, v in x_star:
-        frequency = x_star[(u, v)] + x_star[(v, u)]
+        frequency = x_star[(u, v)] + x_star.get((v, u), 0)
         if frequency > 0:
-            z_star[(u, v)] = scale_factor * frequency
+            val = scale_factor * frequency
+            z_star[(u, v)] = val
+            z_star[(v, u)] = val
     del x_star
     # Return the optimal weight and the z dict
-    return next(k_max.__iter__()).size(weight), z_star
+    return opt_hk, z_star
 
 
 @nx._dispatchable
@@ -914,7 +1050,7 @@ def spanning_tree_distribution(G, z):
         for u, v in gamma:
             e = (u, v)
             q_e = q(e)
-            z_e = z[e]
+            z_e = z[e] if e in z else z[(e[1], e[0])]
             if q_e > (1 + EPSILON) * z_e:
                 delta = ln(
                     (q_e * (1 - (1 + EPSILON / 2) * z_e))
@@ -1029,7 +1165,7 @@ def greedy_tsp(G, weight="weight", source=None):
         source = nx.utils.arbitrary_element(G)
 
     if G.number_of_nodes() == 2:
-        neighbor = next(G.neighbors(source))
+        neighbor = next(n for n in G.neighbors(source) if n != source)
         return [source, neighbor, source]
 
     nodeset = set(G)
@@ -1240,7 +1376,7 @@ def simulated_annealing_tsp(
             raise nx.NetworkXError("G must be a complete graph.")
 
         if G.number_of_nodes() == 2:
-            neighbor = next(G.neighbors(source))
+            neighbor = next(n for n in G.neighbors(source) if n != source)
             return [source, neighbor, source]
 
     # Find the cost of initial solution
@@ -1252,7 +1388,7 @@ def simulated_annealing_tsp(
     while count <= max_iterations and temp > 0:
         count += 1
         for i in range(N_inner):
-            adj_sol = move(cycle, seed)
+            adj_sol = move(cycle.copy(), seed)
             adj_cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(adj_sol))
             delta = adj_cost - cost
             if delta <= 0:
@@ -1475,7 +1611,7 @@ def threshold_accepting_tsp(
             raise nx.NetworkXError("G must be a complete graph.")
 
         if G.number_of_nodes() == 2:
-            neighbor = list(G.neighbors(source))[0]
+            neighbor = next(n for n in G.neighbors(source) if n != source)
             return [source, neighbor, source]
 
     # Find the cost of initial solution
@@ -1488,7 +1624,7 @@ def threshold_accepting_tsp(
         count += 1
         accepted = False
         for i in range(N_inner):
-            adj_sol = move(cycle, seed)
+            adj_sol = move(cycle.copy(), seed)
             adj_cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(adj_sol))
             delta = adj_cost - cost
             if delta <= threshold:

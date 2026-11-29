@@ -304,3 +304,111 @@ def test_steiner_tree_non_terminal_leaves_multigraph_self_loop_edges():
 
     # Only the terminal nodes should be left
     assert list(G) == [4, 5, 6, 7]
+
+
+def test_steiner_tree_custom_weight_second_mst(method):
+    # Graph where the 2nd MST must break cycle 3-4-1-5-3 using custom "cost"
+    # rather than decoy "weight" (or unweighted default 1).
+    G = nx.Graph()
+    G.add_edge(0, 3, cost=7, weight=10)
+    G.add_edge(5, 3, cost=3, weight=100)
+    G.add_edge(3, 4, cost=5, weight=1)
+    G.add_edge(4, 1, cost=1, weight=100)
+    G.add_edge(1, 5, cost=3, weight=100)
+    G.add_edge(2, 3, cost=6.5, weight=10)
+    G.add_edge(6, 4, cost=10, weight=10)
+    G.add_edge(7, 5, cost=10, weight=10)
+    terms = [0, 1, 2, 6, 7]
+
+    S = steiner_tree(G, terms, weight="cost", method=method)
+    assert not S.has_edge(3, 4)
+    assert sum(d["cost"] for _, _, d in S.edges(data=True)) == pytest.approx(40.5)
+
+    # Same graph as a MultiGraph with a decoy heavy parallel edge on (3, 4)
+    MG = nx.MultiGraph()
+    for u, v, d in G.edges(data=True):
+        MG.add_edge(u, v, **d)
+    MG.add_edge(3, 4, cost=50, weight=0.1)
+    SM = steiner_tree(MG, terms, weight="cost", method=method)
+    assert not SM.has_edge(3, 4)
+    assert sum(d["cost"] for _, _, d in SM.edges(data=True)) == pytest.approx(40.5)
+
+
+def test_steiner_tree_multigraph_missing_weight_and_weight_key(method):
+    # Missing weight attribute on MultiGraph parallel edges defaults to 1.
+    G = nx.MultiGraph()
+    G.add_edge(0, 1, key=0, weight=5)
+    G.add_edge(0, 1, key=1)
+    G.add_edge(1, 2, key=0)
+    S = steiner_tree(G, [0, 2], method=method)
+    assert edges_equal(S.edges(keys=True), [(0, 1, 1), (1, 2, 0)])
+
+    # Edge key equal to the weight attribute name must not collide with AtlasView.
+    G_key = nx.MultiGraph()
+    G_key.add_edge(0, 1, key="weight", weight=2)
+    G_key.add_edge(1, 2, key="weight", weight=2)
+    S_key = steiner_tree(G_key, [0, 2], method=method)
+    assert edges_equal(S_key.edges(keys=True), [(0, 1, "weight"), (1, 2, "weight")])
+
+    # weight=None treats every edge as unweighted (weight 1).
+    G_none = nx.MultiGraph()
+    G_none.add_edge(0, 1, key=0, weight=1)
+    G_none.add_edge(1, 2, key=0, weight=1)
+    G_none.add_edge(0, 2, key=0, weight=100)
+    S_none = steiner_tree(G_none, [0, 2], weight=None, method=method)
+    assert edges_equal(S_none.edges(keys=True), [(0, 2, 0)])
+
+
+def test_steiner_tree_terminal_nodes_generator(method):
+    G = nx.path_graph(4)
+    S = steiner_tree(G, (n for n in [0, 3]), method=method)
+    assert edges_equal(S.edges(), [(0, 1), (1, 2), (2, 3)])
+
+
+def test_steiner_tree_empty_single_and_missing_terminals(method):
+    G = nx.path_graph(4)
+
+    S_empty = steiner_tree(G, [], method=method)
+    assert len(S_empty) == 0
+    assert len(S_empty.edges) == 0
+
+    S_one = steiner_tree(G, [0], method=method)
+    assert list(S_one.nodes) == [0]
+    assert len(S_one.edges) == 0
+
+    S_dup = steiner_tree(G, [0, 0], method=method)
+    assert list(S_dup.nodes) == [0]
+    assert len(S_dup.edges) == 0
+
+    G_loop = nx.Graph([(0, 0), (0, 1)])
+    S_loop = steiner_tree(G_loop, [0], method=method)
+    assert list(S_loop.nodes) == [0]
+    assert len(S_loop.edges) == 0
+
+    with pytest.raises(nx.NodeNotFound):
+        steiner_tree(G, [99], method=method)
+
+    G_disc = nx.Graph()
+    G_disc.add_edge(0, 1)
+    G_disc.add_edge(2, 3)
+    if method == "kou":
+        with pytest.raises(nx.NetworkXError):
+            steiner_tree(G_disc, [0], method=method)
+
+
+def test_steiner_tree_hidden_none_weight_edge(method):
+    # Simple graph with hidden weight=None edge
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=1)
+    G.add_edge(1, 2, weight=1)
+    G.add_edge(0, 2, weight=None)
+    S = steiner_tree(G, [0, 2], method=method)
+    assert edges_equal(S.edges(), [(0, 1), (1, 2)])
+
+    # MultiGraph with hidden weight=None parallel edge alongside finite edge
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key=0, weight=None)
+    MG.add_edge(0, 1, key=1, weight=2)
+    MG.add_edge(1, 2, key=0, weight=2)
+    SM = steiner_tree(MG, [0, 2], method=method)
+    assert edges_equal(SM.edges(keys=True), [(0, 1, 1), (1, 2, 0)])
