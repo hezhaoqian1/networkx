@@ -142,16 +142,13 @@ def edge_bfs(G, source=None, orientation=None):
             for e in G.in_edges(node, **kwds):
                 yield e + (REVERSE,)
 
-    elif orientation == "ignore":
+    else:  # orientation == "ignore"
 
         def edges_from(node):
             for e in G.edges(node, **kwds):
                 yield e + (FORWARD,)
             for e in G.in_edges(node, **kwds):
                 yield e + (REVERSE,)
-
-    else:
-        raise nx.NetworkXError("invalid orientation argument.")
 
     if directed:
         neighbors = G.successors

@@ -286,3 +286,24 @@ def test_number_of_cliques_iterables_and_edge_cases(G, cl):
     assert nx.number_of_cliques(H, nodes=(0, 0)) == 2
     assert nx.number_of_cliques(H, nodes=[(0, 0), (1, 1)]) == {(0, 0): 2, (1, 1): 2}
     assert nx.number_of_cliques(H, nodes=((0, 0), (1, 1))) == {(0, 0): 2, (1, 1): 2}
+
+
+def test_number_of_cliques_string_and_bytes_nodes():
+    G = nx.Graph([("alice", "bob")])
+    assert nx.number_of_cliques(G, nodes="alice") == 1
+    assert nx.number_of_cliques(G, nodes="charlie") == 0
+    assert nx.number_of_cliques(G, nodes=["alice", "charlie"]) == {
+        "alice": 1,
+        "charlie": 0,
+    }
+
+    H = nx.Graph([("a", "b"), ("b", "c")])
+    hcl = list(nx.find_cliques(H))
+    assert nx.number_of_cliques(H, nodes="ab") == 0
+    assert nx.number_of_cliques(H, nodes="ab", cliques=hcl) == 0
+    assert nx.number_of_cliques(H, nodes=["a", "b", "ab"]) == {"a": 1, "b": 2, "ab": 0}
+
+    B = nx.Graph([(b"a", b"b"), (b"b", b"c")])
+    assert nx.number_of_cliques(B, nodes=b"a") == 1
+    assert nx.number_of_cliques(B, nodes=b"ab") == 0
+    assert nx.number_of_cliques(B, nodes=[b"a", b"ab"]) == {b"a": 1, b"ab": 0}

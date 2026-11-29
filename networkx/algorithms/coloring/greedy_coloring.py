@@ -65,10 +65,17 @@ def strategy_smallest_last(G, colors):
     maximal independent set.
 
     """
+    adj = {}
     if G.is_directed():
-        adj = {u: (set(G._adj[u]) | set(G._pred[u])) - {u} for u in G}
+        for u in G:
+            nbrs = dict.fromkeys(itertools.chain(G._adj[u], G._pred[u]))
+            nbrs.pop(u, None)
+            adj[u] = nbrs
     else:
-        adj = {u: set(G._adj[u]) - {u} for u in G}
+        for u in G:
+            nbrs = dict.fromkeys(G._adj[u])
+            nbrs.pop(u, None)
+            adj[u] = nbrs
     result = deque()
 
     # Build initial degree list (i.e. the bucket queue data structure)
@@ -95,7 +102,7 @@ def strategy_smallest_last(G, colors):
         # Update degrees of removed node's neighbors.
         for v in adj[u]:
             degree = len(adj[v])
-            adj[v].remove(u)
+            del adj[v][u]
             degrees[degree].remove(v)
             if not degrees[degree]:  # Clean up the degree list.
                 del degrees[degree]

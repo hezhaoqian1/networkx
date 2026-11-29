@@ -99,6 +99,8 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
         w = 1 if weight is None else e.get(weight, 1)
         if callable(getattr(w, "item", None)):
             w = w.item()
+        if w is None:
+            raise nx.NetworkXError("graph has an edge with weight None.")
         if isinstance(w, bool):
             w = int(w)
         is_nan = getattr(w, "is_nan", None)

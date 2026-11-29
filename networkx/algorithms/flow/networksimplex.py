@@ -61,7 +61,12 @@ class _DataEssentialsAndFunctions:
             if e[0] == e[1]:
                 continue
             c = _normalize_number(e[-1].get(capacity, inf))
-            if not _is_nan(c) and c == 0:
+            if c is not None and not _is_nan(c) and c == 0:
+                w = _normalize_number(e[-1].get(weight, 0))
+                if w is None or _is_nan(w):
+                    raise nx.NetworkXError(f"edge {e[:-1]!r} has invalid weight {w!r}")
+                if abs(w) == inf:
+                    raise nx.NetworkXError(f"edge {e[:-1]!r} has infinite weight")
                 continue
             self.edge_sources.append(self.node_indices[e[0]])
             self.edge_targets.append(self.node_indices[e[1]])
@@ -539,31 +544,31 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
 
     inf = float("inf")
     for u, d in zip(DEAF.node_list, DEAF.node_demands):
-        if _is_nan(d):
-            raise nx.NetworkXError(f"node {u!r} has NaN demand")
+        if d is None or _is_nan(d):
+            raise nx.NetworkXError(f"node {u!r} has invalid demand {d!r}")
         if abs(d) == inf:
             raise nx.NetworkXError(f"node {u!r} has infinite demand")
     for e, w in zip(DEAF.edge_indices, DEAF.edge_weights):
-        if _is_nan(w):
-            raise nx.NetworkXError(f"edge {e!r} has NaN weight")
+        if w is None or _is_nan(w):
+            raise nx.NetworkXError(f"edge {e!r} has invalid weight {w!r}")
         if abs(w) == inf:
             raise nx.NetworkXError(f"edge {e!r} has infinite weight")
     for e, c in zip(DEAF.edge_indices, DEAF.edge_capacities):
-        if _is_nan(c):
-            raise nx.NetworkXError(f"edge {e!r} has NaN capacity")
+        if c is None or _is_nan(c):
+            raise nx.NetworkXError(f"edge {e!r} has invalid capacity {c!r}")
     if not multigraph:
         edges = nx.selfloop_edges(G, data=True)
     else:
         edges = nx.selfloop_edges(G, data=True, keys=True)
     for e in edges:
         w = _normalize_number(e[-1].get(weight, 0))
-        if _is_nan(w):
-            raise nx.NetworkXError(f"edge {e[:-1]!r} has NaN weight")
+        if w is None or _is_nan(w):
+            raise nx.NetworkXError(f"edge {e[:-1]!r} has invalid weight {w!r}")
         if abs(w) == inf:
             raise nx.NetworkXError(f"edge {e[:-1]!r} has infinite weight")
         c = _normalize_number(e[-1].get(capacity, inf))
-        if _is_nan(c):
-            raise nx.NetworkXError(f"edge {e[:-1]!r} has NaN capacity")
+        if c is None or _is_nan(c):
+            raise nx.NetworkXError(f"edge {e[:-1]!r} has invalid capacity {c!r}")
 
     ###########################################################################
     # Quick Infeasibility Detection

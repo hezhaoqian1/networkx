@@ -686,6 +686,58 @@ class TestMinCostFlow:
         with pytest.raises(nx.NetworkXNotImplemented):
             nx.max_flow_min_cost(G, 0, 1)
 
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize(
+        ("bad_weight", "cs_exc"),
+        [
+            (float("nan"), nx.NetworkXError),
+            (Decimal("NaN"), nx.NetworkXError),
+            (Decimal("sNaN"), nx.NetworkXError),
+            (float("inf"), nx.NetworkXError),
+            (float("-inf"), nx.NetworkXUnfeasible),
+            (None, nx.NetworkXError),
+        ],
+    )
+    def test_zero_capacity_edge_invalid_weight_rejected(
+        self, graph_cls, bad_weight, cs_exc
+    ):
+        G = graph_cls()
+        G.add_edge(0, 1, capacity=0, weight=bad_weight)
+        with pytest.raises(nx.NetworkXError):
+            nx.network_simplex(G)
+        with pytest.raises(cs_exc):
+            nx.capacity_scaling(G)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "demand",
+            "edge_capacity",
+            "selfloop_capacity",
+            "edge_weight",
+            "selfloop_weight",
+        ],
+    )
+    def test_none_attributes_rejected(self, graph_cls, case):
+        G = graph_cls()
+        if case == "demand":
+            G.add_node(0, demand=None)
+            G.add_node(1, demand=0)
+            G.add_edge(0, 1, capacity=1, weight=1)
+        elif case == "edge_capacity":
+            G.add_edge(0, 1, capacity=None, weight=1)
+        elif case == "selfloop_capacity":
+            G.add_edge(0, 0, capacity=None, weight=-1)
+        elif case == "edge_weight":
+            G.add_edge(0, 1, capacity=1, weight=None)
+        elif case == "selfloop_weight":
+            G.add_edge(0, 0, capacity=1, weight=None)
+
+        for solver in (nx.network_simplex, nx.capacity_scaling):
+            with pytest.raises(nx.NetworkXError):
+                solver(G)
+
 
 class TestCapacityScalingHardening:
     @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])

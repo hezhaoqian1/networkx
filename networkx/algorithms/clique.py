@@ -653,7 +653,7 @@ def number_of_cliques(G, nodes=None, cliques=None):
     if nodes is None:
         nodes = list(G.nodes())  # none, get entire graph
 
-    if nodes in G:
+    if nodes in G or isinstance(nodes, str | bytes):
         return sum(1 for c in cliques if nodes in c)
 
     try:

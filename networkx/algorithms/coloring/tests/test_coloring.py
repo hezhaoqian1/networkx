@@ -588,6 +588,46 @@ class TestColoring:
         with pytest.raises(nx.NetworkXAlgorithmError, match="self-loops"):
             nx.coloring.equitable_color(G, 4)
 
+    def test_strategy_smallest_last_preserves_insertion_order(self):
+        from collections import defaultdict, deque
+
+        def reference_smallest_last(G):
+            H = G.copy()
+            result = deque()
+            degrees = defaultdict(set)
+            lbound = float("inf")
+            for node, d in H.degree():
+                degrees[d].add(node)
+                lbound = min(lbound, d)
+            for _ in G:
+                min_degree = next(d for d in itertools.count(lbound) if d in degrees)
+                u = degrees[min_degree].pop()
+                if not degrees[min_degree]:
+                    del degrees[min_degree]
+                result.appendleft(u)
+                for v in H[u]:
+                    degree = H.degree(v)
+                    degrees[degree].remove(v)
+                    if not degrees[degree]:
+                        del degrees[degree]
+                    degrees[degree - 1].add(v)
+                H.remove_node(u)
+                lbound = min_degree - 1
+            return list(result)
+
+        G = nx.gnp_random_graph(50, 0.2, seed=42)
+        assert list(
+            nx.coloring.strategy_smallest_last(G, {})
+        ) == reference_smallest_last(G)
+
+        G_base = nx.gnp_random_graph(30, 0.25, seed=0)
+        G_rev = nx.Graph()
+        G_rev.add_nodes_from(G_base.nodes())
+        G_rev.add_edges_from(reversed(list(G_base.edges())))
+        assert list(
+            nx.coloring.strategy_smallest_last(G_rev, {})
+        ) == reference_smallest_last(G_rev)
+
 
 #  ############################  Utility functions ############################
 def verify_coloring(graph, coloring):

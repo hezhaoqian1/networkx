@@ -169,7 +169,15 @@ def test_weight_none_and_zero_weights():
     G_zero.add_edge(0, 2, weight=0)
     _test_stoer_wagner(G_zero, 0)
 
-    G_none_val = nx.Graph()
-    G_none_val.add_edge(0, 1, weight=None)
-    with pytest.raises(TypeError):
+    G_none_single = nx.Graph()
+    G_none_single.add_edge(0, 1, weight=None)
+    with pytest.raises(nx.NetworkXError, match="None"):
+        nx.stoer_wagner(G_none_single)
+
+    G_none_val = nx.Graph([(0, 1, {"weight": None}), (1, 2, {"weight": 2})])
+    with pytest.raises(nx.NetworkXError, match="None"):
         nx.stoer_wagner(G_none_val)
+    for heap in (nx.utils.BinaryHeap, nx.utils.PairingHeap):
+        cut_value, partition = nx.stoer_wagner(G_none_val, weight=None, heap=heap)
+        assert cut_value == 1
+        assert set(chain.from_iterable(partition)) == {0, 1, 2}
