@@ -527,7 +527,7 @@ def _unpack_available_edges(avail, weight=None, G=None):
 MetaEdge = namedtuple("MetaEdge", ("meta_uv", "uv", "w"))
 
 
-def _lightest_meta_edges(mapping, avail_uv, avail_w):
+def _lightest_meta_edges(mapping, avail_uv, avail_w, node_pos=None):
     """Maps available edges in the original graph to edges in the metagraph.
 
     Parameters
@@ -572,7 +572,20 @@ def _lightest_meta_edges(mapping, avail_uv, avail_w):
         # Ignore available edges within the same meta-node
         if mu != mv:
             # Choose the lightest available edge belonging to each meta-edge
-            w, u, v = min(choices_wuv, key=lambda x: x[0])
+            try:
+                w, u, v = min(choices_wuv)
+            except TypeError:
+                if node_pos is not None:
+                    w, u, v = min(
+                        choices_wuv,
+                        key=lambda item: (
+                            item[0],
+                            node_pos[item[1]],
+                            node_pos[item[2]],
+                        ),
+                    )
+                else:
+                    w, u, v = min(choices_wuv, key=lambda item: item[0])
             yield MetaEdge((mu, mv), (u, v), w)
 
 
@@ -671,7 +684,10 @@ def weighted_one_edge_augmentation(G, avail, weight=None, partial=False):
     C = collapse(G, nx.connected_components(G))
     mapping = C.graph["mapping"]
     # Assign each available edge to an edge in the metagraph
-    candidate_mapping = _lightest_meta_edges(mapping, avail_uv, avail_w)
+    node_pos = {n: i for i, n in enumerate(G)}
+    candidate_mapping = _lightest_meta_edges(
+        mapping, avail_uv, avail_w, node_pos=node_pos
+    )
     # nx.set_edge_attributes(C, name='weight', values=0)
     C.add_edges_from(
         (mu, mv, {"weight": w, "generator": uv})
@@ -827,7 +843,15 @@ def unconstrained_bridge_augmentation(G):
     for k, v in C.graph["mapping"].items():
         inverse[v].append(k)
     # sort so we choose minimum degree nodes first
-    inverse = {mu: sorted(mapped, key=G.degree) for mu, mapped in inverse.items()}
+    node_pos = {n: i for i, n in enumerate(G)}
+
+    def _sort_mapped(mapped):
+        try:
+            return sorted(mapped, key=lambda u: (G.degree(u), u))
+        except TypeError:
+            return sorted(mapped, key=lambda u: (G.degree(u), node_pos[u]))
+
+    inverse = {mu: _sort_mapped(mapped) for mu, mapped in inverse.items()}
 
     # For each meta-edge, map back to an arbitrary pair in the original graph
     G2 = G.copy()
@@ -931,9 +955,12 @@ def weighted_bridge_augmentation(G, avail, weight=None):
     # Use the meta graph to shrink avail to a small feasible subset
     mapping = C.graph["mapping"]
     # Choose the minimum weight feasible edge in each group
+    node_pos = {n: i for i, n in enumerate(H)}
     meta_to_wuv = {
         (mu, mv): (w, uv)
-        for (mu, mv), uv, w in _lightest_meta_edges(mapping, avail_uv, avail_w)
+        for (mu, mv), uv, w in _lightest_meta_edges(
+            mapping, avail_uv, avail_w, node_pos=node_pos
+        )
     }
 
     # Mapping of terms from (Khuller and Thurimella):
@@ -1230,7 +1257,19 @@ def greedy_k_edge_augmentation(G, k, avail=None, weight=None, seed=None):
 
     # Greedy: order lightest edges. Use degree sum to tie-break
     tiebreaker = [sum(map(G.degree, uv)) for uv in avail_uv]
-    avail_wduv = sorted(zip(avail_w, tiebreaker, avail_uv), key=lambda x: (x[0], x[1]))
+    try:
+        avail_wduv = sorted(zip(avail_w, tiebreaker, avail_uv))
+    except TypeError:
+        node_pos = {n: i for i, n in enumerate(G)}
+        avail_wduv = sorted(
+            zip(avail_w, tiebreaker, avail_uv),
+            key=lambda item: (
+                item[0],
+                item[1],
+                node_pos[item[2][0]],
+                node_pos[item[2][1]],
+            ),
+        )
     avail_uv = [uv for w, d, uv in avail_wduv]
 
     # Incrementally add edges in until we are k-connected

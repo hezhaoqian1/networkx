@@ -7,9 +7,12 @@ import pytest
 import networkx as nx
 from networkx.algorithms.connectivity import k_edge_augmentation
 from networkx.algorithms.connectivity.edge_augmentation import (
+    MetaEdge,
+    _lightest_meta_edges,
     _unpack_available_edges,
     collapse,
     complement_edges,
+    greedy_k_edge_augmentation,
     is_k_edge_connected,
     is_locally_k_edge_connected,
     weighted_bridge_augmentation,
@@ -601,3 +604,58 @@ def test_avail_selfloops_duplicates_and_nan():
             _unpack_available_edges([(0, 2, nan_val)], G=G)
         with pytest.raises(ValueError, match="NaN"):
             list(k_edge_augmentation(G, k=3, avail=[(0, 2, nan_val)]))
+
+
+def test_unconstrained_bridge_augmentation_deterministic_tie_breaking():
+    # Comparable nodes sort by (degree, node) rather than set hash order
+    # (in CPython {-1, 0, 1} iterates as 0, 1, -1).
+    G_neg = nx.Graph([(-1, 0), (0, 1), (1, -1)])
+    G_neg.add_node(4)
+    assert list(k_edge_augmentation(G_neg, k=2)) == [(4, -1), (0, 4)]
+
+    # Non-comparable nodes tie-break deterministically in G insertion order.
+    G_nc1 = nx.Graph()
+    G_nc1.add_nodes_from([0, "a", "b", "c"])
+    G_nc1.add_edges_from([(0, "a"), ("a", "b"), ("b", 0)])
+    assert list(k_edge_augmentation(G_nc1, k=2)) == [("c", 0), ("a", "c")]
+
+    G_nc2 = nx.Graph()
+    G_nc2.add_nodes_from(["b", "a", 0, "c"])
+    G_nc2.add_edges_from([(0, "a"), ("a", "b"), ("b", 0)])
+    assert list(k_edge_augmentation(G_nc2, k=2)) == [("c", "b"), ("a", "c")]
+
+
+def test_lightest_meta_edges_deterministic_tie_breaking():
+    # Comparable nodes break equal-weight ties lexicographically by (u, v).
+    mapping = {0: 0, 1: 0, 2: 1, 3: 1}
+    meta_edges = list(
+        _lightest_meta_edges(mapping, avail_uv=[(1, 3), (0, 2)], avail_w=[1, 1])
+    )
+    assert meta_edges == [MetaEdge((0, 1), (0, 2), 1)]
+
+    # Non-comparable nodes tie-break deterministically in G insertion order.
+    G_nc = nx.Graph()
+    G_nc.add_nodes_from([0, "a", "b", "c"])
+    G_nc.add_edges_from([(0, "a"), ("b", "c")])
+    avail_rev = [("a", "c", 1), (0, "b", 1)]
+    assert list(k_edge_augmentation(G_nc, k=1, avail=avail_rev)) == [(0, "b")]
+
+
+def test_greedy_k_edge_augmentation_deterministic_tie_breaking():
+    # Equal weight & degree-sum ties break lexicographically by (u, v).
+    G_greedy = nx.Graph([(0, 1), (2, 3)])
+    assert list(
+        greedy_k_edge_augmentation(G_greedy, k=1, avail=[(1, 3, 1), (0, 2, 1)], seed=0)
+    ) == [(0, 2)]
+    assert list(
+        greedy_k_edge_augmentation(G_greedy, k=1, avail={(1, 3, 1), (0, 2, 1)}, seed=0)
+    ) == [(0, 2)]
+
+    # Non-comparable nodes tie-break deterministically in G insertion order.
+    G_nc = nx.Graph()
+    G_nc.add_nodes_from([0, "a", "b", "c"])
+    G_nc.add_edges_from([(0, "a"), ("b", "c")])
+    avail_rev = [("a", "c", 1), (0, "b", 1)]
+    assert list(greedy_k_edge_augmentation(G_nc, k=1, avail=avail_rev, seed=0)) == [
+        (0, "b")
+    ]

@@ -1914,3 +1914,106 @@ def test_floyd_warshall_numpy_none_weight_hidden_parity():
     A_mix = nx.floyd_warshall_numpy(G_mix, nodelist=[0, 1, 2])
     assert A_mix[0, 2] == 2.0
     assert np.isnan(A_mix[2, 0])
+
+
+def test_floyd_warshall_numpy_weight_none_hidden_attr_parity():
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph()
+    G.add_edge(0, 1)
+    G[0][1][None] = None
+    A = nx.floyd_warshall_numpy(G, nodelist=[0, 1], weight=None)
+    fw = nx.floyd_warshall(G, weight=None)
+    assert A[0, 1] == np.inf
+    assert A[0, 1] == fw[0][1]
+
+    G_detour = nx.DiGraph([(0, 1), (0, 2), (2, 1)])
+    G_detour[0][1][None] = None
+    A_det = nx.floyd_warshall_numpy(G_detour, nodelist=[0, 1, 2], weight=None)
+    fw_det = nx.floyd_warshall(G_detour, weight=None)
+    assert A_det[0, 1] == 2.0
+    assert A_det[0, 1] == fw_det[0][1]
+
+    U = nx.Graph([(0, 1), (0, 2), (2, 1)])
+    U[0][1][None] = None
+    AU = nx.floyd_warshall_numpy(U, nodelist=[2, 0, 1], weight=None)
+    fw_u = nx.floyd_warshall(U, weight=None)
+    assert AU[1, 2] == 2.0
+    assert AU[2, 1] == 2.0
+    assert AU[1, 2] == fw_u[0][1]
+
+    U_only = nx.Graph([(0, 1)])
+    U_only[0][1][None] = None
+    AU_only = nx.floyd_warshall_numpy(U_only, nodelist=[0, 1], weight=None)
+    assert AU_only[0, 1] == np.inf
+    assert AU_only[1, 0] == np.inf
+
+    G_nan = nx.DiGraph([(0, 1)])
+    G_nan[0][1][None] = float("nan")
+    assert np.isnan(nx.floyd_warshall_numpy(G_nan, nodelist=[0, 1], weight=None)[0, 1])
+
+
+def test_floyd_warshall_numpy_weight_none_overflow_fallback_hidden_attr():
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph([(0, 1), (1, 2)])
+    G[0][1][None] = 10**400
+    G[1][2][None] = None
+    A = nx.floyd_warshall_numpy(G, nodelist=[0, 1, 2], weight=None)
+    fw = nx.floyd_warshall(G, weight=None)
+    assert A[0, 1] == np.inf
+    assert A[1, 2] == np.inf
+    assert A[0, 2] == np.inf
+    assert A[1, 2] == fw[1][2]
+    assert A[0, 2] == fw[0][2]
+
+    MG = nx.MultiDiGraph()
+    MG.add_edge(0, 1)
+    MG.add_edge(1, 2)
+    MG[0][1][0][None] = 10**400
+    MG[1][2][0][None] = None
+    AM = nx.floyd_warshall_numpy(MG, nodelist=[0, 1, 2], weight=None)
+    fw_m = nx.floyd_warshall(MG, weight=None)
+    assert AM[0, 1] == np.inf
+    assert AM[1, 2] == np.inf
+    assert AM[0, 2] == np.inf
+    assert AM[1, 2] == fw_m[1][2]
+    assert AM[0, 2] == fw_m[0][2]
+
+
+def test_floyd_warshall_numpy_weight_none_float_drift_false_neg_cycle():
+    np = pytest.importorskip("numpy")
+
+    G_dec = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+    G_dec[0][1][None] = Decimal("-0.1")
+    G_dec[1][2][None] = Decimal("-0.2")
+    G_dec[2][0][None] = Decimal("0.3")
+    A_dec = nx.floyd_warshall_numpy(G_dec, nodelist=[0, 1, 2], weight=None)
+    fw_dec = nx.floyd_warshall(G_dec, weight=None)
+    assert np.all(np.diag(A_dec) == 0)
+    for u in range(3):
+        for v in range(3):
+            assert A_dec[u, v] == float(fw_dec[u][v])
+
+    G_flt = nx.DiGraph([(0, 1), (1, 2), (2, 3), (3, 0)])
+    G_flt[0][1][None] = 1e-16
+    G_flt[1][2][None] = 1.0
+    G_flt[2][3][None] = -1.0
+    G_flt[3][0][None] = -5e-17
+    A_flt = nx.floyd_warshall_numpy(G_flt, nodelist=[0, 1, 2, 3], weight=None)
+    fw_flt = nx.floyd_warshall(G_flt, weight=None)
+    assert np.all(np.diag(A_flt) == 0)
+    assert A_flt[0, 3] == fw_flt[0][3]
+
+
+def test_floyd_warshall_numpy_weight_none_overflowing_finite_weight():
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph([(0, 1), (1, 2), (2, 3)])
+    G[0][1][None] = 1e308
+    G[1][2][None] = 1e308
+    G[2][3][None] = -1e308
+    A = nx.floyd_warshall_numpy(G, nodelist=[0, 1, 2, 3], weight=None)
+    fw = nx.floyd_warshall(G, weight=None)
+    assert A[0, 3] == 1e308
+    assert A[0, 3] == fw[0][3]

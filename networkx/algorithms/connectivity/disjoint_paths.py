@@ -1,5 +1,6 @@
 """Flow based node and edge disjoint paths."""
 
+from collections import OrderedDict
 from itertools import filterfalse as _filterfalse
 
 import networkx as nx
@@ -200,19 +201,24 @@ def edge_disjoint_paths(
 
     # Positive flow edges in the residual network form the edge disjoint paths
     # between source and target.
-    flow_dict = {}
+    src_nbrs = OrderedDict()
+    flow_dict = {s: src_nbrs}
     for u, v, d in R.edges(data=True):
         f = d["flow"]
         if f > 0:
-            flow_dict.setdefault(u, {})[v] = f
+            nbrs = flow_dict.get(u)
+            if nbrs is None:
+                nbrs = {}
+                flow_dict[u] = nbrs
+            nbrs[v] = f
 
     # Rebuild the edge disjoint paths from the flow dictionary.
     paths_found = 0
-    while paths_found < cutoff and flow_dict.get(s):
-        v = next(iter(flow_dict[s]))
-        flow_dict[s][v] -= 1
-        if flow_dict[s][v] == 0:
-            del flow_dict[s][v]
+    while paths_found < cutoff and src_nbrs:
+        v, f = src_nbrs.popitem(last=False)
+        if f > 1:
+            src_nbrs[v] = f - 1
+            src_nbrs.move_to_end(v, last=False)
         path = [s]
         if v == t:
             path.append(v)
@@ -232,10 +238,9 @@ def edge_disjoint_paths(
             nbrs = flow_dict.get(u)
             if not nbrs:
                 break
-            nxt = next(reversed(nbrs))
-            nbrs[nxt] -= 1
-            if nbrs[nxt] == 0:
-                del nbrs[nxt]
+            nxt, f = nbrs.popitem()
+            if f > 1:
+                nbrs[nxt] = f - 1
             u = nxt
         else:
             path.append(t)

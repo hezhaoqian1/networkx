@@ -1070,6 +1070,44 @@ def test_dag_longest_path_numpy_int_and_bool():
     assert nx.dag_longest_path_length(MG) == 240
 
 
+def test_dag_longest_path_numpy_float64_promotion_no_warning():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.float64("inf")}),
+            (1, 2, {"weight": np.float64("-inf")}),
+            (0, 2, {"weight": np.float64(3.0)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert nx.dag_longest_path(G) == [0, 1]
+        res_inf = nx.dag_longest_path_length(G)
+    assert res_inf == float("inf")
+    assert type(res_inf) is float
+
+    G_fin = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.float64(1.5)}),
+            (1, 2, {"weight": np.float64(2.5)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert nx.dag_longest_path(G_fin) == [0, 1, 2]
+        res_fin = nx.dag_longest_path_length(G_fin)
+    assert res_fin == 4.0
+    assert type(res_fin) is float
+
+    # Python bool weights continue to work cleanly alongside np.bool_.
+    G_pybool = nx.DiGraph([(0, 1, {"weight": True}), (1, 2, {"weight": True})])
+    assert nx.dag_longest_path(G_pybool) == [0, 1, 2]
+    assert nx.dag_longest_path_length(G_pybool) == 2
+
+
 def test_transitive_reduction_multidigraph_and_edge_cases():
     import tracemalloc
 

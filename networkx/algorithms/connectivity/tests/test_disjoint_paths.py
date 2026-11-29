@@ -329,3 +329,50 @@ def test_edge_disjoint_paths_lifo_tie_breaking_and_aux_order():
         nx.Graph([(0, 1), (2, 1), (2, 0)])
     )
     assert list(H[2]) == [0, 1]
+
+
+def test_edge_disjoint_paths_hub_order_multigraph_and_circulation():
+    # Verify exact FIFO at source and LIFO at inner hub on a degree-50 hub graph.
+    d = 50
+    G = nx.DiGraph()
+    for i in range(d):
+        G.add_edge("s", f"a{i}")
+        G.add_edge(f"a{i}", "h")
+    for i in range(d):
+        G.add_edge("h", f"b{i}")
+        G.add_edge(f"b{i}", "t")
+    paths = list(nx.edge_disjoint_paths(G, "s", "t"))
+    assert paths == [["s", f"a{i}", "h", f"b{d - 1 - i}", "t"] for i in range(d)]
+
+    # Verify MultiGraph parallel edges (flow > 1) preserve FIFO at s and LIFO at h.
+    MG = nx.MultiDiGraph(
+        [("s", "a")] * 2
+        + [("s", "b")] * 3
+        + [("a", "h")] * 2
+        + [("b", "h")] * 3
+        + [("h", "c")] * 2
+        + [("h", "d")] * 3
+        + [("c", "t")] * 2
+        + [("d", "t")] * 3
+    )
+    expected_mg = [
+        ["s", "a", "h", "d", "t"],
+        ["s", "a", "h", "d", "t"],
+        ["s", "b", "h", "d", "t"],
+        ["s", "b", "h", "c", "t"],
+        ["s", "b", "h", "c", "t"],
+    ]
+    assert list(nx.edge_disjoint_paths(MG, "s", "t")) == expected_mg
+    assert list(nx.edge_disjoint_paths(MG, "s", "t", cutoff=3)) == expected_mg[:3]
+
+    # Verify circulation returning to s stays synchronized with outer FIFO draining.
+    G_circ = nx.DiGraph([("s", "a"), ("a", "s"), ("s", "b"), ("b", "t")])
+    R = nx.DiGraph(flow_value=1)
+    R.add_edge("s", "a", capacity=1, flow=1)
+    R.add_edge("a", "s", capacity=1, flow=1)
+    R.add_edge("s", "b", capacity=1, flow=1)
+    R.add_edge("b", "t", capacity=1, flow=1)
+    circ_paths = list(
+        nx.edge_disjoint_paths(G_circ, "s", "t", flow_func=lambda *a, **kw: R)
+    )
+    assert circ_paths == [["s", "b", "t"]]

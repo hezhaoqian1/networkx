@@ -1098,7 +1098,7 @@ def _is_nan(x):
 def _promote_weight(w):
     if w is None:
         return None
-    if not isinstance(w, int | float):
+    if type(w) not in (int, float):
         item = getattr(w, "item", None)
         if callable(item):
             w = item()

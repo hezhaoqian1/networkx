@@ -42,8 +42,6 @@ def _has_inexact_or_large_int_weight(G, weight):
     since any simple path or cycle of at most ``len(G)`` edges with smaller
     integer weights sums exactly in IEEE-754 ``float64``.
     """
-    if weight is None:
-        return False
     max_safe_int = _MAX_EXACT_FLOAT_INT // max(len(G), 1)
     if G.is_multigraph():
         for _, nbrs in G._adj.items():
@@ -111,8 +109,6 @@ def _multigraph_min_ignore_nan(ws, nonedge=math.inf):
 
 def _floyd_numpy_weight(G, weight):
     """Return a weight function for ``floyd_warshall_numpy`` exact fallbacks."""
-    if weight is None:
-        return lambda u, v, d: 1
     if G.is_multigraph():
 
         def _wrapped_multi(u, v, d):
@@ -166,8 +162,6 @@ def _is_overflowing_finite_weight(w, max_safe_float, max_safe_int):
 
 def _has_overflowing_finite_weight(G, weight):
     """Return True if any non-self-loop edge has a finite weight that can overflow float64."""
-    if weight is None:
-        return False
     n = max(len(G), 1)
     max_safe_float = sys.float_info.max / (2 * n)
     max_safe_int = int(sys.float_info.max) // (2 * n)
@@ -754,7 +748,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             dtype=float,
         )
     has_nan = bool(np.any(np.isnan(A)))
-    if has_nan and weight is not None and not G.is_multigraph():
+    if has_nan and not G.is_multigraph():
         nodes = list(G) if nodelist is None else nodelist
         idx = {u: i for i, u in enumerate(nodes)}
         for u, nbrs in G._adj.items():
