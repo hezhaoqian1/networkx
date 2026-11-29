@@ -19,7 +19,12 @@ from networkx.algorithms.flow import (
     preflow_push,
     shortest_augmenting_path,
 )
-from networkx.algorithms.flow.utils import _augment_residual_edge, _capacity_function
+from networkx.algorithms.flow.utils import (
+    _add_sub_residual,
+    _augment_residual_edge,
+    _capacity_function,
+    _lt_residual,
+)
 
 flow_funcs = {
     boykov_kolmogorov,
@@ -1741,6 +1746,658 @@ def test_flow_float_saturation_antiparallel_large_int_conservation(
     assert sum(_exact_fraction(fd[u]["t"]) for u in G.predecessors("t")) == Fraction(
         big + 1
     )
+
+
+def _assert_preflow_push_float_invariants(G, s, t, expected_value, **kwargs):
+    R = preflow_push(G, s, t, **kwargs)
+    assert R.graph["flow_value"] == pytest.approx(expected_value, rel=0, abs=1e-12)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+    for node in R:
+        if node not in (s, t):
+            assert R.nodes[node]["excess"] == 0
+
+    flow_val_pub, flow_dict = nx.maximum_flow(G, s, t, flow_func=preflow_push, **kwargs)
+    assert flow_val_pub == pytest.approx(expected_value, rel=0, abs=1e-12)
+    for u, nbrs in flow_dict.items():
+        for v, f in nbrs.items():
+            assert 0 <= f <= G[u][v]["capacity"]
+    for node in G:
+        if node in (s, t):
+            continue
+        outflow = sum(flow_dict[node].values())
+        inflow = sum(flow_dict[u].get(node, 0) for u in G)
+        assert outflow == pytest.approx(inflow, rel=0, abs=1e-12)
+    return R
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_preflow_push_float_capacity_overshoot(graph_cls):
+    G = graph_cls(
+        [
+            ("s", "a", {"capacity": 0.45}),
+            ("a", "t", {"capacity": 0.15}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 1.0}),
+        ]
+    )
+    _assert_preflow_push_float_invariants(G, "s", "t", expected_value=0.45)
+
+
+def test_preflow_push_float_opposite_sign_overshoot_and_undershoot():
+    # Opposite-sign +1 ULP overshoot on ("b", "a"): -0.1 + (0.3 - (-0.1)) > 0.3.
+    G_over = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.1}),
+            ("a", "b", {"capacity": 0.1}),
+            ("b", "t", {"capacity": 0.1}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.3}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    R_over = _assert_preflow_push_float_invariants(G_over, "s", "t", expected_value=0.5)
+    assert R_over["b"]["a"]["flow"] == R_over["b"]["a"]["capacity"]
+
+    # Opposite-sign -1 ULP undershoot on ("b", "a"): -0.6 + (0.1 - (-0.6)) < 0.1.
+    G_under = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.6}),
+            ("a", "b", {"capacity": 0.6}),
+            ("b", "t", {"capacity": 0.6}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 0.1}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    R_under = _assert_preflow_push_float_invariants(
+        G_under, "s", "t", expected_value=1.3
+    )
+    assert R_under["b"]["a"]["flow"] == R_under["b"]["a"]["capacity"]
+
+    # Extreme +11% relative overshoot on ("b", "a") with capacity 1e-16:
+    # -0.9 + (1e-16 - (-0.9)) == 1.1102230246251565e-16 > 1e-16.
+    G_extreme = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.9}),
+            ("a", "b", {"capacity": 0.9}),
+            ("b", "t", {"capacity": 0.9}),
+            ("s", "x", {"capacity": 1.0}),
+            ("x", "b", {"capacity": 1.0}),
+            ("b", "a", {"capacity": 1e-16}),
+            ("a", "y", {"capacity": 1.0}),
+            ("y", "t", {"capacity": 1.0}),
+        ]
+    )
+    R_extreme = _assert_preflow_push_float_invariants(
+        G_extreme, "s", "t", expected_value=1.8
+    )
+    assert R_extreme["b"]["a"]["flow"] == R_extreme["b"]["a"]["capacity"]
+
+
+def test_preflow_push_stranded_float_excess_relabel_empty():
+    # 0.1 + 0.2 + 0.3 == 0.6000000000000001; pushing 1e-18 to t leaves stranded
+    # excess at u after returning 0.1, 0.2, 0.3, exhausting all residual edges.
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.1}),
+            ("s", "b", {"capacity": 0.2}),
+            ("s", "c", {"capacity": 0.3}),
+            ("a", "u", {"capacity": 0.1}),
+            ("b", "u", {"capacity": 0.2}),
+            ("c", "u", {"capacity": 0.3}),
+            ("u", "t", {"capacity": 1e-18}),
+        ]
+    )
+    R = _assert_preflow_push_float_invariants(G, "s", "t", expected_value=1e-18)
+    assert R.graph["flow_value"] == 1e-18
+
+
+def test_preflow_push_stranded_float_excess_phase2_height_bound():
+    # Without global relabeling, stranded excess bouncing between u and x must
+    # deactivate instead of indexing levels[2 * n] (IndexError).
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 0.1}),
+            ("s", "b", {"capacity": 0.2}),
+            ("a", "u", {"capacity": 0.1}),
+            ("b", "u", {"capacity": 0.2}),
+            ("u", "x", {"capacity": 1.0}),
+            ("x", "t", {"capacity": 1e-18}),
+        ]
+    )
+    R = _assert_preflow_push_float_invariants(
+        G, "s", "t", expected_value=1e-18, global_relabel_freq=None
+    )
+    assert R.graph["flow_value"] == 1e-18
+
+
+def test_preflow_push_stranded_float_excess_global_relabel_unreachable_sink():
+    # Float absorption of 1e-18 at b causes b->a to saturate during Phase 2
+    # before global_relabel(False), making t unreachable from s (KeyError: 't').
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 1e-18}),
+        ]
+    )
+    G.add_nodes_from(["p", "q"])
+    R = _assert_preflow_push_float_invariants(G, "s", "t", expected_value=1e-18)
+    assert R.graph["flow_value"] == 1e-18
+
+
+@pytest.mark.parametrize("big_cap", [(1 << 54) + 3, 1 << 54])
+def test_preflow_push_mixed_large_int_and_float_exact_conservation(big_cap):
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big_cap}),
+            ("a", "t", {"capacity": 0.5}),
+        ]
+    )
+    R = preflow_push(G, "s", "t")
+    assert R.graph["flow_value"] == 0.5
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+    assert R.nodes["a"]["excess"] == 0
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(1, 2)
+    assert _exact_fraction(fd["a"]["t"]) == Fraction(1, 2)
+
+    # Multi-step excess subtraction must keep >2**53 exactness across pushes.
+    G_multi = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big_cap + 4}),
+            ("a", "t1", {"capacity": 4.0}),
+            ("a", "t2", {"capacity": 0.5}),
+            ("t1", "t", {"capacity": 10.0}),
+            ("t2", "t", {"capacity": 10.0}),
+        ]
+    )
+    R_multi = preflow_push(G_multi, "s", "t")
+    assert R_multi.graph["flow_value"] == 4.5
+    fd_multi = build_flow_dict(G_multi, R_multi)
+    assert _exact_fraction(fd_multi["s"]["a"]) == Fraction(9, 2)
+    assert _exact_fraction(fd_multi["a"]["t1"]) + _exact_fraction(
+        fd_multi["a"]["t2"]
+    ) == Fraction(9, 2)
+
+
+def test_preflow_push_multitype_numpy_decimal_fraction():
+    # Decimal reverse-cancel and mixed int/Decimal preserve Decimal.
+    G_dec = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Decimal("0.5")}),
+            ("a", "b", {"capacity": Decimal("1.0")}),
+            ("b", "t", {"capacity": Decimal("0.5")}),
+            ("s", "x", {"capacity": Decimal("0.5")}),
+            ("x", "b", {"capacity": Decimal("0.5")}),
+            ("a", "y", {"capacity": Decimal("0.5")}),
+            ("y", "t", {"capacity": Decimal("0.5")}),
+        ]
+    )
+    R_dec = preflow_push(G_dec, "s", "t")
+    assert R_dec.graph["flow_value"] == Decimal("1.0")
+    assert type(R_dec.graph["flow_value"]) is Decimal
+    assert type(R_dec["a"]["b"]["flow"]) is Decimal
+    assert type(R_dec["b"]["a"]["flow"]) is Decimal
+
+    G_frac = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Fraction(1, 2)}),
+            ("a", "b", {"capacity": Fraction(1, 1)}),
+            ("b", "t", {"capacity": Fraction(1, 2)}),
+            ("s", "x", {"capacity": Fraction(1, 2)}),
+            ("x", "b", {"capacity": Fraction(1, 2)}),
+            ("a", "y", {"capacity": Fraction(1, 2)}),
+            ("y", "t", {"capacity": Fraction(1, 2)}),
+        ]
+    )
+    R_frac = preflow_push(G_frac, "s", "t")
+    assert R_frac.graph["flow_value"] == Fraction(1, 1)
+    assert type(R_frac.graph["flow_value"]) is Fraction
+    assert type(R_frac["a"]["b"]["flow"]) is Fraction
+    assert type(R_frac["b"]["a"]["flow"]) is Fraction
+
+    np = pytest.importorskip("numpy")
+
+    # np.uint8 undirected & antiparallel cancellation without overflow warnings.
+    G_u8 = nx.Graph(
+        [
+            ("s", "a", {"capacity": np.uint8(3)}),
+            ("a", "b", {"capacity": np.uint8(5)}),
+            ("b", "t", {"capacity": np.uint8(3)}),
+            ("s", "x", {"capacity": np.uint8(3)}),
+            ("x", "b", {"capacity": np.uint8(3)}),
+            ("a", "y", {"capacity": np.uint8(3)}),
+            ("y", "t", {"capacity": np.uint8(3)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_u8 = preflow_push(G_u8, "s", "t")
+    assert R_u8.graph["flow_value"] == 6
+
+    # np.int8 excess sum > 127 (both built and prebuilt residual) without overflow.
+    G_i8 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.int8(100)}),
+            ("s", "b", {"capacity": np.int8(100)}),
+            ("a", "c", {"capacity": np.int8(100)}),
+            ("b", "c", {"capacity": np.int8(100)}),
+            ("c", "t", {"capacity": np.int8(120)}),
+        ]
+    )
+    R_i8_raw = nx.DiGraph()
+    for u, v, d in G_i8.edges(data=True):
+        R_i8_raw.add_edge(u, v, capacity=d["capacity"])
+        R_i8_raw.add_edge(v, u, capacity=np.int8(0))
+    R_i8_raw.graph["inf"] = 1000
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_i8 = preflow_push(G_i8, "s", "t")
+        R_i8_pre = preflow_push(G_i8, "s", "t", residual=R_i8_raw)
+    assert R_i8.graph["flow_value"] == 120
+    assert R_i8_pre.graph["flow_value"] == 120
+
+    # np.int64 > 2**53 preserves exact precision and dtype.
+    big_i64 = np.int64((1 << 55) + 1)
+    G_i64 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big_i64}),
+            ("a", "b", {"capacity": np.int64(2) * big_i64}),
+            ("b", "t", {"capacity": big_i64}),
+            ("s", "x", {"capacity": big_i64}),
+            ("x", "b", {"capacity": big_i64}),
+            ("a", "y", {"capacity": big_i64}),
+            ("y", "t", {"capacity": big_i64}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_i64 = preflow_push(G_i64, "s", "t")
+    assert R_i64.graph["flow_value"] == np.int64(2) * big_i64
+    assert type(R_i64.graph["flow_value"]) is np.int64
+    assert type(R_i64["a"]["b"]["flow"]) is np.int64
+
+    # np.int64 > 2**53 mixed with float 0.5 preserves exact conservation.
+    G_i64_flt = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big_i64}),
+            ("a", "t", {"capacity": 0.5}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_i64_flt = preflow_push(G_i64_flt, "s", "t")
+    assert R_i64_flt.graph["flow_value"] == 0.5
+    fd_i64_flt = build_flow_dict(G_i64_flt, R_i64_flt)
+    assert _exact_fraction(fd_i64_flt["s"]["a"]) == Fraction(1, 2)
+    assert _exact_fraction(fd_i64_flt["a"]["t"]) == Fraction(1, 2)
+
+    # np.float32 mixed with large int > 2**24 preserves exactness.
+    big_25 = (1 << 25) + 3
+    G_f32 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big_25}),
+            ("a", "t", {"capacity": np.float32(0.5)}),
+            ("a", "b", {"capacity": 1 << 25}),
+            ("b", "t", {"capacity": 1 << 25}),
+            ("a", "c", {"capacity": np.float32(10.0)}),
+            ("c", "t", {"capacity": np.float32(10.0)}),
+        ]
+    )
+    R_f32_raw = nx.DiGraph()
+    for u, v, d in G_f32.edges(data=True):
+        R_f32_raw.add_edge(u, v, capacity=d["capacity"])
+        R_f32_raw.add_edge(v, u, capacity=0)
+    R_f32_raw.graph["inf"] = 3 * (big_25 + (1 << 25) + 21)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_f32 = preflow_push(G_f32, "s", "t")
+        R_f32_pre = preflow_push(G_f32, "s", "t", residual=R_f32_raw)
+    for R_cur in (R_f32, R_f32_pre):
+        assert R_cur.graph["flow_value"] == big_25
+        fd_cur = build_flow_dict(G_f32, R_cur)
+        assert _exact_fraction(fd_cur["s"]["a"]) == Fraction(big_25)
+        assert _exact_fraction(fd_cur["a"]["c"]) == Fraction(5, 2)
+
+
+def test_preflow_push_prebuilt_residual_narrow_float_comparison():
+    np = pytest.importorskip("numpy")
+
+    # Prebuilt residual mixing int > narrow-float exact int limit with exact
+    # power-of-two narrow float capacity must not over-push via lossy min().
+    for limit_bits, dtype in ((24, np.float32), (11, np.float16)):
+        cap_f = dtype(1 << limit_bits)
+        cap_i = (1 << limit_bits) + 1
+        G = nx.DiGraph(
+            [("s", "a", {"capacity": cap_i}), ("a", "t", {"capacity": cap_f})]
+        )
+        R_raw = nx.DiGraph()
+        for u, v, d in G.edges(data=True):
+            R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+            R_raw.add_edge(v, u, capacity=0, flow=0)
+        R_raw.graph["inf"] = 1 << (limit_bits + 2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R = preflow_push(G, "s", "t", residual=R_raw)
+        assert R.graph["flow_value"] == (1 << limit_bits)
+        assert R["a"]["t"]["flow"] == cap_f
+        assert R["s"]["a"]["flow"] == (1 << limit_bits)
+        assert R.nodes["a"]["excess"] == 0
+
+    # Prebuilt residual mixing int > 2**53 with narrow float capacities must
+    # neither warn on overflow cast nor fail when excess becomes a Fraction.
+    big = (1 << 54) + 3
+    for dtype in (np.float32, np.float16):
+        G = nx.DiGraph(
+            [
+                ("s", "a", {"capacity": big}),
+                ("a", "t", {"capacity": dtype(0.5)}),
+                ("a", "c", {"capacity": dtype(10.0)}),
+                ("c", "t", {"capacity": dtype(10.0)}),
+            ]
+        )
+        R_raw = nx.DiGraph()
+        for u, v, d in G.edges(data=True):
+            R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+            R_raw.add_edge(v, u, capacity=0, flow=0)
+        R_raw.graph["inf"] = 1 << 55
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R = preflow_push(G, "s", "t", residual=R_raw)
+        assert R.graph["flow_value"] == 10.5
+        assert R.nodes["a"]["excess"] == 0
+        assert R.nodes["c"]["excess"] == 0
+        fd = build_flow_dict(G, R)
+        assert _exact_fraction(fd["s"]["a"]) == Fraction(21, 2)
+        assert _exact_fraction(fd["a"]["t"]) == Fraction(1, 2)
+        assert _exact_fraction(fd["a"]["c"]) == Fraction(10, 1)
+        assert _exact_fraction(fd["c"]["t"]) == Fraction(10, 1)
+
+    # Antiparallel prebuilt residual where a huge integer reverse flow is
+    # compared against a narrow-float capacity must not warn on overflow cast.
+    G_anti = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "b", {"capacity": big}),
+            ("b", "a", {"capacity": np.float16(10.0)}),
+            ("b", "t", {"capacity": np.float16(1.0)}),
+        ]
+    )
+    R_anti_raw = nx.DiGraph()
+    for u, v, d in G_anti.edges(data=True):
+        if R_anti_raw.has_edge(u, v):
+            R_anti_raw[u][v]["capacity"] = d["capacity"]
+        else:
+            R_anti_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+        if not R_anti_raw.has_edge(v, u):
+            R_anti_raw.add_edge(v, u, capacity=0, flow=0)
+    R_anti_raw.graph["inf"] = 1 << 55
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_anti = preflow_push(G_anti, "s", "t", residual=R_anti_raw)
+    assert R_anti.graph["flow_value"] == 1.0
+    assert R_anti.nodes["a"]["excess"] == 0
+    assert R_anti.nodes["b"]["excess"] == 0
+    fd_anti = build_flow_dict(G_anti, R_anti)
+    assert _exact_fraction(fd_anti["s"]["a"]) == Fraction(1, 1)
+    assert _exact_fraction(fd_anti["a"]["b"]) == Fraction(1, 1)
+    assert _exact_fraction(fd_anti["b"]["a"]) == Fraction(0, 1)
+    assert _exact_fraction(fd_anti["b"]["t"]) == Fraction(1, 1)
+
+    # Partial-fill prebuilt residuals where flow < capacity would falsely look
+    # saturated under narrow-float rounding (or compare Fraction vs float16).
+    for first_cap, edge_cap, second_cap, expected_total in (
+        ((1 << 25) - 1, np.float32(1 << 25), 1, Fraction((1 << 25) + 1, 1)),
+        (
+            Fraction((1 << 13) - 1, 2),
+            np.float16(1 << 12),
+            Fraction(1, 2),
+            Fraction((1 << 12) + 1, 1),
+        ),
+        (Fraction(1, 3), np.float16(1.0), Fraction(1, 3), Fraction(5, 3)),
+    ):
+        G_part = nx.DiGraph(
+            [
+                ("s", "a", {"capacity": first_cap}),
+                ("a", "d", {"capacity": edge_cap}),
+                ("d", "t", {"capacity": edge_cap}),
+                ("s", "b", {"capacity": 2}),
+                ("b", "t", {"capacity": 1}),
+                ("b", "a", {"capacity": second_cap}),
+            ]
+        )
+        R_part_raw = nx.DiGraph()
+        for u, v, d in G_part.edges(data=True):
+            R_part_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+            R_part_raw.add_edge(v, u, capacity=0, flow=0)
+        R_part_raw.graph["inf"] = 1 << 27
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R_part = preflow_push(G_part, "s", "t", residual=R_part_raw)
+        assert _exact_fraction(R_part.graph["flow_value"]) == expected_total
+        assert R_part.nodes["a"]["excess"] == 0
+        assert R_part.nodes["b"]["excess"] == 0
+        assert R_part.nodes["d"]["excess"] == 0
+        fd_part = build_flow_dict(G_part, R_part)
+        assert _exact_fraction(fd_part["a"]["d"]) == first_cap + second_cap
+        assert _exact_fraction(fd_part["d"]["t"]) == first_cap + second_cap
+
+
+def test_preflow_push_mixed_narrow_float_and_builtin_float_or_int():
+    np = pytest.importorskip("numpy")
+
+    # Plain preflow_push mixing builtin float (10000.5) with np.float16(10.0)
+    # must not demote 10000.5 to float16 and violate flow conservation.
+    G_flt = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 10000.5}),
+            ("a", "t", {"capacity": np.float16(10.0)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_flt = preflow_push(G_flt, "s", "t")
+    assert R_flt.graph["flow_value"] == 10.0
+    assert R_flt.nodes["a"]["excess"] == 0
+    for u, v, d in R_flt.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R_flt[v][u]["flow"] == -d["flow"]
+    fd_flt = build_flow_dict(G_flt, R_flt)
+    assert _exact_fraction(fd_flt["s"]["a"]) == Fraction(10, 1)
+    assert _exact_fraction(fd_flt["a"]["t"]) == Fraction(10, 1)
+
+    # Plain preflow_push mixing small int (600 <= float16 exact limit) with
+    # np.float16(0.125) must not drop 0.125 via float16 demotion.
+    G_int = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 600}),
+            ("a", "t", {"capacity": np.float16(0.125)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_int = preflow_push(G_int, "s", "t")
+    assert R_int.graph["flow_value"] == 0.125
+    assert R_int.nodes["a"]["excess"] == 0
+    for u, v, d in R_int.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R_int[v][u]["flow"] == -d["flow"]
+    fd_int = build_flow_dict(G_int, R_int)
+    assert _exact_fraction(fd_int["s"]["a"]) == Fraction(1, 8)
+    assert _exact_fraction(fd_int["a"]["t"]) == Fraction(1, 8)
+
+
+def test_preflow_push_prebuilt_residual_narrow_float_mixed_wide_float():
+    np = pytest.importorskip("numpy")
+
+    # Prebuilt residual mixing wide builtin float with narrow NumPy float must
+    # neither emit overflow RuntimeWarning nor produce NaN excess.
+    for cap_sa, cap_at, inf_val, check_exact_conservation in (
+        (100000.0, np.float16(10.0), 300030.0, True),
+        (1e10, np.float32(0.5), 3e10, True),
+        (1e40, np.float32(10.0), 3e40, False),
+    ):
+        G = nx.DiGraph(
+            [
+                ("s", "a", {"capacity": cap_sa}),
+                ("a", "t", {"capacity": cap_at}),
+            ]
+        )
+        R_raw = nx.DiGraph()
+        for u, v, d in G.edges(data=True):
+            R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+            R_raw.add_edge(v, u, capacity=0, flow=0)
+        R_raw.graph["inf"] = inf_val
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R = preflow_push(G, "s", "t", residual=R_raw)
+        assert R.graph["flow_value"] == float(cap_at)
+        assert R.nodes["a"]["excess"] == 0
+        for u, v, d in R.edges(data=True):
+            assert math.isfinite(float(d["flow"]))
+            assert d["flow"] <= d["capacity"]
+            assert R[v][u]["flow"] == -d["flow"]
+        if check_exact_conservation:
+            fd = build_flow_dict(G, R)
+            expected = _exact_fraction(cap_at)
+            assert _exact_fraction(fd["s"]["a"]) == expected
+            assert _exact_fraction(fd["a"]["t"]) == expected
+
+
+def test_preflow_push_prebuilt_residual_narrow_float_mixed_exact_int_boundary():
+    np = pytest.importorskip("numpy")
+
+    # Prebuilt residual mixing int == narrow-float exact int limit with a
+    # narrow float must not silently drop 1 unit via narrow-float rounding.
+    for limit_bits, dtype in ((24, np.float32), (11, np.float16)):
+        cap_i = 1 << limit_bits
+        G = nx.DiGraph(
+            [
+                ("s", "a", {"capacity": cap_i}),
+                ("s", "b", {"capacity": dtype(1.0)}),
+                ("a", "c", {"capacity": cap_i}),
+                ("b", "c", {"capacity": dtype(1.0)}),
+                ("c", "t", {"capacity": cap_i + 1}),
+            ]
+        )
+        R_raw = nx.DiGraph()
+        for u, v, d in G.edges(data=True):
+            R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+            R_raw.add_edge(v, u, capacity=0, flow=0)
+        R_raw.graph["inf"] = 1 << (limit_bits + 3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R = preflow_push(G, "s", "t", residual=R_raw)
+        assert _exact_fraction(R.graph["flow_value"]) == Fraction(cap_i + 1)
+        for node in ("a", "b", "c"):
+            assert R.nodes[node]["excess"] == 0
+        fd = build_flow_dict(G, R)
+        assert _exact_fraction(fd["s"]["a"]) == Fraction(cap_i)
+        assert _exact_fraction(fd["s"]["b"]) == Fraction(1)
+        assert _exact_fraction(fd["c"]["t"]) == Fraction(cap_i + 1)
+
+    # Prebuilt residual summing int <= float16 exact limit (2000) with
+    # np.float16(65000.0) (== 64992.0) must not overflow float16 (max 65504) or warn.
+    cap_f16 = np.float16(65000.0)
+    expected_ovf = 2000 + int(cap_f16)
+    G_ovf = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 2000}),
+            ("s", "b", {"capacity": cap_f16}),
+            ("a", "c", {"capacity": 2000}),
+            ("b", "c", {"capacity": cap_f16}),
+            ("c", "t", {"capacity": expected_ovf}),
+        ]
+    )
+    R_ovf_raw = nx.DiGraph()
+    for u, v, d in G_ovf.edges(data=True):
+        R_ovf_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+        R_ovf_raw.add_edge(v, u, capacity=0, flow=0)
+    R_ovf_raw.graph["inf"] = 3 * (2 * expected_ovf)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_ovf = preflow_push(G_ovf, "s", "t", residual=R_ovf_raw)
+    assert _exact_fraction(R_ovf.graph["flow_value"]) == Fraction(expected_ovf)
+    for node in ("a", "b", "c"):
+        assert R_ovf.nodes[node]["excess"] == 0
+    fd_ovf = build_flow_dict(G_ovf, R_ovf)
+    assert _exact_fraction(fd_ovf["s"]["a"]) == Fraction(2000)
+    assert _exact_fraction(fd_ovf["s"]["b"]) == Fraction(int(cap_f16))
+    assert _exact_fraction(fd_ovf["c"]["t"]) == Fraction(expected_ovf)
+
+
+def test_preflow_push_prebuilt_residual_float_cap_narrow_partial_flow():
+    np = pytest.importorskip("numpy")
+
+    # Direct helper check: cap = 100.001 (float) with partial flow np.float16(100.0)
+    # must agree between _lt_residual, _add_sub_residual, and _augment_residual_edge
+    # without zero-flow push or false saturation.
+    cap = 100.001
+    part = np.float16(100.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _lt_residual(part, cap) is True
+        rem = _add_sub_residual(cap, part, subtract=True)
+        assert rem > 0
+        assert rem == pytest.approx(0.001, rel=0, abs=1e-12)
+
+        af = {"capacity": cap, "flow": part}
+        ar = {"capacity": 0, "flow": -part}
+        assert _augment_residual_edge(af, ar, 0.0005) is False
+        assert af["flow"] == pytest.approx(100.0005, rel=0, abs=1e-12)
+        assert ar["flow"] == -af["flow"]
+        rem2 = _add_sub_residual(cap, af["flow"], subtract=True)
+        assert _augment_residual_edge(af, ar, rem2) is True
+        assert af["flow"] == cap
+        assert ar["flow"] == -cap
+
+    # End-to-end prebuilt residual reaching partial flow np.float16(100.0) on
+    # float capacity 100.001.
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float16(100.0)}),
+            ("a", "d", {"capacity": 100.001}),
+            ("d", "t", {"capacity": 100.001}),
+            ("s", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 0.5}),
+            ("b", "a", {"capacity": 0.5}),
+        ]
+    )
+    R_raw = nx.DiGraph()
+    for u, v, d in G.edges(data=True):
+        R_raw.add_edge(u, v, capacity=d["capacity"], flow=0)
+        R_raw.add_edge(v, u, capacity=0, flow=0)
+    R_raw.graph["inf"] = 1000.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = preflow_push(G, "s", "t", residual=R_raw)
+    assert R.graph["flow_value"] == pytest.approx(100.501, rel=0, abs=1e-12)
+    for node in ("a", "b", "d"):
+        assert R.nodes[node]["excess"] == 0
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+    fd = build_flow_dict(G, R)
+    assert fd["s"]["a"] + fd["b"]["a"] == pytest.approx(100.001, rel=0, abs=1e-12)
+    assert fd["b"]["t"] + fd["b"]["a"] == pytest.approx(fd["s"]["b"], rel=0, abs=1e-12)
+    assert fd["a"]["d"] == pytest.approx(100.001, rel=0, abs=1e-12)
+    assert fd["d"]["t"] == pytest.approx(100.001, rel=0, abs=1e-12)
+
+
+@pytest.mark.parametrize("bad_freq", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+def test_preflow_push_global_relabel_freq_nan(bad_freq):
+    G = nx.DiGraph([(1, 2, {"capacity": 1})])
+    with pytest.raises(nx.NetworkXError, match="nonnegative"):
+        preflow_push(G, 1, 2, global_relabel_freq=bad_freq)
 
 
 class TestCutoff:

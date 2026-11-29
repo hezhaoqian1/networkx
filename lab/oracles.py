@@ -1415,9 +1415,7 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                 )
                 return diffs
 
-            # Strict 0 <= f <= cap is enforced for exact weights and all 4
-            # augmenting-path solvers; FLOAT_TOL remains temporarily only for
-            # preflow_push until its clamping commit lands.
+            # Strict 0 <= f <= cap is enforced across all 5 max-flow solvers.
             err = _check_flow_invariants(
                 G,
                 s,
@@ -1428,7 +1426,7 @@ def check_max_flow(case: GraphCase) -> list[OracleDiscrepancy]:
                 cut_val,
                 part,
                 exact=exact,
-                strict_bounds=(alg_name != "preflow_push"),
+                strict_bounds=True,
             )
             if err is not None:
                 diffs.append(

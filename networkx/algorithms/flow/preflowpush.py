@@ -3,6 +3,7 @@ Highest-label preflow-push algorithm for maximum flow problems.
 """
 
 from collections import deque
+from decimal import Decimal
 from itertools import islice
 
 import networkx as nx
@@ -12,6 +13,10 @@ from .utils import (
     CurrentEdge,
     GlobalRelabelThreshold,
     Level,
+    _add_sub_residual,
+    _augment_residual_edge,
+    _lt_residual,
+    _min_residual,
     build_residual_network,
     detect_unboundedness,
 )
@@ -30,7 +35,9 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
 
     if global_relabel_freq is None:
         global_relabel_freq = 0
-    if global_relabel_freq < 0:
+    if (
+        isinstance(global_relabel_freq, Decimal) and global_relabel_freq.is_nan()
+    ) or not (global_relabel_freq >= 0):
         raise nx.NetworkXError("global_relabel_freq must be nonnegative.")
 
     if residual is None:
@@ -60,7 +67,7 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
             u, height = q.popleft()
             height += 1
             for v, attr in R_pred[u].items():
-                if v not in heights and attr["flow"] < attr["capacity"]:
+                if v not in heights and _lt_residual(attr["flow"], attr["capacity"]):
                     heights[v] = height
                     q.append((v, height))
         return heights
@@ -89,10 +96,11 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
 
     def push(u, v, flow):
         """Push flow units of flow from u to v."""
-        R_succ[u][v]["flow"] += flow
-        R_succ[v][u]["flow"] -= flow
-        R_nodes[u]["excess"] -= flow
-        R_nodes[v]["excess"] += flow
+        _augment_residual_edge(R_succ[u][v], R_succ[v][u], flow)
+        R_nodes[u]["excess"] = _add_sub_residual(
+            R_nodes[u]["excess"], flow, subtract=True
+        )
+        R_nodes[v]["excess"] = _add_sub_residual(R_nodes[v]["excess"], flow)
 
     # The maximum flow must be nonzero now. Initialize the preflow by
     # saturating all edges emanating from s.
@@ -122,14 +130,15 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
     def relabel(u):
         """Relabel a node to create an admissible edge."""
         grt.add_work(len(R_succ[u]))
-        return (
-            min(
+        min_h = min(
+            (
                 R_nodes[v]["height"]
                 for v, attr in R_succ[u].items()
-                if attr["flow"] < attr["capacity"]
-            )
-            + 1
+                if _lt_residual(attr["flow"], attr["capacity"])
+            ),
+            default=None,
         )
+        return None if min_h is None else min_h + 1
 
     def discharge(u, is_phase1):
         """Discharge a node until it becomes inactive or, during phase 1 (see
@@ -144,11 +153,16 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
         levels[height].active.remove(u)
         while True:
             v, attr = curr_edge.get()
-            if height == R_nodes[v]["height"] + 1 and attr["flow"] < attr["capacity"]:
-                flow = min(R_nodes[u]["excess"], attr["capacity"] - attr["flow"])
+            if height == R_nodes[v]["height"] + 1 and _lt_residual(
+                attr["flow"], attr["capacity"]
+            ):
+                flow = _min_residual(
+                    R_nodes[u]["excess"],
+                    _add_sub_residual(attr["capacity"], attr["flow"], subtract=True),
+                )
                 push(u, v, flow)
                 activate(v)
-                if R_nodes[u]["excess"] == 0:
+                if R_nodes[u]["excess"] <= 0:
                     # The node has become inactive.
                     levels[height].inactive.add(u)
                     break
@@ -157,7 +171,14 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
             except StopIteration:
                 # We have run off the end of the adjacency list, and there can
                 # be no more admissible edges. Relabel the node to create one.
-                height = relabel(u)
+                new_height = relabel(u)
+                if new_height is None or new_height >= 2 * n:
+                    # Residual floating-point excess stranded with no valid
+                    # admissible escape height; deactivate at current height.
+                    R_nodes[u]["excess"] = 0
+                    levels[height].inactive.add(u)
+                    break
+                height = new_height
                 if is_phase1 and height >= n - 1:
                     # Although the node is still active, with a height at least
                     # n - 1, it is now known to be on the s side of the minimum
@@ -190,8 +211,9 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
         src = t if from_sink else s
         heights = reverse_bfs(src)
         if not from_sink:
-            # s must be reachable from t. Remove t explicitly.
-            del heights[t]
+            # Remove t if reachable; floating-point absorption can leave t
+            # disconnected from s in the residual network.
+            heights.pop(t, None)
         max_height = max(heights.values())
         if from_sink:
             # Also mark nodes from which t is unreachable for relabeling. This
@@ -204,6 +226,25 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
             for u in heights:
                 heights[u] += n
             max_height += n
+            # Deactivate active nodes with stranded floating-point excess that
+            # can no longer reach s, and lift unreachable non-sink nodes left
+            # at or below height n so relabel() in phase 2 cannot drop below n.
+            for u in R:
+                if u not in heights and u != t:
+                    old_height = R_nodes[u]["height"]
+                    u_level = levels[old_height]
+                    if u in u_level.active:
+                        u_level.active.remove(u)
+                        R_nodes[u]["excess"] = 0
+                        if old_height <= n:
+                            levels[2 * n - 1].inactive.add(u)
+                            R_nodes[u]["height"] = 2 * n - 1
+                        else:
+                            u_level.inactive.add(u)
+                    elif old_height <= n:
+                        u_level.inactive.remove(u)
+                        levels[2 * n - 1].inactive.add(u)
+                        R_nodes[u]["height"] = 2 * n - 1
         del heights[src]
         for u, new_height in heights.items():
             old_height = R_nodes[u]["height"]

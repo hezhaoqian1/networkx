@@ -137,10 +137,10 @@ def build_residual_network(G, capacity):
     inf = float("inf")
     has_fixed_int = False
     has_narrow_float = False
+    has_wide_float = False
     has_other_finite = False
     has_fraction = False
     single_narrow_type = None
-    narrow_exact_int_limit = _EXACT_FLOAT_INT_LIMIT
     narrow_max_finite = None
     max_int_cap = 0
     n_inf_edges = 0
@@ -157,6 +157,7 @@ def build_residual_network(G, capacity):
                     max_int_cap = cap
                 finite_sum += cap
             elif t_cap is float:
+                has_wide_float = True
                 has_other_finite = True
                 finite_sum += cap
             else:
@@ -180,14 +181,12 @@ def build_residual_network(G, capacity):
                         single_narrow_type = None
                     narrow_sum += float(cap)
                     if dtype.itemsize == 2:
-                        narrow_exact_int_limit = min(narrow_exact_int_limit, 1 << 11)
                         narrow_max_finite = (
                             _FLOAT16_MAX
                             if narrow_max_finite is None
                             else min(narrow_max_finite, _FLOAT16_MAX)
                         )
                     elif dtype.itemsize == 4:
-                        narrow_exact_int_limit = min(narrow_exact_int_limit, 1 << 24)
                         narrow_max_finite = (
                             _FLOAT32_MAX
                             if narrow_max_finite is None
@@ -195,7 +194,9 @@ def build_residual_network(G, capacity):
                         )
                 else:
                     has_other_finite = True
-                    if isinstance(cap, Fraction):
+                    if isinstance(cap, float):
+                        has_wide_float = True
+                    elif isinstance(cap, Fraction):
                         has_fraction = True
                     elif isinstance(cap, Integral):
                         cap_i = int(cap)
@@ -216,8 +217,8 @@ def build_residual_network(G, capacity):
         )
         if has_narrow_float:
             promote_narrow_float = (
-                max_int_cap > narrow_exact_int_limit
-                or (max_int_cap > 0 and safe_bound > narrow_exact_int_limit)
+                max_int_cap > 0
+                or has_wide_float
                 or has_fraction
                 or (narrow_max_finite is not None and safe_bound > narrow_max_finite)
             )
@@ -244,13 +245,14 @@ def build_residual_network(G, capacity):
                             promote_narrow_float
                             and dtype.kind == "f"
                             and not isinstance(cap, float)
+                            and (has_fraction or getattr(dtype, "itemsize", 8) < 8)
                         ):
                             cap = float(cap)
                 normalized.append((u, v, cap))
             edge_list = normalized
     if G.is_directed():
         for u, v, cap in edge_list:
-            r = min(cap, inf)
+            r = _min_residual(cap, inf)
             if not R.has_edge(u, v):
                 # Both (u, v) and (v, u) must be present in the residual
                 # network.
@@ -262,7 +264,7 @@ def build_residual_network(G, capacity):
     else:
         for u, v, cap in edge_list:
             # Add a pair of edges with equal residual capacities.
-            r = min(cap, inf)
+            r = _min_residual(cap, inf)
             R.add_edge(u, v, capacity=r)
             R.add_edge(v, u, capacity=r)
 
@@ -285,7 +287,7 @@ def detect_unboundedness(R, s, t):
     while q:
         u = q.popleft()
         for v, attr in R[u].items():
-            if attr["capacity"] == inf and v not in seen:
+            if _eq_residual(attr["capacity"], inf) and v not in seen:
                 if v == t:
                     raise nx.NetworkXUnbounded(
                         "Infinite capacity path, flow unbounded above."
@@ -359,6 +361,14 @@ def _is_non_builtin_float(val):
         return False
     dtype = getattr(val, "dtype", None)
     return dtype is not None and dtype.kind == "f"
+
+
+def _is_narrow_float(val):
+    """Return True if `val` is a floating-point scalar narrower than IEEE-754 float64."""
+    if type(val) is int or isinstance(val, float):
+        return False
+    dtype = getattr(val, "dtype", None)
+    return dtype is not None and dtype.kind == "f" and getattr(dtype, "itemsize", 8) < 8
 
 
 def _exceeds_float_max(val, flt):
@@ -664,14 +674,6 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         )
         return False
 
-    # Exact Fraction path when mixing large Integral (above floating-point exact int
-    # limit) with non-Decimal floats/Fractions.
-    has_decimal = (
-        isinstance(cap, Decimal)
-        or isinstance(old_flow, Decimal)
-        or isinstance(old_rev, Decimal)
-        or isinstance(flow, Decimal)
-    )
     cap_rev = attr_rev.get("capacity")
     if cap_rev is not None:
         t_cap_rev = type(cap_rev)
@@ -683,6 +685,50 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         cap_rev_is_int = t_cap_rev is int or isinstance(cap_rev, Integral)
     else:
         cap_rev_is_int = False
+
+    # Promote narrow floats (e.g. np.float16/np.float32) losslessly to builtin
+    # float when mixed with builtin float, Fraction, or nonzero Integral to
+    # prevent NumPy 2.x NEP 50 demotion, precision loss, and overflow warnings.
+    cap_narrow = _is_narrow_float(cap)
+    old_narrow = _is_narrow_float(old_flow)
+    rev_narrow = _is_narrow_float(old_rev)
+    flow_narrow = _is_narrow_float(flow)
+    cap_rev_narrow = cap_rev is not None and _is_narrow_float(cap_rev)
+    if (cap_narrow or old_narrow or rev_narrow or flow_narrow or cap_rev_narrow) and (
+        isinstance(cap, (float, Fraction))
+        or isinstance(old_flow, (float, Fraction))
+        or isinstance(old_rev, (float, Fraction))
+        or isinstance(flow, (float, Fraction))
+        or (cap_rev is not None and isinstance(cap_rev, (float, Fraction)))
+        or (cap_is_int and int(cap) != 0)
+        or (old_is_int and int(old_flow) != 0)
+        or (rev_is_int and int(old_rev) != 0)
+        or (flow_is_int and int(flow) != 0)
+        or (cap_rev_is_int and int(cap_rev) != 0)
+    ):
+        if cap_narrow:
+            cap = float(cap)
+            t_cap = float
+        if old_narrow:
+            old_flow = float(old_flow)
+            t_old = float
+        if rev_narrow:
+            old_rev = float(old_rev)
+            t_rev = float
+        if flow_narrow:
+            flow = float(flow)
+            t_flow = float
+        if cap_rev_narrow:
+            cap_rev = float(cap_rev)
+
+    # Exact Fraction path when mixing large Integral (above floating-point exact int
+    # limit) with non-Decimal floats/Fractions.
+    has_decimal = (
+        isinstance(cap, Decimal)
+        or isinstance(old_flow, Decimal)
+        or isinstance(old_rev, Decimal)
+        or isinstance(flow, Decimal)
+    )
     exact_int_limit = _EXACT_FLOAT_INT_LIMIT
     for val in (cap, old_flow, old_rev, flow, cap_rev):
         dtype = getattr(val, "dtype", None)
@@ -1020,3 +1066,179 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
     attr_fwd["flow"] = new_flow
     attr_rev["flow"] = new_rev
     return bool(saturated)
+
+
+def _add_sub_residual(a, b, subtract=False):
+    """Compute `a - b` (if `subtract`) or `a + b` safely for residual arithmetic.
+
+    Prevents fixed-width NumPy integer overflow and >2**53 mixed int/float
+    precision loss while preserving pure-int and standard float fast paths.
+    """
+    ta = type(a)
+    tb = type(b)
+
+    # Fast path 1: pure builtin Python int (always exact, arbitrary precision).
+    if ta is int and tb is int:
+        return a - b if subtract else a + b
+
+    # Fast path 2: builtin int/float with all int operands exactly representable in float64.
+    if (ta is int or ta is float) and (tb is int or tb is float):
+        if not (
+            (ta is int and (a > _EXACT_FLOAT_INT_LIMIT or a < -_EXACT_FLOAT_INT_LIMIT))
+            or (
+                tb is int
+                and (b > _EXACT_FLOAT_INT_LIMIT or b < -_EXACT_FLOAT_INT_LIMIT)
+            )
+        ):
+            return a - b if subtract else a + b
+
+    # Slow path: coerce unsigned NumPy ints and NumPy bools to Python int.
+    if ta is not int and ta is not float:
+        dtype = getattr(a, "dtype", None)
+        if dtype is not None and dtype.kind in ("u", "b"):
+            a = int(a)
+            ta = int
+    if tb is not int and tb is not float:
+        dtype = getattr(b, "dtype", None)
+        if dtype is not None and dtype.kind in ("u", "b"):
+            b = int(b)
+            tb = int
+
+    a_is_int = ta is int or isinstance(a, Integral)
+    b_is_int = tb is int or isinstance(b, Integral)
+
+    # All-Integral slow path (e.g. NumPy signed int8/int64): exact Python int
+    # arithmetic prevents fixed-width overflow while preserving safe dtypes.
+    if a_is_int and b_is_int:
+        res_i = int(a) - int(b) if subtract else int(a) + int(b)
+        return _int_pair_as_signed_type(res_i, 0, _pick_signed_int_template(a, b))[0]
+
+    # Promote narrow floats (e.g. np.float16/np.float32) losslessly to builtin
+    # float when mixed with builtin float, Fraction, or nonzero Integral to
+    # prevent NumPy 2.x NEP 50 demotion, precision loss, and overflow warnings.
+    a_narrow = _is_narrow_float(a)
+    b_narrow = _is_narrow_float(b)
+    if (a_narrow or b_narrow) and (
+        isinstance(a, (float, Fraction))
+        or isinstance(b, (float, Fraction))
+        or (a_is_int and int(a) != 0)
+        or (b_is_int and int(b) != 0)
+    ):
+        if a_narrow:
+            a = float(a)
+            ta = float
+        if b_narrow:
+            b = float(b)
+            tb = float
+
+    # Exact Fraction path when mixing large exact values (above floating-point
+    # exact int limit) with non-Decimal floats/Fractions.
+    has_decimal = isinstance(a, Decimal) or isinstance(b, Decimal)
+    exact_int_limit = _EXACT_FLOAT_INT_LIMIT
+    for val in (a, b):
+        dtype = getattr(val, "dtype", None)
+        if dtype is not None and dtype.kind == "f":
+            if dtype.itemsize == 2:
+                exact_int_limit = min(exact_int_limit, 1 << 11)
+            elif dtype.itemsize == 4:
+                exact_int_limit = min(exact_int_limit, 1 << 24)
+    has_large_int = (
+        (a_is_int and abs(int(a)) > exact_int_limit)
+        or (b_is_int and abs(int(b)) > exact_int_limit)
+        or (ta is Fraction and abs(a) > exact_int_limit)
+        or (tb is Fraction and abs(b) > exact_int_limit)
+    )
+    if (
+        has_large_int
+        and not has_decimal
+        and _is_finite_number(a)
+        and _is_finite_number(b)
+    ):
+        qa = _to_fraction(a)
+        qb = _to_fraction(b)
+        exact = qa - qb if subtract else qa + qb
+        if not (
+            _exceeds_float_max(a, b)
+            or _exceeds_float_max(b, a)
+            or _exceeds_float_max(exact, a)
+            or _exceeds_float_max(exact, b)
+        ):
+            try:
+                native = a - b if subtract else a + b
+                precise = _is_finite_number(native) and _to_fraction(native) == exact
+                if precise and not isinstance(native, (Integral, Fraction)):
+                    limit = (
+                        exact_int_limit
+                        if _is_non_builtin_float(native)
+                        else _EXACT_FLOAT_INT_LIMIT
+                    )
+                    if abs(exact) > limit:
+                        precise = False
+            except (OverflowError, TypeError):
+                precise = False
+            if precise:
+                return native
+        if exact.denominator == 1:
+            return exact.numerator
+        if _is_non_builtin_float(a) or _is_non_builtin_float(b):
+            try:
+                res_f = float(exact)
+            except OverflowError:
+                res_f = None
+            if res_f is not None and math.isfinite(res_f) and Fraction(res_f) == exact:
+                return res_f
+        return exact
+
+    # General non-builtin path (Decimal, Fraction, np.float*, small NumPy int + float).
+    if isinstance(a, Fraction) or isinstance(b, Fraction):
+        if _is_non_builtin_float(a):
+            a = float(a)
+        if _is_non_builtin_float(b):
+            b = float(b)
+    return a - b if subtract else a + b
+
+
+def _normalize_cmp_operand(val, other):
+    t = type(val)
+    if _is_non_builtin_float(val):
+        if getattr(val.dtype, "itemsize", 8) <= 8 or isinstance(other, Fraction):
+            return float(val)
+        return val
+    if t is not float and isinstance(val, float):
+        return float(val)
+    if t is not int and isinstance(val, Integral):
+        return int(val)
+    return val
+
+
+def _eq_residual(a, b):
+    """Return `a == b` without lossy narrow-float comparison or overflow warnings."""
+    ta = type(a)
+    tb = type(b)
+    if ta is int and tb is int:
+        return a == b
+    if (ta is int or ta is float) and (tb is int or tb is float):
+        return a == b
+    return bool(_normalize_cmp_operand(a, b) == _normalize_cmp_operand(b, a))
+
+
+def _lt_residual(a, b):
+    """Return `a < b` without lossy narrow-float comparison or Fraction TypeError."""
+    ta = type(a)
+    tb = type(b)
+    if ta is int and tb is int:
+        return a < b
+    if (ta is int or ta is float) and (tb is int or tb is float):
+        return a < b
+    return bool(_normalize_cmp_operand(a, b) < _normalize_cmp_operand(b, a))
+
+
+def _min_residual(a, b):
+    """Return the smaller of `a` and `b` without lossy narrow-float comparison."""
+    ta = type(a)
+    tb = type(b)
+    if ta is int and tb is int:
+        return a if a <= b else b
+    if (ta is int or ta is float) and (tb is int or tb is float):
+        return a if a <= b else b
+    return a if _normalize_cmp_operand(a, b) <= _normalize_cmp_operand(b, a) else b
