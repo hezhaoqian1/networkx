@@ -280,11 +280,11 @@ def reverse_havel_hakimi_graph(aseq, bseq, create_using=None):
         [bseq[v - lena], v] for v in range(lena, lena + lenb) if bseq[v - lena] > 0
     ]
     astubs.sort()
+    bstubs.sort()
     while astubs:
         (degree, u) = astubs.pop()  # take largest degree node in the a set
         # connect the source to the smallest degree nodes in the b set
         while degree > 0 and bstubs:
-            bstubs.sort()
             k = min(degree, len(bstubs))
             for target in bstubs[:k]:
                 v = target[1]

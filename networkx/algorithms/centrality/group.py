@@ -429,7 +429,7 @@ def prominent_group(
                 if s != v:
                     R[v].add(s)
         tops = sorted(nodes, key=lambda n: PB[n][n] - (len(Df[n]) + len(R[n])))
-        heu = sum(sorted((PB[n][n] for n in tops), reverse=True)[:k])
+        heu = _track_extra_heu(PB, tops, Df, R, set(), k, 0.0)
     else:
         Df = R = None
         # top remaining nodes sorted by partial betweenness (PB)
@@ -465,6 +465,21 @@ def prominent_group(
     elif not is_directed:
         max_GBC /= 2
     return max_GBC, max_group
+
+
+def _track_extra_heu(PB, tops, Df, R, grp_set, top_few, score):
+    """Return an admissible upper bound on ``score(Grp | T) - score(Grp)``."""
+    r = min(top_few, len(tops))
+    if r <= 0:
+        return 0
+    pb_bound = sum(sorted((PB[n][n] for n in tops), reverse=True)[:r])
+    gain_bound = sum(
+        sorted(
+            (PB[n][n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)) for n in tops),
+            reverse=True,
+        )[:r]
+    ) + min(r * (r - 1), max(0.0, score))
+    return min(pb_bound, gain_bound)
 
 
 def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
@@ -522,10 +537,14 @@ def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
                 tops,
                 key=lambda n: PB[n][n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)),
             )
-            new_info["heu"] = (
-                sum(sorted((PB[n][n] for n in tops), reverse=True)[:top_few])
-                if top_few
-                else 0
+            new_info["heu"] = _track_extra_heu(
+                PB,
+                tops,
+                Df,
+                R,
+                grp_set,
+                top_few,
+                new_info["GBC"] - new_info["extra"],
             )
         else:
             new_info["tops"] = tops = sorted(tops, key=lambda n: PB[n][n])
@@ -542,10 +561,14 @@ def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
         m_tops.pop()
         PB = m_info["PB"]
         if track_extra:
-            m_info["heu"] = (
-                sum(sorted((PB[n][n] for n in m_tops), reverse=True)[:top_few])
-                if top_few
-                else 0
+            m_info["heu"] = _track_extra_heu(
+                PB,
+                m_tops,
+                Df,
+                R,
+                set(m_info["Grp"]),
+                top_few,
+                score,
             )
         else:
             m_info["heu"] = sum(PB[n][n] for n in m_tops[-top_few:]) if top_few else 0

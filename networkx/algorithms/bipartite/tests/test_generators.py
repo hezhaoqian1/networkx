@@ -1,4 +1,5 @@
 import numbers
+import sys
 
 import pytest
 
@@ -514,3 +515,40 @@ class TestGeneratorsBipartite:
         expected = dict(enumerate(aseq + bseq))
         assert dict(G.degree()) == expected
         assert nx.is_bipartite(G)
+
+    def test_reverse_havel_hakimi_single_sort_and_unbalanced_multipass(self):
+        # reverse_havel_hakimi_graph decrements only a sorted prefix of bstubs,
+        # so bstubs remains sorted without re-sorting inside the inner loop.
+        aseq = [1] * 200
+        bseq = [10] * 20
+        sort_calls = 0
+        old_profile = sys.getprofile()
+
+        def count_list_sorts(frame, event, arg):
+            nonlocal sort_calls
+            if (
+                event == "c_call"
+                and getattr(arg, "__name__", None) == "sort"
+                and isinstance(getattr(arg, "__self__", None), list)
+            ):
+                sort_calls += 1
+
+        sys.setprofile(count_list_sorts)
+        try:
+            G = reverse_havel_hakimi_graph(aseq, bseq)
+        finally:
+            sys.setprofile(old_profile)
+
+        assert sort_calls == 2
+        assert dict(G.degree()) == dict(enumerate(aseq + bseq))
+        assert nx.is_bipartite(G)
+
+        # Unbalanced multi-pass and zero-degree sequences realize exact degrees.
+        for a, b in [
+            ([7, 5, 3, 0, 1], [0, 4, 6, 6]),
+            ([9, 0, 4, 2], [3, 0, 5, 7]),
+            ([1] * (500 * 20), [20] * 500),
+        ]:
+            G_u = reverse_havel_hakimi_graph(a, b)
+            assert dict(G_u.degree()) == dict(enumerate(a + b))
+            assert nx.is_bipartite(G_u)

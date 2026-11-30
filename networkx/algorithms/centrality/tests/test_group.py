@@ -4,10 +4,12 @@ Tests for Group Centrality Measures
 
 import itertools
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 
 import networkx as nx
+from networkx.algorithms.centrality import group as group_centrality
 
 
 class TestGroupBetweennessCentrality:
@@ -941,3 +943,100 @@ def test_prominent_group_disconnected_and_directed_no_endpoints():
     b_c, g_c = nx.prominent_group(D, k=1, C={5}, normalized=False, endpoints=False)
     assert g_c == [6]
     assert b_c == pytest.approx(2.0)
+
+
+def test_prominent_group_disconnected_branch_and_bound_pruning():
+    # Adding an isolated node enables track_extra (endpoints=False, not connected).
+    # The admissible heuristic must keep branch-and-bound pruning tight rather than
+    # collapsing into exhaustive search.
+    G_conn = nx.gnp_random_graph(18, 0.25, seed=42)
+    b_conn, _ = nx.prominent_group(G_conn, k=3, normalized=False, endpoints=False)
+
+    G_iso = nx.disjoint_union(G_conn, nx.empty_graph(1))
+    with patch.object(
+        group_centrality,
+        "_update_pb_sigma",
+        wraps=group_centrality._update_pb_sigma,
+    ) as mock_update:
+        b_iso, g_iso = nx.prominent_group(G_iso, k=3, normalized=False, endpoints=False)
+        assert mock_update.call_count <= 25
+    assert b_iso == pytest.approx(b_conn)
+    assert nx.group_betweenness_centrality(
+        G_iso, g_iso, normalized=False, endpoints=False
+    ) == pytest.approx(b_iso)
+
+    # Disjoint cliques have zero non-endpoint betweenness everywhere; pruning
+    # must stay tight when score == 0.
+    G_cliques = nx.disjoint_union(nx.complete_graph(8), nx.complete_graph(8))
+    with patch.object(
+        group_centrality,
+        "_update_pb_sigma",
+        wraps=group_centrality._update_pb_sigma,
+    ) as mock_update:
+        b_cliques, g_cliques = nx.prominent_group(
+            G_cliques, k=3, normalized=False, endpoints=False
+        )
+        assert mock_update.call_count <= 40
+    assert b_cliques == pytest.approx(0.0)
+    assert len(g_cliques) == 3
+    assert len(set(g_cliques)) == 3
+
+
+def test_prominent_group_track_extra_exact_oracle():
+    # Path + isolated node exercises negative marginal score gains (where adding
+    # endpoints shrinks non-endpoint pairs covered by existing group members).
+    G_path_iso = nx.disjoint_union(nx.path_graph(5), nx.empty_graph(1))
+    for k in (1, 2, 3):
+        b_exp, g_exp = brute_force_prominent(G_path_iso, k, norm=False, ep=False)
+        b, g = nx.prominent_group(G_path_iso, k, normalized=False, endpoints=False)
+        check_prominent(
+            b_exp, g_exp, b, g, G_path_iso, k, normalized=False, endpoints=False
+        )
+
+    # Weakly connected (non-strongly-connected) directed graph with cycles + bridge.
+    DG = nx.DiGraph(
+        [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (1, 3),
+            (3, 4),
+            (4, 5),
+            (5, 3),
+            (2, 4),
+            (5, 6),
+        ]
+    )
+    for k in (1, 2, 3):
+        for ep in (False, True):
+            for norm in (False, True):
+                b_exp, g_exp = brute_force_prominent(DG, k, norm=norm, ep=ep)
+                b, g = nx.prominent_group(DG, k, normalized=norm, endpoints=ep)
+                check_prominent(
+                    b_exp, g_exp, b, g, DG, k, normalized=norm, endpoints=ep
+                )
+
+    # Disconnected weighted graph with asymmetric callable weight.
+    G_w = nx.disjoint_union(nx.cycle_graph(5), nx.path_graph(3))
+
+    def asym_weight(u, v, d):
+        return 1.5 if u < v else 2.5
+
+    for k in (2, 3):
+        b_exp, g_exp = brute_force_prominent(
+            G_w, k, wt=asym_weight, norm=False, ep=False
+        )
+        b, g = nx.prominent_group(
+            G_w, k, weight=asym_weight, normalized=False, endpoints=False
+        )
+        check_prominent(
+            b_exp,
+            g_exp,
+            b,
+            g,
+            G_w,
+            k,
+            weight=asym_weight,
+            normalized=False,
+            endpoints=False,
+        )
