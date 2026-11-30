@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 
 
@@ -39,3 +41,33 @@ class TestClosenessVitality:
         """
         G = nx.path_graph(3)
         assert nx.closeness_vitality(G, node=1) == -float("inf")
+
+    @pytest.mark.parametrize(
+        "cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_empty_graph(self, cls):
+        G = cls()
+        assert nx.closeness_vitality(G) == {}
+        with pytest.raises(nx.NodeNotFound):
+            nx.closeness_vitality(G, node=0)
+
+    @pytest.mark.parametrize(
+        "cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_single_node_graph(self, cls):
+        G = nx.empty_graph(1, create_using=cls)
+        assert nx.closeness_vitality(G) == {0: 0.0}
+        assert nx.closeness_vitality(G, node=0) == 0.0
+
+        G.add_edge(0, 0, weight=2.0)
+        assert nx.closeness_vitality(G, weight="weight") == {0: 0.0}
+        assert nx.closeness_vitality(G, node=0, weight="weight") == 0.0
+
+    def test_node_not_found(self):
+        for G in (
+            nx.cycle_graph(3),
+            nx.DiGraph(nx.cycle_graph(3)),
+            nx.empty_graph(1),
+        ):
+            with pytest.raises(nx.NodeNotFound):
+                nx.closeness_vitality(G, node=99)

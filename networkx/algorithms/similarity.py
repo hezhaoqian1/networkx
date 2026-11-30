@@ -733,7 +733,9 @@ def optimize_edit_paths(
             rind[rind >= k] -= 1
         return rind
 
-    def match_edges(u, v, pending_g, pending_h, Ce, matched_uv=None):
+    def match_edges(
+        u, v, pending_g, pending_h, Ce, matched_uv=None, defer_self_loops=True
+    ):
         """
         Parameters:
             u, v: matched vertices, u=None or v=None for
@@ -744,6 +746,10 @@ def optimize_edit_paths(
                 list of tuples (u, v) of previously matched vertex
                     mappings u<->v, u=None or v=None for
                     deletion/insertion
+            defer_self_loops: bool
+                If True and no vertices have been matched yet, defer matching
+                self-loops until the next vertex match when substitutions are
+                still possible.
 
         Returns:
             list of (i, j): indices of edge mappings g<->h
@@ -758,9 +764,10 @@ def optimize_edit_paths(
         # this will stop self-edges on the first node being automatically deleted
         # even when a substitution is the better option
 
+        matched_uv = () if matched_uv is None else matched_uv
         substitution_possible = M and N
-        at_least_one_node_match = matched_uv is None or len(matched_uv) == 0
-        if at_least_one_node_match and substitution_possible:
+        no_node_matches_yet = len(matched_uv) == 0
+        if defer_self_loops and no_node_matches_yet and substitution_possible:
             g_ind = []
             h_ind = []
         else:
@@ -869,6 +876,7 @@ def optimize_edit_paths(
         i, j = min(
             (k, l) for k, l in zip(Cv.lsa_row_ind, Cv.lsa_col_ind) if k < m or l < n
         )
+        has_more_nodes = (m - (1 if i < m else 0)) > 0 or (n - (1 if j < n else 0)) > 0
         xy, localCe = match_edges(
             pending_u[i] if i < m else None,
             pending_v[j] if j < n else None,
@@ -876,6 +884,7 @@ def optimize_edit_paths(
             pending_h,
             Ce,
             matched_uv,
+            defer_self_loops=has_more_nodes,
         )
         Ce_xy = reduce_Ce(Ce, xy, len(pending_g), len(pending_h))
         # assert Ce.ls <= localCe.ls + Ce_xy.ls
@@ -917,6 +926,9 @@ def optimize_edit_paths(
             # assert Cv.ls <= Cv.C[i, j] + Cv_ij.ls
             if prune(matched_cost + Cv.C[i, j] + Cv_ij.ls + Ce.ls):
                 continue
+            has_more_nodes = (m - (1 if i < m else 0)) > 0 or (
+                n - (1 if j < n else 0)
+            ) > 0
             xy, localCe = match_edges(
                 pending_u[i] if i < m else None,
                 pending_v[j] if j < n else None,
@@ -924,6 +936,7 @@ def optimize_edit_paths(
                 pending_h,
                 Ce,
                 matched_uv,
+                defer_self_loops=has_more_nodes,
             )
             if prune(matched_cost + Cv.C[i, j] + Cv_ij.ls + localCe.ls):
                 continue
@@ -1089,7 +1102,7 @@ def optimize_edit_paths(
             ]
         ).reshape(m, n)
         if roots:
-            initial_cost = 1 - node_match(G1.nodes[root_u], G2.nodes[root_v])
+            initial_cost = 1 - int(node_match(G1.nodes[root_u], G2.nodes[root_v]))
     else:
         # all zeroes
         pass
@@ -1159,7 +1172,30 @@ def optimize_edit_paths(
     ).reshape(n, n)
     Ce = make_CostMatrix(C, m, n)
 
-    maxcost_value = Cv.C.sum() + Ce.C.sum() + 1
+    done_uv = [] if roots is None else [roots]
+    done_gh = []
+    if roots:
+        xy, localCe = match_edges(
+            root_u, root_v, pending_g, pending_h, Ce, defer_self_loops=False
+        )
+        if xy:
+            len_g = len(pending_g)
+            len_h = len(pending_h)
+            done_gh = [
+                (
+                    pending_g[x] if x < len_g else None,
+                    pending_h[y] if y < len_h else None,
+                )
+                for x, y in xy
+            ]
+            Ce = reduce_Ce(Ce, xy, len_g, len_h)
+            for x in sorted((x for x, _ in xy if x < len_g), reverse=True):
+                pending_g.pop(x)
+            for y in sorted((y for _, y in xy if y < len_h), reverse=True):
+                pending_h.pop(y)
+            initial_cost += localCe.ls
+
+    maxcost_value = initial_cost + Cv.C.sum() + Ce.C.sum() + 1
 
     if timeout is not None:
         if timeout <= 0:
@@ -1181,10 +1217,16 @@ def optimize_edit_paths(
 
     # Now go!
 
-    done_uv = [] if roots is None else [roots]
-
     for vertex_path, edge_path, cost in get_edit_paths(
-        done_uv, pending_u, pending_v, Cv, [], pending_g, pending_h, Ce, initial_cost
+        done_uv,
+        pending_u,
+        pending_v,
+        Cv,
+        done_gh,
+        pending_g,
+        pending_h,
+        Ce,
+        initial_cost,
     ):
         # assert sorted(G1.nodes) == sorted(u for u, v in vertex_path if u is not None)
         # assert sorted(G2.nodes) == sorted(v for u, v in vertex_path if v is not None)
@@ -1374,7 +1416,7 @@ def _simrank_similarity_python(
     def sim(u, v):
         return importance_factor * avg_sim(list(product(Gadj[u], Gadj[v])))
 
-    for its in range(max_iterations):
+    for _ in range(max_iterations):
         oldsim = newsim
         newsim = {u: {v: sim(u, v) if u != v else 1 for v in G} for u in G}
         is_close = all(
@@ -1386,8 +1428,7 @@ def _simrank_similarity_python(
         )
         if is_close:
             break
-
-    if its + 1 == max_iterations:
+    else:
         raise nx.ExceededMaxIterations(
             f"simrank did not converge after {max_iterations} iterations."
         )
@@ -1480,23 +1521,28 @@ def _simrank_similarity_numpy(
     # adjacency matrix, and I is the identity matrix.
     import numpy as np
 
-    adjacency_matrix = nx.to_numpy_array(G)
+    # Build unweighted binary adjacency matrix matching G.predecessors / G.adj
+    idx = {u: i for i, u in enumerate(G)}
+    n = len(idx)
+    adjacency_matrix = np.zeros((n, n), dtype=np.float64)
+    for u, nbrs in G.adj.items():
+        if nbrs:
+            adjacency_matrix[idx[u], [idx[v] for v in nbrs]] = 1.0
 
     # column-normalize the ``adjacency_matrix``
     s = np.array(adjacency_matrix.sum(axis=0))
     s[s == 0] = 1
     adjacency_matrix /= s  # adjacency_matrix.sum(axis=0)
 
-    newsim = np.eye(len(G), dtype=np.float64)
-    for its in range(max_iterations):
+    newsim = np.eye(n, dtype=np.float64)
+    for _ in range(max_iterations):
         prevsim = newsim.copy()
         newsim = importance_factor * ((adjacency_matrix.T @ prevsim) @ adjacency_matrix)
         np.fill_diagonal(newsim, 1.0)
 
         if np.allclose(prevsim, newsim, atol=tolerance):
             break
-
-    if its + 1 == max_iterations:
+    else:
         raise nx.ExceededMaxIterations(
             f"simrank did not converge after {max_iterations} iterations."
         )
@@ -1563,6 +1609,9 @@ def _prepare_panther_paths(
     if source not in G:
         raise nx.NodeNotFound(f"Source node {source} not in G")
 
+    if path_length < 2:
+        raise ValueError(f"path_length must be at least 2, got {path_length}.")
+
     isolates = set(nx.isolates(G))
 
     if source in isolates:
@@ -1602,6 +1651,29 @@ def _prepare_panther_paths(
     if remaining_isolates:
         raise nx.NetworkXUnfeasible(
             f"Cannot generate random paths with isolated nodes present: {remaining_isolates}"
+        )
+
+    if weight is None:
+        zero_weight_nodes = [node for node, nbrs in G.adj.items() if not nbrs]
+    else:
+        is_multigraph = G.is_multigraph()
+        zero_weight_nodes = []
+        for node, nbrs in G.adj.items():
+            has_positive = False
+            for ed in nbrs.values():
+                for d in ed.values() if is_multigraph else (ed,):
+                    w = float(d.get(weight, 1))
+                    if not math.isfinite(w) or w < 0:
+                        raise ValueError(
+                            f"Edge weights must be finite and non-negative, got {w}."
+                        )
+                    if w > 0:
+                        has_positive = True
+            if not has_positive:
+                zero_weight_nodes.append(node)
+    if zero_weight_nodes:
+        raise nx.NetworkXUnfeasible(
+            f"Cannot generate random paths with zero out-weight nodes present: {zero_weight_nodes}"
         )
 
     # Generate the random paths and populate the index_map
@@ -1733,7 +1805,7 @@ def panther_similarity(
         )
 
     S = np.zeros(num_nodes)
-    source_paths = set(index_map[source])
+    source_paths = set(index_map.get(source, ()))
 
     # Calculate the path similarities
     # between ``source`` (v) and ``node`` (v_j)
@@ -1760,6 +1832,8 @@ def panther_similarity(
 
     # Remove the self-similarity
     top_k_with_val.pop(source, None)
+    if len(top_k_with_val) > k:
+        top_k_with_val = dict(list(top_k_with_val.items())[:k])
     return top_k_with_val
 
 
@@ -1905,7 +1979,7 @@ def panther_vector_similarity(
 
     # Calculate the path similarities for each node
     for vi_idx, vi in enumerate(G.nodes):
-        vi_paths = index_map_sets[vi]
+        vi_paths = index_map_sets.get(vi, set())
 
         for node, node_paths in index_map_sets.items():
             # Calculate similarity score
@@ -2049,15 +2123,62 @@ def generate_random_paths(
 
     # Calculate transition probabilities between
     # every pair of vertices according to Eq. (3)
-    adj_mat = nx.to_numpy_array(G, weight=weight)
-
-    # Handle isolated nodes by checking for zero row sums
-    row_sums = adj_mat.sum(axis=1).reshape(-1, 1)
-    inv_row_sums = np.reciprocal(row_sums)
-    transition_probabilities = adj_mat * inv_row_sums
-
     node_map = list(G)
-    num_nodes = G.number_of_nodes()
+    num_nodes = len(node_map)
+    node_to_idx = {node: i for i, node in enumerate(node_map)}
+    is_multigraph = G.is_multigraph()
+    transition_probabilities = np.zeros((num_nodes, num_nodes), dtype=np.float64)
+
+    for u_idx, u in enumerate(node_map):
+        nbrs = G.adj[u]
+        if not nbrs:
+            transition_probabilities[u_idx] = np.nan
+            continue
+
+        row = transition_probabilities[u_idx]
+        if weight is None:
+            if is_multigraph:
+                for v, ed in nbrs.items():
+                    row[node_to_idx[v]] = float(len(ed))
+            else:
+                for v in nbrs:
+                    row[node_to_idx[v]] = 1.0
+            row_sum = float(row.sum())
+            if row_sum > 0:
+                row /= row_sum
+            else:
+                row[:] = np.nan
+        else:
+            raw_entries = []
+            max_abs = 0.0
+            all_finite = True
+            for v, ed in nbrs.items():
+                v_idx = node_to_idx[v]
+                for d in ed.values() if is_multigraph else (ed,):
+                    w = float(d.get(weight, 1.0))
+                    if not math.isfinite(w):
+                        all_finite = False
+                        break
+                    abs_w = abs(w)
+                    if abs_w > max_abs:
+                        max_abs = abs_w
+                    raw_entries.append((v_idx, w))
+                if not all_finite:
+                    break
+
+            if not all_finite or max_abs == 0.0:
+                row[:] = np.nan
+                continue
+
+            _, exp = math.frexp(max_abs)
+            for v_idx, w in raw_entries:
+                row[v_idx] += math.ldexp(w, -exp)
+
+            row_sum = float(row.sum())
+            if row_sum > 0:
+                row /= row_sum
+            else:
+                row[:] = np.nan
 
     for path_index in range(sample_size):
         if source is None:

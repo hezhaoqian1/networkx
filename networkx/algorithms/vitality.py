@@ -67,10 +67,17 @@ def closeness_vitality(G, node=None, weight=None, wiener_index=None):
            <http://books.google.com/books?id=TTNhSm7HYrIC>
 
     """
+    if node is not None and node not in G:
+        raise nx.NodeNotFound(f"Node {node} is not in G")
+    if len(G) == 0:
+        return {}
     if wiener_index is None:
         wiener_index = nx.wiener_index(G, weight=weight)
     if node is not None:
-        after = nx.wiener_index(G.subgraph(set(G) - {node}), weight=weight)
+        if len(G) == 1:
+            after = 0.0
+        else:
+            after = nx.wiener_index(G.subgraph(set(G) - {node}), weight=weight)
         return wiener_index - after
     vitality = partial(closeness_vitality, G, weight=weight, wiener_index=wiener_index)
     return {v: vitality(node=v) for v in G}

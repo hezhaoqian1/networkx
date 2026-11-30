@@ -947,6 +947,33 @@ class TestNumberSpanningTrees:
         Nst = nx.number_of_spanning_trees(G, root=3, weight="weight")
         assert np.isclose(Nst, 0)
 
+    def test_nst_weight_none_ignores_none_attr(self):
+        G = nx.cycle_graph(3)
+        G[0][1][None] = 100
+        G[1][2][None] = math.nan
+        G[0][2][None] = "bad"
+        assert np.isclose(nx.number_of_spanning_trees(G, weight=None), 3)
+
+        D = nx.DiGraph([(0, 1), (0, 2), (1, 2)])
+        D[0][1][None] = 100
+        D[0][2][None] = math.nan
+        D[1][2][None] = "bad"
+        assert np.isclose(nx.number_of_spanning_trees(D, root=0, weight=None), 2)
+
+        MG = nx.MultiGraph([(0, 1), (0, 1), (1, 2), (0, 2)])
+        MG[0][1][0][None] = 100
+        MG[0][1][1][None] = math.nan
+        MG[1][2][0][None] = "bad"
+        MG[0][2][0][None] = 0
+        assert np.isclose(nx.number_of_spanning_trees(MG, weight=None), 5)
+
+        MD = nx.MultiDiGraph([(0, 1), (0, 1), (0, 2), (1, 2)])
+        MD[0][1][0][None] = 100
+        MD[0][1][1][None] = math.nan
+        MD[0][2][0][None] = "bad"
+        MD[1][2][0][None] = 0
+        assert np.isclose(nx.number_of_spanning_trees(MD, root=0, weight=None), 4)
+
 
 def test_boruvka_inf_bridge_and_disconnected_selfloop():
     G_min = nx.Graph()

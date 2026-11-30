@@ -16,8 +16,6 @@ from queue import PriorityQueue
 import networkx as nx
 from networkx.utils import UnionFind, not_implemented_for, py_random_state
 
-_UNWEIGHTED = object()
-
 
 def _is_nan(x):
     if isinstance(x, Decimal):
@@ -915,7 +913,7 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
             return rep
 
     is_multigraph = G.is_multigraph()
-    nst_weight = _UNWEIGHTED if weight is None else "weight"
+    nst_weight = None if weight is None else "weight"
 
     def prepare_graph():
         """
@@ -1016,7 +1014,7 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
             #    can be accomplished by contracting the edge and finding the
             #    multiplicative total spanning tree weight if the weight of each edge
             #    is assumed to be 1, which is conveniently built into networkx already,
-            #    by calling number_of_spanning_trees with an unweighted sentinel.
+            #    by calling number_of_spanning_trees with weight=None.
             else:
                 total = 0
                 for u, v, d in G.edges(data=True):
@@ -1030,7 +1028,7 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
                             self_loops=False,
                             store_contraction_as=None,
                         ),
-                        weight=_UNWEIGHTED,
+                        weight=None,
                     )
                 return total
 
@@ -1127,11 +1125,10 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
                 threshold = e_weight * G_e_total_tree_weight / G_total_tree_weight
             else:
                 numerator = (st_cached_value + e_weight) * number_of_spanning_trees(
-                    prepared_G_e, weight=_UNWEIGHTED
+                    prepared_G_e, weight=None
                 ) + G_e_total_tree_weight
                 denominator = (
-                    st_cached_value
-                    * number_of_spanning_trees(prepared_G, weight=_UNWEIGHTED)
+                    st_cached_value * number_of_spanning_trees(prepared_G, weight=None)
                     + G_total_tree_weight
                 )
                 threshold = numerator / denominator

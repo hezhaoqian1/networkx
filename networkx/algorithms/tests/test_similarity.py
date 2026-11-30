@@ -1156,3 +1156,381 @@ class TestSimilarity:
                 f"panther_vector_similarity k={k_val} returned {len(result_vector)} results"
             )
             assert 1 not in result_vector, "Source node should not be in results"
+
+    def test_graph_edit_distance_single_node_and_root_selfloops(self):
+        assert (
+            graph_edit_distance(nx.Graph([(0, 0)]), nx.empty_graph(1), roots=(0, 0))
+            == 1.0
+        )
+        assert (
+            graph_edit_distance(nx.empty_graph(1), nx.Graph([(0, 0)]), roots=(0, 0))
+            == 1.0
+        )
+        assert (
+            graph_edit_distance(
+                nx.DiGraph([(0, 0)]),
+                nx.empty_graph(1, create_using=nx.DiGraph),
+                roots=(0, 0),
+            )
+            == 1.0
+        )
+        assert (
+            graph_edit_distance(
+                nx.MultiGraph([(0, 0), (0, 0)]), nx.MultiGraph([(0, 0)])
+            )
+            == 1.0
+        )
+        assert (
+            graph_edit_distance(
+                nx.MultiGraph([(0, 0), (0, 0)]),
+                nx.MultiGraph([(0, 0)]),
+                roots=(0, 0),
+            )
+            == 1.0
+        )
+        assert (
+            graph_edit_distance(
+                nx.MultiDiGraph([(0, 0), (0, 0)]), nx.MultiDiGraph([(0, 0)])
+            )
+            == 1.0
+        )
+
+        G1 = nx.Graph([(0, 0, {"c": "r"})])
+        G2 = nx.Graph([(0, 0, {"c": "b"})])
+        assert graph_edit_distance(G1, G2, edge_match=lambda a, b: a == b) == 1.0
+        assert (
+            graph_edit_distance(G1, G2, edge_match=lambda a, b: a == b, roots=(0, 0))
+            == 1.0
+        )
+        paths, cost = optimal_edit_paths(G1, G2, edge_match=lambda a, b: a == b)
+        assert cost == 1.0
+        assert any(edge_path == [((0, 0), (0, 0))] for _, edge_path in paths)
+
+        G_r1 = nx.Graph()
+        G_r1.add_node(0, c="r")
+        G_r2 = nx.Graph()
+        G_r2.add_node(0, c="b")
+        assert (
+            graph_edit_distance(
+                G_r1, G_r2, node_subst_cost=lambda a, b: 5, roots=(0, 0)
+            )
+            == 5.0
+        )
+
+        G_a = nx.Graph([(0, 0)])
+        G_a.add_node(1)
+        G_b = nx.Graph([(1, 1)])
+        G_b.add_node(0)
+        assert graph_edit_distance(G_a, G_b, roots=(0, 0)) == 2.0
+        assert graph_edit_distance(G_b, G_a, roots=(0, 0)) == 2.0
+
+        assert (
+            graph_edit_distance(
+                nx.Graph([(0, 0)]), nx.empty_graph(1), roots=(0, 0), upper_bound=0
+            )
+            is None
+        )
+
+    def test_simrank_ignores_edge_weights_and_multiedges(self):
+        G = nx.DiGraph(
+            [
+                (0, 2, {"weight": 100.0}),
+                (1, 2, {"weight": 1.0}),
+                (0, 3, {"weight": 1.0}),
+            ]
+        )
+        expected = nx.algorithms.similarity._simrank_similarity_python(
+            G, source=2, target=3
+        )
+        assert expected == pytest.approx(0.45)
+        assert nx.simrank_similarity(G, source=2, target=3) == pytest.approx(expected)
+
+        G_str = nx.DiGraph(
+            [
+                (0, 2, {"weight": "abc"}),
+                (1, 2, {"weight": None}),
+                (0, 3, {"weight": "xyz"}),
+            ]
+        )
+        assert nx.simrank_similarity(G_str, source=2, target=3) == pytest.approx(
+            expected
+        )
+
+        G_none = nx.DiGraph([(0, 2), (1, 2), (0, 3)])
+        G_none[0][2][None] = 100.0
+        G_none[0][3][None] = "bad"
+        assert nx.simrank_similarity(G_none, source=2, target=3) == pytest.approx(
+            expected
+        )
+
+        MG = nx.MultiDiGraph([(0, 2), (0, 2), (1, 2), (0, 3)])
+        mg_py = nx.algorithms.similarity._simrank_similarity_python(
+            MG, source=2, target=3
+        )
+        assert nx.simrank_similarity(MG, source=2, target=3) == pytest.approx(mg_py)
+        assert nx.simrank_similarity(MG, source=2, target=3) == pytest.approx(0.45)
+
+        UMG = nx.MultiGraph([(0, 2), (0, 2), (1, 2), (0, 3)])
+        umg_py = nx.algorithms.similarity._simrank_similarity_python(
+            UMG, source=2, target=3
+        )
+        assert nx.simrank_similarity(UMG, source=2, target=3) == pytest.approx(
+            umg_py, abs=1e-3
+        )
+
+        assert nx.simrank_similarity(nx.Graph()) == {}
+        assert nx.algorithms.similarity._simrank_similarity_python(nx.Graph()) == {}
+
+    @pytest.mark.parametrize("alg", simrank_algs)
+    def test_simrank_final_iteration_convergence_and_zero_max_iterations(self, alg):
+        G_empty = nx.empty_graph(2)
+        assert alg(G_empty, max_iterations=1) == {
+            0: {0: 1.0, 1: 0.0},
+            1: {0: 0.0, 1: 1.0},
+        }
+
+        G_two_step = nx.DiGraph([(0, 2), (1, 2), (0, 3)])
+        with pytest.raises(nx.ExceededMaxIterations):
+            alg(G_two_step, max_iterations=1)
+        assert alg(G_two_step, source=2, target=3, max_iterations=2) == pytest.approx(
+            0.45
+        )
+
+        for bad_max_iter in (0, -1):
+            with pytest.raises(nx.ExceededMaxIterations):
+                alg(G_empty, max_iterations=bad_max_iter)
+
+    def test_panther_unvisited_nodes(self):
+        G = nx.Graph([(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)])
+        sim = nx.panther_similarity(
+            G, source=0, k=3, path_length=2, c=0.5, eps=0.9, seed=42
+        )
+        assert 0 not in sim
+        assert len(sim) == 3
+
+        vec = nx.panther_vector_similarity(
+            G, source=0, D=3, k=3, path_length=2, c=0.5, eps=0.9, seed=42
+        )
+        assert 0 not in vec
+        assert len(vec) == 3
+
+    def test_panther_digraph_sink_and_zero_weight_nodes(self):
+        D = nx.DiGraph([(0, 1), (1, 2)])
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.panther_similarity(D, source=0, k=2, path_length=2, seed=42)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.panther_vector_similarity(D, source=0, D=2, k=2, path_length=2, seed=42)
+
+        G_zero = nx.Graph([(0, 1, {"weight": 1.0}), (1, 2, {"weight": 0.0})])
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.panther_similarity(G_zero, source=0, k=2, path_length=2, seed=42)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.panther_vector_similarity(
+                G_zero, source=0, D=2, k=2, path_length=2, seed=42
+            )
+
+    @pytest.mark.parametrize("path_length", (1, 0, -1))
+    def test_panther_invalid_path_length(self, path_length):
+        G = nx.complete_graph(4)
+        with pytest.raises(ValueError):
+            nx.panther_similarity(G, source=0, k=2, path_length=path_length, seed=42)
+        with pytest.raises(ValueError):
+            nx.panther_vector_similarity(
+                G, source=0, D=2, k=2, path_length=path_length, seed=42
+            )
+
+    @pytest.mark.parametrize("edge_weight", (1e308, 5e-324))
+    def test_generate_random_paths_extreme_weights(self, edge_weight):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": edge_weight}),
+                (0, 2, {"weight": edge_weight}),
+                (1, 2, {"weight": edge_weight}),
+            ]
+        )
+        paths = list(nx.generate_random_paths(G, 5, path_length=3, seed=42))
+        assert len(paths) == 5
+        assert all(len(p) == 4 for p in paths)
+
+        sim = nx.panther_similarity(G, source=0, k=2, path_length=2, seed=42)
+        assert set(sim) == {1, 2}
+
+    @pytest.mark.parametrize("dtype_name,val", (("uint8", 128), ("float64", 1e308)))
+    def test_panther_numpy_scalar_weights_no_overflow_or_wrap(self, dtype_name, val):
+        w = getattr(np, dtype_name)(val)
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": w}),
+                (0, 2, {"weight": w}),
+                (1, 2, {"weight": w}),
+            ]
+        )
+        G_ref = nx.Graph([(0, 1), (0, 2), (1, 2)])
+        assert nx.panther_similarity(
+            G, source=0, k=2, path_length=2, seed=42
+        ) == nx.panther_similarity(G_ref, source=0, k=2, path_length=2, seed=42)
+        assert nx.panther_vector_similarity(
+            G, source=0, D=2, k=2, path_length=2, seed=42
+        ) == nx.panther_vector_similarity(
+            G_ref, source=0, D=2, k=2, path_length=2, seed=42
+        )
+
+    @pytest.mark.parametrize("none_attr", (0.0, "bad", 1000.0))
+    def test_panther_and_random_paths_weight_none_ignores_none_attr(self, none_attr):
+        G_ref = nx.Graph([(0, 1), (0, 2), (1, 2), (2, 3)])
+        G = G_ref.copy()
+        for _, _, data in G.edges(data=True):
+            data[None] = none_attr
+        if none_attr == 1000.0:
+            # Make only one edge have a huge None attr to detect silent biasing
+            G[0][2][None] = 1.0
+            G[1][2][None] = 1.0
+            G[2][3][None] = 1.0
+
+        assert list(
+            nx.generate_random_paths(G, 10, path_length=3, weight=None, seed=42)
+        ) == list(
+            nx.generate_random_paths(G_ref, 10, path_length=3, weight=None, seed=42)
+        )
+        assert nx.panther_similarity(
+            G, source=0, k=3, path_length=2, weight=None, seed=42
+        ) == nx.panther_similarity(
+            G_ref, source=0, k=3, path_length=2, weight=None, seed=42
+        )
+        assert nx.panther_vector_similarity(
+            G, source=0, D=3, k=3, path_length=2, weight=None, seed=42
+        ) == nx.panther_vector_similarity(
+            G_ref, source=0, D=3, k=3, path_length=2, weight=None, seed=42
+        )
+
+        # Also verify MultiGraph with weight=None ignores {None: ...} and self-loops match
+        MG_ref = nx.MultiGraph([(0, 0), (0, 1), (0, 1), (1, 2), (2, 0)])
+        MG = MG_ref.copy()
+        for _, _, data in MG.edges(data=True):
+            data[None] = none_attr
+        if none_attr == 1000.0:
+            MG[1][2][0][None] = 1.0
+        assert list(
+            nx.generate_random_paths(MG, 10, path_length=3, weight=None, seed=42)
+        ) == list(
+            nx.generate_random_paths(MG_ref, 10, path_length=3, weight=None, seed=42)
+        )
+        assert nx.panther_similarity(
+            MG, source=0, k=2, path_length=2, weight=None, seed=42
+        ) == nx.panther_similarity(
+            MG_ref, source=0, k=2, path_length=2, weight=None, seed=42
+        )
+
+    @pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+    @pytest.mark.parametrize(
+        "dtype_name,val",
+        ((None, 1e308), ("float64", 1e308), ("uint8", 128)),
+        ids=("py_float_1e308", "np_float64_1e308", "np_uint8_128"),
+    )
+    def test_panther_and_random_paths_multigraph_parallel_weights(
+        self, graph_cls, dtype_name, val
+    ):
+        w = val if dtype_name is None else getattr(np, dtype_name)(val)
+        edges = [(0, 1), (0, 1), (0, 2), (1, 2), (1, 2), (2, 0)]
+        G = graph_cls([(u, v, {"weight": w}) for u, v in edges])
+        G_ref = graph_cls([(u, v, {"weight": 1.0}) for u, v in edges])
+
+        assert list(nx.generate_random_paths(G, 10, path_length=3, seed=42)) == list(
+            nx.generate_random_paths(G_ref, 10, path_length=3, seed=42)
+        )
+        assert nx.panther_similarity(
+            G, source=0, k=2, path_length=2, seed=42
+        ) == nx.panther_similarity(G_ref, source=0, k=2, path_length=2, seed=42)
+        assert nx.panther_vector_similarity(
+            G, source=0, D=2, k=2, path_length=2, seed=42
+        ) == nx.panther_vector_similarity(
+            G_ref, source=0, D=2, k=2, path_length=2, seed=42
+        )
+
+    @pytest.mark.parametrize(
+        "graph_cls,bad_edges",
+        (
+            (
+                nx.Graph,
+                [
+                    (0, 1, {"weight": 5.0}),
+                    (0, 2, {"weight": -1.0}),
+                    (1, 2, {"weight": 5.0}),
+                ],
+            ),
+            (
+                nx.DiGraph,
+                [
+                    (0, 1, {"weight": 5.0}),
+                    (0, 2, {"weight": -1.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 0, {"weight": 1.0}),
+                ],
+            ),
+            (
+                nx.Graph,
+                [
+                    (0, 1, {"weight": float("inf")}),
+                    (0, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                ],
+            ),
+            (
+                nx.Graph,
+                [
+                    (0, 1, {"weight": float("-inf")}),
+                    (0, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                ],
+            ),
+            (
+                nx.Graph,
+                [
+                    (0, 1, {"weight": float("nan")}),
+                    (0, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                ],
+            ),
+            (
+                nx.MultiGraph,
+                [
+                    (0, 1, {"weight": 5.0}),
+                    (0, 1, {"weight": -1.0}),
+                    (0, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                ],
+            ),
+            (
+                nx.MultiDiGraph,
+                [
+                    (0, 1, {"weight": float("inf")}),
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 0, {"weight": 1.0}),
+                ],
+            ),
+        ),
+    )
+    def test_panther_rejects_negative_and_nonfinite_weights(self, graph_cls, bad_edges):
+        G = graph_cls(bad_edges)
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            nx.panther_similarity(G, source=0, k=2, path_length=2, seed=42)
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            nx.panther_vector_similarity(G, source=0, D=2, k=2, path_length=2, seed=42)
+
+    def test_generate_random_paths_negative_and_nonfinite_weights(self):
+        G_neg = nx.Graph(
+            [(0, 1, {"weight": 5.0}), (0, 2, {"weight": -1.0}), (1, 2, {"weight": 5.0})]
+        )
+        with pytest.raises(ValueError, match="not non-negative"):
+            list(nx.generate_random_paths(G_neg, 2, path_length=2, source=0, seed=42))
+
+        G_inf = nx.Graph(
+            [
+                (0, 1, {"weight": float("inf")}),
+                (0, 2, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        with pytest.raises(ValueError, match="NaN"):
+            list(nx.generate_random_paths(G_inf, 2, path_length=2, source=0, seed=42))
