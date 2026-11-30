@@ -360,3 +360,156 @@ class TestFilteredGraphs:
             assert RG.adj[2].copy() == RG.adj[2]
             assert RsG.adj.copy() == RsG.adj
             assert RsG.adj[2].copy() == RsG.adj[2]
+
+    @pytest.mark.parametrize("graph_type", [nx.MultiGraph, nx.MultiDiGraph])
+    def test_filter_multi_inner_len_and_keys_view(self, graph_type):
+        G = graph_type()
+        G.add_edge(0, 1, key="a")
+        G.add_edge(0, 1, key="a2")
+        G.add_edge(0, 2, key="b")
+        G.add_edge(1, 2, key="c")
+
+        # Partial edge filtering via restricted_view: hide only (0, 2, "b")
+        H_res = nx.restricted_view(G, [], [(0, 2, "b")])
+        assert list(H_res[0]) == [1]
+        assert len(H_res[0]) == 1
+        assert bool(H_res[0]) is True
+        assert H_res[0].keys() == {1}
+        assert H_res[0].keys() <= {1}
+        assert {1} >= H_res[0].keys()
+        assert H_res[0].keys() < {1, 2}
+
+        # Hide only one of two parallel keys: neighbor 1 must still be counted
+        H_par = nx.restricted_view(G, [], [(0, 1, "a"), (0, 2, "b")])
+        assert list(H_par[0]) == [1]
+        assert len(H_par[0]) == 1
+        assert len(H_par[0][1]) == 1
+
+        # Hide all edges: inner views must be empty with len == 0 and bool == False
+        H_empty = nx.restricted_view(G, [], list(G.edges(keys=True)))
+        for u in H_empty:
+            assert list(H_empty[u]) == []
+            assert len(H_empty[u]) == 0
+            assert bool(H_empty[u]) is False
+            assert H_empty[u].keys() == set()
+            assert H_empty[u].keys() <= set()
+            assert set() >= H_empty[u].keys()
+            assert H_empty[u].keys() < {1}
+
+        # edge_subgraph hiding (0, 2, "b")
+        H_es = nx.edge_subgraph(G, [(0, 1, "a"), (1, 2, "c")])
+        assert len(H_es[0]) == len(list(H_es[0])) == 1
+        assert H_es[0].keys() == {1}
+
+        # subgraph_view with filter_edge
+        H_sv = nx.subgraph_view(G, filter_edge=lambda u, v, k: k == "a")
+        assert len(H_sv[0]) == len(list(H_sv[0])) == 1
+        assert len(H_sv[2]) == len(list(H_sv[2])) == 0
+        assert bool(H_sv[2]) is False
+
+        # Nested filtered views
+        H_nested = nx.restricted_view(H_res, [], [(0, 1, "a"), (0, 1, "a2")])
+        assert len(H_nested[0]) == 0
+        assert bool(H_nested[0]) is False
+
+    def test_filter_multi_inner_len_reverse_and_undirected_view(self):
+        MDG = nx.MultiDiGraph([(0, 1, "a"), (0, 2, "b"), (1, 2, "c")])
+        H = nx.restricted_view(MDG, [], [(0, 2, "b")])
+        R = nx.reverse_view(H)
+        assert len(R[2]) == len(list(R[2])) == 1
+        assert R[2].keys() == {1}
+        assert len(R.pred[0]) == len(list(R.pred[0])) == 1
+        assert R.pred[0].keys() == {1}
+
+        H_empty = nx.restricted_view(MDG, [], list(MDG.edges(keys=True)))
+        R_empty = nx.reverse_view(H_empty)
+        for u in R_empty:
+            assert len(R_empty[u]) == 0
+            assert bool(R_empty[u]) is False
+            assert len(R_empty.pred[u]) == 0
+            assert bool(R_empty.pred[u]) is False
+
+        U = H.to_undirected(as_view=True)
+        assert len(U[0]) == len(list(U[0])) == 1
+        assert U[0].keys() == {1}
+
+    @pytest.mark.parametrize("graph_type", [nx.MultiGraph, nx.MultiDiGraph])
+    def test_filter_multi_inner_len_with_node_ok_length(self, graph_type):
+        # Documented NODE_OK.length optimization (filters.py) must not leak
+        # the graph-level node count into FilterMultiInner.__len__.
+        class ShowWithLen:
+            def __init__(self, nodes):
+                self.nodes = set(nodes)
+                self.length = len(self.nodes)
+
+            def __call__(self, n):
+                return n in self.nodes
+
+        G = graph_type()
+        G.add_nodes_from(range(5))
+        G.add_edge(0, 1, key="k0")
+        G.add_edge(0, 2, key="k1")
+
+        H = nx.subgraph_view(G, filter_node=ShowWithLen(range(5)))
+        assert len(H) == 5
+        assert len(H[0]) == 2
+        assert len(H[4]) == 0
+        assert bool(H[4]) is False
+        assert H[4].keys() == set()
+
+        H_edge = nx.subgraph_view(
+            G,
+            filter_node=ShowWithLen(range(5)),
+            filter_edge=lambda u, v, k: k != "k1",
+        )
+        assert len(H_edge[0]) == 1
+        assert H_edge[0].keys() == {1}
+        assert len(H_edge[4]) == 0
+        assert bool(H_edge[4]) is False
+
+
+def test_filter_multi_inner_len_downstream_algorithms():
+    # label_propagation_communities & asyn_lpa_communities
+    MG = nx.MultiGraph([(0, 1, "a"), (0, 2, "b"), (1, 2, "c"), (2, 3, "d")])
+    H_lpa = nx.restricted_view(MG, [], [(0, 1, "a"), (0, 2, "b")])
+    assert sorted(nx.community.label_propagation_communities(H_lpa), key=min) == [
+        {0},
+        {1, 2, 3},
+    ]
+    assert sorted(nx.community.asyn_lpa_communities(H_lpa, seed=42), key=min) == [
+        {0},
+        {1, 2, 3},
+    ]
+
+    MDG = nx.MultiDiGraph([(0, 1, "a"), (0, 2, "b"), (1, 2, "c"), (2, 3, "d")])
+    H_lpa_di = nx.restricted_view(MDG, [], [(0, 1, "a"), (0, 2, "b")])
+    assert sorted(
+        nx.community.asyn_lpa_communities(H_lpa_di, seed=42), key=min
+    ) == sorted(nx.community.asyn_lpa_communities(H_lpa_di.copy(), seed=42), key=min)
+
+    # all_node_cuts on K3 minus 1 edge (path 0-1-2)
+    K3 = nx.MultiGraph([(0, 1, "a"), (1, 2, "b"), (0, 2, "c")])
+    H_p3 = nx.restricted_view(K3, [], [(0, 2, "c")])
+    assert list(nx.all_node_cuts(H_p3)) == [{1}]
+
+    # bipartite.node_redundancy
+    B = nx.MultiGraph([(0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4)])
+    H_b = nx.restricted_view(B, [], [(0, 4, 0)])
+    assert nx.bipartite.node_redundancy(H_b, [0]) == {0: 1.0}
+    H_b_deg1 = nx.restricted_view(B, [], [(0, 3, 0), (0, 4, 0)])
+    with pytest.raises(nx.NetworkXError):
+        nx.bipartite.node_redundancy(H_b_deg1, [0])
+
+    # approximation.greedy_tsp on incomplete filtered K4 raises NetworkXError
+    K4 = nx.complete_graph(4, create_using=nx.MultiGraph)
+    H_k4 = nx.restricted_view(K4, [], [(0, 3, 0)])
+    with pytest.raises(nx.NetworkXError):
+        nx.approximation.greedy_tsp(H_k4)
+
+    # dominating.connected_dominating_set
+    G_dom = nx.MultiGraph([(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (2, 4)])
+    H_dom = nx.restricted_view(G_dom, [], [(0, 2, 0), (0, 3, 0), (0, 4, 0)])
+    assert nx.dominating.connected_dominating_set(
+        H_dom
+    ) == nx.dominating.connected_dominating_set(H_dom.copy())
+    assert nx.dominating.connected_dominating_set(H_dom) == {1, 2}

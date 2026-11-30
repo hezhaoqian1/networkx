@@ -378,6 +378,9 @@ class FilterMultiInner(FilterAdjacency):  # muliedge_seconddict
     FilterMultiAdjacency
     """
 
+    def __len__(self):
+        return sum(1 for _ in self)
+
     def __iter__(self):
         try:  # check that NODE_OK has attr 'nodes'
             node_ok_shorter = 2 * len(self.NODE_OK.nodes) < len(self._atlas)

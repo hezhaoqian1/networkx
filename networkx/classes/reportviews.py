@@ -1223,7 +1223,10 @@ class InMultiEdgeDataView(OutMultiEdgeDataView):
             return False
         if self.keys is True:
             k = e[2]
-            dd = kdict[k]
+            try:
+                dd = kdict[k]
+            except KeyError:
+                return False
             return e == self._report(u, v, k, dd)
         return any(e == self._report(u, v, k, dd) for k, dd in kdict.items())
 

@@ -1,7 +1,7 @@
 """Functional interface to graph methods and assorted utilities."""
 
 from collections import Counter
-from itertools import chain
+from itertools import chain, tee
 
 import networkx as nx
 from networkx.utils import not_implemented_for, pairwise
@@ -1461,9 +1461,20 @@ def is_path(G, path):
 
     """
     try:
-        return all(nbr in G._adj[node] for node, nbr in nx.utils.pairwise(path))
+        it = iter(path)
+        try:
+            prev = next(it)
+        except StopIteration:
+            return True
+        if prev not in G:
+            return False
+        for node in it:
+            if node not in G._adj[prev]:
+                return False
+            prev = node
     except (KeyError, TypeError):
         return False
+    return True
 
 
 def path_weight(G, path, weight):
@@ -1494,9 +1505,18 @@ def path_weight(G, path, weight):
     multigraph = G.is_multigraph()
     cost = 0
 
+    try:
+        it = iter(path)
+    except TypeError as err:
+        raise nx.NetworkXNoPath("path does not exist") from err
+    if it is path:
+        path, path_iter = tee(it)
+    else:
+        path_iter = path
+
     if not nx.is_path(G, path):
         raise nx.NetworkXNoPath("path does not exist")
-    for node, nbr in nx.utils.pairwise(path):
+    for node, nbr in nx.utils.pairwise(path_iter):
         if multigraph:
             cost += min(v[weight] for v in G._adj[node][nbr].values())
         else:

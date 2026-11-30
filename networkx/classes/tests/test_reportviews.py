@@ -1442,3 +1442,54 @@ def test_edge_views_inherit_from_EdgeViewABC():
         assert issubclass(
             getattr(nx.reportviews, eview_class), nx.reportviews.EdgeViewABC
         )
+
+
+@pytest.mark.parametrize(
+    ("graph_type", "view_attr"),
+    [
+        (nx.MultiDiGraph, "in_edges"),
+        (nx.MultiDiGraph, "out_edges"),
+        (nx.MultiDiGraph, "edges"),
+        (nx.MultiGraph, "edges"),
+    ],
+)
+def test_multi_edge_data_view_contains_missing_key(graph_type, view_attr):
+    G = graph_type()
+    G.add_edge(0, 1, key="a", weight=5)
+    G.add_edge(0, 1, key="b")
+    view_factory = getattr(G, view_attr)
+
+    ev_data = view_factory(keys=True, data=True)
+    ev_attr = view_factory(keys=True, data="weight")
+    ev_default = view_factory(keys=True, data="weight", default=99)
+    ev_nbunch = view_factory(nbunch=[0, 1], keys=True)
+
+    # Present edges
+    assert (0, 1, "a", {"weight": 5}) in ev_data
+    assert (0, 1, "b", {}) in ev_data
+    assert (0, 1, "a", 5) in ev_attr
+    assert (0, 1, "b", None) in ev_attr
+    assert (0, 1, "b", 99) in ev_default
+    assert (0, 1, "a") in ev_nbunch
+
+    # Missing key on an existing (u, v) pair must return False, not raise KeyError
+    assert (0, 1, "missing", {"weight": 5}) not in ev_data
+    assert (0, 1, "missing", 5) not in ev_attr
+    assert (0, 1, "missing", 99) not in ev_default
+    assert (0, 1, "missing") not in ev_nbunch
+
+    # Present key with mismatched data
+    assert (0, 1, "a", {"weight": 999}) not in ev_data
+    assert (0, 1, "a", 999) not in ev_attr
+    assert (0, 1, "b", 0) not in ev_default
+
+    # Nonexistent node pair
+    assert (0, 2, "a", {"weight": 5}) not in ev_data
+
+    # Reverse orientation check
+    if G.is_directed():
+        assert (1, 0, "a", {"weight": 5}) not in ev_data
+        assert (1, 0, "missing", {"weight": 5}) not in ev_data
+    else:
+        assert (1, 0, "a", {"weight": 5}) in ev_data
+        assert (1, 0, "missing", {"weight": 5}) not in ev_data

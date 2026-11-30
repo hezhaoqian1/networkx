@@ -943,6 +943,43 @@ def test_is_empty():
         assert not nx.is_empty(G)
 
 
+@pytest.mark.parametrize("graph_type", [nx.MultiGraph, nx.MultiDiGraph])
+def test_is_empty_and_is_weighted_filtered_multigraph(graph_type):
+    class ShowWithLen:
+        def __init__(self, nodes):
+            self.nodes = set(nodes)
+            self.length = len(self.nodes)
+
+        def __call__(self, n):
+            return n in self.nodes
+
+    G = graph_type()
+    G.add_edge(0, 1, key="a", weight=1.0)
+    G.add_edge(1, 2, key="b", weight=2.0)
+
+    # All edges hidden via restricted_view
+    H_res = nx.restricted_view(G, [], list(G.edges(keys=True)))
+    assert nx.is_empty(H_res)
+    assert not nx.is_weighted(H_res)
+
+    # All edges hidden via subgraph_view
+    H_sv = nx.subgraph_view(G, filter_edge=lambda u, v, k: False)
+    assert nx.is_empty(H_sv)
+    assert not nx.is_weighted(H_sv)
+
+    # Edgeless graph with NODE_OK.length
+    G_edgeless = graph_type()
+    G_edgeless.add_nodes_from(range(4))
+    H_len = nx.subgraph_view(G_edgeless, filter_node=ShowWithLen(range(4)))
+    assert nx.is_empty(H_len)
+    assert not nx.is_weighted(H_len)
+
+    # Partially filtered view still has weighted edges
+    H_partial = nx.restricted_view(G, [], [(1, 2, "b")])
+    assert not nx.is_empty(H_partial)
+    assert nx.is_weighted(H_partial)
+
+
 @pytest.mark.parametrize(
     "graph_type", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
 )
@@ -1028,7 +1065,25 @@ def test_pathweight():
         graph.add_edges_from(edges)
         assert nx.path_weight(graph, valid_path, "cost") == 4
         assert nx.path_weight(graph, valid_path, "dist") == 6
+        assert nx.path_weight(graph, (n for n in valid_path), "cost") == 4
+        assert nx.path_weight(graph, [], "cost") == 0
+        assert nx.path_weight(graph, iter([]), "cost") == 0
+        assert nx.path_weight(graph, [1], "cost") == 0
+        assert nx.path_weight(graph, iter([1]), "cost") == 0
         pytest.raises(nx.NetworkXNoPath, nx.path_weight, graph, invalid_path, "cost")
+        pytest.raises(
+            nx.NetworkXNoPath,
+            nx.path_weight,
+            graph,
+            (n for n in invalid_path),
+            "cost",
+        )
+        pytest.raises(nx.NetworkXNoPath, nx.path_weight, graph, [999], "cost")
+        pytest.raises(
+            nx.NetworkXNoPath, nx.path_weight, graph, (n for n in [999]), "cost"
+        )
+        pytest.raises(nx.NetworkXNoPath, nx.path_weight, graph, [[]], "cost")
+        pytest.raises(nx.NetworkXNoPath, nx.path_weight, graph, 42, "cost")
 
 
 @pytest.mark.parametrize(
@@ -1042,6 +1097,39 @@ def test_ispath(G):
     assert nx.is_path(G, valid_path)
     assert not nx.is_path(G, invalid_path)
     assert not nx.is_path(G, another_invalid_path)
+
+
+@pytest.mark.parametrize(
+    "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_ispath_edge_cases(graph_type):
+    G = graph_type()
+    G.add_edges_from([(0, 1), (1, 2)])
+    G.add_node(10)
+
+    # Empty and single-node paths
+    assert nx.is_path(G, [])
+    assert nx.is_path(G, iter([]))
+    assert nx.is_path(G, [0])
+    assert nx.is_path(G, iter([0]))
+    assert nx.is_path(G, [10])
+    assert not nx.is_path(G, [999])
+    assert not nx.is_path(G, iter([999]))
+    assert not nx.is_path(G, [[]])
+    assert not nx.is_path(G, [0, []])
+    assert not nx.is_path(G, [None])
+    assert not nx.is_path(G, 42)
+    assert not nx.is_path(G, None)
+
+    # Single-pass generator multi-node paths
+    assert nx.is_path(G, (n for n in [0, 1, 2]))
+    assert not nx.is_path(G, (n for n in [0, 2]))
+    assert not nx.is_path(G, (n for n in [10, 0]))
+
+    # Empty graph
+    empty = graph_type()
+    assert nx.is_path(empty, [])
+    assert not nx.is_path(empty, [0])
 
 
 @pytest.mark.parametrize("G", (nx.Graph(), nx.DiGraph()))
