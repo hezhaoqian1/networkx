@@ -714,3 +714,294 @@ def test_spring_layout_graph_size_heuristic(
     )
     actual = nx.spring_layout(G, method="auto", seed=seed, **extra_layout_kwargs)
     assert np.allclose(list(expected.values()), list(actual.values()), atol=1e-5)
+
+
+def test_bipartite_multipartite_bfs_horizontal_center():
+    center = (10, 20)
+
+    G_bip = nx.complete_bipartite_graph(2, 3)
+    pos_bip = nx.bipartite_layout(G_bip, align="horizontal", center=center)
+    assert np.allclose(np.mean(list(pos_bip.values()), axis=0), center)
+
+    G_mp = nx.complete_multipartite_graph(2, 3, 1)
+    pos_mp = nx.multipartite_layout(G_mp, align="horizontal", center=center)
+    assert np.allclose(np.mean(list(pos_mp.values()), axis=0), center)
+
+    G_bfs = nx.path_graph(4)
+    pos_bfs = nx.bfs_layout(G_bfs, 0, align="horizontal", center=center)
+    assert np.allclose(np.mean(list(pos_bfs.values()), axis=0), center)
+
+    G1 = nx.path_graph(1)
+    assert np.allclose(
+        nx.bipartite_layout(G1, [0], align="horizontal", center=center)[0], center
+    )
+    assert np.allclose(
+        nx.bfs_layout(G1, 0, align="horizontal", center=center)[0], center
+    )
+
+
+def test_spring_layout_dim_1():
+    G = nx.path_graph(4)
+    for method in ("force", "energy"):
+        pos = nx.spring_layout(G, dim=1, method=method, seed=42)
+        assert len(pos) == len(G)
+        assert all(
+            coords.shape == (1,) and np.all(np.isfinite(coords))
+            for coords in pos.values()
+        )
+
+    A = nx.to_scipy_sparse_array(G, dtype="f")
+    sparse_pos = nx.drawing.layout._sparse_fruchterman_reingold(
+        A, dim=1, method="force", seed=42
+    )
+    assert sparse_pos.shape == (len(G), 1)
+    assert np.all(np.isfinite(sparse_pos))
+
+
+def test_spring_layout_dim3_temperature():
+    G = nx.path_graph(4)
+    init_pos = {
+        0: (0.0, 0.0, 0.0),
+        1: (0.0, 0.0, 1.0),
+        2: (0.0, 0.0, 29.0),
+        3: (0.0, 0.0, 30.0),
+    }
+    pos = nx.spring_layout(
+        G, dim=3, pos=init_pos, fixed=[0, 3], method="force", seed=42
+    )
+    assert np.allclose(pos[0], (0.0, 0.0, 0.0))
+    assert np.allclose(pos[3], (0.0, 0.0, 30.0))
+    assert pos[1][2] > 1.0
+    assert pos[2][2] < 29.0
+
+    A = nx.to_scipy_sparse_array(G, dtype="f")
+    pos_arr = np.array([init_pos[n] for n in G], dtype=float)
+    sparse_pos = nx.drawing.layout._sparse_fruchterman_reingold(
+        A, pos=pos_arr, fixed=[0, 3], dim=3, method="force", seed=42
+    )
+    assert sparse_pos[1, 2] > 1.0
+    assert sparse_pos[2, 2] < 29.0
+
+
+@pytest.mark.parametrize("method", ("force", "energy"))
+def test_spring_layout_negative_and_empty_pos(method):
+    G = nx.path_graph(4)
+
+    pos_empty = nx.spring_layout(G, pos={}, method=method, seed=42)
+    assert len(pos_empty) == len(G)
+    assert all(np.all(np.isfinite(coords)) for coords in pos_empty.values())
+
+    pos_neg = nx.spring_layout(
+        G, pos={0: (-5.0, -5.0)}, fixed=[0], method=method, seed=42
+    )
+    assert np.allclose(pos_neg[0], (-5.0, -5.0))
+    vals = np.array(list(pos_neg.values()))
+    assert np.all(np.isfinite(vals))
+    assert np.max(np.abs(vals)) < 100.0
+
+    G2 = nx.path_graph(2)
+    pos_pair = nx.spring_layout(
+        G2,
+        pos={0: (-10.0, -10.0), 1: (-1.0, -1.0)},
+        fixed=[0],
+        method=method,
+        seed=42,
+    )
+    initial_dist = np.linalg.norm(np.array([-10.0, -10.0]) - np.array([-1.0, -1.0]))
+    final_dist = np.linalg.norm(pos_pair[0] - pos_pair[1])
+    assert final_dist < initial_dist
+
+
+def test_spring_layout_single_node_fixed():
+    G = nx.path_graph(1)
+    pos = nx.spring_layout(
+        G, pos={0: (5.0, 5.0)}, fixed=[0], center=(10.0, 20.0), store_pos_as="pos"
+    )
+    assert np.allclose(pos[0], (5.0, 5.0))
+    assert np.allclose(G.nodes[0]["pos"], (5.0, 5.0))
+
+
+def test_forceatlas2_layout_pos_edge_cases():
+    G = nx.path_graph(4)
+
+    pos_tuple = nx.forceatlas2_layout(G, pos={0: (0.0, 0.0), 1: (1.0, 1.0)}, seed=42)
+    assert len(pos_tuple) == len(G)
+    assert all(np.all(np.isfinite(v)) for v in pos_tuple.values())
+
+    pos_int = nx.forceatlas2_layout(
+        nx.path_graph(3), pos={0: (0, 0), 1: (1, 0), 2: (2, 1)}, seed=42
+    )
+    assert len(pos_int) == 3
+    assert all(np.all(np.isfinite(v)) for v in pos_int.values())
+
+    pos_extra_full = nx.forceatlas2_layout(
+        nx.path_graph(2), pos={0: (0, 0), 1: (1, 0), 99: (5, 5)}, seed=42
+    )
+    assert set(pos_extra_full) == {0, 1}
+    assert all(np.all(np.isfinite(v)) for v in pos_extra_full.values())
+
+    pos_extra_same_len = nx.forceatlas2_layout(
+        nx.path_graph(2), pos={0: (0, 0), 99: (5, 5)}, seed=42
+    )
+    assert set(pos_extra_same_len) == {0, 1}
+    assert all(np.all(np.isfinite(v)) for v in pos_extra_same_len.values())
+
+    pos_empty = nx.forceatlas2_layout(G, pos={}, seed=42)
+    assert len(pos_empty) == len(G)
+    assert all(np.all(np.isfinite(v)) for v in pos_empty.values())
+
+    pos_single_partial = nx.forceatlas2_layout(G, pos={0: (1.0, 2.0)}, seed=42)
+    assert len(pos_single_partial) == len(G)
+    assert all(np.all(np.isfinite(v)) for v in pos_single_partial.values())
+
+
+def test_forceatlas2_layout_no_nan_or_warnings():
+    pos_single = nx.forceatlas2_layout(nx.path_graph(1), node_size={0: 1.0})
+    assert np.all(np.isfinite(pos_single[0]))
+
+    star_pos = {
+        0: [0.0, 0.0],
+        1: [1.0, 0.0],
+        2: [-1.0, 0.0],
+        3: [0.0, 1.0],
+        4: [0.0, -1.0],
+    }
+    pos_star = nx.forceatlas2_layout(nx.star_graph(4), pos=star_pos, node_size={0: 1.0})
+    assert all(np.all(np.isfinite(v)) for v in pos_star.values())
+
+    pos_linlog = nx.forceatlas2_layout(nx.path_graph(4), linlog=True, seed=42)
+    assert all(np.all(np.isfinite(v)) for v in pos_linlog.values())
+
+    for linlog in (False, True):
+        pos_coinc = nx.forceatlas2_layout(
+            nx.path_graph(2),
+            pos={0: [0.0, 0.0], 1: [0.0, 0.0]},
+            linlog=linlog,
+            seed=42,
+        )
+        assert all(np.all(np.isfinite(v)) for v in pos_coinc.values())
+
+    pos_touching = nx.forceatlas2_layout(
+        nx.path_graph(2),
+        pos={0: [0.0, 0.0], 1: [2.0, 0.0]},
+        node_size={0: 1.0, 1: 1.0},
+        seed=42,
+    )
+    assert all(np.all(np.isfinite(v)) for v in pos_touching.values())
+
+
+def test_arf_layout_pos_order_and_immutability():
+    G2 = nx.path_graph(2)
+    pos_swapped = nx.arf_layout(G2, pos={1: [10.0, 0.0], 0: [0.0, 0.0]}, max_iter=0)
+    assert np.allclose(pos_swapped[0], [0.0, 0.0])
+    assert np.allclose(pos_swapped[1], [10.0, 0.0])
+
+    caller_pos = {0: (0.0, 0.0)}
+    pos_partial = nx.arf_layout(nx.path_graph(3), pos=caller_pos, seed=42)
+    assert caller_pos == {0: (0.0, 0.0)}
+    assert set(pos_partial) == {0, 1, 2}
+
+    pos_extra = nx.arf_layout(
+        G2, pos={0: (0.0, 0.0), 1: (1.0, 0.0), 99: (5.0, 5.0)}, max_iter=5
+    )
+    assert set(pos_extra) == {0, 1}
+    assert all(np.all(np.isfinite(v)) for v in pos_extra.values())
+
+    pos_int = nx.arf_layout(G2, pos={0: (0, 0), 1: (1, 0)}, max_iter=5)
+    assert all(np.all(np.isfinite(v)) for v in pos_int.values())
+
+    assert nx.arf_layout(nx.empty_graph(), pos={99: (0.0, 0.0)}) == {}
+
+
+def test_arf_layout_undirected_symmetry():
+    G = nx.path_graph(2)
+    pos = nx.arf_layout(G, pos={0: [0.0, 0.0], 1: [1.0, 0.0]}, max_iter=10)
+    # Symmetric undirected spring forces preserve the center of mass (0.5, 0.0)
+    assert np.allclose((pos[0] + pos[1]) / 2.0, [0.5, 0.0])
+
+
+def test_rescale_layout_dict_int_coords():
+    pos = {0: (0, 0), 1: (1, 1)}
+    rescaled = nx.rescale_layout_dict(pos)
+    assert np.allclose(rescaled[0], (-1.0, -1.0))
+    assert np.allclose(rescaled[1], (1.0, 1.0))
+
+    pos_arr = {0: np.array([0, 0]), 1: np.array([2, 0])}
+    rescaled_scaled = nx.rescale_layout_dict(pos_arr, scale=3)
+    assert np.allclose(rescaled_scaled[0], (-3.0, 0.0))
+    assert np.allclose(rescaled_scaled[1], (3.0, 0.0))
+
+
+def test_spectral_layout_two_nodes():
+    G = nx.path_graph(2)
+
+    pos = nx.spectral_layout(G)
+    assert np.allclose(pos[0], [-1.0, 0.0])
+    assert np.allclose(pos[1], [1.0, 0.0])
+
+    pos_scaled = nx.spectral_layout(G, scale=2, center=(5, 10))
+    assert np.allclose(pos_scaled[0], [3.0, 10.0])
+    assert np.allclose(pos_scaled[1], [7.0, 10.0])
+
+    pos_3d = nx.spectral_layout(G, dim=3, scale=2, center=(1, 2, 3))
+    assert np.allclose(pos_3d[0], [-1.0, 2.0, 3.0])
+    assert np.allclose(pos_3d[1], [3.0, 2.0, 3.0])
+
+
+def test_spectral_and_shell_store_pos_as_small_graphs():
+    G1 = nx.path_graph(1)
+    pos1 = nx.spectral_layout(G1, store_pos_as="pos")
+    assert "pos" in G1.nodes[0]
+    assert np.array_equal(G1.nodes[0]["pos"], pos1[0])
+
+    G2 = nx.path_graph(2)
+    pos2 = nx.spectral_layout(G2, store_pos_as="pos")
+    for n in G2:
+        assert "pos" in G2.nodes[n]
+        assert np.array_equal(G2.nodes[n]["pos"], pos2[n])
+
+    G1_shell = nx.path_graph(1)
+    pos_shell = nx.shell_layout(G1_shell, store_pos_as="pos")
+    assert "pos" in G1_shell.nodes[0]
+    assert np.array_equal(G1_shell.nodes[0]["pos"], pos_shell[0])
+
+
+def test_spectral_layout_large_edgeless_and_zero_weight():
+    G_empty = nx.empty_graph(500)
+    pos_empty = nx.spectral_layout(G_empty)
+    assert len(pos_empty) == 500
+    assert all(np.allclose(v, [0.0, 0.0]) for v in pos_empty.values())
+
+    G_zero = nx.empty_graph(500)
+    G_zero.add_edge(0, 1, weight=0.0)
+    pos_zero = nx.spectral_layout(G_zero)
+    assert len(pos_zero) == 500
+    assert all(np.allclose(v, [0.0, 0.0]) for v in pos_zero.values())
+
+
+def test_kamada_kawai_layout_zero_weight_edge():
+    G = nx.Graph([(0, 1, {"weight": 0}), (1, 2, {"weight": 1}), (2, 3, {"weight": 1})])
+    pos = nx.kamada_kawai_layout(G)
+    assert all(np.all(np.isfinite(v)) for v in pos.values())
+    d01 = np.linalg.norm(pos[0] - pos[1])
+    d12 = np.linalg.norm(pos[1] - pos[2])
+    assert d01 < 0.05 * d12
+
+    G_coinc = nx.path_graph(3)
+    pos_coinc = nx.kamada_kawai_layout(
+        G_coinc, pos={0: (0.0, 0.0), 1: (0.0, 0.0), 2: (1.0, 0.0)}
+    )
+    assert all(np.all(np.isfinite(v)) for v in pos_coinc.values())
+
+
+def test_shell_layout_empty_nlist():
+    with pytest.raises(ValueError, match="nlist"):
+        nx.shell_layout(nx.path_graph(3), nlist=[])
+    with pytest.raises(ValueError, match="nlist"):
+        nx.shell_layout(nx.path_graph(1), nlist=[])
+
+
+@pytest.mark.parametrize("resolution", [0, -0.5])
+def test_spiral_layout_equidistant_nonpositive_resolution(resolution):
+    with pytest.raises(ValueError, match="resolution"):
+        nx.spiral_layout(nx.path_graph(4), equidistant=True, resolution=resolution)

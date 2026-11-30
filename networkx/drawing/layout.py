@@ -283,8 +283,13 @@ def shell_layout(
 
     if len(G) == 0:
         return {}
+    if nlist is not None and len(nlist) == 0:
+        raise ValueError("nlist must not be empty")
     if len(G) == 1:
-        return {nx.utils.arbitrary_element(G): center}
+        npos = {nx.utils.arbitrary_element(G): center}
+        if store_pos_as is not None:
+            nx.set_node_attributes(G, npos, store_pos_as)
+        return npos
 
     if nlist is None:
         # draw the whole graph in one shell
@@ -439,9 +444,10 @@ def bipartite_layout(
     bottom_pos = np.column_stack([right_xs, right_ys]) - offset
 
     pos = np.concatenate([top_pos, bottom_pos])
-    pos = rescale_layout(pos, scale=scale) + center
+    pos = rescale_layout(pos, scale=scale)
     if align == "horizontal":
         pos = pos[:, ::-1]  # swap x and y coords
+    pos = pos + center
     pos = dict(zip(nodes, pos))
 
     if store_pos_as is not None:
@@ -606,9 +612,9 @@ def spring_layout(
             [nfixed[node] for node in fixed if node in nfixed], dtype=int
         )
 
-    if pos is not None:
+    if pos:
         # Determine size of existing domain to adjust initial positions
-        dom_size = max(coord for pos_tup in pos.values() for coord in pos_tup)
+        dom_size = max(abs(coord) for pos_tup in pos.values() for coord in pos_tup)
         if dom_size == 0:
             dom_size = 1
         pos_arr = seed.rand(len(G), dim) * dom_size + center
@@ -623,7 +629,11 @@ def spring_layout(
     if len(G) == 0:
         return {}
     if len(G) == 1:
-        pos = {nx.utils.arbitrary_element(G.nodes()): center}
+        node = nx.utils.arbitrary_element(G.nodes())
+        if pos_arr is not None and (fixed is not None or scale is None):
+            pos = {node: pos_arr[0]}
+        else:
+            pos = {node: center}
         if store_pos_as is not None:
             nx.set_node_attributes(G, pos, store_pos_as)
         return pos
@@ -688,7 +698,7 @@ def _fruchterman_reingold(
     # this is the largest step allowed in the dynamics.
     # We need to calculate this in case our fixed positions force our domain
     # to be much bigger than 1x1
-    t = max(max(pos.T[0]) - min(pos.T[0]), max(pos.T[1]) - min(pos.T[1])) * 0.1
+    t = np.ptp(pos, axis=0).max() * 0.1
     # simple cooling scheme.
     # linearly step down by dt on each iteration so last iteration is size dt.
     dt = t / (iterations + 1)
@@ -777,7 +787,7 @@ def _sparse_fruchterman_reingold(
 
     # the initial "temperature"  is about .1 of domain area (=1x1)
     # this is the largest step allowed in the dynamics.
-    t = max(max(pos.T[0]) - min(pos.T[0]), max(pos.T[1]) - min(pos.T[1])) * 0.1
+    t = np.ptp(pos, axis=0).max() * 0.1
     # simple cooling scheme.
     # linearly step down by dt on each iteration so last iteration is size dt.
     dt = t / (iterations + 1)
@@ -992,7 +1002,8 @@ def _kamada_kawai_solve(dist_mtx, pos_arr, dim):
     import scipy as sp
 
     meanwt = 1e-3
-    costargs = (np, 1 / (dist_mtx + np.eye(dist_mtx.shape[0]) * 1e-3), meanwt, dim)
+    invdist = 1 / np.where(dist_mtx == 0, 1e-3, dist_mtx)
+    costargs = (np, invdist, meanwt, dim)
 
     optresult = sp.optimize.minimize(
         _kamada_kawai_costfn,
@@ -1012,7 +1023,8 @@ def _kamada_kawai_costfn(pos_vec, np, invdist, meanweight, dim):
 
     delta = pos_arr[:, np.newaxis, :] - pos_arr[np.newaxis, :, :]
     nodesep = np.linalg.norm(delta, axis=-1)
-    direction = np.einsum("ijk,ij->ijk", delta, 1 / (nodesep + np.eye(nNodes) * 1e-3))
+    inv_nodesep = np.divide(1.0, nodesep, out=np.zeros_like(nodesep), where=nodesep > 0)
+    direction = np.einsum("ijk,ij->ijk", delta, inv_nodesep)
 
     offset = nodesep * invdist - 1.0
     offset[np.diag_indices(nNodes)] = 0
@@ -1095,12 +1107,18 @@ def spectral_layout(G, weight="weight", scale=1, center=None, dim=2, store_pos_a
 
     if len(G) <= 2:
         if len(G) == 0:
-            pos = np.array([])
-        elif len(G) == 1:
+            return {}
+        if len(G) == 1:
             pos = np.array([center])
         else:
-            pos = np.array([np.zeros(dim), np.array(center) * 2.0])
-        return dict(zip(G, pos))
+            pos = np.zeros((2, dim))
+            pos[0, 0] = -scale
+            pos[1, 0] = scale
+            pos += center
+        pos = dict(zip(G, pos))
+        if store_pos_as is not None:
+            nx.set_node_attributes(G, pos, store_pos_as)
+        return pos
     try:
         # Sparse matrix
         if len(G) < 500:  # dense solver is faster for small graphs
@@ -1167,6 +1185,12 @@ def _sparse_spectral(A, dim=2):
     # form Laplacian matrix
     D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(nnodes, nnodes)).tocsr()
     L = D - A
+    if sp.sparse.issparse(L):
+        L.eliminate_zeros()
+        if L.nnz == 0:
+            return np.zeros((nnodes, dim))
+    elif not np.any(L):
+        return np.zeros((nnodes, dim))
 
     k = dim + 1
     # number of Lanczos vectors for ARPACK solver.What is the right scaling?
@@ -1324,6 +1348,8 @@ def spiral_layout(
 
     if dim != 2:
         raise ValueError("can only handle 2 dimensions")
+    if equidistant and resolution <= 0:
+        raise ValueError("resolution must be positive when equidistant is True")
 
     G, center = _process_params(G, center, dim)
 
@@ -1462,9 +1488,10 @@ def multipartite_layout(
         else:
             pos = np.concatenate([pos, layer_pos])
         nodes.extend(layer)
-    pos = rescale_layout(pos, scale=scale) + center
+    pos = rescale_layout(pos, scale=scale)
     if align == "horizontal":
         pos = pos[:, ::-1]  # swap x and y coords
+    pos = pos + center
     pos = dict(zip(nodes, pos))
 
     if store_pos_as is not None:
@@ -1554,19 +1581,19 @@ def arf_layout(
         msg = "The parameter a should be larger than 1"
         raise ValueError(msg)
 
-    pos_tmp = nx.random_layout(G, seed=seed)
-    if pos is None:
-        pos = pos_tmp
-    else:
-        for node in G.nodes():
-            if node not in pos:
-                pos[node] = pos_tmp[node].copy()
-
     # Initialize spring constant matrix
     N = len(G)
     # No nodes no computation
     if N == 0:
-        return pos
+        return {}
+
+    pos_tmp = nx.random_layout(G, seed=seed)
+    if pos is None:
+        p = np.asarray([pos_tmp[node] for node in G], dtype=float)
+    else:
+        p = np.asarray(
+            [pos[node] if node in pos else pos_tmp[node] for node in G], dtype=float
+        )
 
     # init force of springs
     K = np.ones((N, N)) - np.eye(N)
@@ -1575,9 +1602,8 @@ def arf_layout(
         if x != y:
             idx, jdx = (node_order[i] for i in (x, y))
             K[idx, jdx] = a
-
-    # vectorize values
-    p = np.asarray(list(pos.values()))
+            if not G.is_directed():
+                K[jdx, idx] = a
 
     # equation 10 in [1]
     rho = scaling * np.sqrt(N)
@@ -1701,21 +1727,24 @@ def forceatlas2_layout(
     if len(G) == 0:
         return {}
     # parse optional pos positions
-    if pos is None:
+    if not pos:
         pos = nx.random_layout(G, dim=dim, seed=seed)
         pos_arr = np.array(list(pos.values()))
-    elif len(pos) == len(G):
-        pos_arr = np.array([pos[node] for node in G])
+    elif all(node in pos for node in G):
+        pos_arr = np.array([pos[node] for node in G], dtype=float)
+        dim = pos_arr.shape[1]
     else:
         # set random node pos within the initial pos values
-        pos_init = np.array(list(pos.values()))
+        pos_init = np.array(list(pos.values()), dtype=float)
         max_pos = pos_init.max(axis=0)
         min_pos = pos_init.min(axis=0)
         dim = max_pos.size
-        pos_arr = min_pos + seed.rand(len(G), dim) * (max_pos - min_pos)
+        span = max_pos - min_pos
+        span = np.where(span == 0, 1.0, span)
+        pos_arr = min_pos + seed.rand(len(G), dim) * span
         for idx, node in enumerate(G):
             if node in pos:
-                pos_arr[idx] = pos[node].copy()
+                pos_arr[idx] = pos[node]
 
     mass = np.zeros(len(G))
     size = np.zeros(len(G))
@@ -1816,8 +1845,12 @@ def forceatlas2_layout(
 
         # linear attraction
         if linlog:
-            attraction = -np.log(1 + distance) / distance
-            np.fill_diagonal(attraction, 0)
+            attraction = np.divide(
+                -np.log1p(distance),
+                distance,
+                out=np.zeros_like(distance),
+                where=distance > 0,
+            )
             attraction = np.einsum("ij, ij -> ij", attraction, A)
             attraction = np.einsum("ijk, ij -> ik", diff, attraction)
 
@@ -1835,8 +1868,9 @@ def forceatlas2_layout(
         d2 = distance**2
         # remove self-interaction
         np.fill_diagonal(tmp, 0)
-        np.fill_diagonal(d2, 1)
-        factor = (tmp / d2) * scaling_ratio
+        factor = (
+            np.divide(tmp, d2, out=np.zeros_like(tmp), where=d2 > 0) * scaling_ratio
+        )
         repulsion = np.einsum("ijk, ij -> ik", diff, factor)
 
         # gravity
@@ -1871,7 +1905,10 @@ def forceatlas2_layout(
             df = np.linalg.norm(update, axis=-1)
             swinging = mass * df
             factor = 0.1 * speed / (1 + np.sqrt(speed * swinging))
-            factor = np.minimum(factor * df, 10.0 * np.ones(df.shape)) / df
+            factor = np.minimum(
+                factor,
+                np.divide(10.0, df, out=np.full_like(df, np.inf), where=df > 0),
+            )
         else:
             swinging = mass * np.linalg.norm(update, axis=-1)
             factor = speed / (1 + np.sqrt(speed * swinging))
@@ -1961,7 +1998,7 @@ def rescale_layout_dict(pos, scale=1):
 
     if not pos:  # empty_graph
         return {}
-    pos_v = np.array(list(pos.values()))
+    pos_v = np.array(list(pos.values()), dtype=float)
     pos_v = rescale_layout(pos_v, scale=scale)
     return dict(zip(pos, pos_v))
 
