@@ -1006,13 +1006,15 @@ class TestSimilarity:
         def user_match(x, y):
             return x == y
 
+        # A non-loop edge (A, B) cannot be substituted for a self-loop (A, A);
+        # transforming G2 to G3 requires deleting (A, B) and inserting (A, A).
         assert (
             nx.graph_edit_distance(G2, G3, node_match=user_match, edge_match=user_match)
-            == 1
+            == 2
         )
         assert (
             nx.graph_edit_distance(G3, G2, node_match=user_match, edge_match=user_match)
-            == 1
+            == 2
         )
 
     def test_panther_vector_similarity_basic(self):
@@ -1230,6 +1232,51 @@ class TestSimilarity:
             )
             is None
         )
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_graph_edit_distance_selfloop_vs_nonloop_and_mismatched_node(
+        self, graph_cls
+    ):
+        # Non-isomorphic 2-node graphs: one edge (0, 1) vs one self-loop (0, 0).
+        G_edge = graph_cls()
+        G_edge.add_nodes_from([0, 1])
+        G_edge.add_edge(0, 1)
+
+        G_loop = graph_cls()
+        G_loop.add_nodes_from([0, 1])
+        G_loop.add_edge(0, 0)
+
+        assert graph_edit_distance(G_edge, G_loop) == 2.0
+        assert graph_edit_distance(G_loop, G_edge) == 2.0
+        paths, cost = optimal_edit_paths(G_edge, G_loop)
+        assert cost == 2.0
+        for _, edge_path in paths:
+            assert all(g is None or h is None for g, h in edge_path)
+
+        # Self-loops on different fixed nodes cannot be substituted for each other.
+        G1 = graph_cls()
+        G1.add_node(0, label="A")
+        G1.add_node(1, label="B")
+        G1.add_edge(0, 0)
+
+        G2 = graph_cls()
+        G2.add_node(0, label="A")
+        G2.add_node(1, label="B")
+        G2.add_edge(1, 1)
+
+        def high_node_cost(n1, n2):
+            return 0 if n1["label"] == n2["label"] else 10
+
+        assert graph_edit_distance(G1, G2, node_subst_cost=high_node_cost) == 2.0
+        assert graph_edit_distance(G2, G1, node_subst_cost=high_node_cost) == 2.0
+
+        # With roots forcing 0 <-> 0, self-loop on 0 cannot match self-loop on 1.
+        G3 = graph_cls([(0, 0), (0, 1)])
+        G4 = graph_cls([(1, 1), (0, 1)])
+        assert graph_edit_distance(G3, G4, roots=(0, 0)) == 2.0
+        assert graph_edit_distance(G4, G3, roots=(0, 0)) == 2.0
 
     def test_simrank_ignores_edge_weights_and_multiedges(self):
         G = nx.DiGraph(

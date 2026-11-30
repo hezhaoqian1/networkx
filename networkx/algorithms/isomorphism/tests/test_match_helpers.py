@@ -107,3 +107,43 @@ def test_input_length_exceptions():
         iso.generic_multiedge_match([0, 1, 2], [None] * 4, [lambda x: x] * 3)
     with pytest.raises(ValueError, match="zip.. argument "):
         iso.generic_multiedge_match([0, 1, 2], [None] * 3, [lambda x: x] * 4)
+
+
+def test_allclose_requires_equal_length():
+    from networkx.algorithms.isomorphism.matchhelpers import allclose
+
+    assert allclose([1.0, 2.0], [1.0, 2.0])
+    assert not allclose([1.0], [1.0, 2.0])
+    assert not allclose([1.0, 2.0], [1.0])
+    assert not allclose([], [1.0])
+
+
+def test_multiedge_match_unequal_multiplicity():
+    d_one = {0: {"w": 1.0, "x": 2.0, "id": "a"}}
+    d_two_diff = {
+        0: {"w": 1.0, "x": 2.0, "id": "a"},
+        1: {"w": 5.0, "x": 6.0, "id": "b"},
+    }
+    d_two_same = {
+        0: {"w": 1.0, "x": 2.0, "id": "a"},
+        1: {"w": 1.0, "x": 2.0, "id": "a"},
+    }
+    d_empty = {}
+
+    nm_single = iso.numerical_multiedge_match("w", 0.0)
+    nm_multi = iso.numerical_multiedge_match(["w", "x"], [0.0, 0.0])
+    gm_single = iso.generic_multiedge_match("id", None, eq)
+    gm_multi = iso.generic_multiedge_match(["id", "w"], [None, 0.0], [eq, eq])
+
+    for matcher in (nm_single, nm_multi, gm_single, gm_multi):
+        assert matcher(d_one, d_one)
+        assert not matcher(d_one, d_two_diff)
+        assert not matcher(d_two_diff, d_one)
+        assert not matcher(d_one, d_two_same)
+        assert not matcher(d_two_same, d_one)
+        assert not matcher(d_empty, d_one)
+        assert not matcher(d_one, d_empty)
+
+    # categorical_multiedge_match documents set semantics and remains unchanged.
+    cm = iso.categorical_multiedge_match("id", None)
+    assert cm(d_one, d_two_same)

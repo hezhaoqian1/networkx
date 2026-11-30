@@ -65,8 +65,6 @@ Handles directed and undirected graphs and graphs with parallel edges.
 
 """
 
-import networkx as nx
-
 from .isomorphvf2 import DiGraphMatcher, GraphMatcher
 
 __all__ = ["TimeRespectingGraphMatcher", "TimeRespectingDiGraphMatcher"]
@@ -104,7 +102,7 @@ class TimeRespectingGraphMatcher(GraphMatcher):
         """
         dates = []
         for n in neighbors:
-            if isinstance(Gx, nx.Graph):  # Graph G[u][v] returns the data dictionary.
+            if not Gx.is_multigraph():  # Graph G[u][v] returns the data dictionary.
                 dates.append(Gx[Gx_node][n][self.temporal_attribute_name])
             else:  # MultiGraph G[u][v] returns a dictionary of key -> data dictionary.
                 for edge in Gx[Gx_node][
@@ -120,7 +118,9 @@ class TimeRespectingGraphMatcher(GraphMatcher):
         Paths of length 2 from Gx_node should be time-respecting.
         """
         return all(
-            self.one_hop(Gx, v, [n for n in Gx[v] if n in core_x] + [Gx_node])
+            self.one_hop(
+                Gx, v, [n for n in Gx[v] if n in core_x and n != Gx_node] + [Gx_node]
+            )
             for v in neighbors
         )
 
@@ -132,8 +132,13 @@ class TimeRespectingGraphMatcher(GraphMatcher):
         maintain the self.tests if needed, to keep the match() method
         functional. Implementations should consider multigraphs.
         """
-        neighbors = [n for n in self.G1[G1_node] if n in self.core_1]
-        if not self.one_hop(self.G1, G1_node, neighbors):  # Fail fast on first node.
+        neighbors = [n for n in self.G1[G1_node] if n in self.core_1 and n != G1_node]
+        one_hop_neighbors = (
+            neighbors + [G1_node] if G1_node in self.G1[G1_node] else neighbors
+        )
+        if not self.one_hop(
+            self.G1, G1_node, one_hop_neighbors
+        ):  # Fail fast on first node.
             return False
         if not self.two_hop(self.G1, self.core_1, G1_node, neighbors):
             return False
@@ -171,10 +176,10 @@ class TimeRespectingDiGraphMatcher(DiGraphMatcher):
         Get the dates of edges from predecessors.
         """
         pred_dates = []
-        if isinstance(Gx, nx.DiGraph):  # Graph G[u][v] returns the data dictionary.
+        if not Gx.is_multigraph():  # DiGraph G[u][v] returns the data dictionary.
             for n in pred:
                 pred_dates.append(Gx[n][Gx_node][self.temporal_attribute_name])
-        else:  # MultiGraph G[u][v] returns a dictionary of key -> data dictionary.
+        else:  # MultiDiGraph G[u][v] returns a dictionary of key -> data dictionary.
             for n in pred:
                 for edge in Gx[n][
                     Gx_node
@@ -187,10 +192,10 @@ class TimeRespectingDiGraphMatcher(DiGraphMatcher):
         Get the dates of edges to successors.
         """
         succ_dates = []
-        if isinstance(Gx, nx.DiGraph):  # Graph G[u][v] returns the data dictionary.
+        if not Gx.is_multigraph():  # DiGraph G[u][v] returns the data dictionary.
             for n in succ:
                 succ_dates.append(Gx[Gx_node][n][self.temporal_attribute_name])
-        else:  # MultiGraph G[u][v] returns a dictionary of key -> data dictionary.
+        else:  # MultiDiGraph G[u][v] returns a dictionary of key -> data dictionary.
             for n in succ:
                 for edge in Gx[Gx_node][
                     n
@@ -217,7 +222,7 @@ class TimeRespectingDiGraphMatcher(DiGraphMatcher):
                 Gx,
                 p,
                 core_x,
-                self.preds(Gx, core_x, p),
+                self.preds(Gx, core_x, p, Gx_node),
                 self.succs(Gx, core_x, p, Gx_node),
             )
             for p in pred
@@ -233,20 +238,20 @@ class TimeRespectingDiGraphMatcher(DiGraphMatcher):
                 s,
                 core_x,
                 self.preds(Gx, core_x, s, Gx_node),
-                self.succs(Gx, core_x, s),
+                self.succs(Gx, core_x, s, Gx_node),
             )
             for s in succ
         )
 
     def preds(self, Gx, core_x, v, Gx_node=None):
         pred = [n for n in Gx.predecessors(v) if n in core_x]
-        if Gx_node:
+        if Gx_node is not None and Gx_node in Gx.pred[v] and Gx_node not in pred:
             pred.append(Gx_node)
         return pred
 
     def succs(self, Gx, core_x, v, Gx_node=None):
         succ = [n for n in Gx.successors(v) if n in core_x]
-        if Gx_node:
+        if Gx_node is not None and Gx_node in Gx.succ[v] and Gx_node not in succ:
             succ.append(Gx_node)
         return succ
 
@@ -292,12 +297,18 @@ class TimeRespectingDiGraphMatcher(DiGraphMatcher):
         maintain the self.tests if needed, to keep the match() method
         functional. Implementations should consider multigraphs.
         """
-        pred, succ = (
-            [n for n in self.G1.predecessors(G1_node) if n in self.core_1],
-            [n for n in self.G1.successors(G1_node) if n in self.core_1],
-        )
+        pred = [
+            n
+            for n in self.G1.predecessors(G1_node)
+            if n in self.core_1 and n != G1_node
+        ]
+        succ = [
+            n for n in self.G1.successors(G1_node) if n in self.core_1 and n != G1_node
+        ]
+        one_hop_pred = pred + [G1_node] if G1_node in self.G1.pred[G1_node] else pred
+        one_hop_succ = succ + [G1_node] if G1_node in self.G1.succ[G1_node] else succ
         if not self.one_hop(
-            self.G1, G1_node, self.core_1, pred, succ
+            self.G1, G1_node, self.core_1, one_hop_pred, one_hop_succ
         ):  # Fail fast on first node.
             return False
         if not self.two_hop_pred(self.G1, G1_node, self.core_1, pred):

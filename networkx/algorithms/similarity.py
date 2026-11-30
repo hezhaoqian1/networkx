@@ -813,9 +813,9 @@ def optimize_edit_paths(
                             for p, q in matched_uv
                         ):
                             continue
-                    if g == (u, u) or any(g == (p, p) for p, q in matched_uv):
-                        continue
-                    if h == (v, v) or any(h == (q, q) for p, q in matched_uv):
+                    if (g == (u, u) and h == (v, v)) or any(
+                        g == (p, p) and h == (q, q) for p, q in matched_uv
+                    ):
                         continue
                     C[k, l] = inf
 

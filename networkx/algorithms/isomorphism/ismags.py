@@ -868,8 +868,8 @@ class ISMAGS:
                 (
                     tuple(self.subgraph.nodes),
                     tuple(self.subgraph.edges),
-                    tuple(map(tuple, node_partition)),
-                    tuple(edge_colors.items()),
+                    tuple(map(frozenset, partition)),
+                    frozenset(edge_colors.items()),
                     self.subgraph.is_directed(),
                 )
             )
@@ -1040,7 +1040,15 @@ class ISMAGS:
                 candidate_sets[sgn] = {frozenset()}
                 continue
             L = self.subgraph.number_of_edges(sgn, sgn)
-            c = (n for n in self._gn_partition[sgn_color] if MONO_fits(L, loops[n]))
+            if L > 0:
+                sge_color = self._sge_colors[sgn, sgn]
+                c = (
+                    n
+                    for n in self._gn_partition[sgn_color]
+                    if MONO_fits(L, loops[n]) and self._ge_colors[n, n] == sge_color
+                )
+            else:
+                c = (n for n in self._gn_partition[sgn_color] if MONO_fits(L, loops[n]))
             candidate_sets[sgn] = {frozenset(c)}  # cands for sgn must be in c
         return candidate_sets
 
@@ -1199,7 +1207,11 @@ class ISMAGS:
                                     n
                                     for n in graph._pred[gn]
                                     if self._ge_colors[n, gn] == sge_color
-                                    if MONO_fits(sgn_in, graph.number_of_edges(n, gn))
+                                    and MONO_fits(sgn_in, graph.number_of_edges(n, gn))
+                                    and (
+                                        MONO_fits != operator.eq
+                                        or n not in graph_adj[gn]
+                                    )
                                 }
                                 # Restrict predecessors as well as successors.
                                 cand_sets[sgn2] = cand_sets[sgn2] | {
@@ -1213,7 +1225,11 @@ class ISMAGS:
                                     n
                                     for n in graph_adj[gn]
                                     if self._ge_colors[gn, n] == sge_color
-                                    if MONO_fits(sgn_out, graph.number_of_edges(gn, n))
+                                    and MONO_fits(sgn_out, graph.number_of_edges(gn, n))
+                                    and (
+                                        MONO_fits != operator.eq
+                                        or n not in graph._pred[gn]
+                                    )
                                 }
                             else:
                                 sgn_out = subgraph.number_of_edges(sgn, sgn2)
@@ -1289,7 +1305,10 @@ class ISMAGS:
             # Try the isomorphism first with the nodes with lowest ID. So sort
             # them. Those are more likely to be part of the final correspondence.
             # In theory, this makes finding the first answer(s) faster.
-            for nodes in sorted(to_be_mapped, key=sorted):
+            node_id = {n: i for i, n in enumerate(self.subgraph)}
+            for nodes in sorted(
+                to_be_mapped, key=lambda ns: sorted(node_id[n] for n in ns)
+            ):
                 # Find the isomorphism between subgraph[to_be_mapped] <= graph
                 next_sgn = min(nodes, key=lambda n: min(len(x) for x in candidates[n]))
                 isomorphs = self._map_nodes(

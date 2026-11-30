@@ -914,3 +914,103 @@ def test_weightkey(graph_class):
     g2 = graph_class()
     g2.add_edge("C", "D")
     assert nx.is_isomorphic(g1, g2, edge_match=em)
+
+
+@pytest.mark.parametrize("graph_class", [nx.DiGraph, nx.MultiDiGraph])
+@pytest.mark.parametrize("symmetry", [True, False])
+def test_directed_induced_excludes_reverse_edges(graph_class, symmetry):
+    # A bidirectional 2-cycle does NOT contain a unidirectional edge as an induced subgraph.
+    g_bidir = graph_class([(0, 1), (1, 0)])
+    sg_unidir = graph_class([(0, 1)])
+    matcher = iso.ISMAGS(g_bidir, sg_unidir)
+    assert not matcher.subgraph_is_isomorphic(symmetry=symmetry)
+    assert list(matcher.subgraph_isomorphisms_iter(symmetry=symmetry)) == []
+    # Monomorphism allows extra edges, so it must still succeed.
+    assert matcher.is_monomorphic(symmetry=symmetry)
+    # Largest common induced subgraph can only have 1 node, not 2.
+    lcs = list(matcher.largest_common_subgraph(symmetry=symmetry))
+    assert lcs and all(len(m) == 1 for m in lcs)
+
+    # Test both traversal directions (sgn -> sgn2 and sgn2 -> sgn) in a 3-node graph
+    # where (1, 2) has a reverse edge (2, 1) in graph but not in subgraph.
+    g3 = graph_class([(0, 1), (1, 2), (2, 1)])
+    for order in ([0, 1, 2], [2, 1, 0]):
+        sg3 = graph_class()
+        sg3.add_nodes_from(order)
+        sg3.add_edges_from([(0, 1), (1, 2)])
+        m3 = iso.ISMAGS(g3, sg3)
+        assert not m3.is_isomorphic(symmetry=symmetry)
+        assert not m3.subgraph_is_isomorphic(symmetry=symmetry)
+        assert m3.is_monomorphic(symmetry=symmetry)
+
+
+@pytest.mark.parametrize("graph_class", graph_classes)
+def test_symmetry_cache(graph_class):
+    cache = {}
+    g = nx.cycle_graph(4, create_using=graph_class)
+    if graph_class in (nx.MultiGraph, nx.MultiDiGraph):
+        g.add_edge(0, 1)
+
+    m1 = iso.ISMAGS(g, g, cache=cache)
+    expected = list(iso.ISMAGS(g, g).isomorphisms_iter(symmetry=True))
+    assert list(m1.isomorphisms_iter(symmetry=True)) == expected
+    assert len(cache) == 1
+
+    # Repeated call with the same cache reuses the cached symmetry analysis.
+    m2 = iso.ISMAGS(g, g, cache=cache)
+    assert list(m2.isomorphisms_iter(symmetry=True)) == expected
+    assert list(m2.largest_common_subgraph(symmetry=True)) == expected
+    assert len(cache) == 1
+
+
+@pytest.mark.parametrize("graph_class", graph_classes)
+def test_selfloop_edge_match_in_lcs_and_sub(graph_class):
+    em = (
+        iso.categorical_multiedge_match("color", None)
+        if graph_class in (nx.MultiGraph, nx.MultiDiGraph)
+        else iso.categorical_edge_match("color", None)
+    )
+    g1 = graph_class()
+    g1.add_edge(0, 0, color="red")
+    g2 = graph_class()
+    g2.add_edge(0, 0, color="blue")
+    assert list(iso.ISMAGS(g1, g2, edge_match=em).largest_common_subgraph()) == []
+
+    # One node has a mismatched self-loop color, the other has no self-loop.
+    g1.add_edge(0, 1, color="green")
+    g2.add_edge(0, 1, color="green")
+    assert list(iso.ISMAGS(g1, g2, edge_match=em).largest_common_subgraph()) == [{1: 1}]
+
+    # Degree-by-color alone cannot distinguish self-loop color from a non-loop edge
+    # to a node of the same color; self-loop color must still be verified.
+    g_host = graph_class()
+    g_host.add_edge(0, 0, color="red")
+    g_host.add_edge(0, 1, color="blue")
+    g_host.add_edge(0, 2, color="blue")
+    g_pat = graph_class()
+    g_pat.add_edge(0, 0, color="blue")
+    g_pat.add_edge(0, 1, color="blue")
+    m = iso.ISMAGS(g_host, g_pat, edge_match=em)
+    assert not m.subgraph_is_isomorphic()
+    assert not m.is_monomorphic()
+
+
+def test_largest_common_subgraph_noncomparable_nodes():
+    # Mixed int/str nodes
+    g1 = nx.path_graph([0, "a", 1, "b"])
+    g2 = nx.star_graph([0, "x", 1, "y"])
+    lcs_sym = list(iso.ISMAGS(g1, g2).largest_common_subgraph(symmetry=True))
+    assert len(lcs_sym) == 2
+    assert all(len(m) == 3 for m in lcs_sym)
+    lcs_nosym = list(iso.ISMAGS(g1, g2).largest_common_subgraph(symmetry=False))
+    assert len(lcs_nosym) == 12
+    assert all(len(m) == 3 for m in lcs_nosym)
+
+    # Completely non-comparable object() nodes
+    objs1 = [object() for _ in range(4)]
+    objs2 = [object() for _ in range(4)]
+    g_obj1 = nx.path_graph(objs1)
+    g_obj2 = nx.star_graph(objs2)
+    lcs_obj = list(iso.ISMAGS(g_obj1, g_obj2).largest_common_subgraph())
+    assert len(lcs_obj) == 2
+    assert all(len(m) == 3 for m in lcs_obj)

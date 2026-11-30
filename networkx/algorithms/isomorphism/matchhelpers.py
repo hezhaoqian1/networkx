@@ -38,7 +38,9 @@ def allclose(x, y, rtol=1.0000000000000001e-05, atol=1e-08):
 
     """
     # assume finite weights, see numpy.allclose() for reference
-    return all(math.isclose(xi, yi, rel_tol=rtol, abs_tol=atol) for xi, yi in zip(x, y))
+    return len(x) == len(y) and all(
+        math.isclose(xi, yi, rel_tol=rtol, abs_tol=atol) for xi, yi in zip(x, y)
+    )
 
 
 categorical_doc = """
@@ -194,6 +196,8 @@ def numerical_multiedge_match(attr, default, rtol=1.0000000000000001e-05, atol=1
     if isinstance(attr, str):
 
         def match(datasets1, datasets2):
+            if len(datasets1) != len(datasets2):
+                return False
             values1 = sorted(data.get(attr, default) for data in datasets1.values())
             values2 = sorted(data.get(attr, default) for data in datasets2.values())
             return allclose(values1, values2, rtol=rtol, atol=atol)
@@ -205,6 +209,8 @@ def numerical_multiedge_match(attr, default, rtol=1.0000000000000001e-05, atol=1
             attrs = [(a, default) for a in attr]
 
         def match(datasets1, datasets2):
+            if len(datasets1) != len(datasets2):
+                return False
             values1 = []
             for data1 in datasets1.values():
                 x = tuple(data1.get(attr, d) for attr, d in attrs)
@@ -363,6 +369,8 @@ def generic_multiedge_match(attr, default, op):
         ops = [op] * len(attr)
 
     def match(datasets1, datasets2):
+        if len(datasets1) != len(datasets2):
+            return False
         # multiedges is a list across multiedges of lists across attrs of attr values
         multiedges1 = [[dd.get(a, d) for a, d in attrs] for dd in datasets1.values()]
         multiedges2 = [[dd.get(a, d) for a, d in attrs] for dd in datasets2.values()]
