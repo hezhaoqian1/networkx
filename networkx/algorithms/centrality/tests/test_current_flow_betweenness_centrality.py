@@ -647,3 +647,154 @@ def test_cfbc_zero_and_cancelling_weight_disconnected():
         assert edge_current_flow(G1, weight="weight") == {
             (u, v): 0.0 for u, v in G1.edges()
         }
+
+
+def test_cfbc_invalid_and_negative_weights():
+    import warnings
+    from decimal import Decimal
+
+    bad_nonfinite = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        "bad",
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        1 + 2j,
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Non-finite weights on bridge, chord (between already-visited nodes), and N == 2
+        for bad_w in bad_nonfinite:
+            graphs = [
+                nx.Graph([(0, 1, {"weight": bad_w}), (1, 2, {"weight": 1.0})]),
+                nx.Graph(
+                    [
+                        (0, 1, {"weight": 1.0}),
+                        (1, 2, {"weight": 1.0}),
+                        (0, 2, {"weight": bad_w}),
+                    ]
+                ),
+                nx.Graph([(0, 1, {"weight": bad_w})]),
+            ]
+            for G in graphs:
+                for solver in ("full", "lu", "cg"):
+                    with pytest.raises(
+                        nx.NetworkXError, match="Edge weights must be finite numbers"
+                    ):
+                        nx.current_flow_betweenness_centrality(
+                            G, weight="weight", solver=solver
+                        )
+                    with pytest.raises(
+                        nx.NetworkXError, match="Edge weights must be finite numbers"
+                    ):
+                        edge_current_flow(G, weight="weight", solver=solver)
+                    with pytest.raises(
+                        nx.NetworkXError, match="Edge weights must be finite numbers"
+                    ):
+                        approximate_cfbc(G, weight="weight", solver=solver, seed=42)
+
+        # MultiGraph parallel non-finite or overflow-to-inf summed weight
+        MG_inf_cancel = nx.MultiGraph(
+            [
+                (0, 1, {"weight": float("inf")}),
+                (0, 1, {"weight": float("-inf")}),
+                (1, 2, {"weight": 1.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        MG_overflow = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        for MG in (MG_inf_cancel, MG_overflow):
+            with pytest.raises(
+                nx.NetworkXError, match="Edge weights must be finite numbers"
+            ):
+                nx.current_flow_betweenness_centrality(MG, weight="weight")
+            with pytest.raises(
+                nx.NetworkXError, match="Edge weights must be finite numbers"
+            ):
+                edge_current_flow(MG, weight="weight")
+            with pytest.raises(
+                nx.NetworkXError, match="Edge weights must be finite numbers"
+            ):
+                approximate_cfbc(MG, weight="weight", seed=42)
+
+        # Strictly negative net conductance (bridge, chord, N == 2, MultiGraph net < 0)
+        neg_graphs = [
+            nx.Graph([(0, 1, {"weight": -1.0}), (1, 2, {"weight": 1.0})]),
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (0, 2, {"weight": -0.5}),
+                ]
+            ),
+            nx.Graph([(0, 1, {"weight": -2.0})]),
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (0, 1, {"weight": -3.0}),
+                    (1, 2, {"weight": 1.0}),
+                ]
+            ),
+        ]
+        for G in neg_graphs:
+            for solver in ("full", "lu", "cg"):
+                with pytest.raises(
+                    nx.NetworkXError, match="Edge weights must be non-negative"
+                ):
+                    nx.current_flow_betweenness_centrality(
+                        G, weight="weight", solver=solver
+                    )
+                with pytest.raises(
+                    nx.NetworkXError, match="Edge weights must be non-negative"
+                ):
+                    edge_current_flow(G, weight="weight", solver=solver)
+                with pytest.raises(
+                    nx.NetworkXError, match="Edge weights must be non-negative"
+                ):
+                    approximate_cfbc(G, weight="weight", solver=solver, seed=42)
+
+        # MultiGraph parallel positive + negative with strictly positive net conductance
+        MG_net_pos = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 5.0}),
+                (0, 1, {"weight": -2.0}),
+                (1, 2, {"weight": 1.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        S_ref = nx.Graph(
+            [
+                (0, 1, {"weight": 3.0}),
+                (1, 2, {"weight": 1.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        assert nx.current_flow_betweenness_centrality(
+            MG_net_pos, weight="weight"
+        ) == pytest.approx(
+            nx.current_flow_betweenness_centrality(S_ref, weight="weight"), abs=1e-7
+        )
+        got_e = edge_current_flow(MG_net_pos, weight="weight")
+        exp_e = edge_current_flow(S_ref, weight="weight")
+        for (u, v), val in exp_e.items():
+            assert got_e.get((u, v), got_e.get((v, u))) == pytest.approx(val, abs=1e-7)
+
+        # Self-loops with None, negative, and sNaN weights remain ignored
+        base = nx.path_graph(4)
+        exp_base = nx.current_flow_betweenness_centrality(base, weight="weight")
+        for loop_w in (None, -5.0, Decimal("sNaN")):
+            G_loop = nx.path_graph(4)
+            G_loop.add_edge(1, 1, weight=loop_w)
+            assert nx.current_flow_betweenness_centrality(
+                G_loop, weight="weight"
+            ) == pytest.approx(exp_base, abs=1e-7)

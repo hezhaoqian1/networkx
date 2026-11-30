@@ -66,7 +66,7 @@ def dispersion(G, u=None, v=None, normalized=True, alpha=1.0, b=0.0, c=0.0):
             # neighbors of s that are in G_u, not including u, v, or s
             nbrs_s = u_nbrs.intersection(G_u[s]) - {s}
             # s and t are not directly connected
-            if t not in nbrs_s:
+            if t not in nbrs_s and s not in G_u[t]:
                 # s and t do not share a connection
                 if nbrs_s.isdisjoint(G_u[t]):
                     # tick for disp(u, v)

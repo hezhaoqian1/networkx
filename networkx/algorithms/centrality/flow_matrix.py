@@ -1,5 +1,7 @@
 # Helpers for current-flow betweenness and current-flow closeness
 # Lazy computations for inverse Laplacian and flow-matrix rows.
+import math
+
 import networkx as nx
 
 
@@ -11,24 +13,63 @@ def _edge_weight(ed, weight, is_multigraph):
     return 1.0 if weight is None else float(ed.get(weight, 1.0))
 
 
+def _validated_edge_weight(ed, weight, is_multigraph):
+    if is_multigraph:
+        total = 0.0
+        for d in ed.values():
+            try:
+                w = float(d.get(weight, 1.0))
+            except (TypeError, ValueError, OverflowError) as err:
+                raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+            if not math.isfinite(w):
+                raise nx.NetworkXError("Edge weights must be finite numbers.")
+            total += w
+        if not math.isfinite(total):
+            raise nx.NetworkXError("Edge weights must be finite numbers.")
+        return total
+    try:
+        w = float(ed.get(weight, 1.0))
+    except (TypeError, ValueError, OverflowError) as err:
+        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+    if not math.isfinite(w):
+        raise nx.NetworkXError("Edge weights must be finite numbers.")
+    return w
+
+
 def _check_weighted_connected(G, weight):
-    """Raise NetworkXError if nonzero-conductance edges do not connect G."""
+    """Validate non-self-loop edge weights and weighted connectivity of G."""
     if weight is None or G.number_of_nodes() < 2:
         return
     is_multigraph = G.is_multigraph()
-    start = next(iter(G))
+    adj = G._adj
+    seen_nodes = set()
+    has_negative = False
+    nonzero_adj = {u: [] for u in adj}
+    for u, nbrs in adj.items():
+        seen_nodes.add(u)
+        for v, ed in nbrs.items():
+            if v in seen_nodes:
+                continue
+            w = _validated_edge_weight(ed, weight, is_multigraph)
+            if w < 0:
+                has_negative = True
+            if w != 0:
+                nonzero_adj[u].append(v)
+                nonzero_adj[v].append(u)
+
+    start = next(iter(adj))
     visited = {start}
     stack = [start]
-    adj = G._adj
     while stack:
         u = stack.pop()
-        for v, ed in adj[u].items():
-            if v != u and v not in visited:
-                if _edge_weight(ed, weight, is_multigraph) != 0:
-                    visited.add(v)
-                    stack.append(v)
+        for v in nonzero_adj[u]:
+            if v not in visited:
+                visited.add(v)
+                stack.append(v)
     if len(visited) != G.number_of_nodes():
         raise nx.NetworkXError("Graph not connected.")
+    if has_negative:
+        raise nx.NetworkXError("Edge weights must be non-negative.")
 
 
 def _laplacian_matrix(G, nodelist, weight):

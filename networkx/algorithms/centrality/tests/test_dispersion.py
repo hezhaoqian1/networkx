@@ -92,3 +92,41 @@ class TestDispersion:
     def test_dispersion_v_only_directed(self):
         G = nx.DiGraph([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)])
         assert nx.dispersion(G, v=1) == {0: pytest.approx(0.5)}
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    def test_directed_mutual_tie_symmetry_and_relabeling(self, graph_cls):
+        # One-way edge between mutual out-neighbors s and t must suppress
+        # dispersion symmetrically regardless of node ordering / hash order.
+        for s, t in [(2, 3), (3, 2), ("alpha", "beta"), ("beta", "alpha")]:
+            G = graph_cls([(0, 1), (0, s), (0, t), (1, s), (1, t), (t, s)])
+            assert nx.dispersion(G, 0, 1, normalized=False) == 0
+            assert nx.dispersion(G, 0, 1, normalized=True) == 0.0
+            assert nx.dispersion(G, u=0, normalized=False)[1] == 0
+            assert nx.dispersion(G, v=1, normalized=False)[0] == 0
+            assert nx.dispersion(G, normalized=False)[0][1] == 0
+
+        # Three mutual out-neighbors {a, b, c} with one-way edge b -> a and
+        # isolated mutual out-neighbor c: pairs {a, c} and {b, c} count (2).
+        for a, b, c in [
+            (2, 3, 4),
+            (3, 2, 4),
+            (4, 3, 2),
+            ("x", "y", "z"),
+            ("z", "y", "x"),
+        ]:
+            G = graph_cls(
+                [
+                    (0, 1),
+                    (0, a),
+                    (0, b),
+                    (0, c),
+                    (1, a),
+                    (1, b),
+                    (1, c),
+                    (b, a),
+                    (a, a),
+                    (b, b),
+                ]
+            )
+            assert nx.dispersion(G, 0, 1, normalized=False) == 2
+            assert nx.dispersion(G, 0, 1, normalized=True) == pytest.approx(2 / 3)

@@ -2,7 +2,7 @@
 Graph products.
 """
 
-from itertools import product
+from itertools import combinations_with_replacement, product
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -52,19 +52,35 @@ def _directed_edges_cross_edges(G, H):
 def _undirected_edges_cross_edges(G, H):
     if not G.is_multigraph() and not H.is_multigraph():
         for u, v, c in G.edges(data=True):
+            if u == v:
+                continue
             for x, y, d in H.edges(data=True):
+                if x == y:
+                    continue
                 yield (v, x), (u, y), _dict_product(c, d)
     if not G.is_multigraph() and H.is_multigraph():
         for u, v, c in G.edges(data=True):
+            if u == v:
+                continue
             for x, y, k, d in H.edges(data=True, keys=True):
+                if x == y:
+                    continue
                 yield (v, x), (u, y), k, _dict_product(c, d)
     if G.is_multigraph() and not H.is_multigraph():
         for u, v, k, c in G.edges(data=True, keys=True):
+            if u == v:
+                continue
             for x, y, d in H.edges(data=True):
+                if x == y:
+                    continue
                 yield (v, x), (u, y), k, _dict_product(c, d)
     if G.is_multigraph() and H.is_multigraph():
         for u, v, j, c in G.edges(data=True, keys=True):
+            if u == v:
+                continue
             for x, y, k, d in H.edges(data=True, keys=True):
+                if x == y:
+                    continue
                 yield (v, x), (u, y), (j, k), _dict_product(c, d)
 
 
@@ -97,19 +113,29 @@ def _nodes_cross_edges(G, H):
 
 
 def _edges_cross_nodes_and_nodes(G, H):
+    directed = G.is_directed()
     if G.is_multigraph():
         for u, v, k, d in G.edges(data=True, keys=True):
-            for x in H:
-                for y in H:
-                    yield (u, x), (v, y), k, d
+            pairs = (
+                combinations_with_replacement(H, 2)
+                if not directed and u == v
+                else product(H, repeat=2)
+            )
+            for x, y in pairs:
+                yield (u, x), (v, y), k, d
     else:
+        h_is_multigraph = H.is_multigraph()
         for u, v, d in G.edges(data=True):
-            for x in H:
-                for y in H:
-                    if H.is_multigraph():
-                        yield (u, x), (v, y), None, d
-                    else:
-                        yield (u, x), (v, y), d
+            pairs = (
+                combinations_with_replacement(H, 2)
+                if not directed and u == v
+                else product(H, repeat=2)
+            )
+            for x, y in pairs:
+                if h_is_multigraph:
+                    yield (u, x), (v, y), None, d
+                else:
+                    yield (u, x), (v, y), d
 
 
 def _init_product_graph(G, H):
@@ -123,6 +149,19 @@ def _init_product_graph(G, H):
     if G.is_directed():
         GH = GH.to_directed()
     return GH
+
+
+def _add_product_edges(GH, edges):
+    if not GH.is_multigraph():
+        GH.add_edges_from(edges)
+        return
+    for u, v, k, d in edges:
+        if k is None or GH.has_edge(u, v, key=k):
+            k = GH.add_edge(u, v)
+        else:
+            k = GH.add_edge(u, v, key=k)
+        if d:
+            GH[u][v][k].update(d)
 
 
 @nx._dispatchable(graphs=_G_H, preserve_node_attrs=True, returns_graph=True)
@@ -175,9 +214,9 @@ def tensor_product(G, H):
     """
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(_node_product(G, H))
-    GH.add_edges_from(_directed_edges_cross_edges(G, H))
+    _add_product_edges(GH, _directed_edges_cross_edges(G, H))
     if not GH.is_directed():
-        GH.add_edges_from(_undirected_edges_cross_edges(G, H))
+        _add_product_edges(GH, _undirected_edges_cross_edges(G, H))
     return GH
 
 
@@ -228,8 +267,8 @@ def cartesian_product(G, H):
     """
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(_node_product(G, H))
-    GH.add_edges_from(_edges_cross_nodes(G, H))
-    GH.add_edges_from(_nodes_cross_edges(G, H))
+    _add_product_edges(GH, _edges_cross_nodes(G, H))
+    _add_product_edges(GH, _nodes_cross_edges(G, H))
     return GH
 
 
@@ -280,9 +319,9 @@ def lexicographic_product(G, H):
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(_node_product(G, H))
     # Edges in G regardless of H designation
-    GH.add_edges_from(_edges_cross_nodes_and_nodes(G, H))
+    _add_product_edges(GH, _edges_cross_nodes_and_nodes(G, H))
     # For each x in G, only if there is an edge in H
-    GH.add_edges_from(_nodes_cross_edges(G, H))
+    _add_product_edges(GH, _nodes_cross_edges(G, H))
     return GH
 
 
@@ -336,11 +375,11 @@ def strong_product(G, H):
     """
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(_node_product(G, H))
-    GH.add_edges_from(_nodes_cross_edges(G, H))
-    GH.add_edges_from(_edges_cross_nodes(G, H))
-    GH.add_edges_from(_directed_edges_cross_edges(G, H))
+    _add_product_edges(GH, _nodes_cross_edges(G, H))
+    _add_product_edges(GH, _edges_cross_nodes(G, H))
+    _add_product_edges(GH, _directed_edges_cross_edges(G, H))
     if not GH.is_directed():
-        GH.add_edges_from(_undirected_edges_cross_edges(G, H))
+        _add_product_edges(GH, _undirected_edges_cross_edges(G, H))
     return GH
 
 
@@ -434,7 +473,6 @@ def power(G, k):
     return H
 
 
-@not_implemented_for("multigraph")
 @nx._dispatchable(graphs=_G_H, returns_graph=True)
 def rooted_product(G, H, root):
     """Return the rooted product of graphs G and H rooted at root in H.
@@ -461,10 +499,14 @@ def rooted_product(G, H, root):
     The nodes of R are the Cartesian Product of the nodes of G and H.
     The nodes of G and H are not relabeled.
     """
+    if G.is_multigraph() or H.is_multigraph():
+        raise nx.NetworkXNotImplemented(
+            "Rooted product not implemented for multigraphs"
+        )
     if root not in H:
         raise nx.NodeNotFound("root must be a vertex in H")
 
-    R = nx.Graph()
+    R = _init_product_graph(G, H)
     R.add_nodes_from(product(G, H))
 
     R.add_edges_from(((e[0], root), (e[1], root)) for e in G.edges())
@@ -473,8 +515,6 @@ def rooted_product(G, H, root):
     return R
 
 
-@not_implemented_for("directed")
-@not_implemented_for("multigraph")
 @nx._dispatchable(graphs=_G_H, returns_graph=True)
 def corona_product(G, H):
     r"""Returns the Corona product of G and H.
@@ -497,8 +537,8 @@ def corona_product(G, H):
 
     Raises
     ------
-    NetworkXError
-        If G and H are not both directed or both undirected.
+    NetworkXNotImplemented
+        If either `G` or `H` is directed or a multigraph.
 
     Examples
     --------
@@ -519,6 +559,15 @@ def corona_product(G, H):
     [2] A. Faraji, "Corona Product in Graph Theory," Ali Faraji, May 11, 2021.
         https://blog.alifaraji.ir/math/graph-theory/corona-product.html (accessed Dec. 07, 2021).
     """
+    if G.is_directed() or H.is_directed():
+        raise nx.NetworkXNotImplemented(
+            "Corona product not implemented for directed graphs"
+        )
+    if G.is_multigraph() or H.is_multigraph():
+        raise nx.NetworkXNotImplemented(
+            "Corona product not implemented for multigraphs"
+        )
+
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(G)
     GH.add_edges_from(G.edges)

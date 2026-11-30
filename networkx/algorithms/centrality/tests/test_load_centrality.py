@@ -376,3 +376,153 @@ class TestLoadCentrality:
         bc_norm = nx.betweenness_centrality(G, weight="weight", normalized=True)
         assert got_norm == pytest.approx({0: 0.0, 1: 0.5, 2: 0.0}, abs=1e-7)
         assert got_norm == pytest.approx(bc_norm, abs=1e-7)
+
+    def test_load_centrality_zero_weight_distance_zero_and_cutoff_zero(self):
+        DG = nx.DiGraph()
+        DG.add_edge(0, 1, weight=0)
+        DG.add_edge(1, 2, weight=0)
+        expected_dg = {0: 0.0, 1: 1.0, 2: 0.0}
+        assert nx.load_centrality(
+            DG, weight="weight", normalized=False
+        ) == pytest.approx(expected_dg, abs=1e-7)
+        assert nx.load_centrality(
+            DG, cutoff=0, weight="weight", normalized=False
+        ) == pytest.approx(expected_dg, abs=1e-7)
+        assert nx.load_centrality(
+            DG, v=1, cutoff=0, weight="weight", normalized=False
+        ) == pytest.approx(1.0, abs=1e-7)
+
+        UG = nx.Graph()
+        UG.add_edge(0, 1, weight=0)
+        UG.add_edge(1, 2, weight=0)
+        expected_ug = {0: 0.0, 1: 2.0, 2: 0.0}
+        assert nx.load_centrality(
+            UG, weight="weight", normalized=False
+        ) == pytest.approx(expected_ug, abs=1e-7)
+        assert nx.load_centrality(
+            UG, cutoff=0, weight="weight", normalized=False
+        ) == pytest.approx(expected_ug, abs=1e-7)
+
+    def test_load_centrality_zero_weight_dag_equal_distance_bucket(self):
+        # Node "a" is discovered at distance 2 before "b", yet b --(0)--> a.
+        edges = [(0, "a", 2), (0, "p", 1), ("p", "b", 1), ("b", "a", 0)]
+        for ordered_edges in (edges, list(reversed(edges))):
+            DG = nx.DiGraph()
+            for u, v, w in ordered_edges:
+                DG.add_edge(u, v, weight=w)
+            got = nx.load_centrality(DG, weight="weight", normalized=False)
+            assert got == pytest.approx(
+                {0: 0.0, "p": 1.5, "b": 1.5, "a": 0.0}, abs=1e-7
+            )
+
+        # Equal-distance chain 1 -(0)-> 2 -(0)-> 3 with shortcut 0 -(1)-> 3
+        DG2 = nx.DiGraph()
+        DG2.add_edge(0, 3, weight=1)
+        DG2.add_edge(0, 1, weight=1)
+        DG2.add_edge(1, 2, weight=0)
+        DG2.add_edge(2, 3, weight=0)
+        assert nx.load_centrality(
+            DG2, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 1.5, 2: 1.5, 3: 0.0}, abs=1e-7)
+
+    def test_load_centrality_zero_weight_cycles_and_undirected_leaf(self):
+        # Degree-1 leaf attached by a 0-weight undirected edge must have load 0.0
+        G_leaf = nx.Graph([(0, 1, {"weight": 1}), (1, 2, {"weight": 0})])
+        assert nx.load_centrality(
+            G_leaf, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 2.0, 2: 0.0}, abs=1e-7)
+
+        # Undirected C4 and K3 with all 0-weight edges preserve tie symmetry
+        C4_zero = nx.cycle_graph(4)
+        nx.set_edge_attributes(C4_zero, 0, "weight")
+        assert nx.load_centrality(
+            C4_zero, weight="weight", normalized=False
+        ) == pytest.approx({0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0}, abs=1e-7)
+
+        K3_zero = nx.complete_graph(3)
+        nx.set_edge_attributes(K3_zero, 0, "weight")
+        assert nx.load_centrality(
+            K3_zero, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 0.0, 2: 0.0}, abs=1e-7)
+
+        # Directed 0-weight cycle with downstream 0-weight tail
+        DG_cyc = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 0}),
+                (2, 1, {"weight": 0}),
+                (2, 3, {"weight": 0}),
+            ]
+        )
+        assert nx.load_centrality(
+            DG_cyc, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 2.0, 2: 2.0, 3: 0.0}, abs=1e-7)
+
+        # Two separate equal-distance buckets both containing 0-weight cycles
+        P5_mixed = nx.Graph(
+            [
+                (0, 1, {"weight": 0}),
+                (1, 2, {"weight": 0}),
+                (2, 3, {"weight": 1}),
+                (3, 4, {"weight": 0}),
+            ]
+        )
+        assert nx.load_centrality(
+            P5_mixed, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 6.0, 2: 8.0, 3: 6.0, 4: 0.0}, abs=1e-7)
+
+    def test_load_centrality_zero_weight_selfloops_multigraph_and_numeric_types(self):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        # Zero-weight self-loop must not inflate node load
+        G_loop = nx.DiGraph(
+            [(0, 1, {"weight": 1}), (1, 1, {"weight": 0}), (1, 2, {"weight": 1})]
+        )
+        assert nx.load_centrality(
+            G_loop, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 1.0, 2: 0.0}, abs=1e-7)
+
+        G_loop2 = nx.Graph([(0, 1, {"weight": 1}), (1, 1, {"weight": 0})])
+        assert nx.load_centrality(
+            G_loop2, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 0.0}, abs=1e-7)
+
+        # MultiGraph and MultiDiGraph with parallel 0 and positive weights
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, weight=1)
+        MG.add_edge(1, 2, weight=5)
+        MG.add_edge(1, 2, weight=0)
+        assert nx.load_centrality(
+            MG, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 2.0, 2: 0.0}, abs=1e-7)
+
+        MDG = nx.MultiDiGraph()
+        MDG.add_edge(0, 2, weight=2)
+        MDG.add_edge(0, 1, weight=2)
+        MDG.add_edge(1, 2, weight=5)
+        MDG.add_edge(1, 2, weight=0)
+        assert nx.load_centrality(
+            MDG, weight="weight", normalized=False
+        ) == pytest.approx({0: 0.0, 1: 0.5, 2: 0.0}, abs=1e-7)
+
+        # Decimal, Fraction, callable weight, disconnected zero-weight component
+        for zero, one in [
+            (Decimal("0"), Decimal("1")),
+            (Fraction(0, 1), Fraction(1, 2)),
+        ]:
+            G_num = nx.Graph()
+            G_num.add_edge(0, "a", weight=one)
+            G_num.add_edge("a", (1, 2), weight=zero)
+            G_num.add_edge("x", "y", weight=zero)
+            G_num.add_edge("y", "z", weight=zero)
+            got = nx.load_centrality(G_num, weight="weight", normalized=False)
+            assert got == pytest.approx(
+                {0: 0.0, "a": 2.0, (1, 2): 0.0, "x": 0.0, "y": 2.0, "z": 0.0},
+                abs=1e-7,
+            )
+
+        G_call = nx.DiGraph([(0, 1, {"w": 0}), (1, 2, {"w": 0})])
+        assert nx.load_centrality(
+            G_call, weight=lambda u, v, d: d["w"], normalized=False
+        ) == pytest.approx({0: 0.0, 1: 1.0, 2: 0.0}, abs=1e-7)

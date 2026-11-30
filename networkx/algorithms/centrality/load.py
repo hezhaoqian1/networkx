@@ -1,5 +1,6 @@
 """Load centrality."""
 
+from collections import deque
 from operator import itemgetter
 
 import networkx as nx
@@ -104,20 +105,115 @@ def _node_betweenness(G, source, cutoff=False, normalized=True, weight=None):
     else:
         (pred, length) = nx.dijkstra_predecessor_and_distance(G, source, cutoff, weight)
 
-    # order the nodes by path length
-    onodes = [vert for vert, l in sorted(length.items(), key=itemgetter(1)) if l > 0]
+    # order the nodes by path length, excluding source
+    sorted_nodes = [
+        (vert, dist)
+        for vert, dist in sorted(length.items(), key=itemgetter(1))
+        if vert != source
+    ]
+
+    # group non-source nodes into equal-distance buckets
+    buckets = []
+    if sorted_nodes:
+        cur_dist = sorted_nodes[0][1]
+        cur_bucket = [sorted_nodes[0][0]]
+        for vert, dist in sorted_nodes[1:]:
+            if dist == cur_dist:
+                cur_bucket.append(vert)
+            else:
+                buckets.append(cur_bucket)
+                cur_dist = dist
+                cur_bucket = [vert]
+        buckets.append(cur_bucket)
 
     # initialize betweenness
     between = {}.fromkeys(length, 1.0)
 
-    while onodes:
-        v = onodes.pop()
-        if v in pred:
-            num_paths = len(pred[v])  # Discount betweenness if more than
-            for x in pred[v]:  # one shortest path.
-                if x == source:  # do not add load to source
-                    continue
-                between[x] += between[v] / num_paths
+    for bucket in reversed(buckets):
+        if len(bucket) == 1 or weight is None:
+            for v in bucket:
+                preds = [x for x in pred.get(v, ()) if x != v]
+                if preds:
+                    contrib = between[v] / len(preds)
+                    for x in preds:
+                        if x != source:
+                            between[x] += contrib
+            continue
+
+        bucket_set = set(bucket)
+        indeg = dict.fromkeys(bucket, 0)
+        succ = {v: [] for v in bucket}
+        has_within = False
+        for v in bucket:
+            for x in pred.get(v, ()):
+                if x != v and x in bucket_set:
+                    succ[x].append(v)
+                    indeg[v] += 1
+                    has_within = True
+
+        if not has_within:
+            for v in bucket:
+                preds = [x for x in pred.get(v, ()) if x != v]
+                if preds:
+                    contrib = between[v] / len(preds)
+                    for x in preds:
+                        if x != source:
+                            between[x] += contrib
+            continue
+
+        # Order within-bucket DAG via Kahn's algorithm
+        queue = deque(v for v in bucket if indeg[v] == 0)
+        ordered = []
+        while queue:
+            u = queue.popleft()
+            ordered.append(u)
+            for w in succ[u]:
+                indeg[w] -= 1
+                if indeg[w] == 0:
+                    queue.append(w)
+
+        if len(ordered) < len(bucket):
+            # Layer zero-weight cyclic remainder by BFS distance from
+            # source / strictly-closer buckets / already-ordered predecessors.
+            remaining = {v for v in bucket if indeg[v] > 0}
+            layer = {}
+            bfs_queue = deque()
+            for v in bucket:
+                if v in remaining and any(
+                    x != v and x not in remaining for x in pred.get(v, ())
+                ):
+                    layer[v] = 0
+                    bfs_queue.append(v)
+            remaining_ordered = []
+            while bfs_queue:
+                u = bfs_queue.popleft()
+                remaining_ordered.append(u)
+                next_layer = layer[u] + 1
+                for w in succ[u]:
+                    if w in remaining and w not in layer:
+                        layer[w] = next_layer
+                        bfs_queue.append(w)
+
+            for v in reversed(remaining_ordered):
+                lv = layer[v]
+                preds = [
+                    x
+                    for x in pred.get(v, ())
+                    if x != v and (x not in layer or layer[x] < lv)
+                ]
+                if preds:
+                    contrib = between[v] / len(preds)
+                    for x in preds:
+                        if x != source:
+                            between[x] += contrib
+
+        for v in reversed(ordered):
+            preds = [x for x in pred.get(v, ()) if x != v]
+            if preds:
+                contrib = between[v] / len(preds)
+                for x in preds:
+                    if x != source:
+                        between[x] += contrib
     #  remove source
     for v in between:
         between[v] -= 1
