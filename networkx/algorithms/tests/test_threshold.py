@@ -351,3 +351,151 @@ def test_shortest_path_length_trailing_isolated_and_exhaustive():
                 expected_map = nx.single_source_shortest_path_length(G, i)
                 expected = [expected_map.get(j, -1) for j in range(n)]
                 assert nxt.shortest_path_length(list(cs), i) == expected
+
+
+def test_find_creation_sequence_directed_and_multidigraph():
+    # Single directed edge: sink node 1 has in-degree 1, not degree 0
+    assert nxt.find_creation_sequence(nx.DiGraph([(0, 1)])) == [(1, "d")]
+
+    # Directed star with two sinks (and isolated node variant)
+    D2 = nx.DiGraph([(0, 1), (0, 2)])
+    assert nxt.find_creation_sequence(D2) == [(2, "d"), (1, "i"), (0, "d")]
+    T2 = nxt.find_threshold_graph(D2)
+    assert nxt.is_threshold_graph(T2)
+    assert set(T2) == {0, 1, 2}
+
+    D2_iso = nx.DiGraph([(0, 1), (0, 2)])
+    D2_iso.add_node(3)
+    assert nxt.find_creation_sequence(D2_iso) == [
+        (2, "d"),
+        (1, "i"),
+        (0, "d"),
+        (3, "i"),
+    ]
+
+    # 5-node transitive tournament DAG
+    G5 = nx.DiGraph((i, j) for i in range(5) for j in range(i + 1, 5))
+    cs5 = nxt.find_creation_sequence(G5)
+    assert cs5 == [(4, "d")]
+    assert len(cs5) <= len(G5)
+    assert len({v for v, _ in cs5}) == len(cs5)
+
+    # 40-node DAG: 20-node tournament pointing to 20 sinks
+    dag40 = nx.DiGraph()
+    dag40.add_edges_from((i, j) for i in range(20) for j in range(i + 1, 20))
+    dag40.add_edges_from((i, j) for i in range(20) for j in range(20, 40))
+    cs40 = nxt.find_creation_sequence(dag40)
+    assert len(cs40) <= 40
+    assert len({v for v, _ in cs40}) == len(cs40)
+    assert cs40 == [(39, "d"), *((i, "i") for i in range(38, 19, -1)), (19, "d")]
+
+    # MultiDiGraph with parallel edges and self-loops
+    M = nx.MultiDiGraph([(0, 1), (0, 1), (0, 2), (0, 0), (1, 1), (2, 2)])
+    cs_m = nxt.find_creation_sequence(M)
+    assert len(cs_m) <= len(M)
+    assert len({v for v, _ in cs_m}) == len(cs_m)
+    assert cs_m == [(2, "d"), (1, "i"), (0, "d")]
+    T_m = nxt.find_threshold_graph(M)
+    assert nxt.is_threshold_graph(T_m)
+    assert nx.number_of_selfloops(T_m) == 0
+
+    M_loops = nx.MultiDiGraph([(0, 0), (0, 0), (1, 1)])
+    cs_loops = nxt.find_creation_sequence(M_loops)
+    assert len(cs_loops) == 2
+    assert {v for v, _ in cs_loops} == {0, 1}
+    assert nxt.is_threshold_graph(nxt.find_threshold_graph(M_loops))
+
+
+@pytest.mark.parametrize(
+    ("view", "expected"),
+    [
+        pytest.param(
+            nx.MultiGraph([(0, 1), (0, 2), (1, 2)]).edge_subgraph(
+                [(0, 1, 0), (0, 2, 0)]
+            ),
+            [(2, "d"), (1, "i"), (0, "d")],
+            id="mg-edge_subgraph",
+        ),
+        pytest.param(
+            nx.MultiGraph(
+                [(0, 1), (0, 1), (0, 2), (1, 2), (0, 0), (1, 1), (2, 2)]
+            ).edge_subgraph([(0, 1, 1), (0, 2, 0)]),
+            [(2, "d"), (1, "i"), (0, "d")],
+            id="mg-edge_subgraph-parallel-and-loops",
+        ),
+        pytest.param(
+            nx.restricted_view(
+                nx.MultiGraph([(0, 1), (0, 2), (2, 3)]), [], [(0, 2, 0), (2, 3, 0)]
+            ),
+            [(0, "d"), (1, "d"), (3, "i"), (2, "i")],
+            id="mg-restricted_view",
+        ),
+        pytest.param(
+            nx.restricted_view(
+                nx.MultiGraph([(0, 0), (0, 1), (1, 1)]),
+                [],
+                [(0, 0, 0), (0, 1, 0), (1, 1, 0)],
+            ),
+            [(1, "d"), (0, "i")],
+            id="mg-restricted_view-all-hidden-loops",
+        ),
+        pytest.param(
+            nx.subgraph_view(
+                nx.MultiGraph([(0, 1), (0, 1), (0, 2), (1, 2), (0, 0), (1, 1), (2, 2)]),
+                filter_edge=lambda u, v, k: u != v and {u, v} != {1, 2},
+            ),
+            [(2, "d"), (1, "i"), (0, "d")],
+            id="mg-subgraph_view-filter_edge",
+        ),
+        pytest.param(
+            nx.MultiDiGraph(
+                [(0, 1), (0, 2), (1, 2), (2, 1), (0, 0), (2, 2)]
+            ).edge_subgraph([(0, 1, 0), (0, 2, 0)]),
+            [(2, "d"), (1, "i"), (0, "d")],
+            id="mdg-edge_subgraph",
+        ),
+        pytest.param(
+            nx.restricted_view(
+                nx.MultiDiGraph([(0, 1), (0, 2), (2, 3), (2, 2), (3, 3)]),
+                [],
+                [(0, 2, 0), (2, 3, 0), (2, 2, 0), (3, 3, 0)],
+            ),
+            [(1, "d"), (3, "i"), (2, "i")],
+            id="mdg-restricted_view",
+        ),
+        pytest.param(
+            nx.subgraph_view(
+                nx.MultiDiGraph(
+                    [(0, 1), (0, 1), (0, 2), (1, 2), (2, 1), (0, 0), (1, 1), (2, 2)]
+                ),
+                filter_edge=lambda u, v, k: (u, v) in {(0, 1), (0, 2)},
+            ),
+            [(2, "d"), (1, "i"), (0, "d")],
+            id="mdg-subgraph_view-filter_edge",
+        ),
+        pytest.param(
+            nx.restricted_view(
+                nx.MultiGraph([(0, 1), (0, 2), (2, 3), (2, 2)]),
+                [],
+                [(0, 2, 0), (2, 3, 0), (2, 2, 0)],
+            ).to_directed(as_view=True),
+            [(0, "d"), (1, "d"), (3, "i"), (2, "i")],
+            id="mg-restricted_view-to_directed",
+        ),
+        pytest.param(
+            nx.restricted_view(
+                nx.MultiDiGraph([(0, 1), (0, 2), (2, 3), (2, 2), (3, 3)]),
+                [],
+                [(0, 2, 0), (2, 3, 0), (2, 2, 0), (3, 3, 0)],
+            ).to_directed(as_view=True),
+            [(1, "d"), (3, "i"), (2, "i")],
+            id="mdg-restricted_view-to_directed",
+        ),
+    ],
+)
+def test_find_creation_sequence_filtered_multigraph_views(view, expected):
+    assert nxt.find_creation_sequence(view) == expected
+    T = nxt.find_threshold_graph(view)
+    assert nxt.is_threshold_graph(T)
+    assert set(T) == {v for v, _ in expected}
+    assert nx.number_of_selfloops(T) == 0

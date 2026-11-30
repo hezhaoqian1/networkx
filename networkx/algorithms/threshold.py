@@ -431,9 +431,27 @@ def find_creation_sequence(G):
     cs = []
     # get a local pointer to the working part of the graph
     H = G
+    directed = G.is_directed()
+    multigraph = G.is_multigraph()
     while H.order() > 0:
         # get new simple non-loop degree sequence on subgraph
-        dsdict = {v: len(H[v]) - (v in H[v]) for v in H}
+        if multigraph:
+            if directed:
+                dsdict = {
+                    v: sum(1 for u in H.succ[v] if u != v)
+                    + sum(1 for u in H.pred[v] if u != v)
+                    for v in H
+                }
+            else:
+                dsdict = {v: sum(1 for u in H[v] if u != v) for v in H}
+        elif directed:
+            dsdict = {
+                v: (len(H.succ[v]) - (v in H.succ[v]))
+                + (len(H.pred[v]) - (v in H.pred[v]))
+                for v in H
+            }
+        else:
+            dsdict = {v: len(H[v]) - (v in H[v]) for v in H}
         ds = [(d, v) for v, d in dsdict.items()]
         try:
             ds = sorted(ds)
@@ -452,7 +470,7 @@ def find_creation_sequence(G):
         # add edges of star to t_g
         cs.append((bigv, "d"))
         # form subgraph of neighbors of big node
-        H = H.subgraph(set(H.neighbors(bigv)) - {bigv})
+        H = H.subgraph(v for v in H.neighbors(bigv) if v != bigv)
     cs.reverse()
     return cs
 
