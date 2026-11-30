@@ -1,3 +1,4 @@
+import decimal
 import math
 from decimal import Decimal
 from fractions import Fraction
@@ -1032,6 +1033,197 @@ class TestMaxWeightMatching:
             nx.max_weight_matching(G_blossom_nan_first, maxcardinality=False),
             {(0, 1), (2, 3)},
         )
+
+    def test_decimal_weights_delta3_and_float_operation_trap(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            G = nx.Graph(
+                [(0, 1, {"weight": Decimal("1")}), (2, 3, {"weight": Decimal("10")})]
+            )
+            assert edges_equal(nx.max_weight_matching(G), {(0, 1), (2, 3)})
+            assert edges_equal(
+                nx.max_weight_matching(G, maxcardinality=True), {(0, 1), (2, 3)}
+            )
+            assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+            # Mixed int + Decimal must not produce float via int / 2 in delta3.
+            G_mix = nx.Graph(
+                [
+                    (0, 1, {"weight": 10}),
+                    (2, 3, {"weight": Decimal("1")}),
+                    (4, 5, {"weight": 1}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_mix), {(0, 1), (2, 3), (4, 5)})
+            assert edges_equal(nx.min_weight_matching(G_mix), {(0, 1), (2, 3), (4, 5)})
+
+            # Negative Decimal weights + blossom under FloatOperation trap.
+            G_blossom = nx.Graph(
+                [
+                    (1, 2, {"weight": Decimal("8")}),
+                    (1, 3, {"weight": Decimal("9")}),
+                    (2, 3, {"weight": Decimal("10")}),
+                    (3, 4, {"weight": Decimal("7")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_blossom), {(1, 2), (3, 4)})
+            assert edges_equal(nx.min_weight_matching(G_blossom), {(1, 2), (3, 4)})
+
+            G_neg = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("-5")}),
+                    (1, 2, {"weight": Decimal("-1")}),
+                    (2, 3, {"weight": Decimal("-5")}),
+                    (3, 0, {"weight": Decimal("-1")}),
+                ]
+            )
+            assert nx.max_weight_matching(G_neg) == set()
+            assert edges_equal(
+                nx.max_weight_matching(G_neg, maxcardinality=True), {(1, 2), (3, 0)}
+            )
+            assert edges_equal(nx.min_weight_matching(G_neg), {(0, 1), (2, 3)})
+
+    def test_fraction_weights_large_and_high_precision_delta3(self):
+        # Large Fraction exceeding float64 range must not raise OverflowError in delta3.
+        G_big = nx.Graph(
+            [
+                (0, 1, {"weight": Fraction(10**400, 3)}),
+                (2, 3, {"weight": Fraction(10**400, 1)}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_big), {(0, 1), (2, 3)})
+        assert edges_equal(nx.min_weight_matching(G_big), {(0, 1), (2, 3)})
+
+        # Mixed large Fraction + default int weight.
+        G_big_mix = nx.Graph(
+            [
+                (0, 1, {"weight": Fraction(10**400, 3)}),
+                (2, 3, {}),
+                (4, 5, {"weight": 10**400}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_big_mix), {(0, 1), (2, 3), (4, 5)})
+
+        # High-precision Fractions differing by 1/3 at 10**20 scale alongside 10**21.
+        base = Fraction(10**20)
+        G_prec = nx.Graph(
+            [
+                (0, 1, {"weight": base + Fraction(1, 3)}),
+                (1, 2, {"weight": base + Fraction(2, 3)}),
+                (2, 3, {"weight": base + Fraction(1, 3)}),
+                (3, 0, {"weight": base + Fraction(2, 3)}),
+                (4, 5, {"weight": Fraction(10**21)}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_prec), {(1, 2), (3, 0), (4, 5)})
+        assert edges_equal(nx.min_weight_matching(G_prec), {(0, 1), (2, 3), (4, 5)})
+
+    def test_large_finite_float_and_numpy_narrow_float_no_overflow(self):
+        # Finite float64 near 1e308 must not overflow slack to nan and return set().
+        G_f64 = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1.2e308}),
+                (2, 3, {"weight": 1e308}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_f64), {(0, 1), (2, 3)})
+        assert edges_equal(
+            nx.max_weight_matching(G_f64, maxcardinality=True), {(0, 1), (2, 3)}
+        )
+        assert edges_equal(nx.min_weight_matching(G_f64), {(0, 1), (2, 3)})
+
+        # Finite float64 near 1e308 alongside a NaN edge (without inf).
+        G_f64_nan = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1.2e308}),
+                (2, 3, {"weight": 1e308}),
+                (3, 4, {"weight": math.nan}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_f64_nan), {(0, 1), (2, 3)})
+
+        np = pytest.importorskip("numpy")
+        for dtype, lo, hi in (
+            (np.float16, 40000, 50000),
+            (np.float32, 2e38, 2.5e38),
+            (np.float64, 1e308, 1.2e308),
+        ):
+            G = nx.Graph(
+                [
+                    (0, 1, {"weight": dtype(lo)}),
+                    (1, 2, {"weight": dtype(hi)}),
+                    (2, 3, {"weight": dtype(lo)}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G), {(0, 1), (2, 3)})
+            assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+    def test_min_weight_matching_no_shift_cancellation_or_overflow(self):
+        # Large unrelated edge 1e30 must not cancel 0.0 vs 1.0 differences.
+        G_cancel = nx.Graph()
+        G_cancel.add_weighted_edges_from(
+            [
+                (0, 1, 0.0),
+                (1, 2, 1.0),
+                (2, 3, 0.0),
+                (3, 0, 1.0),
+                (4, 5, 1e30),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_cancel), {(0, 1), (2, 3), (4, 5)})
+
+        # Extreme opposite-sign float64 weights must not overflow (max_w + 1) - w.
+        G_ovf = nx.Graph()
+        G_ovf.add_weighted_edges_from(
+            [
+                (0, 1, -1e308),
+                (1, 2, -9e307),
+                (2, 3, -1e308),
+                (3, 0, -9e307),
+                (4, 5, 1e308),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_ovf), {(0, 1), (2, 3), (4, 5)})
+
+        np = pytest.importorskip("numpy")
+        G_f16 = nx.Graph()
+        G_f16.add_weighted_edges_from(
+            [
+                (0, 1, np.float16(-50000)),
+                (1, 2, np.float16(-40000)),
+                (2, 3, np.float16(-50000)),
+                (3, 0, np.float16(-40000)),
+                (4, 5, np.float16(40000)),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_f16), {(0, 1), (2, 3), (4, 5)})
+
+        # Fixed-width signed min / unsigned ints must not wrap on negation.
+        G_int = nx.Graph()
+        G_int.add_weighted_edges_from(
+            [
+                (0, 1, np.int8(-128)),
+                (1, 2, np.int8(10)),
+                (2, 3, np.uint8(5)),
+                (3, 4, np.uint8(20)),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_int), {(0, 1), (2, 3)})
+
+    def test_max_weight_matching_negative_weights_with_nan_no_poisoning(self):
+        G_first = nx.Graph()
+        G_first.add_weighted_edges_from([(0, 1, math.nan), (2, 3, -5.0), (3, 4, -1.0)])
+        G_last = nx.Graph()
+        G_last.add_weighted_edges_from([(2, 3, -5.0), (3, 4, -1.0), (0, 1, math.nan)])
+        for G in (G_first, G_last):
+            m = nx.max_weight_matching(G, maxcardinality=True)
+            assert nx.is_matching(G, m)
+            m_edges = {frozenset(e) for e in m}
+            assert frozenset((3, 4)) in m_edges
+            assert frozenset((2, 3)) not in m_edges
 
 
 class TestIsMatching:

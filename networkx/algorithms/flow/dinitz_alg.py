@@ -6,7 +6,14 @@ from collections import deque
 
 import networkx as nx
 from networkx.algorithms.flow.utils import (
+    _POS_INF,
+    _add_sub_residual,
     _augment_residual_edge,
+    _is_nan_cutoff,
+    _is_unbounded_flow,
+    _lt_residual,
+    _min_residual,
+    _normalize_cutoff,
     build_residual_network,
 )
 from networkx.utils import pairwise
@@ -174,11 +181,21 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
     # when building the residual network.
     INF = R.graph["inf"]
 
-    if cutoff is None:
-        cutoff = INF
+    if cutoff is not None:
+        if type(cutoff) is not int and type(cutoff) is not float:
+            cutoff = _normalize_cutoff(cutoff)
+        if _is_nan_cutoff(cutoff) or not _lt_residual(0, cutoff):
+            R.graph["flow_value"] = 0
+            return R
+        if cutoff == _POS_INF:
+            cutoff = None
 
     R_succ = R.succ
     R_pred = R.pred
+    _add_sub = _add_sub_residual
+    _augment = _augment_residual_edge
+    _lt = _lt_residual
+    _min = _min_residual
 
     def breath_first_search():
         parents = {}
@@ -190,7 +207,7 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                 break
             u, dist = queue.popleft()
             for v, attr in R_succ[u].items():
-                if attr["capacity"] - attr["flow"] > 0:
+                if _lt(attr["flow"], attr["capacity"]):
                     if v in vertex_dist:
                         if vertex_dist[v] == dist + 1:
                             parents[v].append(u)
@@ -199,8 +216,6 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
                         vertex_dist[v] = dist + 1
                         queue.append((v, dist + 1))
         return parents
-
-    _augment = _augment_residual_edge
 
     def depth_first_search(parents):
         # DFS to find all the shortest augmenting paths
@@ -224,27 +239,28 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
             if v == s:
                 flow = INF
                 for u, v in pairwise(path):
-                    flow = min(flow, R_pred[u][v]["capacity"] - R_pred[u][v]["flow"])
+                    attr = R_pred[u][v]
+                    flow = _min(flow, _add_sub(attr["capacity"], attr["flow"], True))
                 for u, v in pairwise(reversed(path)):
                     if _augment(R_pred[v][u], R_pred[u][v], flow):
                         # Find the proper node to continue the search
                         parents[v].popleft()
                         while path[-1] != v:
                             path.pop()
-                total_flow += flow
+                total_flow = _add_sub(total_flow, flow)
                 v = path[-1]
             u = v
         return total_flow
 
     flow_value = 0
-    while flow_value < cutoff:
+    while cutoff is None or _lt(flow_value, cutoff):
         parents = breath_first_search()
         if t not in parents:
             break
         this_flow = depth_first_search(parents)
-        if this_flow * 2 > INF:
+        if _is_unbounded_flow(this_flow, INF):
             raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
-        flow_value += this_flow
+        flow_value = _add_sub(flow_value, this_flow)
 
     R.graph["flow_value"] = flow_value
     return R

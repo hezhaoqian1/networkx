@@ -137,7 +137,7 @@ def build_residual_network(G, capacity):
     # finite-capacity edge is at most 1/3 of inf, if an operation moves more
     # than 1/3 of inf units of flow to t, there must be an infinite-capacity
     # s-t path in G.
-    inf = float("inf")
+    pos_inf = float("inf")
     has_fixed_int = False
     has_narrow_float = False
     has_wide_float = False
@@ -153,7 +153,7 @@ def build_residual_network(G, capacity):
     finite_sum = 0
     narrow_sum = 0.0
     for _, _, cap in edge_list:
-        if cap == inf:
+        if cap == pos_inf:
             n_inf_edges += 1
         else:
             t_cap = type(cap)
@@ -161,13 +161,16 @@ def build_residual_network(G, capacity):
                 has_other_finite = True
                 if cap > max_int_cap:
                     max_int_cap = cap
-                finite_sum += cap
+                if type(finite_sum) is int:
+                    finite_sum += cap
+                else:
+                    finite_sum = _add_finite_cap(finite_sum, cap)
             elif t_cap is float:
                 has_wide_float = True
                 has_other_finite = True
                 if cap >= _EXACT_FLOAT_INT_LIMIT:
                     has_large_float = True
-                finite_sum += cap
+                finite_sum = _add_finite_cap(finite_sum, cap)
             else:
                 dtype = getattr(cap, "dtype", None)
                 if dtype is not None and dtype.kind in ("i", "u"):
@@ -176,7 +179,7 @@ def build_residual_network(G, capacity):
                     cap_i = int(cap)
                     if cap_i > max_int_cap:
                         max_int_cap = cap_i
-                    finite_sum += cap_i
+                    finite_sum = _add_finite_cap(finite_sum, cap_i)
                 elif (
                     dtype is not None
                     and dtype.kind == "f"
@@ -211,25 +214,24 @@ def build_residual_network(G, capacity):
                         cap_f = float(cap)
                         if cap_f >= _EXACT_FLOAT_INT_LIMIT:
                             has_large_float = True
-                        finite_sum += cap_f
+                        finite_sum = _add_finite_cap(finite_sum, cap_f)
                     elif isinstance(cap, Fraction):
                         has_fraction = True
-                        finite_sum += cap
+                        finite_sum = _add_finite_cap(finite_sum, cap)
                     elif isinstance(cap, Decimal):
                         has_decimal = True
-                        finite_sum += cap
+                        finite_sum = _add_finite_cap(finite_sum, cap)
                     elif isinstance(cap, Integral):
                         cap_i = int(cap)
                         if cap_i > max_int_cap:
                             max_int_cap = cap_i
-                        finite_sum += cap_i
+                        finite_sum = _add_finite_cap(finite_sum, cap_i)
                     else:
-                        finite_sum += cap
+                        finite_sum = _add_finite_cap(finite_sum, cap)
     if has_narrow_float:
-        try:
-            finite_sum = finite_sum + narrow_sum
-        except OverflowError:
-            finite_sum = finite_sum + math.ceil(narrow_sum)
+        finite_sum = _add_finite_cap(finite_sum, narrow_sum)
+    if type(finite_sum) is Fraction and finite_sum.denominator == 1:
+        finite_sum = finite_sum.numerator
     if (
         not has_decimal
         and (max_int_cap > 0 or has_fraction)
@@ -242,6 +244,17 @@ def build_residual_network(G, capacity):
                 and (3 * (1 if G.is_directed() else 2) * n_inf_edges + 1)
                 * float(finite_sum)
                 >= _EXACT_FLOAT_INT_LIMIT
+            )
+        )
+    ):
+        fs_q = _to_fraction(finite_sum)
+        finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+    if isinstance(finite_sum, float) and (
+        not math.isfinite(3 * finite_sum)
+        or (
+            n_inf_edges
+            and not math.isfinite(
+                (6 * (1 if G.is_directed() else 2) * n_inf_edges + 2) * finite_sum
             )
         )
     ):
@@ -329,7 +342,7 @@ def build_residual_network(G, capacity):
         edge_list = normalized
     if G.is_directed():
         for u, v, cap in edge_list:
-            r = _min_residual(cap, inf)
+            r = inf if cap == pos_inf else _min_residual(cap, inf)
             if not R.has_edge(u, v):
                 # Both (u, v) and (v, u) must be present in the residual
                 # network.
@@ -341,7 +354,7 @@ def build_residual_network(G, capacity):
     else:
         for u, v, cap in edge_list:
             # Add a pair of edges with equal residual capacities.
-            r = _min_residual(cap, inf)
+            r = inf if cap == pos_inf else _min_residual(cap, inf)
             R.add_edge(u, v, capacity=r)
             R.add_edge(v, u, capacity=r)
 
@@ -430,6 +443,8 @@ _EXACT_FLOAT_INT_LIMIT = 1 << 53
 _FLOAT16_MAX = 65504
 _FLOAT32_MAX = 0xFFFFFF << 104
 _FLOAT64_MAX = 0x1FFFFFFFFFFFFF << 971
+_POS_INF = float("inf")
+_NEG_INF = float("-inf")
 
 
 def _is_non_builtin_float(val):
@@ -437,7 +452,11 @@ def _is_non_builtin_float(val):
     if type(val) is int or isinstance(val, float):
         return False
     dtype = getattr(val, "dtype", None)
-    return dtype is not None and dtype.kind == "f"
+    return (
+        dtype is not None
+        and getattr(dtype, "kind", None) == "f"
+        and getattr(val, "ndim", 0) == 0
+    )
 
 
 def _is_narrow_float(val):
@@ -445,7 +464,12 @@ def _is_narrow_float(val):
     if type(val) is int or isinstance(val, float):
         return False
     dtype = getattr(val, "dtype", None)
-    return dtype is not None and dtype.kind == "f" and getattr(dtype, "itemsize", 8) < 8
+    return (
+        dtype is not None
+        and getattr(dtype, "kind", None) == "f"
+        and getattr(val, "ndim", 0) == 0
+        and getattr(dtype, "itemsize", 8) < 8
+    )
 
 
 def _exceeds_float_max(val, flt):
@@ -512,6 +536,69 @@ def _to_fraction(val):
     if isinstance(val, Decimal):
         return Fraction(val)
     return Fraction(float(val))
+
+
+def _add_finite_cap(total, cap):
+    """Accumulate finite edge capacities without OverflowError or float overflow."""
+    t_tot = type(total)
+    t_cap = type(cap)
+    if t_tot is int and t_cap is int:
+        return total + cap
+    try:
+        res = total + cap
+    except OverflowError:
+        return _to_fraction(total) + _to_fraction(cap)
+    if isinstance(res, float) and not math.isfinite(res):
+        return _to_fraction(total) + _to_fraction(cap)
+    return res
+
+
+def _normalize_cutoff(cutoff):
+    """Unwrap 0-d scalar cutoffs (e.g. NumPy scalars) to native Python values."""
+    t = type(cutoff)
+    if t is int or t is float:
+        return cutoff
+    item = getattr(cutoff, "item", None)
+    if callable(item) and getattr(cutoff, "ndim", None) == 0:
+        dtype = getattr(cutoff, "dtype", None)
+        if (
+            dtype is None
+            or getattr(dtype, "kind", None) != "f"
+            or getattr(dtype, "itemsize", 8) <= 8
+        ):
+            return item()
+    return cutoff
+
+
+def _is_nan_cutoff(val):
+    """Return True if `val` is a NaN value (including signaling Decimal NaN)."""
+    t = type(val)
+    if t is int or t is Fraction:
+        return False
+    if t is float:
+        return val != val
+    if isinstance(val, Decimal):
+        return val.is_nan()
+    return bool(val != val)
+
+
+def _is_unbounded_flow(flow, inf):
+    """Return True if `flow` exceeds half of `inf` or is non-finite."""
+    t_flow = type(flow)
+    t_inf = type(inf)
+    if t_flow is int and t_inf is int:
+        return inf - flow < flow
+    if t_flow is float and t_inf is float:
+        if not math.isfinite(flow):
+            return True
+        if not math.isfinite(inf):
+            return False
+        return inf - flow < flow
+    if _is_nan_cutoff(flow) or flow in (_POS_INF, _NEG_INF):
+        return True
+    if _is_nan_cutoff(inf) or inf in (_POS_INF, _NEG_INF):
+        return False
+    return _lt_residual(_add_sub_residual(inf, flow, subtract=True), flow)
 
 
 def _equals_exact_int(val, target):
@@ -1305,17 +1392,36 @@ def _add_sub_residual(a, b, subtract=False):
                 )
             )
         ):
-            return a - b if subtract else a + b
+            res = a - b if subtract else a + b
+            if (
+                type(res) is float
+                and not math.isfinite(res)
+                and (ta is int or math.isfinite(a))
+                and (tb is int or math.isfinite(b))
+            ):
+                qa = _to_fraction(a)
+                qb = _to_fraction(b)
+                exact = qa - qb if subtract else qa + qb
+                return exact.numerator if exact.denominator == 1 else exact
+            return res
 
     # Slow path: coerce unsigned NumPy ints and NumPy bools to Python int.
     if ta is not int and ta is not float:
         dtype = getattr(a, "dtype", None)
-        if dtype is not None and dtype.kind in ("u", "b"):
+        if (
+            dtype is not None
+            and getattr(dtype, "kind", None) in ("u", "b")
+            and getattr(a, "ndim", 0) == 0
+        ):
             a = int(a)
             ta = int
     if tb is not int and tb is not float:
         dtype = getattr(b, "dtype", None)
-        if dtype is not None and dtype.kind in ("u", "b"):
+        if (
+            dtype is not None
+            and getattr(dtype, "kind", None) in ("u", "b")
+            and getattr(b, "ndim", 0) == 0
+        ):
             b = int(b)
             tb = int
 
@@ -1352,7 +1458,11 @@ def _add_sub_residual(a, b, subtract=False):
     exact_int_limit = _EXACT_FLOAT_INT_LIMIT
     for val in (a, b):
         dtype = getattr(val, "dtype", None)
-        if dtype is not None and dtype.kind == "f":
+        if (
+            dtype is not None
+            and getattr(dtype, "kind", None) == "f"
+            and getattr(val, "ndim", 0) == 0
+        ):
             if dtype.itemsize == 2:
                 exact_int_limit = min(exact_int_limit, 1 << 11)
             elif dtype.itemsize == 4:

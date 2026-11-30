@@ -7,7 +7,14 @@ from operator import itemgetter
 
 import networkx as nx
 from networkx.algorithms.flow.utils import (
+    _POS_INF,
+    _add_sub_residual,
     _augment_residual_edge,
+    _is_nan_cutoff,
+    _is_unbounded_flow,
+    _lt_residual,
+    _min_residual,
+    _normalize_cutoff,
     build_residual_network,
 )
 
@@ -197,12 +204,24 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
     # when building the residual network.
     INF = R.graph["inf"]
 
-    if cutoff is None:
-        cutoff = INF
+    source_tree = {s: None}
+    target_tree = {t: None}
+    if cutoff is not None:
+        if type(cutoff) is not int and type(cutoff) is not float:
+            cutoff = _normalize_cutoff(cutoff)
+        if _is_nan_cutoff(cutoff) or not _lt_residual(0, cutoff):
+            R.graph["trees"] = (source_tree, target_tree)
+            R.graph["flow_value"] = 0
+            return R
+        if cutoff == _POS_INF:
+            cutoff = None
 
     R_succ = R.succ
     R_pred = R.pred
+    _add_sub = _add_sub_residual
     _augment = _augment_residual_edge
+    _lt = _lt_residual
+    _min = _min_residual
 
     def grow():
         """Bidirectional breadth-first search for the growth stage.
@@ -224,7 +243,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
                 other_tree = source_tree
                 neighbors = R_pred
             for v, attr in neighbors[u].items():
-                if attr["capacity"] - attr["flow"] > 0:
+                if _lt(attr["flow"], attr["capacity"]):
                     if v not in this_tree:
                         if v in other_tree:
                             return (u, v) if this_tree is source_tree else (v, u)
@@ -249,7 +268,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
         and the input of this function.
         """
         attr = R_succ[u][v]
-        flow = min(INF, attr["capacity"] - attr["flow"])
+        flow = _min(INF, _add_sub(attr["capacity"], attr["flow"], True))
         path = [u]
         # Trace a path from u to s in source_tree.
         w = u
@@ -257,7 +276,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
             n = w
             w = source_tree[n]
             attr = R_pred[n][w]
-            flow = min(flow, attr["capacity"] - attr["flow"])
+            flow = _min(flow, _add_sub(attr["capacity"], attr["flow"], True))
             path.append(w)
         path.reverse()
         # Trace a path from v to t in target_tree.
@@ -267,7 +286,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
             n = w
             w = target_tree[n]
             attr = R_succ[n][w]
-            flow = min(flow, attr["capacity"] - attr["flow"])
+            flow = _min(flow, _add_sub(attr["capacity"], attr["flow"], True))
             path.append(w)
         # Augment flow along the path and check for saturated edges.
         it = iter(path)
@@ -305,7 +324,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
                 neighbors = R_succ
             nbrs = ((n, attr, dist[n]) for n, attr in neighbors[u].items() if n in tree)
             for v, attr, d in sorted(nbrs, key=itemgetter(2)):
-                if attr["capacity"] - attr["flow"] > 0:
+                if _lt(attr["flow"], attr["capacity"]):
                     if _has_valid_root(v, tree):
                         tree[u] = v
                         dist[u] = dist[v] + 1
@@ -316,7 +335,7 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
                     (n, attr, dist[n]) for n, attr in neighbors[u].items() if n in tree
                 )
                 for v, attr, d in sorted(nbrs, key=itemgetter(2)):
-                    if attr["capacity"] - attr["flow"] > 0:
+                    if _lt(attr["flow"], attr["capacity"]):
                         if v not in active:
                             active.append(v)
                     if tree[v] == u:
@@ -349,8 +368,6 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
     def _is_closer(u, v):
         return timestamp[v] <= timestamp[u] and dist[v] > dist[u] + 1
 
-    source_tree = {s: None}
-    target_tree = {t: None}
     active = deque([s, t])
     orphans = deque()
     flow_value = 0
@@ -358,19 +375,18 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
     time = 1
     timestamp = {s: time, t: time}
     dist = {s: 0, t: 0}
-    while flow_value < cutoff:
+    while cutoff is None or _lt(flow_value, cutoff):
         # Growth stage
         u, v = grow()
         if u is None:
             break
         time += 1
         # Augmentation stage
-        flow_value += augment(u, v)
+        flow_value = _add_sub(flow_value, augment(u, v))
+        if _is_unbounded_flow(flow_value, INF):
+            raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
         # Adoption stage
         adopt()
-
-    if flow_value * 2 > INF:
-        raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
 
     # Add source and target tree in a graph attribute.
     # A partition that defines a minimum cut can be directly

@@ -274,24 +274,21 @@ def min_weight_matching(G, weight="weight"):
     The minimum-weight maximum-cardinality matching is the matching
     that has the minimum weight among all maximum-cardinality matchings.
 
-    Use the maximum-weight algorithm with edge weights subtracted
-    from the maximum weight of all edges.
+    Use the maximum-weight algorithm with negated edge weights.
 
     A matching is a subset of edges in which no node occurs more than once.
     The weight of a matching is the sum of the weights of its edges.
     A maximal matching cannot add more edges and still be a matching.
     The cardinality of a matching is the number of matched edges.
 
-    This method replaces the edge weights with 1 plus the maximum edge weight
-    minus the original edge weight.
+    This method replaces the edge weights with their negatives:
 
-    new_weight = (max_weight + 1) - edge_weight
+    new_weight = -edge_weight
 
-    then runs :func:`max_weight_matching` with the new weights.
-    The max weight matching with these new weights corresponds
-    to the min weight matching using the original weights.
-    Adding 1 to the max edge weight keeps all edge weights positive
-    and as integers if they started as integers.
+    then runs :func:`max_weight_matching` with ``maxcardinality=True``.
+    Among all maximum-cardinality matchings, maximizing the sum of negated
+    weights is equivalent to minimizing the sum of the original weights while
+    avoiding floating-point overflow and cancellation from shifting weights.
 
     Read the documentation of `max_weight_matching` for more information.
 
@@ -313,56 +310,40 @@ def min_weight_matching(G, weight="weight"):
     --------
     max_weight_matching
     """
-    inf = float("inf")
-    non_loop_edges = []
-    finite_max = None
-    has_inf = False
-    has_nan = False
+    edges = []
     for u, v, w in G.edges(data=weight, default=1):
         if u == v:
             continue
-        if type(w) is int:
-            non_loop_edges.append((u, v, w))
-            if finite_max is None or w > finite_max:
-                finite_max = w
-            continue
-        if isinstance(w, Integral):
-            w = int(w)
-            non_loop_edges.append((u, v, w))
-            if finite_max is None or w > finite_max:
-                finite_max = w
-        elif _is_nan(w):
-            has_nan = True
-            non_loop_edges.append((u, v, float("nan") if isinstance(w, Decimal) else w))
-        elif w == inf or w == -inf:
-            has_inf = True
-            non_loop_edges.append((u, v, w))
+        w = _unwrap_scalar(w)
+        if _is_nan(w):
+            edges.append((u, v, float("nan") if isinstance(w, Decimal) else w))
         else:
-            non_loop_edges.append((u, v, w))
-            if finite_max is None or w > finite_max:
-                finite_max = w
+            edges.append((u, v, -w))
 
-    if not non_loop_edges:
+    if not edges:
         return set()
 
     InvG = nx.Graph()
-    if has_inf:
-        edges = ((u, v, -w) for u, v, w in non_loop_edges)
-    else:
-        max_weight = 1 + finite_max if finite_max is not None else 1
-        if has_nan:
-            edges = (
-                (u, v, w if _is_nan(w) else max_weight - w)
-                for u, v, w in non_loop_edges
-            )
-        else:
-            edges = ((u, v, max_weight - w) for u, v, w in non_loop_edges)
     InvG.add_weighted_edges_from(edges, weight=weight)
     return max_weight_matching(InvG, maxcardinality=True, weight=weight)
 
 
 _INF = float("inf")
 _MAX_EXACT_FLOAT_INT = 1 << 53
+
+
+def _unwrap_scalar(x):
+    t = type(x)
+    if t is int or t is float:
+        return x
+    if getattr(x, "ndim", None) == 0 and callable(getattr(x, "item", None)):
+        x = x.item()
+        t = type(x)
+    if t is int or t is float:
+        return x
+    if isinstance(x, Integral):
+        return int(x)
+    return x
 
 
 def _is_nan(x):
@@ -909,8 +890,8 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     if not gnodes:
         return set()  # don't bother with empty graphs
 
-    # Pre-extract non-loop edge weights, converting fixed-width Integral types
-    # (e.g. numpy ints) to arbitrary-precision Python int and representing
+    # Pre-extract non-loop edge weights, unwrapping fixed-width scalars
+    # (e.g. numpy ints/floats) to Python int/float and representing
     # +/-inf via exact lexicographic _InfWeight scalars only when present.
     inf = _INF
     wt_adj = {u: {} for u in gnodes}
@@ -919,28 +900,36 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     has_nan = False
     has_decimal = False
     has_fraction = False
+    has_float = False
     has_large_int = False
     max_abs_fin = 0.0
     maxweight = 0
     for i, j, d in G.edges(data=True):
         if i == j:
             continue
-        wt = d.get(weight, 1)
-        if type(wt) is int:
+        wt = _unwrap_scalar(d.get(weight, 1))
+        t_wt = type(wt)
+        if t_wt is int:
             if not has_inf and wt > maxweight:
                 maxweight = wt
             if not has_large_int and (
                 wt > _MAX_EXACT_FLOAT_INT or wt < -_MAX_EXACT_FLOAT_INT
             ):
                 has_large_int = True
-        elif isinstance(wt, Integral):
-            wt = int(wt)
-            if not has_inf and wt > maxweight:
-                maxweight = wt
-            if not has_large_int and (
-                wt > _MAX_EXACT_FLOAT_INT or wt < -_MAX_EXACT_FLOAT_INT
-            ):
-                has_large_int = True
+        elif t_wt is float:
+            if wt != wt:
+                allinteger = False
+                has_nan = True
+            elif wt == inf or wt == -inf:
+                has_inf = True
+            else:
+                allinteger = False
+                has_float = True
+                abs_wt = abs(wt)
+                if abs_wt > max_abs_fin:
+                    max_abs_fin = abs_wt
+                if not has_inf and wt > maxweight:
+                    maxweight = wt
         elif _is_nan(wt):
             allinteger = False
             has_nan = True
@@ -958,6 +947,7 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
             elif isinstance(wt, Fraction):
                 has_fraction = True
             else:
+                has_float = True
                 abs_wt = abs(float(wt))
                 if abs_wt > max_abs_fin:
                     max_abs_fin = abs_wt
@@ -965,8 +955,16 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
-    if has_inf or (has_nan and (has_decimal or has_fraction or has_large_int)):
-        safe_float_limit = sys.float_info.max / (8 * max(len(gnodes), 1))
+    safe_float_limit = sys.float_info.max / (8 * max(len(gnodes), 1))
+    if has_inf or (
+        has_nan
+        and (
+            has_decimal
+            or has_fraction
+            or has_large_int
+            or max_abs_fin > safe_float_limit
+        )
+    ):
         use_exact_fin = (
             has_decimal
             or has_fraction
@@ -990,6 +988,25 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 nbrs[j] = lw
                 if lw > maxweight:
                     maxweight = lw
+    elif not allinteger:
+        if (has_fraction and not (has_decimal and has_float)) or (
+            not has_decimal
+            and (max_abs_fin > safe_float_limit or (has_large_int and has_float))
+        ):
+            maxweight = Fraction(0)
+            for nbrs in wt_adj.values():
+                for j, wt in nbrs.items():
+                    ew = _to_exact_fin(wt)
+                    nbrs[j] = ew
+                    if ew > maxweight:
+                        maxweight = ew
+        elif has_decimal and not has_float:
+            if type(maxweight) is int:
+                maxweight = Decimal(maxweight)
+            for nbrs in wt_adj.values():
+                for j, wt in nbrs.items():
+                    if type(wt) is int:
+                        nbrs[j] = Decimal(wt)
 
     # If v is a matched vertex, mate[v] is its partner vertex.
     # If v is a single vertex, v does not occur as a key in mate.
@@ -1206,7 +1223,11 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 if (
                     bj != b
                     and label.get(bj) == 1
-                    and ((bj not in bestedgeto) or slack(i, j) < slack(*bestedgeto[bj]))
+                    and (
+                        (bj not in bestedgeto)
+                        or (s := slack(i, j)) < (bs := slack(*bestedgeto[bj]))
+                        or (has_nan and bs != bs and s == s)
+                    )
                 ):
                     bestedgeto[bj] = k
             # Forget about least-slack edge of the subblossom.
@@ -1217,7 +1238,11 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         bestedge[b] = None
         for k in b.mybestedges:
             kslack = slack(*k)
-            if mybestedge is None or kslack < mybestslack:
+            if (
+                mybestedge is None
+                or kslack < mybestslack
+                or (has_nan and mybestslack != mybestslack and kslack == kslack)
+            ):
                 mybestedge = k
                 mybestslack = kslack
         bestedge[b] = mybestedge
@@ -1571,13 +1596,21 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                     elif label.get(bw) == 1:
                         # keep track of the least-slack non-allowable edge to
                         # a different S-blossom.
-                        if bestedge.get(bv) is None or kslack < slack(*bestedge[bv]):
+                        if (
+                            bestedge.get(bv) is None
+                            or kslack < (bs := slack(*bestedge[bv]))
+                            or (has_nan and bs != bs and kslack == kslack)
+                        ):
                             bestedge[bv] = (v, w)
                     elif label.get(w) is None:
                         # w is a free vertex (or an unreached vertex inside
                         # a T-blossom) but we can not reach it yet;
                         # keep track of the least-slack edge that reaches w.
-                        if bestedge.get(w) is None or kslack < slack(*bestedge[w]):
+                        if (
+                            bestedge.get(w) is None
+                            or kslack < (bs := slack(*bestedge[w]))
+                            or (has_nan and bs != bs and kslack == kslack)
+                        ):
                             bestedge[w] = (v, w)
 
             if augmented:
@@ -1600,7 +1633,11 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
             for v in G.nodes():
                 if label.get(inblossom[v]) is None and bestedge.get(v) is not None:
                     d = slack(*bestedge[v])
-                    if deltatype == -1 or d < delta:
+                    if (
+                        deltatype == -1
+                        or d < delta
+                        or (has_nan and delta != delta and d == d)
+                    ):
                         delta = d
                         deltatype = 2
                         deltaedge = bestedge[v]
@@ -1618,8 +1655,12 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                         assert (kslack % 2) == 0
                         d = kslack // 2
                     else:
-                        d = kslack / 2.0
-                    if deltatype == -1 or d < delta:
+                        d = kslack / 2
+                    if (
+                        deltatype == -1
+                        or d < delta
+                        or (has_nan and delta != delta and d == d)
+                    ):
                         delta = d
                         deltatype = 3
                         deltaedge = bestedge[b]
@@ -1629,7 +1670,15 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 if (
                     blossomparent[b] is None
                     and label.get(b) == 2
-                    and (deltatype == -1 or blossomdual[b] < delta)
+                    and (
+                        deltatype == -1
+                        or blossomdual[b] < delta
+                        or (
+                            has_nan
+                            and delta != delta
+                            and blossomdual[b] == blossomdual[b]
+                        )
+                    )
                 ):
                     delta = blossomdual[b]
                     deltatype = 4
@@ -1644,21 +1693,22 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 delta = max(0, min(dualvar.values()))
 
             # Update dual variables according to delta.
-            for v in gnodes:
-                if label.get(inblossom[v]) == 1:
-                    # S-vertex: 2*u = 2*u - 2*delta
-                    dualvar[v] -= delta
-                elif label.get(inblossom[v]) == 2:
-                    # T-vertex: 2*u = 2*u + 2*delta
-                    dualvar[v] += delta
-            for b in blossomdual:
-                if blossomparent[b] is None:
-                    if label.get(b) == 1:
-                        # top-level S-blossom: z = z + 2*delta
-                        blossomdual[b] += delta
-                    elif label.get(b) == 2:
-                        # top-level T-blossom: z = z - 2*delta
-                        blossomdual[b] -= delta
+            if not (has_nan and delta != delta):
+                for v in gnodes:
+                    if label.get(inblossom[v]) == 1:
+                        # S-vertex: 2*u = 2*u - 2*delta
+                        dualvar[v] -= delta
+                    elif label.get(inblossom[v]) == 2:
+                        # T-vertex: 2*u = 2*u + 2*delta
+                        dualvar[v] += delta
+                for b in blossomdual:
+                    if blossomparent[b] is None:
+                        if label.get(b) == 1:
+                            # top-level S-blossom: z = z + 2*delta
+                            blossomdual[b] += delta
+                        elif label.get(b) == 2:
+                            # top-level T-blossom: z = z - 2*delta
+                            blossomdual[b] -= delta
 
             # Take action at the point where minimum delta occurred.
             if deltatype == 1:

@@ -1,5 +1,6 @@
 """Maximum flow algorithms test suite."""
 
+import decimal
 import math
 import time
 import warnings
@@ -3057,3 +3058,415 @@ class TestCutoff:
                     G, 0, 4, flow_func=flow_func, cutoff=cutoff
                 )
                 assert cutoff == result, f"cutoff error in {flow_func.__name__}"
+
+
+_ALL_FLOW_SOLVERS = [
+    pytest.param(preflow_push, {}, id="preflow_push"),
+    *_AUGMENTING_FLOW_FUNCS,
+]
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("cap", [6e307, 1e308])
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_inf_sentinel_no_overflow_at_huge_float_capacity(
+    flow_func, kwargs, cap, graph_cls
+):
+    G = graph_cls()
+    G.add_edge("s", "a")
+    G.add_edge("a", "t", capacity=cap)
+
+    R = flow_func(G, "s", "t", **kwargs)
+    assert isinstance(R.graph["inf"], (Integral, Fraction)) or math.isfinite(
+        R.graph["inf"]
+    )
+    assert _exact_fraction(R.graph["flow_value"]) == Fraction(cap)
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(cap)
+    assert _exact_fraction(fd["a"]["t"]) == Fraction(cap)
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] <= d["capacity"]
+        assert R[v][u]["flow"] == -d["flow"]
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("cap", [6e307, 1e308])
+def test_flow_unbounded_with_huge_unrelated_float_capacity(flow_func, kwargs, cap):
+    G = nx.DiGraph()
+    G.add_edge("s", "t")
+    G.add_edge("a", "b", capacity=cap)
+
+    with pytest.raises(nx.NetworkXUnbounded):
+        flow_func(G, "s", "t", **kwargs)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_parallel_huge_float_paths_finite_sum_no_false_unbounded(
+    flow_func, kwargs
+):
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e308}),
+            ("a", "t", {"capacity": 1e308}),
+            ("s", "b", {"capacity": 1e308}),
+            ("b", "t", {"capacity": 1e308}),
+        ]
+    )
+    R = flow_func(G, "s", "t", **kwargs)
+    expected = Fraction(1e308) * 2
+    assert _exact_fraction(R.graph["flow_value"]) == expected
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(1e308)
+    assert _exact_fraction(fd["s"]["b"]) == Fraction(1e308)
+    assert _exact_fraction(fd["a"]["t"]) == Fraction(1e308)
+    assert _exact_fraction(fd["b"]["t"]) == Fraction(1e308)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [("s", "a", {"capacity": 10**400}), ("a", "t", {"capacity": 1.5})],
+        [("a", "t", {"capacity": 1.5}), ("s", "a", {"capacity": 10**400})],
+        [("s", "a", {"capacity": Fraction(10**400, 3)}), ("a", "t", {"capacity": 1.5})],
+    ],
+    ids=["huge_int_then_float", "float_then_huge_int", "huge_fraction_then_float"],
+)
+def test_flow_huge_exact_mixed_float_no_overflow(flow_func, kwargs, edges):
+    G = nx.DiGraph(edges)
+    R = flow_func(G, "s", "t", **kwargs)
+    assert _exact_fraction(R.graph["flow_value"]) == Fraction(3, 2)
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(3, 2)
+    assert _exact_fraction(fd["a"]["t"]) == Fraction(3, 2)
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [Decimal("1.5"), 10**400, Fraction(10**400, 3)],
+    ids=["decimal", "huge_int", "huge_fraction"],
+)
+@pytest.mark.parametrize("cutoff", [None, float("inf")])
+def test_shortest_augmenting_path_two_phase_non_float_types(cap, cutoff):
+    # Direct edge s->t triggers Phase 2 immediately (n=2, m=1, d=1, height[s]=1 >= d).
+    G_direct = nx.DiGraph([("s", "t", {"capacity": cap})])
+    R_direct = shortest_augmenting_path(
+        G_direct, "s", "t", two_phase=True, cutoff=cutoff
+    )
+    assert R_direct.graph["flow_value"] == cap
+
+    # Multi-path graph exercising both Phase 1 and Phase 2 transition.
+    G_multi = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": cap}),
+            ("s", "a", {"capacity": cap}),
+            ("a", "b", {"capacity": cap}),
+            ("b", "c", {"capacity": cap}),
+            ("c", "t", {"capacity": cap}),
+        ]
+    )
+    R_multi = shortest_augmenting_path(G_multi, "s", "t", two_phase=True, cutoff=cutoff)
+    assert R_multi.graph["flow_value"] == 2 * cap
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+@pytest.mark.parametrize(
+    "cutoff",
+    [0, -1, -0.5, float("-inf"), float("nan"), Decimal("NaN"), Decimal("sNaN")],
+    ids=["zero", "neg_int", "neg_float", "neg_inf", "float_nan", "dec_nan", "dec_snan"],
+)
+def test_augmenting_flow_nonpositive_or_nan_cutoff_returns_zero(
+    flow_func, kwargs, cutoff
+):
+    G = nx.DiGraph([("s", "a", {"capacity": 5}), ("a", "t", {"capacity": 5})])
+    R = flow_func(G, "s", "t", cutoff=cutoff, **kwargs)
+    assert R.graph["flow_value"] == 0
+    if flow_func is boykov_kolmogorov:
+        assert R.graph["trees"] == ({"s": None}, {"t": None})
+    for _, _, d in R.edges(data=True):
+        assert d["flow"] == 0
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_numpy_narrow_scalar_cutoff(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G_large = nx.DiGraph(
+        [("s", "a", {"capacity": 70000}), ("a", "t", {"capacity": 70000})]
+    )
+    G_staged = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": 1}),
+            ("s", "a", {"capacity": 1}),
+            ("a", "t", {"capacity": 1}),
+            ("s", "b", {"capacity": 1}),
+            ("b", "c", {"capacity": 1}),
+            ("c", "t", {"capacity": 1}),
+            ("s", "d", {"capacity": 1}),
+            ("d", "e", {"capacity": 1}),
+            ("e", "f", {"capacity": 1}),
+            ("f", "t", {"capacity": 1}),
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for cutoff in (
+            np.float16(1.5),
+            np.uint8(2),
+            np.int8(2),
+            np.float16("inf"),
+            np.array(1.5, dtype=np.float16),
+            np.array(2, dtype=np.uint8),
+        ):
+            R = flow_func(G_large, "s", "t", cutoff=cutoff, **kwargs)
+            assert R.graph["flow_value"] == 70000
+
+        for cutoff in (
+            np.float16(1.5),
+            np.uint8(2),
+            np.array(1.5, dtype=np.float16),
+        ):
+            R_staged = flow_func(G_staged, "s", "t", cutoff=cutoff, **kwargs)
+            assert R_staged.graph["flow_value"] == 2
+
+        for cutoff in (
+            np.float16("nan"),
+            np.float16(0.0),
+            np.float16(-1.5),
+            np.float16("-inf"),
+            np.uint8(0),
+            np.int8(-1),
+            np.array(float("nan"), dtype=np.float16),
+        ):
+            R_zero = flow_func(G_large, "s", "t", cutoff=cutoff, **kwargs)
+            assert R_zero.graph["flow_value"] == 0
+            if flow_func is boykov_kolmogorov:
+                assert R_zero.graph["trees"] == ({"s": None}, {"t": None})
+            for _, _, d in R_zero.edges(data=True):
+                assert d["flow"] == 0
+
+        G_dec = nx.DiGraph(
+            [
+                ("s", "t", {"capacity": Decimal("1.5")}),
+                ("s", "a", {"capacity": Decimal("1.5")}),
+                ("a", "b", {"capacity": Decimal("1.5")}),
+                ("b", "t", {"capacity": Decimal("1.5")}),
+            ]
+        )
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            R_dec = flow_func(G_dec, "s", "t", cutoff=np.uint8(2), **kwargs)
+            assert R_dec.graph["flow_value"] == Decimal("3.0")
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_decimal_under_float_operation_trap(flow_func, kwargs, graph_cls):
+    G_finite = graph_cls(
+        [
+            ("s", "a", {"capacity": Decimal("1.5")}),
+            ("a", "t", {"capacity": Decimal("2.5")}),
+            ("s", "b", {"capacity": Decimal("1.0")}),
+            ("b", "t", {"capacity": Decimal("1.0")}),
+        ]
+    )
+    G_uncap = graph_cls()
+    G_uncap.add_edge("s", "a")
+    G_uncap.add_edge("a", "t", capacity=Decimal("1.5"))
+
+    G_unbounded = graph_cls()
+    G_unbounded.add_edge("s", "a")
+    G_unbounded.add_edge("a", "t")
+    G_unbounded.add_edge("s", "b", capacity=Decimal("1.5"))
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        R_finite = flow_func(G_finite, "s", "t", **kwargs)
+        assert R_finite.graph["flow_value"] == Decimal("2.5")
+
+        R_uncap = flow_func(G_uncap, "s", "t", **kwargs)
+        assert R_uncap.graph["flow_value"] == Decimal("1.5")
+        assert isinstance(R_uncap.graph["inf"], Decimal)
+        fd = build_flow_dict(G_uncap, R_uncap)
+        assert fd["s"]["a"] == Decimal("1.5")
+        assert fd["a"]["t"] == Decimal("1.5")
+
+        with pytest.raises(nx.NetworkXUnbounded):
+            flow_func(G_unbounded, "s", "t", **kwargs)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_value_exact_mixed_large_int_and_float(flow_func, kwargs):
+    G = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": (1 << 60) + 1}),
+            ("a", "t", {"capacity": 1.5}),
+            ("a", "b", {"capacity": 1 << 60}),
+            ("b", "t", {"capacity": 1 << 60}),
+        ]
+    )
+    R = flow_func(G, "s", "t", **kwargs)
+    expected = (1 << 60) + 1
+    assert R.graph["flow_value"] == expected
+    assert isinstance(R.graph["flow_value"], (Integral, Fraction))
+    assert R["s"]["a"]["flow"] == expected
+    fd = build_flow_dict(G, R)
+    assert _exact_fraction(fd["s"]["a"]) == Fraction(expected)
+    assert _exact_fraction(fd["a"]["t"]) + _exact_fraction(fd["a"]["b"]) == Fraction(
+        expected
+    )
+    assert _exact_fraction(fd["a"]["b"]) == _exact_fraction(fd["b"]["t"])
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_zero_d_tensor_like_cutoff(flow_func, kwargs):
+    class _TensorLikeDtype:
+        itemsize = 4
+
+    class _TensorLike0D:
+        ndim = 0
+        dtype = _TensorLikeDtype()
+
+        def __init__(self, value):
+            self._value = value
+
+        def item(self):
+            return self._value
+
+    G = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": 1}),
+            ("s", "a", {"capacity": 1}),
+            ("a", "t", {"capacity": 1}),
+            ("s", "b", {"capacity": 1}),
+            ("b", "c", {"capacity": 1}),
+            ("c", "t", {"capacity": 1}),
+            ("s", "d", {"capacity": 1}),
+            ("d", "e", {"capacity": 1}),
+            ("e", "f", {"capacity": 1}),
+            ("f", "t", {"capacity": 1}),
+        ]
+    )
+
+    assert (
+        flow_func(G, "s", "t", cutoff=_TensorLike0D(2), **kwargs).graph["flow_value"]
+        == 2
+    )
+    assert (
+        flow_func(G, "s", "t", cutoff=_TensorLike0D(float("inf")), **kwargs).graph[
+            "flow_value"
+        ]
+        == 4
+    )
+    for zero_cutoff in (_TensorLike0D(0), _TensorLike0D(float("nan"))):
+        R_zero = flow_func(G, "s", "t", cutoff=zero_cutoff, **kwargs)
+        assert R_zero.graph["flow_value"] == 0
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_numpy_1elem_array_cutoff(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": 1}),
+            ("s", "a", {"capacity": 1}),
+            ("a", "t", {"capacity": 1}),
+            ("s", "b", {"capacity": 1}),
+            ("b", "c", {"capacity": 1}),
+            ("c", "t", {"capacity": 1}),
+            ("s", "d", {"capacity": 1}),
+            ("d", "e", {"capacity": 1}),
+            ("e", "f", {"capacity": 1}),
+            ("f", "t", {"capacity": 1}),
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for cutoff in (np.array([2]), np.array([2.0])):
+            assert (
+                flow_func(G, "s", "t", cutoff=cutoff, **kwargs).graph["flow_value"] == 2
+            )
+        assert (
+            flow_func(
+                G, "s", "t", cutoff=np.array([3], dtype=np.uint8), **kwargs
+            ).graph["flow_value"]
+            == 3
+        )
+        assert (
+            flow_func(G, "s", "t", cutoff=np.array([float("inf")]), **kwargs).graph[
+                "flow_value"
+            ]
+            == 4
+        )
+        for zero_cutoff in (np.array([0]), np.array([float("nan")])):
+            R_zero = flow_func(G, "s", "t", cutoff=zero_cutoff, **kwargs)
+            assert R_zero.graph["flow_value"] == 0
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_huge_fraction_subclass_and_decimal_cutoff(flow_func, kwargs):
+    from networkx.algorithms.flow.utils import _is_unbounded_flow
+
+    class _MyFraction(Fraction):
+        def __add__(self, other):
+            res = super().__add__(other)
+            return type(self)(res) if isinstance(res, Fraction) else res
+
+        def __radd__(self, other):
+            res = super().__radd__(other)
+            return type(self)(res) if isinstance(res, Fraction) else res
+
+        def __sub__(self, other):
+            res = super().__sub__(other)
+            return type(self)(res) if isinstance(res, Fraction) else res
+
+        def __rsub__(self, other):
+            res = super().__rsub__(other)
+            return type(self)(res) if isinstance(res, Fraction) else res
+
+        def __neg__(self):
+            return type(self)(super().__neg__())
+
+    huge = _MyFraction(10**400, 3)
+    G_huge = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": huge}),
+            ("s", "a", {"capacity": huge}),
+            ("a", "t", {"capacity": huge}),
+        ]
+    )
+    assert flow_func(G_huge, "s", "t", **kwargs).graph["flow_value"] == 2 * huge
+    assert (
+        flow_func(G_huge, "s", "t", cutoff=huge, **kwargs).graph["flow_value"] == huge
+    )
+    assert _is_unbounded_flow(huge, 3 * huge) is False
+
+    G_dec = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": Decimal("1.0")}),
+            ("s", "a", {"capacity": Decimal("1.0")}),
+            ("a", "t", {"capacity": Decimal("1.0")}),
+            ("s", "b", {"capacity": Decimal("1.0")}),
+            ("b", "c", {"capacity": Decimal("1.0")}),
+            ("c", "t", {"capacity": Decimal("1.0")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert _is_unbounded_flow(Decimal("Infinity"), Decimal("10")) is True
+        assert _is_unbounded_flow(Decimal("sNaN"), Decimal("10")) is True
+        assert flow_func(G_dec, "s", "t", cutoff=Decimal("1.5"), **kwargs).graph[
+            "flow_value"
+        ] == Decimal("2.0")
+        assert flow_func(G_dec, "s", "t", cutoff=Decimal("Infinity"), **kwargs).graph[
+            "flow_value"
+        ] == Decimal("3.0")
+        assert (
+            flow_func(G_dec, "s", "t", cutoff=Decimal("sNaN"), **kwargs).graph[
+                "flow_value"
+            ]
+            == 0
+        )

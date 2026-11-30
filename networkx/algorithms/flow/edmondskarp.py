@@ -4,7 +4,14 @@ Edmonds-Karp algorithm for maximum flow problems.
 
 import networkx as nx
 from networkx.algorithms.flow.utils import (
+    _POS_INF,
+    _add_sub_residual,
     _augment_residual_edge,
+    _is_nan_cutoff,
+    _is_unbounded_flow,
+    _lt_residual,
+    _min_residual,
+    _normalize_cutoff,
     build_residual_network,
 )
 
@@ -13,10 +20,21 @@ __all__ = ["edmonds_karp"]
 
 def edmonds_karp_core(R, s, t, cutoff):
     """Implementation of the Edmonds-Karp algorithm."""
+    if cutoff is not None:
+        if type(cutoff) is not int and type(cutoff) is not float:
+            cutoff = _normalize_cutoff(cutoff)
+        if _is_nan_cutoff(cutoff) or not _lt_residual(0, cutoff):
+            return 0
+        if cutoff == _POS_INF:
+            cutoff = None
+
     R_nodes = R.nodes
     R_pred = R.pred
     R_succ = R.succ
+    _add_sub = _add_sub_residual
     _augment = _augment_residual_edge
+    _lt = _lt_residual
+    _min = _min_residual
 
     inf = R.graph["inf"]
 
@@ -28,9 +46,9 @@ def edmonds_karp_core(R, s, t, cutoff):
         u = next(it)
         for v in it:
             attr = R_succ[u][v]
-            flow = min(flow, attr["capacity"] - attr["flow"])
+            flow = _min(flow, _add_sub(attr["capacity"], attr["flow"], True))
             u = v
-        if flow * 2 > inf:
+        if _is_unbounded_flow(flow, inf):
             raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
         # Augment flow along the path.
         it = iter(path)
@@ -51,7 +69,7 @@ def edmonds_karp_core(R, s, t, cutoff):
             if len(q_s) <= len(q_t):
                 for u in q_s:
                     for v, attr in R_succ[u].items():
-                        if v not in pred and attr["flow"] < attr["capacity"]:
+                        if v not in pred and _lt(attr["flow"], attr["capacity"]):
                             pred[v] = u
                             if v in succ:
                                 return v, pred, succ
@@ -62,7 +80,7 @@ def edmonds_karp_core(R, s, t, cutoff):
             else:
                 for u in q_t:
                     for v, attr in R_pred[u].items():
-                        if v not in succ and attr["flow"] < attr["capacity"]:
+                        if v not in succ and _lt(attr["flow"], attr["capacity"]):
                             succ[v] = u
                             if v in pred:
                                 return v, pred, succ
@@ -73,7 +91,7 @@ def edmonds_karp_core(R, s, t, cutoff):
 
     # Look for shortest augmenting paths using breadth-first search.
     flow_value = 0
-    while flow_value < cutoff:
+    while cutoff is None or _lt(flow_value, cutoff):
         v, pred, succ = bidirectional_bfs()
         if pred is None:
             break
@@ -89,7 +107,7 @@ def edmonds_karp_core(R, s, t, cutoff):
         while u != t:
             u = succ[u]
             path.append(u)
-        flow_value += augment(path)
+        flow_value = _add_sub(flow_value, augment(path))
 
     return flow_value
 
@@ -118,8 +136,6 @@ def edmonds_karp_impl(G, s, t, capacity, residual, cutoff):
         for e in nbrs.values():
             e["flow"] = 0
 
-    if cutoff is None:
-        cutoff = float("inf")
     R.graph["flow_value"] = edmonds_karp_core(R, s, t, cutoff)
 
     return R
