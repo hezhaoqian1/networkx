@@ -1,4 +1,5 @@
 import itertools
+import math
 
 import networkx as nx
 
@@ -241,9 +242,9 @@ def birank(
     if beta is None:
         beta = 0.8 if bottom_personalization else 1
 
-    if alpha < 0 or alpha > 1:
+    if not (0 <= alpha <= 1):
         raise nx.NetworkXAlgorithmError("alpha must be in the interval [0, 1]")
-    if beta < 0 or beta > 1:
+    if not (0 <= beta <= 1):
         raise nx.NetworkXAlgorithmError("beta must be in the interval [0, 1]")
 
     # Initialize query vectors
@@ -252,6 +253,8 @@ def birank(
 
     # Construct degree normalized biadjacency matrix `S` and its transpose
     W = nx.bipartite.biadjacency_matrix(G, bottom, top, weight=weight, dtype=float)
+    if len(W.data) and (not np.all(np.isfinite(W.data)) or np.any(W.data < 0)):
+        raise nx.NetworkXAlgorithmError("Edge weights must be finite and non-negative.")
     p_degrees = W.sum(axis=0, dtype=float)
     # Handle case where the node is disconnected - avoids warning
     p_degrees[p_degrees == 0] = 1.0
@@ -284,17 +287,21 @@ def birank(
         # Continue iterating if the error (absolute if less than 1, relative otherwise)
         # is above the tolerance threshold for either p or u
         err_u = np.absolute((u_last - u) / np.maximum(1.0, u_last)).sum()
-        if err_u >= len(u) * tol:
+        if not (err_u < len(u) * tol):
             continue
         err_p = np.absolute((p_last - p) / np.maximum(1.0, p_last)).sum()
-        if err_p >= len(p) * tol:
+        if not (err_p < len(p) * tol):
             continue
 
         # Handle edge case where if both alpha and beta are 1, scale is
         # indeterminate, so normalization is required to return consistent results
         if alpha == 1 and beta == 1:
-            p = p / np.linalg.norm(p, 1)
-            u = u / np.linalg.norm(u, 1)
+            p_norm = np.linalg.norm(p, 1)
+            if p_norm > 0:
+                p = p / p_norm
+            u_norm = np.linalg.norm(u, 1)
+            if u_norm > 0:
+                u = u / u_norm
 
         # If both error thresholds pass, return a single dictionary mapping
         # nodes to their scores
@@ -308,9 +315,11 @@ def birank(
 
 def _clean_personalization_dict(personalization):
     """Filter out zero values from the personalization dictionary,
-    handle case where None is passed, ensure values are non-negative."""
+    handle case where None is passed, ensure values are finite and non-negative."""
     if personalization is None:
         return {}
-    if any(value < 0 for value in personalization.values()):
-        raise nx.NetworkXAlgorithmError("Personalization values must be non-negative.")
+    if any(not math.isfinite(value) or value < 0 for value in personalization.values()):
+        raise nx.NetworkXAlgorithmError(
+            "Personalization values must be finite and non-negative."
+        )
     return {node: value for node, value in personalization.items() if value != 0}

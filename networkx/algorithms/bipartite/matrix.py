@@ -97,13 +97,15 @@ def biadjacency_matrix(
     if G.number_of_edges() == 0:
         row, col, data = [], [], []
     else:
-        row, col, data = zip(
-            *(
-                (row_index[u], col_index[v], d.get(weight, 1))
-                for u, v, d in G.edges(row_order, data=True)
-                if u in row_index and v in col_index
-            )
-        )
+        triples = [
+            (row_index[u], col_index[v], 1 if weight is None else d.get(weight, 1))
+            for u, v, d in G.edges(row_order, data=True)
+            if u in row_index and v in col_index
+        ]
+        if triples:
+            row, col, data = zip(*triples)
+        else:
+            row, col, data = [], [], []
     A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, mlen), dtype=dtype)
     try:
         return A.asformat(format)
@@ -186,11 +188,13 @@ def from_biadjacency_matrix(
     )
 
     # Make sure we get even the isolated nodes of the graph.
-    G.add_nodes_from(range(n), bipartite=0)
-    G.add_nodes_from(range(n, n + m), bipartite=1)
+    G.add_nodes_from(row_order, bipartite=0)
+    G.add_nodes_from(column_order, bipartite=1)
     # Create an iterable over (u, v, w) triples and for each triple, add an
     # edge from u to v with weight w.
-    triples = ((u, n + v, d) for (u, v, d) in _generate_weighted_edges(A))
+    triples = (
+        (row_order[u], column_order[v], d) for (u, v, d) in _generate_weighted_edges(A)
+    )
     # If the entries in the adjacency matrix are integers and the graph is a
     # multigraph, then create parallel edges, each with weight 1, for each
     # entry in the adjacency matrix. Otherwise, create one edge for each
@@ -200,33 +204,41 @@ def from_biadjacency_matrix(
         chain = itertools.chain.from_iterable
         triples = chain(((u, v, 1) for d in range(w)) for (u, v, w) in triples)
     G.add_weighted_edges_from(triples, weight=edge_attribute)
-
-    # If the user provided nodelists, relabel the nodes of the graph inplace
-    mapping = dict(
-        itertools.chain(zip(range(n), row_order), zip(range(n, n + m), column_order))
-    )
-    if len(mapping):
-        nx.relabel_nodes(G, mapping, copy=False)
     return G
 
 
 def _validate_initialize_bipartite_nodelists(A, row_order, column_order):
     n, m = A.shape
-    # Validate nodelists if provided
-    if row_order is not None:
+    row_default = row_order is None
+    col_default = column_order is None
+
+    # Validate nodelists if provided, else assign default integer ranges
+    if not row_default:
+        row_order = list(row_order)
         if len(row_order) != n:
             raise ValueError(
-                "Length of row_order does not match number of rows in A ({n})"
+                f"Length of row_order does not match number of rows in A ({n})"
             )
+        if len(row_order) != len(set(row_order)):
+            raise ValueError("row_order contains duplicate nodes")
     else:
-        row_order = []
+        row_order = list(range(n))
 
-    if column_order is not None:
+    if not col_default:
+        column_order = list(column_order)
         if len(column_order) != m:
             raise ValueError(
-                "Length of column_order does not match number of columns in A ({m})"
+                f"Length of column_order does not match number of columns in A ({m})"
             )
+        if len(column_order) != len(set(column_order)):
+            raise ValueError("column_order contains duplicate nodes")
     else:
-        column_order = []
+        column_order = list(range(n, n + m))
+
+    if (row_default ^ col_default) and (set(row_order) & set(column_order)):
+        raise ValueError(
+            "Provided nodelist overlaps with default node labels for the other "
+            "bipartite set; pass both row_order and column_order explicitly."
+        )
 
     return row_order, column_order

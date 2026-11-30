@@ -211,3 +211,50 @@ class TestBipartiteLinkAnalysis:
                 self.gnmk_random_graph_top_nodes,
                 top_personalization=top_personalization_dict,
             )
+
+    def test_birank_edgeless_and_no_crossing_edges(self):
+        G0 = nx.Graph()
+        G0.add_nodes_from(["p1", "u1"])
+        assert bipartite.birank(G0, ["p1"]) == {"p1": 0.0, "u1": 0.0}
+
+        # DiGraph with edges only top -> bottom produces empty biadjacency matrix
+        D = nx.DiGraph([("p1", "u1")])
+        assert bipartite.birank(D, ["p1"]) == {"p1": 0.0, "u1": 0.0}
+
+    @pytest.mark.parametrize("damping_factor", ["alpha", "beta"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_birank_nonfinite_alpha_beta(self, damping_factor, value):
+        G = nx.Graph([("u1", "p1", {"weight": 1}), ("u2", "p2", {"weight": 1})])
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            bipartite.birank(G, ["p1", "p2"], **{damping_factor: value})
+
+    @pytest.mark.parametrize("param", ["top_personalization", "bottom_personalization"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), -1.0])
+    def test_birank_invalid_personalization_values(self, param, value):
+        G = nx.Graph([("u1", "p1", {"weight": 1}), ("u2", "p2", {"weight": 1})])
+        node = "p1" if param == "top_personalization" else "u1"
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            bipartite.birank(G, ["p1", "p2"], **{param: {node: value}})
+
+    @pytest.mark.parametrize(
+        "bad_weight", [-1.0, float("nan"), float("inf"), float("-inf")]
+    )
+    def test_birank_invalid_edge_weights(self, bad_weight):
+        G = nx.Graph(
+            [("u1", "p1", {"weight": bad_weight}), ("u2", "p2", {"weight": 1.0})]
+        )
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            bipartite.birank(G, ["p1", "p2"])
+
+    def test_birank_nan_tol_does_not_falsely_converge(self):
+        G = nx.Graph([("u1", "p1", {"weight": 1}), ("u2", "p2", {"weight": 1})])
+        with pytest.raises(nx.PowerIterationFailedConvergence):
+            bipartite.birank(G, ["p1", "p2"], tol=float("nan"), max_iter=5)
+
+    def test_birank_weight_none_ignores_none_key(self):
+        G1 = nx.Graph([("u1", "p1"), ("u2", "p1"), ("u2", "p2"), ("u3", "p3")])
+        G2 = G1.copy()
+        G2["u2"]["p2"][None] = 999
+        r1 = bipartite.birank(G1, ["p1", "p2", "p3"], weight=None)
+        r2 = bipartite.birank(G2, ["p1", "p2", "p3"], weight=None)
+        assert r2 == pytest.approx(r1)

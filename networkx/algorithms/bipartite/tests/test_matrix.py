@@ -131,3 +131,70 @@ class TestBiadjacencyMatrix:
                 create_using=nx.MultiGraph(),
                 column_order=column_order_invalid,
             )
+
+    def test_biadjacency_matrix_no_crossing_edges(self):
+        D = nx.DiGraph([(1, 0)])
+        M = bipartite.biadjacency_matrix(D, row_order=[0], column_order=[1])
+        assert M.shape == (1, 1)
+        assert M.nnz == 0
+        assert np.array_equal(M.toarray(), np.array([[0]]))
+
+        G = nx.Graph([(2, 3)])
+        G.add_nodes_from([0, 1])
+        M2 = bipartite.biadjacency_matrix(G, row_order=[0], column_order=[1])
+        assert M2.shape == (1, 1)
+        assert M2.nnz == 0
+        assert np.array_equal(M2.toarray(), np.array([[0]]))
+
+    def test_biadjacency_matrix_weight_none_ignores_none_key(self):
+        G = nx.Graph()
+        G.add_edge(0, 1, weight=5)
+        G[0][1][None] = 99
+        M = bipartite.biadjacency_matrix(
+            G, row_order=[0], column_order=[1], weight=None
+        )
+        assert np.array_equal(M.toarray(), np.array([[1]]))
+
+    def test_from_biadjacency_overlapping_default_nodelist_raises(self):
+        A = sp.sparse.csr_array([[1, 0], [0, 1]])
+        # Default column_order is [2, 3], which overlaps explicit row_order=[2, 3]
+        with pytest.raises(ValueError, match="overlap"):
+            bipartite.from_biadjacency_matrix(A, row_order=[2, 3])
+        # Default row_order is [0, 1], which overlaps explicit column_order=[0, 1]
+        with pytest.raises(ValueError, match="overlap"):
+            bipartite.from_biadjacency_matrix(A, column_order=[0, 1])
+
+    def test_from_biadjacency_duplicate_nodelist_raises(self):
+        A = sp.sparse.csr_array([[1, 0], [0, 1]])
+        with pytest.raises(ValueError, match="duplicate"):
+            bipartite.from_biadjacency_matrix(A, row_order=[0, 0], column_order=[2, 3])
+        with pytest.raises(ValueError, match="duplicate"):
+            bipartite.from_biadjacency_matrix(A, row_order=[0, 1], column_order=[2, 2])
+
+    @pytest.mark.parametrize(
+        "create_using", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_from_biadjacency_permuted_default_labels(self, create_using):
+        A = sp.sparse.csr_array([[1, 0], [0, 1]])
+        # Swapping default row/col integer ranges previously crashed with NetworkXUnfeasible
+        G = bipartite.from_biadjacency_matrix(
+            A, create_using=create_using(), row_order=[2, 3], column_order=[0, 1]
+        )
+        assert set(G.nodes()) == {0, 1, 2, 3}
+        assert G.nodes[2]["bipartite"] == 0
+        assert G.nodes[3]["bipartite"] == 0
+        assert G.nodes[0]["bipartite"] == 1
+        assert G.nodes[1]["bipartite"] == 1
+        assert edges_equal(G.edges(), [(2, 0), (3, 1)])
+
+        G2 = bipartite.from_biadjacency_matrix(
+            A, create_using=create_using(), row_order=[1, 0], column_order=[3, 2]
+        )
+        assert edges_equal(G2.edges(), [(1, 3), (0, 2)])
+
+    def test_invalid_from_biadjacency_nodelist_error_message(self):
+        M = sp.sparse.csc_array([[1, 2], [0, 3]])
+        with pytest.raises(ValueError, match=r"\(2\)"):
+            bipartite.from_biadjacency_matrix(M, row_order=["a", "b", "c"])
+        with pytest.raises(ValueError, match=r"\(2\)"):
+            bipartite.from_biadjacency_matrix(M, column_order=["c", "d", "e"])

@@ -1,11 +1,52 @@
 """Community detection and quality functions for bipartite graphs."""
 
+import itertools
+import math
+
 import networkx as nx
 from networkx.algorithms.community.community_utils import is_partition
 from networkx.algorithms.community.quality import NotAPartition
 from networkx.utils.decorators import not_implemented_for
 
 __all__ = ["modularity"]
+
+
+def _unwrap_scalar(x):
+    """Unwrap scalar wrappers (e.g. narrow NumPy scalars) to native Python values."""
+    if type(x) in (int, float):
+        return x
+    item_fn = getattr(x, "item", None)
+    if callable(item_fn):
+        return item_fn()
+    return x
+
+
+def _extreme_float_exponent(values):
+    """Return a power-of-2 shift exponent if `values` contains extreme finite floats
+    (and only int/float values), else None."""
+    has_float = False
+    max_abs = 0.0
+    for x in values:
+        tx = type(x)
+        if tx is float:
+            if not math.isfinite(x):
+                return None
+            has_float = True
+            ax = abs(x)
+            if ax > max_abs:
+                max_abs = ax
+        elif tx is int:
+            if x.bit_length() > 500:
+                return None
+            ax = float(abs(x))
+            if ax > max_abs:
+                max_abs = ax
+        else:
+            return None
+    if has_float and (max_abs > 1e150 or 0.0 < max_abs < 1e-150):
+        _, exp = math.frexp(max_abs)
+        return exp
+    return None
 
 
 @not_implemented_for("directed")
@@ -135,7 +176,42 @@ def modularity(G, communities, nodes, *, weight="weight", resolution=1):
     red = set(nodes)
     blue = set(G) - red
 
-    degree = dict(G.degree(weight=weight))
+    if weight is None:
+        degree = dict(G.degree(weight=None))
+        # Every edge has exactly one red and one blue endpoint, so the sum of
+        # red degrees equals the total number of edges m.
+        m = sum(degree[v] for v in red)
+
+        if m == 0:
+            return 0.0
+
+        def community_contribution(community):
+            comm = set(community)
+            L_c = sum(1 for _, v in G.edges(comm) if v in comm)
+            k_c = sum(degree[u] for u in comm & red)
+            d_c = sum(degree[u] for u in comm & blue)
+            return L_c / m - resolution * (k_c / m) * (d_c / m)
+
+        return sum(community_contribution(c) for c in communities)
+
+    comm_of = {}
+    for idx, community in enumerate(communities):
+        for node in community:
+            comm_of[node] = idx
+
+    edges = [(u, v, _unwrap_scalar(wt)) for u, v, wt in G.edges(data=weight, default=1)]
+    exp = _extreme_float_exponent(w for _, _, w in edges)
+    if exp is not None:
+        edges = [(u, v, math.ldexp(float(w), -exp)) for u, v, w in edges]
+
+    degree = dict.fromkeys(G, 0)
+    L = [0] * len(communities)
+    for u, v, w in edges:
+        degree[u] += w
+        degree[v] += w
+        if comm_of[u] == comm_of[v]:
+            L[comm_of[u]] += w
+
     # Every edge has exactly one red and one blue endpoint, so the sum of
     # red degrees equals the total (weighted) number of edges m.
     m = sum(degree[v] for v in red)
@@ -143,23 +219,15 @@ def modularity(G, communities, nodes, *, weight="weight", resolution=1):
     if m == 0:
         return 0.0
 
-    norm = 1 / m**2
-
-    def community_contribution(community):
+    def weighted_community_contribution(idx, community):
         comm = set(community)
-
-        # L_c: (weighted) internal edges. In a bipartite graph edges only
-        # exist between the two node sets, so iterating over all edges
-        # with both endpoints in comm counts each bipartite edge exactly
-        # once.
-        L_c = sum(wt for _, v, wt in G.edges(comm, data=weight, default=1) if v in comm)
-
         k_c = sum(degree[u] for u in comm & red)
         d_c = sum(degree[u] for u in comm & blue)
+        return L[idx] / m - resolution * (k_c / m) * (d_c / m)
 
-        return L_c / m - resolution * k_c * d_c * norm
-
-    return sum(community_contribution(c) for c in communities)
+    return sum(
+        weighted_community_contribution(idx, c) for idx, c in enumerate(communities)
+    )
 
 
 def _bipartite_modularity_merge_delta(
@@ -229,19 +297,40 @@ def _bipartite_modularity_merge_delta(
     """
     # Iterate over community members rather than all of G.nodes
     nodes = G.nodes
-    k_a = sum(nodes[v].get(red_degree_attr, 0) for v in community_a)
-    d_a = sum(nodes[v].get(blue_degree_attr, 0) for v in community_a)
-    k_b = sum(nodes[v].get(red_degree_attr, 0) for v in community_b)
-    d_b = sum(nodes[v].get(blue_degree_attr, 0) for v in community_b)
+    red_a = [_unwrap_scalar(nodes[v].get(red_degree_attr, 0)) for v in community_a]
+    blue_a = [_unwrap_scalar(nodes[v].get(blue_degree_attr, 0)) for v in community_a]
+    red_b = [_unwrap_scalar(nodes[v].get(red_degree_attr, 0)) for v in community_b]
+    blue_b = [_unwrap_scalar(nodes[v].get(blue_degree_attr, 0)) for v in community_b]
+    m = _unwrap_scalar(m)
 
     # E(A, B): edges with one endpoint in A and the other in B. Iterate
     # edges incident to community_a and keep those landing in community_b.
     # Self-loops (intra-community edges on aggregated super-nodes) are
     # filtered out because they have both endpoints in community_a.
-    E_cross = sum(
-        wt
-        for _, v, wt in G.edges(community_a, data=weight, default=1)
-        if v in community_b
-    )
+    if weight is None:
+        cross_weights = [1 for _, v in G.edges(community_a) if v in community_b]
+    else:
+        cross_weights = [
+            _unwrap_scalar(wt)
+            for _, v, wt in G.edges(community_a, data=weight, default=1)
+            if v in community_b
+        ]
 
-    return E_cross / m - resolution * (k_a * d_b + k_b * d_a) / m**2
+    exp = _extreme_float_exponent(
+        itertools.chain((m,), red_a, blue_a, red_b, blue_b, cross_weights)
+    )
+    if exp is not None:
+        m = math.ldexp(float(m), -exp)
+        red_a = [math.ldexp(float(x), -exp) for x in red_a]
+        blue_a = [math.ldexp(float(x), -exp) for x in blue_a]
+        red_b = [math.ldexp(float(x), -exp) for x in red_b]
+        blue_b = [math.ldexp(float(x), -exp) for x in blue_b]
+        cross_weights = [math.ldexp(float(x), -exp) for x in cross_weights]
+
+    k_a = sum(red_a)
+    d_a = sum(blue_a)
+    k_b = sum(red_b)
+    d_b = sum(blue_b)
+    E_cross = sum(cross_weights)
+
+    return E_cross / m - resolution * ((k_a / m) * (d_b / m) + (k_b / m) * (d_a / m))

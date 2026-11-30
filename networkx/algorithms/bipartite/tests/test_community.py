@@ -1,5 +1,7 @@
 """Tests for bipartite community detection and quality functions."""
 
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -157,6 +159,53 @@ class TestBipartiteModularity:
         red = {0, 1}
         communities = [{0, 2}, {1, 3}]
         assert bipartite.modularity(G, communities, red) == pytest.approx(4 / 9)
+
+    @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+    def test_weight_none_ignores_none_key(self, graph_cls):
+        G = graph_cls()
+        G.add_edges_from([(0, 2, {None: 99}), (1, 3, {None: 99})])
+        assert bipartite.modularity(
+            G, [{0, 2}, {1, 3}], {0, 1}, weight=None
+        ) == pytest.approx(0.5)
+
+    @pytest.mark.parametrize(
+        "dtype_name,val",
+        [("uint8", 200), ("int8", 100), ("float16", 1.5), ("float32", 1e38)],
+    )
+    def test_narrow_numpy_weights(self, dtype_name, val):
+        np = pytest.importorskip("numpy")
+        w = getattr(np, dtype_name)(val)
+        # Two disjoint K_{2,2} components: every node sums 2 incident edges
+        # and m sums 8 edges, which overflows uint8/int8/float32 if not unwrapped.
+        G = nx.Graph()
+        for u in (0, 1):
+            for v in (2, 3):
+                G.add_edge(u, v, weight=w)
+        for u in (4, 5):
+            for v in (6, 7):
+                G.add_edge(u, v, weight=w)
+        q = bipartite.modularity(G, [{0, 1, 2, 3}, {4, 5, 6, 7}], {0, 1, 4, 5})
+        assert q == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("scale", [1e200, 1e308, 1e-200, 1e-320])
+    def test_extreme_float_weights(self, scale):
+        G = nx.Graph()
+        for u in (0, 1):
+            for v in (2, 3):
+                G.add_edge(u, v, weight=scale)
+        for u in (4, 5):
+            for v in (6, 7):
+                G.add_edge(u, v, weight=scale)
+        q = bipartite.modularity(G, [{0, 1, 2, 3}, {4, 5, 6, 7}], {0, 1, 4, 5})
+        assert q == pytest.approx(0.5)
+
+    def test_decimal_weights(self):
+        G = nx.Graph()
+        G.add_edge(0, 2, weight=Decimal("3"))
+        G.add_edge(1, 3, weight=Decimal("1"))
+        q = bipartite.modularity(G, [{0, 2}, {1, 3}], {0, 1})
+        assert isinstance(q, Decimal)
+        assert q == Decimal("0.375")
 
 
 def _compute_m(G, red, weight="weight"):
@@ -356,3 +405,72 @@ class TestBipartiteModularityMergeDelta:
         q_merge_agg = _bipartite_modularity_merge_delta(H, {"a"}, {"b"}, 1, m=m)
 
         assert q_merge_leaf == pytest.approx(q_merge_agg)
+
+    def test_weight_none_ignores_none_key(self):
+        G = nx.Graph()
+        G.add_edges_from([(0, 2, {None: 99}), (1, 3, {None: 99}), (0, 3, {None: 99})])
+        red = {0, 1}
+        _set_bipartite_degree_attrs(G, red, weight=None)
+        m = _compute_m(G, red, weight=None)
+        q_merge = _bipartite_modularity_merge_delta(
+            G, {0, 2}, {1, 3}, 1, weight=None, m=m
+        )
+        q_delta = _q_merge_delta_via_full_eval(G, {0, 2}, {1, 3}, [], red, weight=None)
+        assert q_merge == pytest.approx(-2 / 9)
+        assert q_merge == pytest.approx(q_delta)
+
+    def test_narrow_numpy_weights(self):
+        np = pytest.importorskip("numpy")
+        w = np.uint8(200)
+        G = nx.Graph()
+        for u in (0, 1):
+            for v in (2, 3):
+                G.add_edge(u, v, weight=w)
+        for u in (4, 5):
+            for v in (6, 7):
+                G.add_edge(u, v, weight=w)
+        for v in (0, 1, 4, 5):
+            G.nodes[v]["red_degree"] = np.uint8(200)
+            G.nodes[v]["blue_degree"] = np.uint8(0)
+        for v in (2, 3, 6, 7):
+            G.nodes[v]["red_degree"] = np.uint8(0)
+            G.nodes[v]["blue_degree"] = np.uint8(200)
+        # m = 800 (4 nodes * 200) -> merging two disjoint communities gives -0.5
+        q_merge = _bipartite_modularity_merge_delta(
+            G, {0, 1, 2, 3}, {4, 5, 6, 7}, 1, m=800
+        )
+        assert q_merge == pytest.approx(-0.5)
+
+    @pytest.mark.parametrize("scale", [1e200, 1e308, 1e-200, 1e-320])
+    def test_extreme_float_weights(self, scale):
+        G = nx.Graph()
+        G.add_edge(0, 2, weight=scale)
+        G.add_edge(1, 3, weight=scale)
+        G.nodes[0]["red_degree"] = scale
+        G.nodes[0]["blue_degree"] = 0.0
+        G.nodes[1]["red_degree"] = scale
+        G.nodes[1]["blue_degree"] = 0.0
+        G.nodes[2]["red_degree"] = 0.0
+        G.nodes[2]["blue_degree"] = scale
+        G.nodes[3]["red_degree"] = 0.0
+        G.nodes[3]["blue_degree"] = scale
+        # For scale=1e308, m=1.5e308 fits in float64 while m**2 overflows and
+        # k_a + d_b scales can also be near DBL_MAX.
+        m = 2.0 * scale if scale != 1e308 else 1.5e308
+        expected = -((scale / m) * (scale / m) + (scale / m) * (scale / m))
+        q_merge = _bipartite_modularity_merge_delta(G, {0, 2}, {1, 3}, 1, m=m)
+        assert q_merge == pytest.approx(expected)
+
+    def test_decimal_weights(self):
+        G = nx.Graph()
+        G.add_edge(0, 2, weight=Decimal("1"))
+        G.add_edge(1, 3, weight=Decimal("1"))
+        G.add_edge(0, 3, weight=Decimal("2"))
+        red = {0, 1}
+        _set_bipartite_degree_attrs(G, red)
+        m = _compute_m(G, red)
+        q_merge = _bipartite_modularity_merge_delta(G, {0, 2}, {1, 3}, 1, m=m)
+        q_delta = _q_merge_delta_via_full_eval(G, {0, 2}, {1, 3}, [], red)
+        assert isinstance(q_merge, Decimal)
+        assert q_merge == Decimal("-0.125")
+        assert q_merge == q_delta

@@ -405,3 +405,112 @@ class TestGeneratorsBipartite:
         G = nx.complete_bipartite_graph(n, m)
         ans = "Graph named 'complete_bipartite_graph(4, 3)' with 7 nodes and 12 edges"
         assert str(G) == ans
+
+    def test_random_graph_p_one(self):
+        G_dir = random_graph(3, 4, 1.0, directed=True)
+        assert G_dir.is_directed()
+        assert len(G_dir) == 7
+        assert G_dir.number_of_edges() == 24
+        assert G_dir.name == "fast_gnp_random_graph(3,4,1.0)"
+        assert all(G_dir.nodes[u]["bipartite"] == 0 for u in range(3))
+        assert all(G_dir.nodes[v]["bipartite"] == 1 for v in range(3, 7))
+        expected_dir = {(u, 3 + v) for u in range(3) for v in range(4)} | {
+            (3 + v, u) for u in range(3) for v in range(4)
+        }
+        assert set(G_dir.edges()) == expected_dir
+
+        G_undir = random_graph(3, 4, 1.0, directed=False)
+        assert not G_undir.is_directed()
+        assert len(G_undir) == 7
+        assert G_undir.number_of_edges() == 12
+        assert G_undir.name == "fast_gnp_random_graph(3,4,1.0)"
+        assert all(G_undir.nodes[u]["bipartite"] == 0 for u in range(3))
+        assert all(G_undir.nodes[v]["bipartite"] == 1 for v in range(3, 7))
+
+    @pytest.mark.parametrize(
+        "n,m,k,expected_edges",
+        [
+            (1, 5, 3, 3),
+            (5, 1, 3, 3),
+            (1, 5, 5, 5),
+            (1, 5, 10, 5),
+            (0, 5, 3, 0),
+            (5, 0, 3, 0),
+            (3, 4, 0, 0),
+            (3, 4, -2, 0),
+        ],
+    )
+    def test_gnmk_random_graph_boundary_sizes(self, n, m, k, expected_edges):
+        G = gnmk_random_graph(n, m, k, seed=1)
+        assert not G.is_directed()
+        assert len(G) == n + m
+        assert G.number_of_edges() == expected_edges
+        assert nx.is_bipartite(G)
+
+    def test_gnmk_random_graph_directed(self):
+        G_full = gnmk_random_graph(3, 4, 12, seed=1, directed=True)
+        assert G_full.is_directed()
+        assert len(G_full) == 7
+        assert G_full.number_of_edges() == 12
+        assert G_full.name == "bipartite_gnm_random_graph(3,4,12)"
+        assert all(G_full.nodes[u]["bipartite"] == 0 for u in range(3))
+        assert all(G_full.nodes[v]["bipartite"] == 1 for v in range(3, 7))
+        assert set(G_full.edges()) == {(u, 3 + v) for u in range(3) for v in range(4)}
+
+        G_over = gnmk_random_graph(3, 4, 20, seed=1, directed=True)
+        assert G_over.is_directed()
+        assert G_over.number_of_edges() == 12
+        assert set(G_over.edges()) == set(G_full.edges())
+
+        G_n1 = gnmk_random_graph(1, 5, 3, seed=1, directed=True)
+        assert G_n1.is_directed()
+        assert G_n1.number_of_edges() == 3
+        assert all(u == 0 and 1 <= v <= 5 for u, v in G_n1.edges())
+
+        G_empty = gnmk_random_graph(0, 3, 0, seed=1, directed=True)
+        assert G_empty.is_directed()
+        assert len(G_empty) == 3
+        assert G_empty.number_of_edges() == 0
+
+    @pytest.mark.parametrize(
+        "builder",
+        [
+            havel_hakimi_graph,
+            reverse_havel_hakimi_graph,
+            alternating_havel_hakimi_graph,
+        ],
+    )
+    @pytest.mark.parametrize(
+        "aseq,bseq",
+        [([-1, 2], [1]), ([1], [-1, 2]), ([-1, 1], [0]), ([-1], [-1])],
+    )
+    def test_havel_hakimi_negative_degrees_raises(self, builder, aseq, bseq):
+        with pytest.raises(nx.NetworkXError):
+            builder(aseq, bseq)
+
+    @pytest.mark.parametrize(
+        "builder",
+        [
+            havel_hakimi_graph,
+            reverse_havel_hakimi_graph,
+            alternating_havel_hakimi_graph,
+        ],
+    )
+    @pytest.mark.parametrize(
+        "aseq,bseq",
+        [
+            ([1, 1], [0, 2]),
+            ([2], [0, 1, 1]),
+            ([0, 2], [0, 1, 1]),
+            ([3, 1], [2, 2]),
+            ([2], [2]),
+            ([3], [1, 2]),
+            ([5], [2, 3]),
+            ([4, 2, 0], [0, 3, 3]),
+        ],
+    )
+    def test_havel_hakimi_zero_degrees_and_high_multiplicity(self, builder, aseq, bseq):
+        G = builder(aseq, bseq)
+        expected = dict(enumerate(aseq + bseq))
+        assert dict(G.degree()) == expected
+        assert nx.is_bipartite(G)

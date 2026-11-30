@@ -183,32 +183,37 @@ def havel_hakimi_graph(aseq, bseq, create_using=None):
     suma = sum(aseq)
     sumb = sum(bseq)
 
-    if not suma == sumb:
+    if suma != sumb:
         raise nx.NetworkXError(
             f"invalid degree sequences, sum(aseq)!=sum(bseq),{suma},{sumb}"
         )
+    if any(d < 0 for d in aseq) or any(d < 0 for d in bseq):
+        raise nx.NetworkXError("invalid degree sequences, negative degrees")
 
     G = _add_nodes_with_bipartite_label(G, naseq, nbseq)
 
-    if len(aseq) == 0 or max(aseq) == 0:
+    if suma == 0:
         return G  # done if no edges
 
     # build list of degree-repeated vertex numbers
-    astubs = [[aseq[v], v] for v in range(naseq)]
-    bstubs = [[bseq[v - naseq], v] for v in range(naseq, naseq + nbseq)]
+    astubs = [[aseq[v], v] for v in range(naseq) if aseq[v] > 0]
+    bstubs = [
+        [bseq[v - naseq], v] for v in range(naseq, naseq + nbseq) if bseq[v - naseq] > 0
+    ]
     astubs.sort()
     while astubs:
-        (degree, u) = astubs.pop()  # take of largest degree node in the a set
-        if degree == 0:
-            break  # done, all are zero
+        (degree, u) = astubs.pop()  # take largest degree node in the a set
         # connect the source to largest degree nodes in the b set
-        bstubs.sort()
-        for target in bstubs[-degree:]:
-            v = target[1]
-            G.add_edge(u, v)
-            target[0] -= 1  # note this updates bstubs too.
-            if target[0] == 0:
-                bstubs.remove(target)
+        while degree > 0 and bstubs:
+            bstubs.sort()
+            k = min(degree, len(bstubs))
+            for target in bstubs[-k:]:
+                v = target[1]
+                G.add_edge(u, v)
+                target[0] -= 1  # note this updates bstubs too.
+                if target[0] == 0:
+                    bstubs.remove(target)
+            degree -= k
 
     G.name = "bipartite_havel_hakimi_graph"
     return G
@@ -257,32 +262,37 @@ def reverse_havel_hakimi_graph(aseq, bseq, create_using=None):
     suma = sum(aseq)
     sumb = sum(bseq)
 
-    if not suma == sumb:
+    if suma != sumb:
         raise nx.NetworkXError(
             f"invalid degree sequences, sum(aseq)!=sum(bseq),{suma},{sumb}"
         )
+    if any(d < 0 for d in aseq) or any(d < 0 for d in bseq):
+        raise nx.NetworkXError("invalid degree sequences, negative degrees")
 
     G = _add_nodes_with_bipartite_label(G, lena, lenb)
 
-    if len(aseq) == 0 or max(aseq) == 0:
+    if suma == 0:
         return G  # done if no edges
 
     # build list of degree-repeated vertex numbers
-    astubs = [[aseq[v], v] for v in range(lena)]
-    bstubs = [[bseq[v - lena], v] for v in range(lena, lena + lenb)]
+    astubs = [[aseq[v], v] for v in range(lena) if aseq[v] > 0]
+    bstubs = [
+        [bseq[v - lena], v] for v in range(lena, lena + lenb) if bseq[v - lena] > 0
+    ]
     astubs.sort()
-    bstubs.sort()
     while astubs:
-        (degree, u) = astubs.pop()  # take of largest degree node in the a set
-        if degree == 0:
-            break  # done, all are zero
+        (degree, u) = astubs.pop()  # take largest degree node in the a set
         # connect the source to the smallest degree nodes in the b set
-        for target in bstubs[0:degree]:
-            v = target[1]
-            G.add_edge(u, v)
-            target[0] -= 1  # note this updates bstubs too.
-            if target[0] == 0:
-                bstubs.remove(target)
+        while degree > 0 and bstubs:
+            bstubs.sort()
+            k = min(degree, len(bstubs))
+            for target in bstubs[:k]:
+                v = target[1]
+                G.add_edge(u, v)
+                target[0] -= 1  # note this updates bstubs too.
+                if target[0] == 0:
+                    bstubs.remove(target)
+            degree -= k
 
     G.name = "bipartite_reverse_havel_hakimi_graph"
     return G
@@ -332,35 +342,40 @@ def alternating_havel_hakimi_graph(aseq, bseq, create_using=None):
     suma = sum(aseq)
     sumb = sum(bseq)
 
-    if not suma == sumb:
+    if suma != sumb:
         raise nx.NetworkXError(
             f"invalid degree sequences, sum(aseq)!=sum(bseq),{suma},{sumb}"
         )
+    if any(d < 0 for d in aseq) or any(d < 0 for d in bseq):
+        raise nx.NetworkXError("invalid degree sequences, negative degrees")
 
     G = _add_nodes_with_bipartite_label(G, naseq, nbseq)
 
-    if len(aseq) == 0 or max(aseq) == 0:
+    if suma == 0:
         return G  # done if no edges
     # build list of degree-repeated vertex numbers
-    astubs = [[aseq[v], v] for v in range(naseq)]
-    bstubs = [[bseq[v - naseq], v] for v in range(naseq, naseq + nbseq)]
+    astubs = [[aseq[v], v] for v in range(naseq) if aseq[v] > 0]
+    bstubs = [
+        [bseq[v - naseq], v] for v in range(naseq, naseq + nbseq) if bseq[v - naseq] > 0
+    ]
+    astubs.sort()
     while astubs:
-        astubs.sort()
-        (degree, u) = astubs.pop()  # take of largest degree node in the a set
-        if degree == 0:
-            break  # done, all are zero
-        bstubs.sort()
-        small = bstubs[0 : degree // 2]  # add these low degree targets
-        large = bstubs[(-degree + degree // 2) :]  # now high degree targets
-        stubs = [x for z in zip(large, small) for x in z]  # combine, sorry
-        if len(stubs) < len(small) + len(large):  # check for zip truncation
-            stubs.append(large.pop())
-        for target in stubs:
-            v = target[1]
-            G.add_edge(u, v)
-            target[0] -= 1  # note this updates bstubs too.
-            if target[0] == 0:
-                bstubs.remove(target)
+        (degree, u) = astubs.pop()  # take largest degree node in the a set
+        while degree > 0 and bstubs:
+            bstubs.sort()
+            k = min(degree, len(bstubs))
+            small = bstubs[: k // 2]  # add these low degree targets
+            large = bstubs[-(k - k // 2) :]  # now high degree targets
+            stubs = [x for z in zip(large, small) for x in z]  # combine, sorry
+            if len(stubs) < len(small) + len(large):  # check for zip truncation
+                stubs.append(large.pop())
+            for target in stubs:
+                v = target[1]
+                G.add_edge(u, v)
+                target[0] -= 1  # note this updates bstubs too.
+                if target[0] == 0:
+                    bstubs.remove(target)
+            degree -= k
 
     G.name = "bipartite_alternating_havel_hakimi_graph"
     return G
@@ -493,7 +508,10 @@ def random_graph(n, m, p, seed=None, directed=False):
     if p <= 0:
         return G
     if p >= 1:
-        return nx.complete_bipartite_graph(n, m)
+        G.add_edges_from((u, n + v) for u in range(n) for v in range(m))
+        if directed:
+            G.add_edges_from((n + v, u) for u in range(n) for v in range(m))
+        return G
 
     lp = math.log(1.0 - p)
 
@@ -574,11 +592,12 @@ def gnmk_random_graph(n, m, k, seed=None, directed=False):
     if directed:
         G = nx.DiGraph(G)
     G.name = f"bipartite_gnm_random_graph({n},{m},{k})"
-    if n == 1 or m == 1:
+    if n == 0 or m == 0 or k <= 0:
         return G
     max_edges = n * m  # max_edges for bipartite networks
     if k >= max_edges:  # Maybe we should raise an exception here
-        return nx.complete_bipartite_graph(n, m, create_using=G)
+        G.add_edges_from((u, n + v) for u in range(n) for v in range(m))
+        return G
 
     top = [n for n, d in G.nodes(data=True) if d["bipartite"] == 0]
     bottom = list(set(G) - set(top))
