@@ -215,8 +215,8 @@ def triadic_census(G, nodelist=None):
     # build all_neighbor dicts for easy counting
     # After Python 3.8 can leave off these keys(). Speedup also using G._pred
     # nbrs = {n: G._pred[n].keys() | G._succ[n].keys() for n in G}
-    nbrs = {n: G.pred[n].keys() | G.succ[n].keys() for n in G}
-    dbl_nbrs = {n: G.pred[n].keys() & G.succ[n].keys() for n in G}
+    nbrs = {n: (G.pred[n].keys() | G.succ[n].keys()) - {n} for n in G}
+    dbl_nbrs = {n: (G.pred[n].keys() & G.succ[n].keys()) - {n} for n in G}
 
     if Nnot:
         sgl_nbrs = {n: G.pred[n].keys() ^ G.succ[n].keys() for n in not_nodeset}
@@ -302,13 +302,14 @@ def is_triad(G):
     False
     """
     if isinstance(G, nx.Graph):
-        if G.order() == 3 and nx.is_directed(G):
+        if G.order() == 3 and nx.is_directed(G) and not G.is_multigraph():
             if not any((n, n) in G.edges() for n in G.nodes()):
                 return True
     return False
 
 
 @not_implemented_for("undirected")
+@not_implemented_for("multigraph")
 @nx._dispatchable(returns_graph=True)
 def all_triads(G):
     """A generator of all possible triads in G.
@@ -340,6 +341,7 @@ def all_triads(G):
 
 
 @not_implemented_for("undirected")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def triads_by_type(G):
     """Returns a list of all triads for each triad type in a directed graph.
@@ -403,6 +405,7 @@ def triads_by_type(G):
 
 
 @not_implemented_for("undirected")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def triad_type(G):
     """Returns the sociological triad type for a triad.

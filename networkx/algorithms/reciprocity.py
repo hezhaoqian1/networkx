@@ -8,7 +8,8 @@ from ..utils import not_implemented_for
 __all__ = ["reciprocity", "overall_reciprocity"]
 
 
-@not_implemented_for("undirected", "multigraph")
+@not_implemented_for("undirected")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def reciprocity(G, nodes=None):
     r"""Compute the reciprocity in a directed graph.
@@ -65,18 +66,20 @@ def _reciprocity_iter(G, nodes):
         pred = set(G.predecessors(node))
         succ = set(G.successors(node))
         overlap = pred & succ
-        n_total = len(pred) + len(succ)
+        has_selfloop = int(node in overlap)
+        n_total = len(pred) + len(succ) - has_selfloop
 
         # Reciprocity is not defined for isolated nodes.
         # Return None.
         if n_total == 0:
             yield (node, None)
         else:
-            reciprocity = 2 * len(overlap) / n_total
+            reciprocity = (2 * len(overlap) - has_selfloop) / n_total
             yield (node, reciprocity)
 
 
-@not_implemented_for("undirected", "multigraph")
+@not_implemented_for("undirected")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def overall_reciprocity(G):
     """Compute the reciprocity for the whole graph.
@@ -90,9 +93,8 @@ def overall_reciprocity(G):
 
     """
     n_all_edge = G.number_of_edges()
-    n_overlap_edge = (n_all_edge - G.to_undirected().number_of_edges()) * 2
-
     if n_all_edge == 0:
         raise NetworkXError("Not defined for empty graphs")
 
+    n_overlap_edge = sum(1 for u, v in G.edges() if G.has_edge(v, u))
     return n_overlap_edge / n_all_edge

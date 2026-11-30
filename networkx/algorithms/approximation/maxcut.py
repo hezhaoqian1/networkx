@@ -114,13 +114,21 @@ def one_exchange(G, initial_cut=None, seed=None, weight=None):
     ------
     NetworkXNotImplemented
         If the graph is directed or is a multigraph.
+    NodeNotFound
+        If `initial_cut` contains a node not in `G`.
     """
     if initial_cut is None:
-        initial_cut = set()
-    cut = set(initial_cut)
+        cut = set()
+    else:
+        cut = set(initial_cut)
+        missing = cut - G.nodes
+        if missing:
+            raise nx.NodeNotFound(f"initial_cut contains node(s) {missing} not in G")
     current_cut_size = nx.algorithms.cut_size(G, cut, weight=weight)
     while True:
         nodes = list(G.nodes())
+        if not nodes:
+            break
         # Shuffling the nodes ensures random tie-breaks in the following call to max
         seed.shuffle(nodes)
         best_node_to_swap = max(

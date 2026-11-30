@@ -95,8 +95,9 @@ def min_weighted_dominating_set(G, weight=None):
         # without being in dom_set themselves.  See #8523.
         uncovered = len(neighborhood & uncovered_nodes)
         if uncovered == 0:
-            return float("inf")
-        return G.nodes[v].get(weight, 1) / uncovered
+            return (1, 0)
+        node_weight = 1 if weight is None else G.nodes[v].get(weight, 1)
+        return (0, node_weight / uncovered)
 
     # A set of all nodes not yet covered by the dominating set.
     uncovered_nodes = set(G)
@@ -151,4 +152,7 @@ def min_edge_dominating_set(G):
     """
     if not G:
         raise ValueError("Expected non-empty NetworkX graph!")
-    return maximal_matching(G)
+    matching = maximal_matching(G)
+    covered = {u for edge in matching for u in edge}
+    matching.update((u, u) for u in nx.nodes_with_selfloops(G) if u not in covered)
+    return matching

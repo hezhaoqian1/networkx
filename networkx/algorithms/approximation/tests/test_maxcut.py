@@ -92,3 +92,25 @@ def test_negative_weights():
     _cut_is_locally_optimal(G, cut_size, set1)
     # test that all nodes are in the same partition
     assert len(set1) == len(G.nodes) or len(set2) == len(G.nodes)
+
+
+def test_one_exchange_invalid_initial_cut():
+    G = nx.path_graph(3)
+    with pytest.raises(nx.NodeNotFound):
+        maxcut.one_exchange(G, initial_cut={99}, seed=1)
+    with pytest.raises(nx.NodeNotFound):
+        maxcut.one_exchange(G, initial_cut={0, 99}, seed=1)
+    with pytest.raises(nx.NodeNotFound):
+        maxcut.one_exchange(nx.Graph(), initial_cut={99}, seed=1)
+
+
+def test_one_exchange_narrow_numpy_weights():
+    np = pytest.importorskip("numpy")
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=np.uint8(200))
+    G.add_edge(0, 2, weight=np.uint8(200))
+
+    cut_size, (set1, set2) = maxcut.one_exchange(G, weight="weight", seed=1)
+    _is_valid_cut(G, set1, set2)
+    assert cut_size == 400
+    assert {frozenset(set1), frozenset(set2)} == {frozenset({0}), frozenset({1, 2})}

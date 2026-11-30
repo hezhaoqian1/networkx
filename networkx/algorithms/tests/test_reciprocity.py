@@ -35,3 +35,29 @@ class TestReciprocity:
             DG = nx.DiGraph([(1, 2)])
             DG.add_node(4)
             nx.reciprocity(DG, 4)
+
+    @pytest.mark.parametrize("graph_type", [nx.Graph, nx.MultiGraph, nx.MultiDiGraph])
+    def test_reciprocity_not_implemented_for_graph_types(self, graph_type):
+        G = graph_type([(0, 1), (1, 0)])
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.reciprocity(G)
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.reciprocity(G, 0)
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.overall_reciprocity(G)
+
+    def test_reciprocity_selfloops(self):
+        DG_loop_only = nx.DiGraph([(0, 0)])
+        assert nx.overall_reciprocity(DG_loop_only) == 1.0
+        assert nx.reciprocity(DG_loop_only) == 1.0
+        assert nx.reciprocity(DG_loop_only, 0) == 1.0
+
+        DG_mixed = nx.DiGraph([(0, 1), (0, 0)])
+        assert nx.overall_reciprocity(DG_mixed) == 0.5
+        assert nx.reciprocity(DG_mixed, 0) == 0.5
+        assert nx.reciprocity(DG_mixed, 1) == 0.0
+        assert nx.reciprocity(DG_mixed, [0, 1]) == {0: 0.5, 1: 0.0}
+
+        DG_full = nx.DiGraph([(0, 1), (1, 0), (0, 0)])
+        assert nx.overall_reciprocity(DG_full) == 1.0
+        assert nx.reciprocity(DG_full, [0, 1]) == {0: 1.0, 1: 1.0}

@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 from networkx.algorithms.approximation import min_weighted_vertex_cover
 
@@ -66,3 +68,20 @@ class TestMWVC:
         cover = min_weighted_vertex_cover(slg)
         assert 2 == len(cover)
         assert is_cover(slg, cover)
+
+    def test_weight_none_ignores_none_node_attr(self):
+        G = nx.star_graph(4)
+        G.nodes[0][None] = 100
+        cover = min_weighted_vertex_cover(G, weight=None)
+        assert len(cover) == 1
+        assert is_cover(G, cover)
+
+    def test_narrow_numpy_weights(self):
+        np = pytest.importorskip("numpy")
+        G = nx.Graph([(0, 1), (1, 2)])
+        G.nodes[0]["w"] = np.int8(-50)
+        G.nodes[1]["w"] = np.int8(100)
+        G.nodes[2]["w"] = np.int8(120)
+        cover = min_weighted_vertex_cover(G, weight="w")
+        assert cover == {0, 2}
+        assert is_cover(G, cover)

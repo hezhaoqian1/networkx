@@ -207,6 +207,17 @@ class TestCommonNeighborCentrality:
         G.add_edges_from([(0, 1), (0, 2), (2, 3)])
         self.test(G, None, [(0, 3, 1.5), (1, 2, 1.5), (1, 3, 2 / 3)], alpha=0.5)
 
+    def test_ebunch_validated_before_shortest_path_length(self, monkeypatch):
+        G = nx.path_graph(4)
+
+        def fail_shortest_path_length(*args, **kwargs):
+            raise AssertionError("shortest_path_length should not be called")
+
+        monkeypatch.setattr(nx, "shortest_path_length", fail_shortest_path_length)
+        with pytest.raises(nx.NodeNotFound):
+            self.func(G, [(0, 99)])
+        assert list(self.func(G, [])) == []
+
 
 class TestPreferentialAttachment:
     @classmethod
@@ -596,6 +607,8 @@ class TestWithinInterCluster:
             self.func(G, [(0, 1)], 0)
         with pytest.raises(nx.NetworkXAlgorithmError):
             self.func(G, [(0, 1)], -0.5)
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            self.func(G, [(0, 1)], float("nan"))
 
     def test_custom_community_attribute_name(self):
         G = nx.complete_graph(4)
@@ -613,3 +626,31 @@ class TestWithinInterCluster:
         G.nodes[2]["community"] = 0
         G.nodes[3]["community"] = 0
         self.test(G, None, [(0, 3, 1 / self.delta), (1, 2, 0), (1, 3, 0)])
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        nx.resource_allocation_index,
+        nx.jaccard_coefficient,
+        nx.adamic_adar_index,
+        nx.common_neighbor_centrality,
+        nx.preferential_attachment,
+        nx.cn_soundarajan_hopcroft,
+        nx.ra_index_soundarajan_hopcroft,
+        nx.within_inter_cluster,
+    ],
+)
+def test_single_pass_ebunch_iterator(func):
+    G = nx.Graph([(0, 1), (0, 2), (2, 3)])
+    G.add_nodes_from([(0, {"community": 0}), (1, {"community": 1})])
+    G.add_nodes_from([(2, {"community": 0}), (3, {"community": 0})])
+
+    expected = list(func(G))
+    preds = func(G, nx.non_edges(G))
+    assert iter(preds) is preds
+    assert list(preds) == expected
+
+    gen_preds = list(func(G, ((u, v) for u, v in [(0, 3), (1, 2)])))
+    assert len(gen_preds) == 2
+    assert {(u, v) for u, v, _ in gen_preds} == {(0, 3), (1, 2)}

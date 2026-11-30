@@ -19,6 +19,18 @@ __all__ = [
 ]
 
 
+def _validate_ebunch(G, ebunch):
+    """Validate that all nodes in `ebunch` belong to `G` and materialize pairs."""
+    pairs = []
+    for u, v in ebunch:
+        if u not in G:
+            raise nx.NodeNotFound(f"Node {u} not in G.")
+        if v not in G:
+            raise nx.NodeNotFound(f"Node {v} not in G.")
+        pairs.append((u, v))
+    return pairs
+
+
 def _apply_prediction(G, func, ebunch=None):
     """Applies the given function to each edge in the specified iterable
     of edges.
@@ -37,11 +49,7 @@ def _apply_prediction(G, func, ebunch=None):
     if ebunch is None:
         ebunch = nx.non_edges(G)
     else:
-        for u, v in ebunch:
-            if u not in G:
-                raise nx.NodeNotFound(f"Node {u} not in G.")
-            if v not in G:
-                raise nx.NodeNotFound(f"Node {v} not in G.")
+        ebunch = _validate_ebunch(G, ebunch)
     return ((u, v, func(u, v)) for u, v in ebunch)
 
 
@@ -321,6 +329,13 @@ def common_neighbor_centrality(G, ebunch=None, alpha=0.8):
            https://doi.org/10.1038/s41598-019-57304-y
     """
 
+    if ebunch is None:
+        ebunch = nx.non_edges(G)
+    else:
+        ebunch = _validate_ebunch(G, ebunch)
+        if not ebunch:
+            return (x for x in ())
+
     # When alpha == 1, the CCPA score simplifies to the number of common neighbors.
     if alpha == 1:
 
@@ -342,7 +357,7 @@ def common_neighbor_centrality(G, ebunch=None, alpha=0.8):
             n_nbrs = len(nx.common_neighbors(G, u, v))
             return alpha * n_nbrs + (1 - alpha) * len(G) / path_len
 
-    return _apply_prediction(G, predict, ebunch)
+    return ((u, v, predict(u, v)) for u, v in ebunch)
 
 
 @not_implemented_for("directed")
@@ -660,7 +675,7 @@ def within_inter_cluster(G, ebunch=None, delta=0.001, community="community"):
        Artificial Intelligence (SBIA'12)
        https://doi.org/10.1007/978-3-642-34459-6_10
     """
-    if delta <= 0:
+    if not (delta > 0):
         raise nx.NetworkXAlgorithmError("Delta must be greater than zero")
 
     def predict(u, v):

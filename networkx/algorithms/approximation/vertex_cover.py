@@ -13,6 +13,15 @@ import networkx as nx
 __all__ = ["min_weighted_vertex_cover"]
 
 
+def _unwrap_scalar(w):
+    if type(w) is int or type(w) is float:
+        return w
+    item = getattr(w, "item", None)
+    if callable(item):
+        return item()
+    return w
+
+
 @nx._dispatchable(node_attrs="weight")
 def min_weighted_vertex_cover(G, weight=None):
     r"""Returns an approximate minimum weighted vertex cover.
@@ -67,7 +76,10 @@ def min_weighted_vertex_cover(G, weight=None):
        <http://www.cs.technion.ac.il/~reuven/PDF/vc_lr.pdf>
 
     """
-    cost = dict(G.nodes(data=weight, default=1))
+    if weight is None:
+        cost = dict.fromkeys(G, 1)
+    else:
+        cost = {v: _unwrap_scalar(w) for v, w in G.nodes(data=weight, default=1)}
     # While there are uncovered edges, choose an uncovered and update
     # the cost of the remaining edges.
     cover = set()

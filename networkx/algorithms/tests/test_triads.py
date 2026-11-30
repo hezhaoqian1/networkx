@@ -259,3 +259,45 @@ def test_triadic_census_on_random_graph(N):
             tt: sum(1 for t in tbt.get(tt, []) if any(n in ns for n in t)) for tt in tc1
         }
         assert tc1 == tc2
+
+
+def test_triadic_census_selfloops_with_nodelist():
+    G = nx.DiGraph([(0, 1), (1, 1), (2, 2)])
+    tc = nx.triadic_census(G, nodelist=[0])
+    assert tc["012"] == 1
+    assert tc["102"] == 0
+    assert tc["003"] == 0
+    assert all(v >= 0 for v in tc.values())
+
+    H = nx.binomial_graph(6, 0.35, directed=True, seed=7)
+    H_loops = H.copy()
+    H_loops.add_edges_from((n, n) for n in H_loops)
+    for n in H:
+        assert nx.triadic_census(H_loops, nodelist=[n]) == nx.triadic_census(
+            H, nodelist=[n]
+        )
+    for pair in itertools.combinations(H, 2):
+        assert nx.triadic_census(H_loops, nodelist=pair) == nx.triadic_census(
+            H, nodelist=pair
+        )
+
+
+def test_triads_reject_multigraphs():
+    MDG = nx.MultiDiGraph([(0, 1), (0, 1)])
+    MDG.add_node(2)
+    assert not nx.is_triad(MDG)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.triad_type(MDG)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.triads_by_type(MDG)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        list(nx.all_triads(MDG))
+
+    MDG_many = nx.MultiDiGraph([(0, 1)] * 7)
+    MDG_many.add_node(2)
+    assert not nx.is_triad(MDG_many)
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.triad_type(MDG_many)
+
+    MG = nx.MultiGraph([(0, 1), (1, 2)])
+    assert not nx.is_triad(MG)

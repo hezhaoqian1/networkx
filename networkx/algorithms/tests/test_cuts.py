@@ -1,5 +1,7 @@
 """Unit tests for the :mod:`networkx.algorithms.cuts` module."""
 
+import pytest
+
 import networkx as nx
 
 
@@ -43,6 +45,38 @@ class TestCutSize:
         G = nx.MultiGraph(["ab", "ab"])
         assert nx.cut_size(G, {"a"}, {"b"}) == 2
 
+    def test_directed_default_T_and_generators(self):
+        G = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+        assert nx.cut_size(G, {0}) == 2
+        assert nx.cut_size(G, (n for n in [0])) == 2
+        assert nx.cut_size(G, (n for n in [0]), (n for n in [1, 2])) == 2
+
+        MG = nx.MultiDiGraph([(0, 1), (0, 1), (1, 0)])
+        assert nx.cut_size(MG, {0}) == 3
+
+    def test_weight_none_ignores_none_edge_attr(self):
+        G = nx.Graph([(0, 1)])
+        G[0][1][None] = 99
+        assert nx.cut_size(G, {0}, {1}, weight=None) == 1
+        assert nx.cut_size(G, {0}, weight=None) == 1
+
+        DG = nx.DiGraph([(0, 1), (1, 0)])
+        DG[0][1][None] = 99
+        DG[1][0][None] = 50
+        assert nx.cut_size(DG, {0}, weight=None) == 2
+
+    def test_narrow_numpy_weights(self):
+        np = pytest.importorskip("numpy")
+        for dtype, val, expected in [
+            (np.uint8, 200, 400),
+            (np.int8, 100, 200),
+            (np.float16, 40000, 80000.0),
+        ]:
+            G = nx.Graph()
+            G.add_edge(0, 1, w=dtype(val))
+            G.add_edge(0, 2, w=dtype(val))
+            assert nx.cut_size(G, {0}, weight="w") == expected
+
 
 class TestVolume:
     """Unit tests for the :func:`~networkx.volume` function."""
@@ -69,6 +103,90 @@ class TestVolume:
         G = nx.barbell_graph(3, 0)
         assert nx.volume(G, {0, 1, 2}) == 7
         assert nx.volume(G, {3, 4, 5}) == 7
+
+    def test_weight_none_ignores_none_edge_attr(self):
+        G = nx.Graph([(0, 1)])
+        G[0][1][None] = 99
+        assert nx.volume(G, {0}, weight=None) == 1
+
+        DG = nx.DiGraph([(0, 1), (1, 0)])
+        DG[0][1][None] = 99
+        DG[1][0][None] = 50
+        assert nx.volume(DG, {0}, weight=None) == 1
+
+        MG = nx.MultiGraph([(0, 1), (0, 1)])
+        MG[0][1][0][None] = 99
+        assert nx.volume(MG, {0}, weight=None) == 2
+
+        MDG = nx.MultiDiGraph([(0, 1), (0, 1), (1, 0)])
+        MDG[0][1][0][None] = 99
+        assert nx.volume(MDG, {0}, weight=None) == 2
+
+    def test_narrow_numpy_weights_graph_and_self_loop(self):
+        np = pytest.importorskip("numpy")
+        for dtype, val, expected in [
+            (np.uint8, 200, 400),
+            (np.int8, 100, 200),
+            (np.float16, 40000, 80000.0),
+        ]:
+            G = nx.Graph([(0, 1, {"w": dtype(val)}), (0, 2, {"w": dtype(val)})])
+            assert nx.volume(G, {0}, weight="w") == expected
+
+            G_loop = nx.Graph([(0, 0, {"w": dtype(val)})])
+            assert nx.volume(G_loop, {0}, weight="w") == expected
+
+    def test_narrow_numpy_weights_digraph_and_multigraphs(self):
+        np = pytest.importorskip("numpy")
+        for dtype, val in [
+            (np.uint8, 200),
+            (np.int8, 100),
+            (np.float16, 40000),
+        ]:
+            w = dtype(val)
+
+            DG = nx.DiGraph([(0, 1, {"w": w}), (0, 2, {"w": w}), (2, 0, {"w": w})])
+            assert nx.volume(DG, {0}, weight="w") == 2 * val
+            DG.add_edge(0, 0, w=w)
+            assert nx.volume(DG, {0}, weight="w") == 3 * val
+
+            MG = nx.MultiGraph([(0, 1, {"w": w}), (0, 1, {"w": w})])
+            assert nx.volume(MG, {0}, weight="w") == 2 * val
+            MG.add_edge(0, 0, w=w)
+            assert nx.volume(MG, {0}, weight="w") == 4 * val
+
+            MDG = nx.MultiDiGraph(
+                [(0, 1, {"w": w}), (0, 1, {"w": w}), (1, 0, {"w": w})]
+            )
+            assert nx.volume(MDG, {0}, weight="w") == 2 * val
+            MDG.add_edge(0, 0, w=w)
+            assert nx.volume(MDG, {0}, weight="w") == 3 * val
+
+    def test_narrow_numpy_weights_conductance_and_normalized_cut_size(self):
+        np = pytest.importorskip("numpy")
+        for dtype, val in [
+            (np.uint8, 200),
+            (np.int8, 100),
+            (np.float16, 40000),
+        ]:
+            w = dtype(val)
+            G = nx.Graph(
+                [
+                    (0, 1, {"w": w}),
+                    (0, 2, {"w": w}),
+                    (0, 3, {"w": w}),
+                    (1, 2, {"w": w}),
+                ]
+            )
+            assert nx.conductance(G, {0, 3}, weight="w") == pytest.approx(0.5)
+            assert nx.normalized_cut_size(G, {0, 3}, weight="w") == pytest.approx(1.0)
+
+    def test_weighted_nbunch_semantics(self):
+        G = nx.Graph([(0, 1, {"w": 3}), (0, 2)])
+        assert nx.volume(G, {0}, weight="w") == 4
+        assert nx.volume(G, [0, 0], weight="w") == 8
+        assert nx.volume(G, {0, 99}, weight="w") == 4
+        assert nx.volume(G, (n for n in [0, 1]), weight="w") == 7
+        assert nx.volume(G, set(), weight="w") == 0
 
 
 class TestNormalizedCutSize:
@@ -169,3 +287,7 @@ class TestMixingExpansion:
         # five, plus one more for the bridge.
         expected = 1 / (2 * (5 * 4 + 1))
         assert expected == expansion
+
+    def test_directed_default_T(self):
+        G = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+        assert nx.mixing_expansion(G, {0}) == 2 / (2 * 3)

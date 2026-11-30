@@ -92,3 +92,32 @@ class TestMinWeightDominatingSet:
         graph = nx.Graph()  # empty Networkx graph
         with pytest.raises(ValueError, match="Expected non-empty NetworkX graph!"):
             min_edge_dominating_set(graph)
+
+    def test_weight_none_ignores_none_node_attr(self):
+        G = nx.star_graph(4)
+        G.nodes[0][None] = 1000
+        assert min_weighted_dominating_set(G, weight=None) == {0}
+
+    def test_infinite_weight_no_redundant_nodes(self):
+        G = nx.Graph([(0, 1)])
+        G.add_node(0, w=1)
+        G.add_node(1, w=1)
+        G.add_node(2, w=float("inf"))
+        dom_set = min_weighted_dominating_set(G, weight="w")
+        assert nx.is_dominating_set(G, dom_set)
+        assert dom_set == {0, 2}
+
+    def test_min_edge_dominating_set_selfloops(self):
+        G_loop = nx.Graph([(0, 0)])
+        assert min_edge_dominating_set(G_loop) == {(0, 0)}
+
+        G_disjoint = nx.Graph([(0, 1), (2, 2)])
+        assert min_edge_dominating_set(G_disjoint) == {(0, 1), (2, 2)}
+
+        G_covered = nx.Graph([(0, 1), (0, 0)])
+        assert min_edge_dominating_set(G_covered) == {(0, 1)}
+
+        G_path_loop = nx.Graph([(0, 1), (1, 2), (2, 2)])
+        dom = min_edge_dominating_set(G_path_loop)
+        covered = {u for e in dom for u in e}
+        assert all(u in covered or v in covered for u, v in G_path_loop.edges())

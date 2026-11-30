@@ -19,6 +19,15 @@ __all__ = [
 # TODO STILL NEED TO UPDATE ALL THE DOCUMENTATION!
 
 
+def _unwrap_scalar(w):
+    if type(w) is int or type(w) is float:
+        return w
+    item = getattr(w, "item", None)
+    if callable(item):
+        return item()
+    return w
+
+
 @nx._dispatchable(edge_attrs="weight")
 def cut_size(G, S, T=None, weight=None):
     """Returns the size of the cut between two sets of nodes.
@@ -76,10 +85,18 @@ def cut_size(G, S, T=None, weight=None):
     multiplicity.
 
     """
+    if G.is_directed():
+        S = set(S)
+        T = set(G) - S if T is None else set(T)
+    if weight is None:
+        edges = nx.edge_boundary(G, S, T, data=False)
+        if G.is_directed():
+            edges = chain(edges, nx.edge_boundary(G, T, S, data=False))
+        return sum(1 for _ in edges)
     edges = nx.edge_boundary(G, S, T, data=weight, default=1)
     if G.is_directed():
         edges = chain(edges, nx.edge_boundary(G, T, S, data=weight, default=1))
-    return sum(weight for u, v, weight in edges)
+    return sum(_unwrap_scalar(w) for u, v, w in edges)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -121,8 +138,28 @@ def volume(G, S, weight=None):
            <https://www.cs.purdue.edu/homes/dgleich/publications/Gleich%202005%20-%20hierarchical%20directed%20spectral.pdf>
 
     """
-    degree = G.out_degree if G.is_directed() else G.degree
-    return sum(d for v, d in degree(S, weight=weight))
+    if weight is None:
+        degree = G.out_degree if G.is_directed() else G.degree
+        return sum(d for _, d in degree(S))
+    is_directed = G.is_directed()
+    total = 0
+    if G.is_multigraph():
+        for v in G.nbunch_iter(S):
+            nbrs = G[v]
+            total += sum(
+                _unwrap_scalar(d.get(weight, 1))
+                for key_dict in nbrs.values()
+                for d in key_dict.values()
+            )
+            if not is_directed and v in nbrs:
+                total += sum(_unwrap_scalar(d.get(weight, 1)) for d in nbrs[v].values())
+    else:
+        for v in G.nbunch_iter(S):
+            nbrs = G[v]
+            total += sum(_unwrap_scalar(d.get(weight, 1)) for d in nbrs.values())
+            if not is_directed and v in nbrs:
+                total += _unwrap_scalar(nbrs[v].get(weight, 1))
+    return total
 
 
 @nx._dispatchable(edge_attrs="weight")

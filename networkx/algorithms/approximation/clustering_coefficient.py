@@ -49,6 +49,8 @@ def average_clustering(G, trials=1000, seed=None):
     ------
     NetworkXNotImplemented
         If G is directed.
+    ValueError
+        If `trials` is not positive.
 
     References
     ----------
@@ -58,11 +60,16 @@ def average_clustering(G, trials=1000, seed=None):
        https://doi.org/10.5445/IR/1000001239
 
     """
+    if trials <= 0:
+        raise ValueError("trials must be positive")
     n = len(G)
+    if n == 0:
+        return 0.0
     triangles = 0
     nodes = list(G)
     for i in [int(seed.random() * n) for i in range(trials)]:
-        nbrs = list(G[nodes[i]])
+        node = nodes[i]
+        nbrs = [nbr for nbr in G[node] if nbr != node]
         if len(nbrs) < 2:
             continue
         u, v = seed.sample(nbrs, 2)
