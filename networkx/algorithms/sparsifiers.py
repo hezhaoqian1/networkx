@@ -64,14 +64,27 @@ def spanner(G, stretch, weight=None, seed=None):
     Algorithm for Computing Sparse Spanners in Weighted Graphs.
     Random Struct. Algorithms 30(4): 532-563 (2007).
     """
-    if stretch < 1:
+    if not (stretch >= 1):
         raise ValueError("stretch must be at least 1")
-
-    k = (stretch + 1) // 2
 
     # initialize spanner H with empty edge set
     H = nx.empty_graph()
     H.add_nodes_from(G.nodes)
+
+    n = G.number_of_nodes()
+    if n == 0 or G.number_of_edges() == 0:
+        return H
+
+    if stretch > 1 and stretch >= n - 1:
+        for u, v in nx.minimum_spanning_edges(
+            G, weight=weight if weight else None, data=False
+        ):
+            H.add_edge(u, v)
+            if weight:
+                H[u][v][weight] = G[u][v][weight]
+        return H
+
+    k = (stretch + 1) // 2
 
     # phase 1: forming the clusters
     # the residual graph has V' from the paper as its node set
@@ -80,11 +93,11 @@ def spanner(G, stretch, weight=None, seed=None):
     # clustering is a dictionary that maps nodes in a cluster to the
     # cluster center
     clustering = {v: v for v in G.nodes}
-    sample_prob = math.pow(G.number_of_nodes(), -1 / k)
-    size_limit = 2 * math.pow(G.number_of_nodes(), 1 + 1 / k)
+    sample_prob = math.pow(n, -1 / k)
+    size_limit = 2 * math.pow(n, 1 + 1 / k)
 
     i = 0
-    while i < k - 1:
+    while i < k - 1 and residual_graph.number_of_edges() > 0:
         # step 1: sample centers
         sampled_centers = set()
         for center in set(clustering.values()):

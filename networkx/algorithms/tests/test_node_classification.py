@@ -1,10 +1,12 @@
-import pytest
+from decimal import Decimal
 
-pytest.importorskip("numpy")
-pytest.importorskip("scipy")
+import pytest
 
 import networkx as nx
 from networkx.algorithms import node_classification
+
+np = pytest.importorskip("numpy")
+pytest.importorskip("scipy")
 
 
 class TestHarmonicFunction:
@@ -138,3 +140,57 @@ class TestLocalAndGlobalConsistency:
         )
         for i in range(len(G)):
             assert predicted[i] == G.nodes[i][label_name]
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        node_classification.harmonic_function,
+        node_classification.local_and_global_consistency,
+    ],
+)
+class TestNodeClassificationEdgeCases:
+    def test_ragged_tuple_labels(self, func):
+        G = nx.path_graph(4)
+        G.nodes[0]["label"] = (1, 2)
+        G.nodes[3]["label"] = (3, 4, 5)
+        predicted = func(G)
+        assert predicted == [(1, 2), (1, 2), (3, 4, 5), (3, 4, 5)]
+
+    def test_equal_length_tuple_labels(self, func):
+        G = nx.path_graph(4)
+        G.nodes[0]["label"] = ("cat", 1)
+        G.nodes[3]["label"] = ("dog", 2)
+        predicted = func(G)
+        assert predicted == [("cat", 1), ("cat", 1), ("dog", 2), ("dog", 2)]
+        assert all(isinstance(lbl, tuple) for lbl in predicted)
+
+    def test_mixed_int_and_str_labels(self, func):
+        G = nx.path_graph(4)
+        G.nodes[0]["label"] = 0
+        G.nodes[3]["label"] = "B"
+        predicted = func(G)
+        assert predicted == [0, 0, "B", "B"]
+        assert type(predicted[0]) is int
+        assert type(predicted[3]) is str
+
+    @pytest.mark.parametrize("weight", [np.float16(1.0), Decimal("1.5"), np.uint8(200)])
+    def test_non_float64_edge_weights(self, func, weight):
+        G = nx.path_graph(4)
+        nx.set_edge_attributes(G, weight, "weight")
+        G.nodes[0]["label"] = "A"
+        G.nodes[3]["label"] = "B"
+        predicted = func(G)
+        assert predicted == ["A", "A", "B", "B"]
+
+    def test_multigraph_and_isolated_node(self, func):
+        G = nx.MultiGraph([(0, 1), (0, 1), (1, 2), (2, 3), (2, 3)])
+        G.add_node(4)
+        G.nodes[0]["label"] = "A"
+        G.nodes[3]["label"] = "B"
+        predicted = func(G)
+        assert len(predicted) == 5
+        assert predicted[0] == "A"
+        assert predicted[1] == "A"
+        assert predicted[2] == "B"
+        assert predicted[3] == "B"

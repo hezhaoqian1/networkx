@@ -76,7 +76,7 @@ def harmonic_function(G, max_iter=30, label_name="label"):
     import numpy as np
     import scipy as sp
 
-    X = nx.to_scipy_sparse_array(G)  # adjacency matrix
+    X = nx.to_scipy_sparse_array(G, dtype=float)  # adjacency matrix
     labels, label_dict = _get_label_info(G, label_name)
 
     if labels.shape[0] == 0:
@@ -85,15 +85,16 @@ def harmonic_function(G, max_iter=30, label_name="label"):
         )
 
     n_samples = X.shape[0]
-    n_classes = label_dict.shape[0]
+    n_classes = len(label_dict)
     F = np.zeros((n_samples, n_classes))
 
     # Build propagation matrix
     degrees = X.sum(axis=0)
     degrees[degrees == 0] = 1  # Avoid division by 0
-    D = sp.sparse.dia_array((1.0 / degrees, 0), shape=(n_samples, n_samples)).tocsr()
-    P = (D @ X).tolil()
-    P[labels[:, 0]] = 0  # labels[:, 0] indicates IDs of labeled nodes
+    inv_degrees = 1.0 / degrees
+    inv_degrees[labels[:, 0]] = 0  # labels[:, 0] indicates IDs of labeled nodes
+    D = sp.sparse.dia_array((inv_degrees, 0), shape=(n_samples, n_samples)).tocsr()
+    P = D @ X
     # Build base matrix
     B = np.zeros((n_samples, n_classes))
     B[labels[:, 0], labels[:, 1]] = 1
@@ -101,7 +102,7 @@ def harmonic_function(G, max_iter=30, label_name="label"):
     for _ in range(max_iter):
         F = (P @ F) + B
 
-    return label_dict[np.argmax(F, axis=1)].tolist()
+    return [label_dict[i] for i in np.argmax(F, axis=1).tolist()]
 
 
 @nx.utils.not_implemented_for("directed")
@@ -154,7 +155,7 @@ def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label")
     import numpy as np
     import scipy as sp
 
-    X = nx.to_scipy_sparse_array(G)  # adjacency matrix
+    X = nx.to_scipy_sparse_array(G, dtype=float)  # adjacency matrix
     labels, label_dict = _get_label_info(G, label_name)
 
     if labels.shape[0] == 0:
@@ -163,7 +164,7 @@ def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label")
         )
 
     n_samples = X.shape[0]
-    n_classes = label_dict.shape[0]
+    n_classes = len(label_dict)
     F = np.zeros((n_samples, n_classes))
 
     # Build propagation matrix
@@ -180,7 +181,7 @@ def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label")
     for _ in range(max_iter):
         F = (P @ F) + B
 
-    return label_dict[np.argmax(F, axis=1)].tolist()
+    return [label_dict[i] for i in np.argmax(F, axis=1).tolist()]
 
 
 def _get_label_info(G, label_name):
@@ -196,24 +197,20 @@ def _get_label_info(G, label_name):
     -------
     labels : numpy array, shape = [n_labeled_samples, 2]
         Array of pairs of labeled node ID and label ID
-    label_dict : numpy array, shape = [n_classes]
-        Array of labels
-        i-th element contains the label corresponding label ID `i`
+    label_dict : list
+        List of labels
+        i-th element contains the label corresponding to label ID `i`
     """
     import numpy as np
 
     labels = []
     label_to_id = {}
-    lid = 0
-    for i, n in enumerate(G.nodes(data=True)):
-        if label_name in n[1]:
-            label = n[1][label_name]
+    label_dict = []
+    for i, (_, data) in enumerate(G.nodes(data=True)):
+        if label_name in data:
+            label = data[label_name]
             if label not in label_to_id:
-                label_to_id[label] = lid
-                lid += 1
+                label_to_id[label] = len(label_dict)
+                label_dict.append(label)
             labels.append([i, label_to_id[label]])
-    labels = np.array(labels)
-    label_dict = np.array(
-        [label for label, _ in sorted(label_to_id.items(), key=lambda x: x[1])]
-    )
-    return (labels, label_dict)
+    return (np.array(labels), label_dict)

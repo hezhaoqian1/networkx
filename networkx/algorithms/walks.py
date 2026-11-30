@@ -1,5 +1,8 @@
 """Function for computing walks in a graph."""
 
+import math
+import operator
+
 import networkx as nx
 from networkx.utils import not_implemented_for, py_random_state
 
@@ -64,18 +67,36 @@ def number_of_walks(G, walk_length):
     1
 
     """
+    import numpy as np
     import scipy as sp
+
+    try:
+        walk_length = operator.index(walk_length)
+    except TypeError as err:
+        raise ValueError(f"`walk_length` must be an integer: {walk_length}") from err
 
     if walk_length < 0:
         raise ValueError(f"`walk_length` cannot be negative: {walk_length}")
 
-    A = nx.adjacency_matrix(G, weight=None)
-    power = sp.sparse.linalg.matrix_power(A, walk_length).tocsr()
-    result = {
-        u: {v: power[u_idx, v_idx].item() for v_idx, v in enumerate(G)}
-        for u_idx, u in enumerate(G)
-    }
-    return result
+    if len(G) == 0:
+        return {}
+
+    nodes = list(G)
+    A = nx.adjacency_matrix(G, nodelist=nodes, weight=None, dtype=np.int64)
+    max_row = int(A.sum(axis=1).max())
+    if (
+        max_row <= 1
+        or walk_length == 0
+        or (
+            (max_row.bit_length() - 1) * walk_length < 63
+            and max_row**walk_length < (1 << 63)
+        )
+    ):
+        power = sp.sparse.linalg.matrix_power(A, walk_length).toarray()
+    else:
+        power = np.linalg.matrix_power(A.toarray().astype(object), walk_length)
+
+    return {u: dict(zip(nodes, row)) for u, row in zip(nodes, power.tolist())}
 
 
 @not_implemented_for("multigraph")
@@ -220,11 +241,19 @@ def random_walk(G, *, start, weight=None, seed=None):
         if weight is None:
             node = seed.choice(list(nbrs))
         else:
-            wts = [nbr.get(weight, 1) for nbr in nbrs.values()]
-            if any(w < 0 for w in wts):
-                raise ValueError("random_walk doesn't support negative weights")
-            if sum(wts) == 0:
+            wts = [float(nbr.get(weight, 1)) for nbr in nbrs.values()]
+            max_w = 0.0
+            for w in wts:
+                if w < 0:
+                    raise ValueError("random_walk doesn't support negative weights")
+                if not math.isfinite(w):
+                    raise ValueError("random_walk doesn't support non-finite weights")
+                if w > max_w:
+                    max_w = w
+            if max_w == 0.0:
                 return
+            if max_w > 1e150 or max_w < 1e-150 or not math.isfinite(sum(wts)):
+                wts = [w / max_w for w in wts]
             node = seed.choices(list(nbrs), weights=wts, k=1)[0]
 
         yield node
