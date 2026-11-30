@@ -83,6 +83,7 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
     for i in range(niter):
         n = 0
         while n < ntries:
+            n += 1
             # pick two random edges without creating edge list
             # choose source node indices from discrete distribution
             (ai, ci) = discrete_sequence(2, cdistribution=cdf, seed=seed)
@@ -113,7 +114,6 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
                 else:
                     swapcount += 1
                     break
-            n += 1
     return G
 
 
@@ -200,6 +200,7 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
     for _ in range(niter):
         n = 0
         while n < max_attempts:
+            n += 1
             # pick two random edges without creating edge list
             # choose source node indices from discrete distribution
             (ai, ci) = discrete_sequence(2, cdistribution=cdf, seed=seed)
@@ -218,7 +219,7 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
 
             # don't create parallel edges
             if (d not in G[a]) and (b not in G[c]):
-                if D[ai, bi] + D[ci, di] >= D[ai, ci] + D[bi, di]:
+                if D[ai, bi] + D[ci, di] >= D[ai, di] + D[ci, bi]:
                     # only swap if we get closer to the diagonal
                     G.add_edge(a, d)
                     G.add_edge(c, b)
@@ -234,7 +235,6 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
                         G.add_edge(c, d)
                     else:
                         break
-            n += 1
 
     return G
 

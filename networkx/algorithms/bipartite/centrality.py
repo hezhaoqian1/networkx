@@ -71,9 +71,9 @@ def degree_centrality(G, nodes):
     """
     top = set(nodes)
     bottom = set(G) - top
-    s = 1.0 / len(bottom)
+    s = 1.0 / len(bottom) if bottom else 0.0
     centrality = {n: d * s for n, d in G.degree(top)}
-    s = 1.0 / len(top)
+    s = 1.0 / len(top) if top else 0.0
     centrality.update({n: d * s for n, d in G.degree(bottom)})
     return centrality
 
@@ -162,23 +162,26 @@ def betweenness_centrality(G, nodes):
     bottom = set(G) - top
     n = len(top)
     m = len(bottom)
-    s, t = divmod(n - 1, m)
-    bet_max_top = (
-        ((m**2) * ((s + 1) ** 2))
-        + (m * (s + 1) * (2 * t - s - 1))
-        - (t * ((2 * s) - t + 3))
-    ) / 2.0
-    p, r = divmod(m - 1, n)
-    bet_max_bot = (
-        ((n**2) * ((p + 1) ** 2))
-        + (n * (p + 1) * (2 * r - p - 1))
-        - (r * ((2 * p) - r + 3))
-    ) / 2.0
     betweenness = nx.betweenness_centrality(G, normalized=False, weight=None)
-    for node in top:
-        betweenness[node] /= bet_max_top
-    for node in bottom:
-        betweenness[node] /= bet_max_bot
+    if n > 0 and m > 0:
+        s, t = divmod(n - 1, m)
+        bet_max_top = (
+            ((m**2) * ((s + 1) ** 2))
+            + (m * (s + 1) * (2 * t - s - 1))
+            - (t * ((2 * s) - t + 3))
+        ) / 2.0
+        if bet_max_top > 0:
+            for node in top:
+                betweenness[node] /= bet_max_top
+        p, r = divmod(m - 1, n)
+        bet_max_bot = (
+            ((n**2) * ((p + 1) ** 2))
+            + (n * (p + 1) * (2 * r - p - 1))
+            - (r * ((2 * p) - r + 3))
+        ) / 2.0
+        if bet_max_bot > 0:
+            for node in bottom:
+                betweenness[node] /= bet_max_bot
     return betweenness
 
 

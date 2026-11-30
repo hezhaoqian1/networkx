@@ -8,6 +8,15 @@ from networkx.utils import not_implemented_for
 __all__ = ["communicability", "communicability_exp"]
 
 
+def _unweighted_adjacency_array(G, nodelist):
+    G_mat = G
+    if any(None in d for _, _, d in G.edges(data=True)):
+        G_mat = nx.Graph()
+        G_mat.add_nodes_from(G)
+        G_mat.add_edges_from(G.edges())
+    return nx.to_numpy_array(G_mat, nodelist, weight=None)
+
+
 @not_implemented_for("directed")
 @not_implemented_for("multigraph")
 @nx._dispatchable
@@ -68,14 +77,17 @@ def communicability(G):
     """
     import numpy as np
 
-    A = nx.to_numpy_array(G, weight=None)
+    nodelist = list(G)
+    if not nodelist:
+        return {}
+    A = _unweighted_adjacency_array(G, nodelist)
     w, vec = np.linalg.eigh(A)
     communicability = (vec * np.exp(w)) @ vec.T
 
     # Convert to dict-of-dict keyed by nodes to the communicability value
     return {
-        u: {v: float(communicability[i][j]) for j, v in enumerate(G)}
-        for i, u in enumerate(G)
+        u: {v: float(communicability[i][j]) for j, v in enumerate(nodelist)}
+        for i, u in enumerate(nodelist)
     }
 
 
@@ -138,15 +150,15 @@ def communicability_exp(G):
     import scipy as sp
 
     nodelist = list(G)  # ordering of nodes in matrix
-    A = nx.to_numpy_array(G, nodelist)
-    # convert to 0-1 matrix
-    A[A != 0.0] = 1
+    if not nodelist:
+        return {}
+    A = _unweighted_adjacency_array(G, nodelist)
     # communicability matrix
     expA = sp.linalg.expm(A)
     mapping = dict(zip(nodelist, range(len(nodelist))))
     c = {}
-    for u in G:
+    for u in nodelist:
         c[u] = {}
-        for v in G:
+        for v in nodelist:
             c[u][v] = float(expA[mapping[u], mapping[v]])
     return c

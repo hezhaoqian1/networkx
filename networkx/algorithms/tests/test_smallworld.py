@@ -74,3 +74,50 @@ def test_graph_no_edges(f):
     G.add_nodes_from([0, 1, 2, 3])
     with pytest.raises(nx.NetworkXError, match="Graph has fewer that 2 edges"):
         f(G)
+
+
+@pytest.mark.parametrize("f", (random_reference, lattice_reference))
+@pytest.mark.parametrize(
+    "G",
+    [
+        nx.star_graph(4),
+        nx.union(nx.complete_graph(3), nx.empty_graph([3])),
+        nx.Graph([(0, 0), (1, 1), (2, 2), (3, 3)]),
+    ],
+)
+def test_no_disjoint_edges_terminates(f, G):
+    H = f(G, niter=1, seed=rng)
+    assert set(H) == set(G)
+    assert H.number_of_edges() == G.number_of_edges()
+    assert dict(H.degree()) == dict(G.degree())
+
+
+def test_lattice_reference_distance_non_increasing():
+    import numpy as np
+
+    G = nx.watts_strogatz_graph(12, 4, 0.2, seed=2)
+    n = len(G)
+    D = np.array(
+        [[min(abs(i - j), n - abs(i - j)) for j in range(n)] for i in range(n)]
+    )
+    Gl = lattice_reference(G, niter=5, seed=2)
+    initial_dist = sum(D[u, v] for u, v in G.edges())
+    final_dist = sum(D[u, v] for u, v in Gl.edges())
+    assert final_dist <= initial_dist
+
+    # Explicit D on P4 where the only valid swap (0,1),(2,3) -> (0,2),(1,3)
+    # strictly increases distance (2 -> 200), while the buggy formula comparing
+    # D[0,3] + D[1,2] == 0 wrongly accepts it (and no absorbing trap hides it).
+    H = nx.path_graph(4)
+    D_custom = np.array(
+        [
+            [0.0, 1.0, 100.0, 0.0],
+            [1.0, 0.0, 0.0, 100.0],
+            [100.0, 0.0, 0.0, 1.0],
+            [0.0, 100.0, 1.0, 0.0],
+        ]
+    )
+    Hl = lattice_reference(H, niter=1, D=D_custom, connectivity=True, seed=0)
+    assert sum(D_custom[u, v] for u, v in Hl.edges()) <= sum(
+        D_custom[u, v] for u, v in H.edges()
+    )

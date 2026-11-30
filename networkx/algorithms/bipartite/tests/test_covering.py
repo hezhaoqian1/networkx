@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 from networkx.algorithms import bipartite
 
@@ -31,3 +33,23 @@ class TestMinEdgeCover:
         min_cover = bipartite.min_edge_cover(G, bipartite.eppstein_matching)
         assert nx.is_edge_cover(G, min_cover)
         assert len(min_cover) == 8
+
+    def test_disconnected_bipartite(self):
+        G = nx.Graph([(0, 1), (2, 3)])
+        min_cover = bipartite.min_edge_cover(G)
+        assert min_cover == {(0, 1), (1, 0), (2, 3), (3, 2)}
+
+        H = nx.Graph([(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (7, 8)])
+        cover = bipartite.min_edge_cover(H)
+        assert nx.is_edge_cover(H, cover)
+        assert len(cover) == 10
+
+    def test_non_bipartite_raises(self):
+        with pytest.raises(nx.NetworkXError):
+            bipartite.min_edge_cover(nx.complete_graph(3))
+
+    def test_isolated_node_raises(self):
+        G = nx.Graph([(0, 1)])
+        G.add_node(2)
+        with pytest.raises(nx.NetworkXException):
+            bipartite.min_edge_cover(G)

@@ -15,15 +15,18 @@ __all__ = [
 
 
 def cc_dot(nu, nv):
-    return len(nu & nv) / len(nu | nv)
+    denom = len(nu | nv)
+    return len(nu & nv) / denom if denom else 0.0
 
 
 def cc_max(nu, nv):
-    return len(nu & nv) / max(len(nu), len(nv))
+    denom = max(len(nu), len(nv))
+    return len(nu & nv) / denom if denom else 0.0
 
 
 def cc_min(nu, nv):
-    return len(nu & nv) / min(len(nu), len(nv))
+    denom = min(len(nu), len(nv))
+    return len(nu & nv) / denom if denom else 0.0
 
 
 modes = {"dot": cc_dot, "min": cc_min, "max": cc_max}
@@ -207,6 +210,8 @@ def average_clustering(G, nodes=None, mode="dot"):
     """
     if nodes is None:
         nodes = G
+    else:
+        nodes = list(nodes)
     ccs = latapy_clustering(G, nodes=nodes, mode=mode)
     return sum(ccs[v] for v in nodes) / len(nodes)
 

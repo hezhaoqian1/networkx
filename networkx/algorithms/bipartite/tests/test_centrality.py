@@ -190,3 +190,48 @@ class TestBipartiteCentrality:
         }
         for node, value in answer.items():
             assert value == pytest.approx(clos[node], abs=1e-2)
+
+    def test_degree_centrality_empty_partition(self):
+        G = nx.empty_graph(3)
+        assert bipartite.degree_centrality(G, {0, 1, 2}) == {0: 0.0, 1: 0.0, 2: 0.0}
+        assert bipartite.degree_centrality(G, set()) == {0: 0.0, 1: 0.0, 2: 0.0}
+        assert bipartite.degree_centrality(nx.Graph(), set()) == {}
+
+    def test_betweenness_centrality_small_and_empty_partitions(self):
+        S4 = nx.star_graph(4)
+        expected_star = {0: 1.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        assert bipartite.betweenness_centrality(S4, {0}) == expected_star
+        assert bipartite.betweenness_centrality(S4, {1, 2, 3, 4}) == expected_star
+
+        P3 = nx.path_graph(3)
+        expected_p3 = {0: 0.0, 1: 1.0, 2: 0.0}
+        assert bipartite.betweenness_centrality(P3, {1}) == expected_p3
+        assert bipartite.betweenness_centrality(P3, {0, 2}) == expected_p3
+
+        K11 = nx.complete_bipartite_graph(1, 1)
+        assert bipartite.betweenness_centrality(K11, {0}) == {0: 0.0, 1: 0.0}
+
+        E3 = nx.empty_graph(3)
+        assert bipartite.betweenness_centrality(E3, {0, 1, 2}) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+        assert bipartite.betweenness_centrality(E3, set()) == {0: 0.0, 1: 0.0, 2: 0.0}
+        assert bipartite.betweenness_centrality(nx.Graph(), set()) == {}
+
+    def test_closeness_centrality_empty_and_single_node(self):
+        assert bipartite.closeness_centrality(nx.Graph(), set()) == {}
+        assert bipartite.closeness_centrality(nx.empty_graph(1), {0}) == {0: 0.0}
+        assert bipartite.closeness_centrality(nx.empty_graph(3), {0, 1, 2}) == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+        assert bipartite.closeness_centrality(nx.star_graph(4), {0}) == {
+            0: 1.0,
+            1: 1.0,
+            2: 1.0,
+            3: 1.0,
+            4: 1.0,
+        }

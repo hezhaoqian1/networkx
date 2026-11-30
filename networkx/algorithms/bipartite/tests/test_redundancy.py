@@ -33,3 +33,12 @@ def test_not_enough_neighbors():
     with pytest.raises(NetworkXError):
         G = complete_bipartite_graph(1, 2)
         node_redundancy(G)
+
+
+def test_generator_nodes():
+    G = complete_bipartite_graph(2, 2)
+    rc = node_redundancy(G, (n for n in (2, 3)))
+    assert rc == {2: 1.0, 3: 1.0}
+
+    with pytest.raises(NetworkXError):
+        node_redundancy(complete_bipartite_graph(1, 2), (n for n in (0, 1, 2)))

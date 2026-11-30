@@ -63,6 +63,22 @@ def test_average_path_graph():
     assert bipartite.average_clustering(G, mode="min") == 1
 
 
+def test_directed_latapy_clustering_mode_min():
+    G = nx.DiGraph([(0, 1), (1, 2)])
+    assert bipartite.latapy_clustering(G, mode="min") == {0: 0.0, 1: 0.0, 2: 0.0}
+    assert cc_dot(set(), set()) == 0.0
+    assert cc_max(set(), set()) == 0.0
+    assert cc_min(set(), set()) == 0.0
+    assert cc_min(set(), {1}) == 0.0
+
+
+def test_clustering_generator_nodes():
+    G = nx.path_graph(4)
+    assert bipartite.latapy_clustering(G, nodes=(n for n in (0, 2))) == {0: 0.5, 2: 0.5}
+    assert bipartite.average_clustering(G, nodes=(n for n in (0, 2))) == 0.5
+    assert bipartite.average_clustering(G, nodes=(n for n in (0, 2)), mode="min") == 1.0
+
+
 def test_ra_clustering_davis():
     G = nx.davis_southern_women_graph()
     cc4 = round(bipartite.robins_alexander_clustering(G), 3)

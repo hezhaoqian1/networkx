@@ -101,6 +101,7 @@ def projected_graph(B, nodes, multigraph=False):
         else:
             G = nx.Graph()
     G.graph.update(B.graph)
+    nodes = list(nodes)
     G.add_nodes_from((n, B.nodes[n]) for n in nodes)
     for u in nodes:
         nbrs2 = {v for nbr in B[u] for v in B[nbr] if v != u}
@@ -196,6 +197,7 @@ def weighted_projected_graph(B, nodes, ratio=False):
         pred = B.adj
         G = nx.Graph()
     G.graph.update(B.graph)
+    nodes = list(nodes)
     G.add_nodes_from((n, B.nodes[n]) for n in nodes)
     n_top = len(B) - len(nodes)
 
@@ -301,6 +303,7 @@ def collaboration_weighted_projected_graph(B, nodes):
         pred = B.adj
         G = nx.Graph()
     G.graph.update(B.graph)
+    nodes = list(nodes)
     G.add_nodes_from((n, B.nodes[n]) for n in nodes)
     for u in nodes:
         unbrs = set(B[u])
@@ -399,6 +402,7 @@ def overlap_weighted_projected_graph(B, nodes, jaccard=True):
         pred = B.adj
         G = nx.Graph()
     G.graph.update(B.graph)
+    nodes = list(nodes)
     G.add_nodes_from((n, B.nodes[n]) for n in nodes)
     for u in nodes:
         unbrs = set(B[u])
@@ -516,6 +520,7 @@ def generic_weighted_projected_graph(B, nodes, weight_function=None):
             return len(set(G[u]) & set(pred[v]))
 
     G.graph.update(B.graph)
+    nodes = list(nodes)
     G.add_nodes_from((n, B.nodes[n]) for n in nodes)
     for u in nodes:
         nbrs2 = {n for nbr in set(B[u]) for n in B[nbr]} - {u}

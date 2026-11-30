@@ -85,6 +85,8 @@ def node_redundancy(G, nodes=None):
     """
     if nodes is None:
         nodes = G
+    else:
+        nodes = list(nodes)
     if any(len(G[v]) < 2 for v in nodes):
         raise NetworkXError(
             "Cannot compute redundancy coefficient for a node"

@@ -53,5 +53,10 @@ def min_edge_cover(G, matching_algorithm=None):
     if G.order() == 0:  # Special case for the empty graph
         return set()
     if matching_algorithm is None:
-        matching_algorithm = hopcroft_karp_matching
+
+        def matching_algorithm(g):
+            color = nx.bipartite.color(g)
+            top_nodes = {n for n, c in color.items() if c == 0}
+            return hopcroft_karp_matching(g, top_nodes=top_nodes)
+
     return _min_edge_cover(G, matching_algorithm=matching_algorithm)

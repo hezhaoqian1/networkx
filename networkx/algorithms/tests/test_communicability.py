@@ -67,3 +67,29 @@ def test_communicability2(communicability_fn):
     for k1, val in result.items():
         for k2 in val:
             assert answer[(k1, k2)] == pytest.approx(result[k1][k2], abs=1e-7)
+
+
+@pytest.mark.parametrize("communicability_fn", communicability_fns)
+@pytest.mark.parametrize(
+    "edge_attrs",
+    [
+        {"weight": 0},
+        {"weight": "abc"},
+        {None: 0},
+        {None: "abc"},
+        {None: 5.0},
+    ],
+)
+def test_communicability_ignores_edge_attributes(communicability_fn, edge_attrs):
+    expected = communicability_fn(nx.path_graph(2))
+    G = nx.path_graph(2)
+    G[0][1].update(edge_attrs)
+    result = communicability_fn(G)
+    for u in expected:
+        for v in expected[u]:
+            assert result[u][v] == pytest.approx(expected[u][v], abs=1e-7)
+
+
+@pytest.mark.parametrize("communicability_fn", communicability_fns)
+def test_communicability_empty_graph(communicability_fn):
+    assert communicability_fn(nx.Graph()) == {}

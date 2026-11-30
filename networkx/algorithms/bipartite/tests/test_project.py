@@ -407,3 +407,53 @@ class TestBipartiteWeightedProjection:
         assert edges_equal(list(G.edges(data=True)), [(0, 1, {"weight": 10})])
         G = bipartite.generic_weighted_projected_graph(B, [0, 1])
         assert edges_equal(list(G.edges(data=True)), [(0, 1, {"weight": 2})])
+
+    def test_projection_generator_nodes(self):
+        B = nx.path_graph(5)
+        nodes = [0, 2, 4]
+
+        P = bipartite.projected_graph(B, (n for n in nodes))
+        assert nodes_equal(list(P), nodes)
+        assert edges_equal(list(P.edges()), [(0, 2), (2, 4)])
+
+        PM = bipartite.projected_graph(B, (n for n in nodes), multigraph=True)
+        assert nodes_equal(list(PM), nodes)
+        assert edges_equal(list(PM.edges()), [(0, 2), (2, 4)])
+
+        PW = bipartite.weighted_projected_graph(B, (n for n in nodes))
+        assert edges_equal(
+            list(PW.edges(data=True)), [(0, 2, {"weight": 1}), (2, 4, {"weight": 1})]
+        )
+        PWR = bipartite.weighted_projected_graph(B, (n for n in nodes), ratio=True)
+        assert edges_equal(
+            list(PWR.edges(data=True)),
+            [(0, 2, {"weight": 0.5}), (2, 4, {"weight": 0.5})],
+        )
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            bipartite.weighted_projected_graph(
+                nx.path_graph(4), (x for x in [1, 2, 3, 3])
+            )
+
+        PC = bipartite.collaboration_weighted_projected_graph(B, (n for n in nodes))
+        assert edges_equal(
+            list(PC.edges(data=True)),
+            [(0, 2, {"weight": 1.0}), (2, 4, {"weight": 1.0})],
+        )
+
+        POJ = bipartite.overlap_weighted_projected_graph(B, (n for n in nodes))
+        assert edges_equal(
+            list(POJ.edges(data=True)),
+            [(0, 2, {"weight": 0.5}), (2, 4, {"weight": 0.5})],
+        )
+        PO = bipartite.overlap_weighted_projected_graph(
+            B, (n for n in nodes), jaccard=False
+        )
+        assert edges_equal(
+            list(PO.edges(data=True)),
+            [(0, 2, {"weight": 1.0}), (2, 4, {"weight": 1.0})],
+        )
+
+        PG = bipartite.generic_weighted_projected_graph(B, (n for n in nodes))
+        assert edges_equal(
+            list(PG.edges(data=True)), [(0, 2, {"weight": 1}), (2, 4, {"weight": 1})]
+        )
