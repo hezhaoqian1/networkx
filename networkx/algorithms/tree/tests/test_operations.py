@@ -51,3 +51,29 @@ def test_first_label():
     expected_nodes = set(range(10, 16))
     assert set(actual.nodes()) == expected_nodes
     assert set(actual.neighbors(10)) == {11, 14}
+
+
+def test_empty_sequence_first_label_and_iterator():
+    """Empty sequences and iterators respect first_label and do not crash."""
+    T = nx.join_trees([], first_label=5)
+    assert list(T.nodes()) == [5]
+    assert T.number_of_edges() == 0
+
+    T_attr = nx.join_trees([], first_label=5, label_attribute="old")
+    assert list(T_attr.nodes()) == [5]
+    assert T_attr.number_of_edges() == 0
+    assert nx.get_node_attributes(T_attr, "old") == {}
+
+    T_gen = nx.join_trees(t for t in [])
+    assert list(T_gen.nodes()) == [0]
+    assert T_gen.number_of_edges() == 0
+
+    T_gen_label = nx.join_trees((t for t in []), first_label=7)
+    assert list(T_gen_label.nodes()) == [7]
+    assert T_gen_label.number_of_edges() == 0
+
+    T_nonempty_gen = nx.join_trees(
+        ((nx.path_graph(2), 0) for _ in range(2)), first_label=3
+    )
+    assert set(T_nonempty_gen.nodes()) == {3, 4, 5, 6, 7}
+    assert set(T_nonempty_gen.neighbors(3)) == {4, 6}

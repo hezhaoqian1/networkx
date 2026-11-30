@@ -62,3 +62,126 @@ class TestVoteRankCentrality:
         )
         exact = [2, 0, 5, 4]
         assert exact == nx.voterank(G)
+
+    def test_voterank_exact_arithmetic_no_phantom_nodes(self):
+        # Undirected graph with avgDegree == 3: node 4 has exact 0 votes after
+        # nodes [2, 3, 0] are elected and must not be returned.
+        G = nx.Graph()
+        G.add_nodes_from(range(8))
+        G.add_edges_from(
+            [
+                (0, 7),
+                (0, 4),
+                (0, 5),
+                (1, 3),
+                (2, 6),
+                (2, 4),
+                (2, 3),
+                (2, 7),
+                (2, 5),
+                (3, 7),
+                (3, 4),
+                (4, 7),
+            ]
+        )
+        assert nx.voterank(G) == [2, 3, 0]
+
+        # Directed graph with avg out-degree == 3: node 4 has exact 0 votes
+        # after nodes [0, 1, 2] are elected.
+        DG = nx.DiGraph(
+            [
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (0, 4),
+                (0, 5),
+                (1, 0),
+                (1, 2),
+                (1, 3),
+                (1, 4),
+                (1, 5),
+                (2, 0),
+                (2, 1),
+                (2, 3),
+                (2, 4),
+                (2, 5),
+                (4, 3),
+                (5, 0),
+                (5, 1),
+            ]
+        )
+        assert nx.voterank(DG) == [0, 1, 2]
+
+        # Classic 3-regular graphs must match exact rational arithmetic
+        assert nx.voterank(nx.moebius_kantor_graph()) == [
+            0,
+            3,
+            8,
+            11,
+            1,
+            4,
+            14,
+            6,
+            9,
+            2,
+            10,
+            12,
+        ]
+        assert nx.voterank(nx.desargues_graph()) == [
+            0,
+            3,
+            7,
+            12,
+            9,
+            15,
+            1,
+            10,
+            17,
+            4,
+            8,
+            2,
+            5,
+            13,
+            18,
+        ]
+        assert nx.voterank(nx.tutte_graph()) == [
+            0,
+            5,
+            8,
+            12,
+            16,
+            20,
+            24,
+            30,
+            36,
+            42,
+            14,
+            22,
+            27,
+            10,
+            18,
+            26,
+            38,
+            44,
+            32,
+            1,
+            2,
+            3,
+            4,
+            6,
+            9,
+            11,
+            13,
+            17,
+            19,
+            21,
+            25,
+            28,
+            34,
+            40,
+        ]
+
+        # Edgeless non-empty graphs and number_of_nodes=0
+        assert nx.voterank(nx.empty_graph(4)) == []
+        assert nx.voterank(nx.empty_graph(4, create_using=nx.DiGraph)) == []
+        assert nx.voterank(G, number_of_nodes=0) == []

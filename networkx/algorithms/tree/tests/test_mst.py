@@ -974,6 +974,98 @@ class TestNumberSpanningTrees:
         MD[1][2][0][None] = 0
         assert np.isclose(nx.number_of_spanning_trees(MD, root=0, weight=None), 4)
 
+    def test_nst_selfloop_extreme_weights(self):
+        extreme_weights = [1e20, math.inf, -math.inf, math.nan]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for w in extreme_weights:
+                for cls in (nx.Graph, nx.MultiGraph):
+                    G = cls([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0}), (1, 1, {"w": w})])
+                    assert np.isclose(nx.number_of_spanning_trees(G, weight="w"), 1.0)
+
+                    G1 = cls()
+                    G1.add_edge(0, 0, w=w)
+                    assert np.isclose(nx.number_of_spanning_trees(G1, weight="w"), 1.0)
+
+                for cls in (nx.DiGraph, nx.MultiDiGraph):
+                    D = cls([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0}), (1, 1, {"w": w})])
+                    assert np.isclose(
+                        nx.number_of_spanning_trees(D, root=0, weight="w"), 1.0
+                    )
+
+                    D1 = cls()
+                    D1.add_edge(0, 0, w=w)
+                    assert np.isclose(
+                        nx.number_of_spanning_trees(D1, root=0, weight="w"), 1.0
+                    )
+
+    def test_nst_numpy_narrow_and_exact_weight_types(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            # Unsigned integer weights on Graph and DiGraph with bidirectional cycle
+            G_u8 = nx.cycle_graph(3)
+            nx.set_edge_attributes(G_u8, np.uint8(1), "w")
+            assert np.isclose(nx.number_of_spanning_trees(G_u8, weight="w"), 3.0)
+
+            D_u8 = nx.DiGraph(
+                [
+                    (0, 1, {"w": np.uint8(1)}),
+                    (0, 2, {"w": np.uint8(1)}),
+                    (1, 2, {"w": np.uint8(1)}),
+                    (2, 1, {"w": np.uint8(1)}),
+                ]
+            )
+            assert np.isclose(
+                nx.number_of_spanning_trees(D_u8, root=0, weight="w"), 3.0
+            )
+
+            # Narrow integer parallel edge summation without wraparound
+            MG_i8 = nx.MultiGraph(
+                [
+                    (0, 1, {"w": np.int8(100)}),
+                    (0, 1, {"w": np.int8(100)}),
+                    (1, 2, {"w": np.int8(10)}),
+                ]
+            )
+            assert np.isclose(nx.number_of_spanning_trees(MG_i8, weight="w"), 2000.0)
+
+            MG_u8 = nx.MultiGraph(
+                [
+                    (0, 1, {"w": np.uint8(200)}),
+                    (0, 1, {"w": np.uint8(200)}),
+                    (1, 2, {"w": np.uint8(10)}),
+                ]
+            )
+            assert np.isclose(nx.number_of_spanning_trees(MG_u8, weight="w"), 4000.0)
+
+            MD_u8 = nx.MultiDiGraph(
+                [
+                    (0, 1, {"w": np.uint8(200)}),
+                    (0, 1, {"w": np.uint8(200)}),
+                    (1, 2, {"w": np.uint8(10)}),
+                ]
+            )
+            assert np.isclose(
+                nx.number_of_spanning_trees(MD_u8, root=0, weight="w"), 4000.0
+            )
+
+            # float16, Decimal, and Fraction weights on all 4 graph classes
+            for val, expected in (
+                (np.float16(2.0), 4.0),
+                (Decimal("2"), 4.0),
+                (Fraction(3, 2), 2.25),
+            ):
+                for cls in (nx.Graph, nx.MultiGraph):
+                    G = cls([(0, 1, {"w": val}), (1, 2, {"w": val})])
+                    assert np.isclose(
+                        nx.number_of_spanning_trees(G, weight="w"), expected
+                    )
+                for cls in (nx.DiGraph, nx.MultiDiGraph):
+                    D = cls([(0, 1, {"w": val}), (1, 2, {"w": val})])
+                    assert np.isclose(
+                        nx.number_of_spanning_trees(D, root=0, weight="w"), expected
+                    )
+
 
 def test_boruvka_inf_bridge_and_disconnected_selfloop():
     G_min = nx.Graph()
@@ -1501,6 +1593,56 @@ def test_random_spanning_tree_numeric_weight_promotion_and_overflow():
             nx.random_spanning_tree(
                 G_big_dec, weight="weight", multiplicative=multiplicative, seed=0
             )
+
+
+def test_random_spanning_tree_extreme_scales_no_underflow_or_overflow():
+    pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # 1. Underflow on normal probability weights (C_120 with w=0.001)
+        G_small_prob = nx.cycle_graph(120)
+        nx.set_edge_attributes(G_small_prob, 0.001, "w")
+        t_prob = nx.random_spanning_tree(
+            G_small_prob, weight="w", multiplicative=True, seed=0
+        )
+        assert nx.is_tree(t_prob)
+        assert nodes_equal(t_prob.nodes, G_small_prob.nodes)
+
+        # 2. Extreme underflow on small cycle (C_5 with w=1e-100) in both modes
+        G_tiny = nx.cycle_graph(5)
+        nx.set_edge_attributes(G_tiny, 1e-100, "w")
+        for multiplicative in (True, False):
+            t_tiny = nx.random_spanning_tree(
+                G_tiny, weight="w", multiplicative=multiplicative, seed=0
+            )
+            assert nx.is_tree(t_tiny)
+            assert nodes_equal(t_tiny.nodes, G_tiny.nodes)
+
+        # 3. Overflow on large weights must preserve sampling distribution (no NaN)
+        G_huge = nx.cycle_graph(5)
+        nx.set_edge_attributes(G_huge, 1e100, "w")
+        G_huge[0][1]["w"] = 1e96  # P(exclude (0,1)) = 10000 / 10004 = 99.96%
+        excl = 0
+        for s in range(200):
+            t_huge = nx.random_spanning_tree(
+                G_huge, weight="w", multiplicative=True, seed=s
+            )
+            assert nx.is_tree(t_huge)
+            if not t_huge.has_edge(0, 1):
+                excl += 1
+        assert excl >= 195
+
+        # 4. Near-max float64 weights (1e308) on C_5 and K_4 in both modes
+        for G_max in (nx.cycle_graph(5), nx.complete_graph(4)):
+            nx.set_edge_attributes(G_max, 1e308, "w")
+            for multiplicative in (True, False):
+                t_max = nx.random_spanning_tree(
+                    G_max, weight="w", multiplicative=multiplicative, seed=0
+                )
+                assert nx.is_tree(t_max)
+                assert nodes_equal(t_max.nodes, G_max.nodes)
 
 
 def test_spanning_tree_iterator_disconnected_empty_and_directed():

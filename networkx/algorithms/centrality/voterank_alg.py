@@ -55,19 +55,22 @@ def voterank(G, number_of_nodes=None):
     """
     influential_nodes = []
     vote_rank = {}
-    if len(G) == 0:
+    num_nodes = len(G)
+    if num_nodes == 0:
         return influential_nodes
-    if number_of_nodes is None or number_of_nodes > len(G):
-        number_of_nodes = len(G)
+    if number_of_nodes is None or number_of_nodes > num_nodes:
+        number_of_nodes = num_nodes
     if G.is_directed():
-        # For directed graphs compute average out-degree
-        avgDegree = sum(deg for _, deg in G.out_degree()) / len(G)
+        # For directed graphs compute total out-degree (avg out-degree * N)
+        total_deg = sum(deg for _, deg in G.out_degree())
     else:
-        # For undirected graphs compute average degree
-        avgDegree = sum(deg for _, deg in G.degree()) / len(G)
-    # step 1 - initiate all nodes to (0,1) (score, voting ability)
+        # For undirected graphs compute total degree (avg degree * N)
+        total_deg = sum(deg for _, deg in G.degree())
+    if total_deg == 0:
+        return influential_nodes
+    # step 1 - initiate all nodes to (0, total_deg) (scaled score, voting ability)
     for n in G.nodes():
-        vote_rank[n] = [0, 1]
+        vote_rank[n] = [0, total_deg]
     # Repeat steps 1b to 4 until num_seeds are elected.
     for _ in range(number_of_nodes):
         # step 1b - reset rank
@@ -90,6 +93,5 @@ def voterank(G, number_of_nodes=None):
         vote_rank[n] = [0, 0]
         # step 4 - update voterank properties
         for _, nbr in G.edges(n):
-            vote_rank[nbr][1] -= 1 / avgDegree
-            vote_rank[nbr][1] = max(vote_rank[nbr][1], 0)
+            vote_rank[nbr][1] = max(vote_rank[nbr][1] - num_nodes, 0)
     return influential_nodes

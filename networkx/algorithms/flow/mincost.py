@@ -8,6 +8,20 @@ import networkx as nx
 from networkx.utils import not_implemented_for
 
 
+def _normalize_number(val):
+    t = type(val)
+    if t is int or t is float:
+        return val
+    dtype = getattr(val, "dtype", None)
+    if dtype is not None:
+        kind = getattr(dtype, "kind", None)
+        if kind in ("i", "u", "b"):
+            return int(val)
+        if kind == "f":
+            return float(val)
+    return val
+
+
 @nx._dispatchable(
     node_attrs="demand", edge_attrs={"capacity": float("inf"), "weight": 0}
 )
@@ -252,10 +266,13 @@ def cost_of_flow(G, flowDict, weight="weight"):
     """
     if G.is_multigraph():
         return sum(
-            flowDict[u][v][k] * d.get(weight, 0)
+            _normalize_number(flowDict[u][v][k]) * _normalize_number(d.get(weight, 0))
             for u, v, k, d in G.edges(keys=True, data=True)
         )
-    return sum(flowDict[u][v] * d.get(weight, 0) for u, v, d in G.edges(data=True))
+    return sum(
+        _normalize_number(flowDict[u][v]) * _normalize_number(d.get(weight, 0))
+        for u, v, d in G.edges(data=True)
+    )
 
 
 @not_implemented_for("undirected")

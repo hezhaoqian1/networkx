@@ -641,6 +641,79 @@ class TestMinCostFlow:
             assert flow_cost == 10
             assert nx.cost_of_flow(G, flow_dict) == flow_cost
 
+    def test_cost_of_flow_numpy_scalars_and_exact_types(self):
+        import warnings
+        from fractions import Fraction
+
+        np = pytest.importorskip("numpy")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            # uint8 weight wraparound on DiGraph
+            G_u8 = nx.DiGraph()
+            G_u8.add_node(0, demand=-200)
+            G_u8.add_node(1, demand=200)
+            G_u8.add_edge(0, 1, capacity=np.uint8(200), weight=np.uint8(200))
+            cost_u8, flow_u8 = nx.network_simplex(G_u8)
+            assert cost_u8 == 40000
+            cof_u8 = nx.cost_of_flow(G_u8, flow_u8)
+            assert cof_u8 == cost_u8
+            assert type(cof_u8) is int
+
+            # int8(-128) weight OverflowError and wraparound on DiGraph
+            G_i8 = nx.DiGraph()
+            G_i8.add_node(0, demand=-128)
+            G_i8.add_node(1, demand=128)
+            G_i8.add_edge(0, 1, capacity=200, weight=np.int8(-128))
+            cost_i8, flow_i8 = nx.network_simplex(G_i8)
+            assert cost_i8 == -16384
+            cof_i8 = nx.cost_of_flow(G_i8, flow_i8)
+            assert cof_i8 == cost_i8
+            assert type(cof_i8) is int
+            assert nx.cost_of_flow(G_i8, {0: {1: 100}, 1: {}}) == -12800
+
+            # float16 overflow on DiGraph
+            G_f16 = nx.DiGraph()
+            G_f16.add_node(0, demand=-2)
+            G_f16.add_node(1, demand=2)
+            G_f16.add_edge(0, 1, capacity=2, weight=np.float16(50000))
+            cost_f16, flow_f16 = nx.network_simplex(G_f16)
+            assert cost_f16 == 99968.0
+            cof_f16 = nx.cost_of_flow(G_f16, flow_f16)
+            assert cof_f16 == cost_f16
+            assert type(cof_f16) is float
+
+            # MultiDiGraph with narrow NumPy weights and narrow NumPy flows
+            MG = nx.MultiDiGraph()
+            MG.add_edge(0, 1, key="u8", weight=np.uint8(200))
+            MG.add_edge(0, 1, key="i8", weight=np.int8(-128))
+            MG.add_edge(0, 1, key="b", weight=np.bool_(True))
+            mg_flow = {
+                0: {1: {"u8": np.uint8(200), "i8": np.uint8(128), "b": np.uint8(255)}},
+                1: {},
+            }
+            mg_cost = nx.cost_of_flow(MG, mg_flow)
+            assert mg_cost == 200 * 200 + 128 * (-128) + 255
+            assert type(mg_cost) is int
+
+            MG_f16 = nx.MultiDiGraph()
+            MG_f16.add_edge(0, 1, key="a", weight=np.float16(50000))
+            mg_f16_cost = nx.cost_of_flow(MG_f16, {0: {1: {"a": np.float16(2)}}, 1: {}})
+            assert mg_f16_cost == 99968.0
+            assert type(mg_f16_cost) is float
+
+            # Decimal and Fraction preserved exactly
+            G_dec = nx.DiGraph([(0, 1, {"weight": Decimal("0.1")})])
+            dec_cost = nx.cost_of_flow(G_dec, {0: {1: Decimal("3")}, 1: {}})
+            assert dec_cost == Decimal("0.3")
+            assert isinstance(dec_cost, Decimal)
+
+            G_frac = nx.DiGraph([(0, 1, {"weight": Fraction(1, 3)})])
+            frac_cost = nx.cost_of_flow(G_frac, {0: {1: Fraction(2, 5)}, 1: {}})
+            assert frac_cost == Fraction(2, 15)
+            assert isinstance(frac_cost, Fraction)
+
     def test_max_flow_min_cost_ignores_preexisting_demand(self):
         G_clean = nx.DiGraph()
         G_clean.add_edges_from(

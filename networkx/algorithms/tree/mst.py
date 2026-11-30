@@ -971,16 +971,22 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
 
         return merged_nodes, result
 
-    def spanning_tree_total_weight(G):
+    def _logsumexp(values):
+        m = max(values)
+        if not math.isfinite(m):
+            return m
+        return m + math.log(sum(math.exp(v - m) for v in values))
+
+    def log_spanning_tree_total_weight(G):
         """
-        Find the sum of weights of the spanning trees of `G` using the
-        appropriate `method`.
+        Find the log of the sum of weights of the spanning trees of `G` using
+        the appropriate `method`.
 
         This is easy if the chosen method is 'multiplicative', since we can
-        use Kirchhoff's Tree Matrix Theorem directly. However, with the
-        'additive' method, this process is slightly more complex and less
-        computationally efficient as we have to find the number of spanning
-        trees which contain each possible edge in the graph.
+        use Kirchhoff's Tree Matrix Theorem directly via `slogdet`. However,
+        with the 'additive' method, this process is slightly more complex and
+        less computationally efficient as we have to find the number of
+        spanning trees which contain each possible edge in the graph.
 
         Parameters
         ----------
@@ -990,38 +996,40 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
         Returns
         -------
         float
-            The sum of either the multiplicative or additive weight for all
-            spanning trees in the graph.
+            The log of the sum of either the multiplicative or additive weight
+            for all spanning trees in the graph, or `-math.inf` if zero.
         """
         if multiplicative:
-            return number_of_spanning_trees(G, weight=nst_weight)
+            return _log_number_of_spanning_trees(G, weight=nst_weight)
         else:
             if G.number_of_nodes() < 2 or not nx.is_connected(G):
-                return 0
+                return -math.inf
             # There are two cases for the total spanning tree additive weight.
             # 1. There is one edge in the graph. Then the only spanning tree is
             #    that edge itself, which will have a total weight of that edge
             #    itself.
             if G.number_of_edges() == 1:
-                if weight is None:
-                    return 1
-                _, _, d = next(iter(G.edges(data=True)))
-                return d.get("weight", 1)
+                u, v, d = next(iter(G.edges(data=True)))
+                if u == v:
+                    return -math.inf
+                w = 1.0 if weight is None else d.get("weight", 1.0)
+                return math.log(w) if w > 0.0 else -math.inf
             # 2. There are two or more edges in the graph. Then, we find the
             #    total weight of the spanning trees using the formula in the
             #    reference paper: take the weight of each edge and multiply it by
             #    the number of spanning trees which include that edge. This
             #    can be accomplished by contracting the edge and finding the
             #    multiplicative total spanning tree weight if the weight of each edge
-            #    is assumed to be 1, which is conveniently built into networkx already,
-            #    by calling number_of_spanning_trees with weight=None.
+            #    is assumed to be 1.
             else:
-                total = 0
+                terms = []
                 for u, v, d in G.edges(data=True):
                     if u == v:
                         continue
-                    w = 1 if weight is None else d.get("weight", 1)
-                    total += w * number_of_spanning_trees(
+                    w = 1.0 if weight is None else d.get("weight", 1.0)
+                    if w <= 0.0:
+                        continue
+                    log_tau = _log_number_of_spanning_trees(
                         nx.contracted_edge(
                             G,
                             edge=(u, v),
@@ -1030,7 +1038,11 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
                         ),
                         weight=None,
                     )
-                return total
+                    if math.isfinite(log_tau):
+                        terms.append(math.log(w) + log_tau)
+                if not terms:
+                    return -math.inf
+                return _logsumexp(terms)
 
     if G.number_of_nodes() < 2:
         # no edges in the spanning tree
@@ -1094,10 +1106,10 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
 
     U = set()
     rejected_edges = set()
-    st_cached_value = 0
+    selected_log_weights = []
 
     _, initial_G = prepare_graph()
-    if spanning_tree_total_weight(initial_G) <= 0:
+    if not math.isfinite(log_spanning_tree_total_weight(initial_G)):
         raise ValueError("Total spanning tree weight must be positive.")
 
     seed.shuffle(shuffled_edges)
@@ -1106,7 +1118,7 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
         u, v = edge[0], edge[1]
         e_weight = edge_weight_map[edge]
         node_map, prepared_G = prepare_graph()
-        G_total_tree_weight = spanning_tree_total_weight(prepared_G)
+        log_G_total_tree_weight = log_spanning_tree_total_weight(prepared_G)
         # Add the edge to U so that we can compute the total tree weight
         # assuming we include that edge.
         # If u and v are already in the same contracted component, this edge
@@ -1120,18 +1132,47 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
                 self_loops=False,
                 store_contraction_as=None,
             )
-            G_e_total_tree_weight = spanning_tree_total_weight(prepared_G_e)
+            log_G_e_total_tree_weight = log_spanning_tree_total_weight(prepared_G_e)
             if multiplicative:
-                threshold = e_weight * G_e_total_tree_weight / G_total_tree_weight
+                if not math.isfinite(log_G_e_total_tree_weight):
+                    threshold = 0.0
+                else:
+                    log_ratio = (
+                        math.log(e_weight)
+                        + log_G_e_total_tree_weight
+                        - log_G_total_tree_weight
+                    )
+                    threshold = 1.0 if log_ratio >= 0.0 else math.exp(log_ratio)
             else:
-                numerator = (st_cached_value + e_weight) * number_of_spanning_trees(
-                    prepared_G_e, weight=None
-                ) + G_e_total_tree_weight
-                denominator = (
-                    st_cached_value * number_of_spanning_trees(prepared_G, weight=None)
-                    + G_total_tree_weight
-                )
-                threshold = numerator / denominator
+                num_terms = []
+                log_tau_e = _log_number_of_spanning_trees(prepared_G_e, weight=None)
+                if math.isfinite(log_tau_e):
+                    c_terms = (
+                        selected_log_weights + [math.log(e_weight)]
+                        if e_weight > 0.0
+                        else selected_log_weights
+                    )
+                    if c_terms:
+                        num_terms.append(_logsumexp(c_terms) + log_tau_e)
+                if math.isfinite(log_G_e_total_tree_weight):
+                    num_terms.append(log_G_e_total_tree_weight)
+
+                if not num_terms:
+                    threshold = 0.0
+                else:
+                    den_terms = []
+                    if selected_log_weights:
+                        log_tau_g = _log_number_of_spanning_trees(
+                            prepared_G, weight=None
+                        )
+                        if math.isfinite(log_tau_g):
+                            den_terms.append(
+                                _logsumexp(selected_log_weights) + log_tau_g
+                            )
+                    if math.isfinite(log_G_total_tree_weight):
+                        den_terms.append(log_G_total_tree_weight)
+                    log_ratio = _logsumexp(num_terms) - _logsumexp(den_terms)
+                    threshold = 1.0 if log_ratio >= 0.0 else math.exp(log_ratio)
         else:
             threshold = 0.0
         z = seed.uniform(0.0, 1.0)
@@ -1140,7 +1181,8 @@ def random_spanning_tree(G, weight=None, *, multiplicative=True, seed=None):
             rejected_edges.add(edge)
         else:
             # Add the edge to U since we picked it.
-            st_cached_value += e_weight
+            if e_weight > 0.0:
+                selected_log_weights.append(math.log(e_weight))
             U.add(edge)
         # If we decide to keep an edge, it may complete the spanning tree.
         if len(U) == G.number_of_nodes() - 1:
@@ -1374,6 +1416,88 @@ class SpanningTreeIterator:
                 del d[partition_key]
 
 
+def _reduced_laplacian(G, *, root=None, weight=None, scale_exp=0):
+    """Build the float64 reduced Laplacian excluding self-loops."""
+    import numpy as np
+
+    n = len(G)
+    if n <= 1:
+        return np.empty((0, 0), dtype=float)
+
+    directed = G.is_directed()
+    if directed:
+        nodelist = [root] + [node for node in G if node != root]
+    else:
+        nodelist = list(G)
+
+    index = {node: i for i, node in enumerate(nodelist)}
+    A = np.zeros((n, n), dtype=float)
+    edges = (
+        ((u, v, 1.0) for u, v in G.edges())
+        if weight is None
+        else G.edges(data=weight, default=1.0)
+    )
+    if directed:
+        for u, v, wt in edges:
+            if u != v:
+                w = float(wt)
+                if scale_exp:
+                    w = math.ldexp(w, -scale_exp)
+                A[index[u], index[v]] += w
+        deg = A.sum(axis=0)
+    else:
+        for u, v, wt in edges:
+            if u != v:
+                w = float(wt)
+                if scale_exp:
+                    w = math.ldexp(w, -scale_exp)
+                iu = index[u]
+                iv = index[v]
+                A[iu, iv] += w
+                A[iv, iu] += w
+        deg = A.sum(axis=1)
+    L = -A
+    np.fill_diagonal(L, deg)
+    return L[1:, 1:]
+
+
+def _log_number_of_spanning_trees(G, *, weight=None):
+    """Return log of the weighted spanning tree count for undirected G with non-negative weights."""
+    import numpy as np
+
+    n = len(G)
+    if n == 0:
+        return -math.inf
+    if n == 1:
+        return 0.0
+    if not nx.is_connected(G):
+        return -math.inf
+
+    scale_exp = 0
+    if weight is not None:
+        max_w = 0.0
+        m = 0
+        for u, v, wt in G.edges(data=weight, default=1.0):
+            if u != v:
+                m += 1
+                if wt > max_w:
+                    max_w = wt
+        if max_w == 0.0:
+            return -math.inf
+        _, max_exp = math.frexp(max_w)
+        headroom = m.bit_length() + 4
+        if max_exp + headroom > 1020:
+            scale_exp = max_exp + headroom - 1020
+        elif max_exp < -900:
+            scale_exp = max_exp
+
+    L_red = _reduced_laplacian(G, weight=weight, scale_exp=scale_exp)
+    sign, logdet = np.linalg.slogdet(L_red)
+    if sign <= 0 or not math.isfinite(logdet):
+        return -math.inf
+    return float(logdet) + (n - 1) * scale_exp * math.log(2.0)
+
+
 @nx._dispatchable(edge_attrs="weight")
 def number_of_spanning_trees(G, *, root=None, weight=None):
     """Returns the number of spanning trees in `G`.
@@ -1487,8 +1611,7 @@ def number_of_spanning_trees(G, *, root=None, weight=None):
     if not nx.is_directed(G):
         if not nx.is_connected(G):
             return 0
-        G_laplacian = nx.laplacian_matrix(G, weight=weight).toarray()
-        return float(np.linalg.det(G_laplacian[1:, 1:]))
+        return float(np.linalg.det(_reduced_laplacian(G, weight=weight)))
 
     # directed G
     if root is None:
@@ -1498,11 +1621,4 @@ def number_of_spanning_trees(G, *, root=None, weight=None):
     if not nx.is_weakly_connected(G):
         return 0
 
-    # Compute directed Laplacian matrix
-    nodelist = [root] + [n for n in G if n != root]
-    A = nx.adjacency_matrix(G, nodelist=nodelist, weight=weight)
-    D = np.diag(A.sum(axis=0))
-    G_laplacian = D - A
-
-    # Compute number of spanning trees
-    return float(np.linalg.det(G_laplacian[1:, 1:]))
+    return float(np.linalg.det(_reduced_laplacian(G, root=root, weight=weight)))
