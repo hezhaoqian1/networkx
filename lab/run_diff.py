@@ -29,6 +29,14 @@ from lab.oracles import (
     check_shortest_paths,
     format_graph_spec,
 )
+from lab.suite_centrality_link import (
+    check_centrality_link,
+    generate_centrality_link_cases,
+)
+from lab.suite_dist_comm_cycles import (
+    check_dist_cluster_comm,
+    generate_dist_cluster_comm_cases,
+)
 
 CaseGenerator = Callable[[int, int], list[GraphCase]]
 CaseChecker = Callable[[GraphCase], list[OracleDiscrepancy]]
@@ -41,6 +49,11 @@ SUITES: dict[str, tuple[CaseGenerator, CaseChecker]] = {
     "components_topo": (generate_components_topo_cases, check_components_topo),
     "min_cost_flow": (generate_min_cost_flow_cases, check_min_cost_flow),
     "connectivity_cuts": (generate_connectivity_cuts_cases, check_connectivity_cuts),
+    "centrality_link": (generate_centrality_link_cases, check_centrality_link),
+    "dist_cluster_comm_cycles": (
+        generate_dist_cluster_comm_cases,
+        check_dist_cluster_comm,
+    ),
 }
 
 
@@ -185,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         total_failures += len(res.discrepancies)
         status = "PASS" if not res.discrepancies else f"FAIL ({len(res.discrepancies)})"
         print(
-            f"[{suite_name:18s}] {status:10s} "
+            f"[{suite_name:24s}] {status:10s} "
             f"cases={res.cases_run:<5d} seed={res.seed} time={res.elapsed_s:.3f}s"
         )
         for disc in res.discrepancies:
