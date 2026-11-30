@@ -142,6 +142,24 @@ class TestTreewidthMinDegree:
         G = nx.Graph([(0, "a")])
         treewidth_min_degree(G)
 
+    def test_selfloops(self):
+        P = nx.path_graph(20)
+        P.add_edges_from([(u, u) for u in P])
+        tw, decomp = treewidth_min_degree(P)
+        assert tw == 1
+        is_tree_decomp(P, decomp)
+
+        S = nx.star_graph(10)
+        S.add_edges_from([(u, u) for u in range(1, 11)])
+        tw, decomp = treewidth_min_degree(S)
+        assert tw == 1
+        is_tree_decomp(S, decomp)
+
+        single = nx.Graph([(0, 0)])
+        tw, decomp = treewidth_min_degree(single)
+        assert tw == 0
+        is_tree_decomp(single, decomp)
+
     def test_heuristic_first_steps(self):
         """Test first steps of min_degree heuristic"""
         graph = {

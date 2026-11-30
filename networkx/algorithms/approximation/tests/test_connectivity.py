@@ -130,6 +130,85 @@ def test_directed_node_connectivity():
     assert 2 == approx.node_connectivity(D, 1, 4)
 
 
+def test_directed_complete_node_connectivity():
+    G = nx.complete_graph(5, create_using=nx.DiGraph)
+    assert approx.node_connectivity(G) == 4
+
+
+def test_directed_weakly_connected_sink_or_source():
+    # Sink node 2 has in-degree 2, out-degree 0, and its neighbors {0, 1}
+    # are mutually adjacent; raw G.degree(2) == 2 previously masked K == 0.
+    sink_graph = nx.DiGraph([(0, 1), (1, 0), (0, 2), (1, 2)])
+    assert approx.node_connectivity(sink_graph) == 0
+
+    source_graph = nx.DiGraph([(0, 1), (1, 0), (2, 0), (2, 1)])
+    assert approx.node_connectivity(source_graph) == 0
+
+
+def test_directed_asymmetric_strongly_connected():
+    # Two bidirectional K_3 cliques joined by 2 forward edges (1->3, 2->4)
+    # and only 1 return edge (5->1). Every node has min(in_deg, out_deg) >= 2,
+    # node 0 has local connectivity 2 to {3, 4, 5}, but only 1 from {3, 4, 5}.
+    G = nx.DiGraph()
+    G.add_edges_from(nx.complete_graph(3, create_using=nx.DiGraph).edges())
+    G.add_edges_from(
+        (u + 3, v + 3) for u, v in nx.complete_graph(3, create_using=nx.DiGraph).edges()
+    )
+    G.add_edges_from([(1, 3), (2, 4), (5, 1)])
+    assert nx.node_connectivity(G) == 1
+    assert approx.node_connectivity(G) == 1
+
+
+def test_node_connectivity_selfloops():
+    G = nx.complete_graph(3)
+    G.add_edges_from([(u, u) for u in G])
+    assert approx.node_connectivity(G) == 2
+
+    D = nx.complete_graph(3, create_using=nx.DiGraph)
+    D.add_edges_from([(u, u) for u in D])
+    assert approx.node_connectivity(D) == 2
+
+    S = nx.Graph([(0, 0)])
+    assert approx.node_connectivity(S) == 0
+
+
+def test_node_connectivity_multigraph():
+    MG = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+    assert approx.node_connectivity(MG) == 1
+
+    MD = nx.MultiDiGraph([(0, 1), (0, 1), (1, 0), (1, 0)])
+    assert approx.node_connectivity(MD) == 1
+
+    MG_k3 = nx.MultiGraph(nx.complete_graph(3))
+    MG_k3.add_edges_from([(0, 1), (1, 2), (0, 0)])
+    assert approx.node_connectivity(MG_k3) == 2
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_node_connectivity_lower_bound_random(graph_cls):
+    import random
+
+    rng = random.Random(42)
+    directed = graph_cls.is_directed(graph_cls())
+    multigraph = graph_cls.is_multigraph(graph_cls())
+    for seed in range(25):
+        base = nx.gnp_random_graph(8, 0.4, seed=seed, directed=directed)
+        G = graph_cls(base)
+        # Inject self-loops and parallel edges to exercise degree/neighbor handling
+        for u in G:
+            if rng.random() < 0.3:
+                G.add_edge(u, u)
+        if multigraph:
+            for u, v in list(G.edges()):
+                if rng.random() < 0.4:
+                    G.add_edge(u, v)
+        approx_k = approx.node_connectivity(G)
+        exact_k = nx.node_connectivity(G)
+        assert 0 <= approx_k <= exact_k
+
+
 class TestAllPairsNodeConnectivityApprox:
     @classmethod
     def setup_class(cls):

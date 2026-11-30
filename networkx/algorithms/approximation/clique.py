@@ -165,6 +165,8 @@ def clique_removal(G):
         Approximating maximum independent sets by excluding subgraphs.
         BIT Numerical Mathematics, 32(2), 180–196. Springer.
     """
+    if not G:
+        return set(), []
     graph = G.copy()
     c_i, i_i = ramsey.ramsey_R2(graph)
     cliques = [c_i]
@@ -241,19 +243,19 @@ def large_clique_size(G):
         Functions for finding the exact maximum clique in a graph.
 
     """
-    degrees = G.degree
+    degrees = {u: len(G[u]) - (u in G[u]) for u in G}
 
     def _clique_heuristic(G, U, size, best_size):
         if not U:
             return max(best_size, size)
-        u = max(U, key=degrees)
+        u = max(U, key=degrees.__getitem__)
         U.remove(u)
-        N_prime = {v for v in G[u] if degrees[v] >= best_size}
+        N_prime = {v for v in G[u] if v != u and degrees[v] >= best_size}
         return _clique_heuristic(G, U & N_prime, size + 1, best_size)
 
     best_size = 0
     nodes = (u for u in G if degrees[u] >= best_size)
     for u in nodes:
-        neighbors = {v for v in G[u] if degrees[v] >= best_size}
+        neighbors = {v for v in G[u] if v != u and degrees[v] >= best_size}
         best_size = _clique_heuristic(G, neighbors, 1, best_size)
     return best_size

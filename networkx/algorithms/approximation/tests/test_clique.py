@@ -38,6 +38,10 @@ class TestCliqueRemoval:
 
     """
 
+    def test_empty_graph(self):
+        G = nx.Graph()
+        assert clique_removal(G) == (set(), [])
+
     def test_trivial_graph(self):
         G = nx.trivial_graph()
         independent_set, cliques = clique_removal(G)
@@ -104,6 +108,20 @@ def test_large_clique_size():
     assert large_clique_size(G) == 8
     G.remove_edge(2, 3)
     assert large_clique_size(G) == 7
+
+
+def test_large_clique_size_selfloops():
+    assert large_clique_size(nx.Graph()) == 0
+    assert large_clique_size(nx.Graph([(0, 0)])) == 1
+    assert large_clique_size(nx.Graph([(0, 0), (0, 1)])) == 2
+
+    P5 = nx.path_graph(5)
+    P5.add_edges_from([(u, u) for u in P5])
+    assert large_clique_size(P5) == 2
+
+    K5 = nx.complete_graph(5)
+    K5.add_edges_from([(u, u) for u in K5])
+    assert large_clique_size(K5) == 5
 
 
 def test_independent_set():

@@ -185,32 +185,55 @@ def node_connectivity(G, s=None, t=None):
 
     # Global node connectivity
     if G.is_directed():
-        connected_func = nx.is_weakly_connected
+        if not nx.is_weakly_connected(G):
+            return 0
         iter_func = itertools.permutations
 
         def neighbors(v):
             return itertools.chain(G.predecessors(v), G.successors(v))
 
+        # Isolating a node only requires removing all its predecessors or all
+        # its successors, so the bound is the smaller of the two.
+        def degree(v):
+            return min(len(G.pred[v].keys() - {v}), len(G.succ[v].keys() - {v}))
+
+        def ordered_pairs(v, w):
+            return ((v, w), (w, v))
+
     else:
-        connected_func = nx.is_connected
+        if not nx.is_connected(G):
+            return 0
         iter_func = itertools.combinations
         neighbors = G.neighbors
 
-    if not connected_func(G):
-        return 0
+        def degree(v):
+            return len(G[v].keys() - {v})
 
-    # Choose a node with minimum degree
-    v, minimum_degree = min(G.degree(), key=itemgetter(1))
-    # Node connectivity is bounded by minimum degree
-    K = minimum_degree
+        def ordered_pairs(v, w):
+            return ((v, w),)
+
+    # Choose a node with minimum simple degree. Node connectivity is bounded by
+    # the number of distinct neighbors (parallel edges and self-loops do not
+    # add connectivity).
+    v, K = min(((n, degree(n)) for n in G), key=itemgetter(1))
+    if K == 0:
+        return 0
+    # Neighbors of v, excluding v itself if it has a self-loop. For digraphs
+    # this deduplicates nodes that are both predecessors and successors.
+    v_nbrs = set(neighbors(v)) - {v}
     # compute local node connectivity with all non-neighbors nodes
     # and store the minimum
-    for w in set(G) - set(neighbors(v)) - {v}:
-        K = min(K, local_node_connectivity(G, v, w, cutoff=K))
+    for w in set(G) - v_nbrs - {v}:
+        for src, dst in ordered_pairs(v, w):
+            K = min(K, local_node_connectivity(G, src, dst, cutoff=K))
+            if K == 0:
+                return 0
     # Same for non adjacent pairs of neighbors of v
-    for x, y in iter_func(neighbors(v), 2):
-        if y not in G[x] and x != y:
+    for x, y in iter_func(v_nbrs, 2):
+        if y not in G[x]:
             K = min(K, local_node_connectivity(G, x, y, cutoff=K))
+            if K == 0:
+                return 0
     return K
 
 

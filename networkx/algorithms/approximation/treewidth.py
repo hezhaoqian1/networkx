@@ -103,9 +103,9 @@ class MinDegreeHeuristic:
         self._degreeq = []  # a heapq with 3-tuples (degree,unique_id,node)
         self.count = itertools.count()
 
-        # build heap with initial degrees
+        # build heap with initial degrees (ignoring self-loops)
         for n in graph:
-            self._degreeq.append((len(graph[n]), next(self.count), n))
+            self._degreeq.append((len(graph[n]) - (n in graph[n]), next(self.count), n))
         heapify(self._degreeq)
 
     def best_node(self, graph):

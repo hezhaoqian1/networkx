@@ -3,7 +3,11 @@ import pytest
 
 import networkx as nx
 from networkx.algorithms.approximation import k_components
-from networkx.algorithms.approximation.kcomponents import _AntiGraph, _same
+from networkx.algorithms.approximation.kcomponents import (
+    _AntiGraph,
+    _cliques_heuristic,
+    _same,
+)
 
 
 def build_k_number_dict(k_components):
@@ -256,6 +260,97 @@ def test_directed():
     with pytest.raises(nx.NetworkXNotImplemented):
         G = nx.gnp_random_graph(10, 0.4, directed=True)
         kc = k_components(G)
+
+
+def test_empty_graph():
+    assert k_components(nx.Graph()) == {}
+
+
+def test_selfloops():
+    G = nx.complete_graph(5)
+    G.add_edges_from([(0, 0), (1, 1)])
+    expected = {k: sorted(sorted(c) for c in v) for k, v in nx.k_components(G).items()}
+    result = {k: sorted(sorted(c) for c in v) for k, v in k_components(G).items()}
+    assert result == expected
+    # Input graph must not be mutated
+    assert G.has_edge(0, 0) and G.has_edge(1, 1)
+
+    single = nx.Graph([(0, 0)])
+    assert k_components(single) == {}
+
+
+def test_multigraph():
+    MG = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+    assert dict(k_components(MG)) == {1: [{0, 1}]}
+
+    MK4 = nx.MultiGraph(nx.complete_graph(4))
+    MK4.add_edges_from([(0, 1), (0, 1), (2, 2)])
+    expected = {
+        k: sorted(sorted(c) for c in v) for k, v in nx.k_components(MK4).items()
+    }
+    result = {k: sorted(sorted(c) for c in v) for k, v in k_components(MK4).items()}
+    assert result == expected
+
+
+def test_cliques_heuristic_recomputes_core_number():
+    # K_4 ({0..3}) + bridge node 4 + K_6 ({5..10}): in auxiliary graph H,
+    # node 4 has core number 3 (adjacent to 0, 1, 5), so SH at c_value=3
+    # contains {0, 1, 2, 3, 4} where node 4 has min_deg=2. After removing
+    # node 4, SH becomes a K_4 clique; stale sh_cnumber previously caused a
+    # second iteration that annihilated K_4.
+    G = nx.Graph()
+    G.add_edges_from(nx.complete_graph(4).edges())
+    G.add_edges_from((u + 5, v + 5) for u, v in nx.complete_graph(6).edges())
+    G.add_edges_from([(4, 0), (4, 1), (4, 2)])
+
+    dense_edges = (
+        set(nx.complete_graph(4).edges())
+        | {(u + 5, v + 5) for u, v in nx.complete_graph(6).edges()}
+        | {(4, 0), (4, 1), (4, 5)}
+    )
+    H = _AntiGraph()
+    H.add_nodes_from(range(11))
+    for u in range(11):
+        for v in range(u + 1, 11):
+            if (u, v) not in dense_edges and (v, u) not in dense_edges:
+                H.add_edge(u, v)
+
+    cliques = [set(g) for g in _cliques_heuristic(G, H, 3, 0.95)]
+    assert {0, 1, 2, 3} in cliques
+    assert {5, 6, 7, 8, 9, 10} in cliques
+
+    # Also verify empty SH after min_deg removal does not raise ValueError
+    K4 = nx.complete_graph(4)
+    H_c4 = _AntiGraph()
+    H_c4.add_nodes_from(range(4))
+    H_c4.add_edges_from([(0, 2), (1, 3)])
+    assert list(_cliques_heuristic(K4, H_c4, 3, 0.95)) == []
+
+
+def test_k_components_preserves_lower_k_component_with_bridge():
+    # End-to-end regression test: K_6 ({0..5}) + K_4 ({6..9}) + connector nodes
+    # {10, 11, 12}; stale sh_cnumber previously dropped 3-component {6..10}.
+    G = nx.Graph()
+    G.add_edges_from(nx.complete_graph(6).edges())
+    G.add_edges_from((u + 6, v + 6) for u, v in nx.complete_graph(4).edges())
+    G.add_edges_from(
+        [
+            (10, 0),
+            (10, 7),
+            (10, 8),
+            (10, 9),
+            (10, 12),
+            (11, 4),
+            (11, 6),
+            (11, 10),
+            (12, 0),
+            (12, 6),
+            (12, 11),
+        ]
+    )
+    result = {k: sorted(sorted(c) for c in v) for k, v in k_components(G).items()}
+    expected = {k: sorted(sorted(c) for c in v) for k, v in nx.k_components(G).items()}
+    assert result == expected
 
 
 def test_same():

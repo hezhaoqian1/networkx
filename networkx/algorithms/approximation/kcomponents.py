@@ -101,6 +101,9 @@ def k_components(G, min_density=0.95):
             https://doi.org/10.2307/3088904
 
     """
+    if G.is_multigraph() or nx.number_of_selfloops(G) > 0:
+        G = nx.Graph(G)
+        G.remove_edges_from(list(nx.selfloop_edges(G)))
     # Dictionary with connectivity level (k) as keys and a list of
     # sets of nodes that form a k-component as values
     k_components = defaultdict(list)
@@ -126,7 +129,7 @@ def k_components(G, min_density=0.95):
     # There is no k-component of k > maximum core number
     # \kappa(G) <= \lambda(G) <= \delta(G)
     g_cnumber = core_number(G)
-    max_core = max(g_cnumber.values())
+    max_core = max(g_cnumber.values(), default=0)
     for k in range(3, max_core + 1):
         C = k_core(G, k, core_number=g_cnumber)
         for nodes in biconnected_components(C):
@@ -177,10 +180,12 @@ def _cliques_heuristic(G, H, k, min_density):
             SH = H.subgraph(SG).copy()
             if len(SH) <= k:
                 break
-            sh_cnumber = nx.core_number(SH)
             sh_deg = dict(SH.degree())
             min_deg = min(sh_deg.values())
             SH.remove_nodes_from(n for n, d in sh_deg.items() if d == min_deg)
+            if len(SH) <= k:
+                break
+            sh_cnumber = nx.core_number(SH)
             SG = nx.k_core(G.subgraph(SH), k)
         else:
             yield SG
