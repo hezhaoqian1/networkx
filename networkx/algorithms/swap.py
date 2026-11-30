@@ -198,9 +198,23 @@ def double_edge_swap(G, nswap=1, max_tries=100, seed=None):
     n = 0
     swapcount = 0
     keys, degrees = zip(*G.degree())  # keys, degree
+    if sum(d > 0 for d in degrees) < 2:
+        if nswap > 0:
+            e = (
+                f"Maximum number of swap attempts ({max_tries}) exceeded "
+                f"before desired swaps achieved ({nswap})."
+            )
+            raise nx.NetworkXAlgorithmError(e)
+        return G
     cdf = nx.utils.cumulative_distribution(degrees)  # cdf of degree
     discrete_sequence = nx.utils.discrete_sequence
     while swapcount < nswap:
+        if n >= max_tries:
+            e = (
+                f"Maximum number of swap attempts ({n}) exceeded "
+                f"before desired swaps achieved ({nswap})."
+            )
+            raise nx.NetworkXAlgorithmError(e)
         #        if random.random() < 0.5: continue # trick to avoid periodicities?
         # pick two random edges without creating edge list
         # choose source node indices from discrete distribution
@@ -214,6 +228,7 @@ def double_edge_swap(G, nswap=1, max_tries=100, seed=None):
         y = seed.choice(list(G[x]))
         if v == y:
             continue  # same target, skip
+        n += 1
         # don't create parallel edges
         if (x not in G[u]) and (y not in G[v]) and (multigraph or u != v or x != y):
             G.add_edge(u, x)
@@ -221,13 +236,6 @@ def double_edge_swap(G, nswap=1, max_tries=100, seed=None):
             G.remove_edge(u, v)
             G.remove_edge(x, y)
             swapcount += 1
-        if n >= max_tries:
-            e = (
-                f"Maximum number of swap attempts ({n}) exceeded "
-                f"before desired swaps achieved ({nswap})."
-            )
-            raise nx.NetworkXAlgorithmError(e)
-        n += 1
     return G
 
 

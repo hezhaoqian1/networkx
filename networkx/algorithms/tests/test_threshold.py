@@ -3,6 +3,8 @@ Threshold Graphs
 ================
 """
 
+import itertools
+
 import pytest
 
 import networkx as nx
@@ -268,3 +270,84 @@ class TestGeneratorThreshold:
         )
         MG = nxt.threshold_graph(cs, create_using=nx.MultiGraph())
         assert sorted(MG.edges()) == sorted(G.edges())
+
+
+def test_find_creation_sequence_and_threshold_graph_self_loops():
+    G = nx.star_graph(4)
+    G.add_edge(0, 0)
+    cs = nxt.find_creation_sequence(G)
+    assert len(cs) == 5
+    T = nxt.find_threshold_graph(G)
+    assert nxt.is_threshold_graph(T)
+    assert set(T) == set(G)
+    assert T.number_of_edges() == 4
+    assert nx.number_of_selfloops(T) == 0
+
+    G_loops = nx.Graph([(0, 0), (1, 1)])
+    T_loops = nxt.find_threshold_graph(G_loops)
+    assert set(T_loops) == {0, 1}
+    assert T_loops.number_of_edges() == 0
+    assert nxt.is_threshold_graph(T_loops)
+
+
+def test_empty_and_single_node_threshold_routines():
+    T = nxt.find_threshold_graph(nx.Graph())
+    assert len(T) == 0
+    assert T.number_of_edges() == 0
+
+    T2 = nxt.threshold_graph([])
+    assert len(T2) == 0
+    assert T2.number_of_edges() == 0
+
+    with pytest.raises(nx.NetworkXError):
+        nxt.threshold_graph([], create_using=nx.DiGraph())
+
+    assert nxt.weights_to_creation_sequence([1]) == ["d"]
+    assert nxt.weights_to_creation_sequence([0], threshold=1) == ["d"]
+    assert nxt.weights_to_creation_sequence([1], with_labels=True) == [(0, "d")]
+    assert nxt.weights_to_creation_sequence({"a": 1}, with_labels=True) == [("a", "d")]
+    assert nxt.weights_to_creation_sequence([1], compact=True) == [1]
+    assert nxt.weights_to_creation_sequence([]) == []
+
+
+def test_mixed_type_node_labels():
+    G = nx.Graph([(0, "a")])
+    cs = nxt.find_creation_sequence(G)
+    assert len(cs) == 2
+    T = nxt.find_threshold_graph(G)
+    assert set(T) == {0, "a"}
+    assert T.has_edge(0, "a")
+
+    cs_deg = nxt.creation_sequence({0: 1, "a": 1}, with_labels=True)
+    assert {v for v, _ in cs_deg} == {0, "a"}
+    assert nxt.threshold_graph(cs_deg).has_edge(0, "a")
+
+    cs_w = nxt.weights_to_creation_sequence({0: 1, "a": 1}, with_labels=True)
+    assert {v for v, _ in cs_w} == {0, "a"}
+    assert [t for _, t in cs_w] == ["d", "d"]
+
+
+def test_is_threshold_graph_rejects_loops_parallel_and_directed():
+    assert not nxt.is_threshold_graph(nx.Graph([(0, 0), (1, 1), (2, 2)]))
+    assert not nxt.is_threshold_graph(nx.Graph([(0, 0), (1, 2)]))
+    assert not nxt.is_threshold_graph(nx.MultiGraph([(0, 1), (0, 1), (0, 2), (2, 3)]))
+    assert nxt.is_threshold_graph(nx.MultiGraph([(0, 1), (0, 2)]))
+    assert not nxt.is_threshold_graph(nx.DiGraph([(0, 1), (1, 0), (1, 2), (2, 3)]))
+    assert not nxt.is_threshold_graph(nx.DiGraph([(0, 1)]))
+    assert not nxt.is_threshold_graph(nx.DiGraph())
+    assert nxt.is_threshold_graph(nx.Graph())
+
+
+def test_shortest_path_length_trailing_isolated_and_exhaustive():
+    assert nxt.shortest_path_length(["d", "d", "i"], 2) == [-1, -1, 0]
+    assert nxt.shortest_path_length(["d", "i", "i"], 0) == [0, -1, -1]
+    assert nxt.shortest_path_length(["d", "i", "i"], 1) == [-1, 0, -1]
+    assert nxt.shortest_path_length(["d"], 0) == [0]
+
+    for n in range(1, 8):
+        for cs in itertools.product(("d", "i"), repeat=n):
+            G = nxt.threshold_graph(list(cs))
+            for i in range(n):
+                expected_map = nx.single_source_shortest_path_length(G, i)
+                expected = [expected_map.get(j, -1) for j in range(n)]
+                assert nxt.shortest_path_length(list(cs), i) == expected

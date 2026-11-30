@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 
 import networkx as nx
@@ -449,3 +451,44 @@ def test_mixed_type_union():
     pytest.raises(nx.NetworkXError, nx.difference, G, H)
     pytest.raises(nx.NetworkXError, nx.symmetric_difference, G, H)
     pytest.raises(nx.NetworkXError, nx.compose, G, H)
+
+
+def test_mixed_directed_difference_and_symmetric_difference():
+    G = nx.Graph([(0, 1)])
+    H = nx.DiGraph([(1, 0)])
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.difference(G, H)
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.difference(H, G)
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.symmetric_difference(G, H)
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.symmetric_difference(H, G)
+
+    MG = nx.MultiGraph([(0, 1)])
+    MDH = nx.MultiDiGraph([(1, 0)])
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.difference(MG, MDH)
+    with pytest.raises(nx.NetworkXError, match="directed or undirected"):
+        nx.symmetric_difference(MG, MDH)
+
+
+def test_full_join_rename_variants():
+    G = nx.Graph([(0, 1)])
+    H = nx.Graph([(2, 3)])
+
+    U_empty = nx.full_join(G, H, rename=())
+    assert set(U_empty) == {0, 1, 2, 3}
+    assert U_empty.number_of_edges() == 6
+
+    U_one = nx.full_join(G, H, rename=("G-",))
+    assert set(U_one) == {"G-0", "G-1", 2, 3}
+    assert U_one.number_of_edges() == 6
+
+    U_gen = nx.full_join(G, H, rename=(p for p in ("G-", "H-")))
+    assert set(U_gen) == {"G-0", "G-1", "H-2", "H-3"}
+    assert U_gen.number_of_edges() == 6
+
+    U_inf = nx.full_join(G, H, rename=itertools.count())
+    assert set(U_inf) == {"00", "01", "12", "13"}
+    assert U_inf.number_of_edges() == 6

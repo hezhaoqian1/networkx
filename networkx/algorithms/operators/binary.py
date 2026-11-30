@@ -2,6 +2,8 @@
 Operations on graphs including union, intersection, difference.
 """
 
+from itertools import chain, islice, repeat
+
 import networkx as nx
 
 __all__ = [
@@ -217,8 +219,10 @@ def difference(G, H):
     EdgeView([(0, 2), (1, 3)])
     """
     # create new graph
-    if not G.is_multigraph() == H.is_multigraph():
+    if G.is_multigraph() != H.is_multigraph():
         raise nx.NetworkXError("G and H must both be graphs or multigraphs.")
+    if G.is_directed() != H.is_directed():
+        raise nx.NetworkXError("G and H must both be directed or undirected.")
     R = nx.create_empty_copy(G, with_data=False)
 
     if set(G) != set(H):
@@ -265,8 +269,10 @@ def symmetric_difference(G, H):
     EdgeView([(0, 2), (0, 3), (1, 3)])
     """
     # create new graph
-    if not G.is_multigraph() == H.is_multigraph():
+    if G.is_multigraph() != H.is_multigraph():
         raise nx.NetworkXError("G and H must both be graphs or multigraphs.")
+    if G.is_directed() != H.is_directed():
+        raise nx.NetworkXError("G and H must both be directed or undirected.")
     R = nx.create_empty_copy(G, with_data=False)
 
     if set(G) != set(H):
@@ -443,26 +449,22 @@ def full_join(G, H, rename=(None, None)):
     union
     disjoint_union
     """
-    R = union(G, H, rename)
+    rename_g, rename_h = islice(chain(rename, repeat(None)), 2)
+    R = union(G, H, (rename_g, rename_h))
 
-    def add_prefix(graph, prefix):
-        if prefix is None:
-            return graph
+    G_nodes = (
+        G if rename_g is None else list(dict.fromkeys(f"{rename_g}{n}" for n in G))
+    )
+    H_nodes = (
+        H if rename_h is None else list(dict.fromkeys(f"{rename_h}{n}" for n in H))
+    )
 
-        def label(x):
-            return f"{prefix}{x}"
-
-        return nx.relabel_nodes(graph, label)
-
-    G = add_prefix(G, rename[0])
-    H = add_prefix(H, rename[1])
-
-    for i in G:
-        for j in H:
+    for i in G_nodes:
+        for j in H_nodes:
             R.add_edge(i, j)
     if R.is_directed():
-        for i in H:
-            for j in G:
+        for i in H_nodes:
+            for j in G_nodes:
                 R.add_edge(i, j)
 
     return R

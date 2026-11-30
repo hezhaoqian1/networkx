@@ -161,3 +161,16 @@ def test_numpy_degree_sequence():
     ds = np.array([1.1, 2, 2, 2, 1], dtype=np.float64)
     pytest.raises(nx.NetworkXException, nx.is_graphical, ds, "eg")
     pytest.raises(nx.NetworkXException, nx.is_graphical, ds, "hh")
+
+
+def test_pseudographical_empty():
+    assert nx.is_pseudographical([])
+    assert nx.is_pseudographical(iter([]))
+
+
+def test_digraphical_large_degree_no_oom():
+    assert not nx.is_digraphical([10**12, 0], [0, 10**12])
+    assert not nx.is_digraphical([0, 10**12], [10**12, 0])
+    assert not nx.is_digraphical([10**9, 0], [0, 10**9])
+    assert not nx.is_digraphical([1], [1])
+    assert nx.is_digraphical([], [])

@@ -192,24 +192,47 @@ def dedensify(G, threshold, prefix=None, copy=True):
         G = G.copy()
 
     compressor_nodes = set()
-    for index, (high_degree_nodes, low_degree_nodes) in enumerate(auxiliary.items()):
-        low_degree_node_count = len(low_degree_nodes)
-        high_degree_node_count = len(high_degree_nodes)
-        old_edges = high_degree_node_count * low_degree_node_count
-        new_edges = high_degree_node_count + low_degree_node_count
-        if old_edges <= new_edges:
+    directed = G.is_directed()
+    for high_degree_nodes, low_degree_nodes in auxiliary.items():
+        if directed:
+            remaining_edges = [
+                (u, h)
+                for u in low_degree_nodes
+                for h in high_degree_nodes
+                if G.has_edge(u, h)
+            ]
+            active_low = {u for u, _ in remaining_edges}
+            active_high = {h for _, h in remaining_edges}
+            new_edge_count = len(active_low) + len(active_high)
+        else:
+            remaining_edges = []
+            seen_edges = set()
+            for u in low_degree_nodes:
+                for h in high_degree_nodes:
+                    if G.has_edge(u, h):
+                        edge_key = frozenset((u, h))
+                        if edge_key not in seen_edges:
+                            seen_edges.add(edge_key)
+                            remaining_edges.append((u, h))
+            active_nodes = {u for u, _ in remaining_edges} | {
+                h for _, h in remaining_edges
+            }
+            new_edge_count = len(active_nodes)
+        if len(remaining_edges) <= new_edge_count:
             continue
         compression_node = "".join(str(node) for node in high_degree_nodes)
         if prefix:
             compression_node = str(prefix) + compression_node
-        for node in low_degree_nodes:
-            for high_node in high_degree_nodes:
-                if G.has_edge(node, high_node):
-                    G.remove_edge(node, high_node)
-
-            G.add_edge(node, compression_node)
-        for node in high_degree_nodes:
-            G.add_edge(compression_node, node)
+        for u, h in remaining_edges:
+            G.remove_edge(u, h)
+        if directed:
+            for node in active_low:
+                G.add_edge(node, compression_node)
+            for node in active_high:
+                G.add_edge(compression_node, node)
+        else:
+            for node in active_nodes:
+                G.add_edge(node, compression_node)
         compressor_nodes.add(compression_node)
     return G, compressor_nodes
 
@@ -519,6 +542,8 @@ def snap_aggregation(
        Management of Data (SIGMOD’08), pages 567–580, Vancouver, Canada,
        June 2008.
     """
+    node_attributes = tuple(node_attributes)
+    edge_attributes = tuple(edge_attributes)
     edge_types = {
         edge: tuple(attrs.get(attr) for attr in edge_attributes)
         for edge, attrs in G.edges.items()
@@ -543,7 +568,7 @@ def snap_aggregation(
     eligible_group_id, nbr_info = _snap_eligible_group(
         G, groups, group_lookup, edge_types
     )
-    while eligible_group_id:
+    while eligible_group_id is not None:
         groups = _snap_split(groups, nbr_info, group_lookup, eligible_group_id)
         eligible_group_id, nbr_info = _snap_eligible_group(
             G, groups, group_lookup, edge_types

@@ -640,3 +640,70 @@ class TestSNAPDirectedMulti(AbstractSNAP):
         }
         nx.set_node_attributes(G, supernodes, "group")
         return G
+
+
+def test_snap_aggregation_empty_node_attributes():
+    G = nx.Graph([(0, 1)])
+    G.add_node(2)
+    S = nx.snap_aggregation(G, node_attributes=())
+    groups = {frozenset(d["group"]) for _, d in S.nodes(data=True)}
+    assert groups == {frozenset({0, 1}), frozenset({2})}
+    assert S.number_of_edges() == 1
+
+
+def test_snap_aggregation_iterator_attributes():
+    G = nx.Graph()
+    G.add_node("A", color="Red")
+    G.add_node("B", color="Red")
+    G.add_node("C", color="Blue")
+    G.add_node("D", color="Blue")
+    G.add_edge("A", "C", type="Strong")
+    G.add_edge("B", "D", type="Weak")
+
+    expected = nx.snap_aggregation(
+        G, node_attributes=("color",), edge_attributes=("type",)
+    )
+    actual = nx.snap_aggregation(
+        G,
+        node_attributes=iter(["color"]),
+        edge_attributes=iter(["type"]),
+    )
+    expected_groups = {
+        (frozenset(d["group"]), d["color"]) for _, d in expected.nodes(data=True)
+    }
+    actual_groups = {
+        (frozenset(d["group"]), d["color"]) for _, d in actual.nodes(data=True)
+    }
+    assert actual_groups == expected_groups
+    expected_edge_types = {
+        tuple(sorted(t["type"] for t in d["types"]))
+        for _, _, d in expected.edges(data=True)
+    }
+    actual_edge_types = {
+        tuple(sorted(t["type"] for t in d["types"]))
+        for _, _, d in actual.edges(data=True)
+    }
+    assert actual_edge_types == expected_edge_types
+
+
+def test_dedensify_undirected_no_edge_increase():
+    G = nx.complete_bipartite_graph(3, 3)
+    c_G, c_nodes = nx.dedensify(G, threshold=2)
+    assert len(c_nodes) == 1
+    assert c_G.number_of_edges() == 6
+    assert c_G.number_of_edges() < G.number_of_edges()
+
+    # Partial overlap between two dense neighborhoods in an undirected graph
+    H = nx.Graph()
+    for u in (0, 1, 2):
+        for v in (3, 4, 5):
+            H.add_edge(u, v)
+    for u in (3, 4, 5):
+        for v in (6, 7, 8):
+            H.add_edge(u, v)
+    for v in (6, 7, 8):
+        H.add_edge(9, v)
+    c_H, c_H_nodes = nx.dedensify(H, threshold=2)
+    assert c_H.number_of_edges() < H.number_of_edges()
+    assert len(c_H_nodes) == 2
+    assert c_H.number_of_edges() == 15

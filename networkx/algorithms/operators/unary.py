@@ -1,5 +1,7 @@
 """Unary operations on graphs"""
 
+import itertools
+
 import networkx as nx
 
 __all__ = ["complement", "reverse"]
@@ -35,9 +37,18 @@ def complement(G):
     """
     R = G.__class__()
     R.add_nodes_from(G)
-    R.add_edges_from(
-        ((n, n2) for n, nbrs in G.adjacency() for n2 in G if n2 not in nbrs if n != n2)
-    )
+    if G.is_directed():
+        R.add_edges_from(
+            (n, n2)
+            for n, nbrs in G.adjacency()
+            for n2 in G
+            if n2 not in nbrs and n != n2
+        )
+    else:
+        adj = G._adj
+        R.add_edges_from(
+            (n, n2) for n, n2 in itertools.combinations(G, 2) if n2 not in adj[n]
+        )
     return R
 
 

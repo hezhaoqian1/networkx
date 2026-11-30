@@ -369,7 +369,7 @@ def is_pseudographical(sequence):
         deg_sequence = nx.utils.make_list_of_ints(sequence)
     except nx.NetworkXError:
         return False
-    return sum(deg_sequence) % 2 == 0 and min(deg_sequence) >= 0
+    return sum(deg_sequence) % 2 == 0 and min(deg_sequence, default=0) >= 0
 
 
 @nx._dispatchable(graphs=None)
@@ -435,7 +435,7 @@ def is_digraphical(in_sequence, out_sequence):
             out_deg = out_deg_sequence[n]
         if n < nin:
             in_deg = in_deg_sequence[n]
-        if in_deg < 0 or out_deg < 0:
+        if in_deg < 0 or out_deg < 0 or in_deg >= maxn or out_deg >= maxn:
             return False
         sumin, sumout, maxin = sumin + in_deg, sumout + out_deg, max(maxin, in_deg)
         if in_deg > 0:

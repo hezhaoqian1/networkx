@@ -39,6 +39,12 @@ def is_threshold_graph(G):
     ----------
     .. [1] Threshold graphs: https://en.wikipedia.org/wiki/Threshold_graph
     """
+    if G.is_directed() or any(u in nbrs for u, nbrs in G.adj.items()):
+        return False
+    if G.is_multigraph() and any(
+        len(edict) > 1 for nbrs in G.adj.values() for edict in nbrs.values()
+    ):
+        return False
     return is_threshold_sequence([d for n, d in G.degree()])
 
 
@@ -101,7 +107,10 @@ def creation_sequence(degree_sequence, with_labels=False, compact=False):
         ds = [[degree, label] for (label, degree) in degree_sequence.items()]
     else:
         ds = [[d, i] for i, d in enumerate(degree_sequence)]
-    ds.sort()
+    try:
+        ds = sorted(ds)
+    except TypeError:
+        ds.sort(key=lambda x: x[0])
     cs = []  # creation sequence
     while ds:
         if ds[0][0] == 0:  # isolated node
@@ -277,10 +286,19 @@ def weights_to_creation_sequence(
         wseq = [[w, label] for (label, w) in weights.items()]
     else:
         wseq = [[w, i] for i, w in enumerate(weights)]
-    wseq.sort()
+    if not wseq:
+        return []
+    try:
+        wseq = sorted(wseq)
+    except TypeError:
+        wseq.sort(key=lambda x: x[0])
     cs = []  # creation sequence
     cutoff = threshold - wseq[-1][0]
     while wseq:
+        if len(wseq) == 1:  # make sure we start with a d
+            (w, label) = wseq.pop()
+            cs.append((label, "d"))
+            break
         if wseq[0][0] < cutoff:  # isolated node
             (w, label) = wseq.pop(0)
             cs.append((label, "i"))
@@ -288,9 +306,6 @@ def weights_to_creation_sequence(
             (w, label) = wseq.pop()
             cs.append((label, "d"))
             cutoff = threshold - wseq[-1][0]
-        if len(wseq) == 1:  # make sure we start with a d
-            (w, label) = wseq.pop()
-            cs.append((label, "d"))
     # put in correct order
     cs.reverse()
 
@@ -319,6 +334,15 @@ def threshold_graph(creation_sequence, create_using=None):
 
     Returns None if the sequence is not valid
     """
+    G = nx.empty_graph(0, create_using)
+    if G.is_directed():
+        raise nx.NetworkXError("Directed Graph not supported")
+
+    G.name = "Threshold Graph"
+
+    if not creation_sequence:
+        return G
+
     # Turn input sequence into a labeled creation sequence
     first = creation_sequence[0]
     if isinstance(first, str):  # creation sequence
@@ -330,12 +354,6 @@ def threshold_graph(creation_sequence, create_using=None):
         ci = list(enumerate(cs))
     else:
         raise ValueError("not a valid creation sequence")
-
-    G = nx.empty_graph(0, create_using)
-    if G.is_directed():
-        raise nx.NetworkXError("Directed Graph not supported")
-
-    G.name = "Threshold Graph"
 
     # add nodes and edges
     # if type is 'i' just add nodea
@@ -414,10 +432,13 @@ def find_creation_sequence(G):
     # get a local pointer to the working part of the graph
     H = G
     while H.order() > 0:
-        # get new degree sequence on subgraph
-        dsdict = dict(H.degree())
+        # get new simple non-loop degree sequence on subgraph
+        dsdict = {v: len(H[v]) - (v in H[v]) for v in H}
         ds = [(d, v) for v, d in dsdict.items()]
-        ds.sort()
+        try:
+            ds = sorted(ds)
+        except TypeError:
+            ds.sort(key=lambda x: x[0])
         # Update threshold graph nodes
         if ds[-1][0] == 0:  # all are isolated
             cs.extend(zip(dsdict, ["i"] * (len(ds) - 1) + ["d"]))
@@ -431,7 +452,7 @@ def find_creation_sequence(G):
         # add edges of star to t_g
         cs.append((bigv, "d"))
         # form subgraph of neighbors of big node
-        H = H.subgraph(H.neighbors(bigv))
+        H = H.subgraph(set(H.neighbors(bigv)) - {bigv})
     cs.reverse()
     return cs
 
@@ -644,19 +665,23 @@ def shortest_path_length(creation_sequence, i):
 
     # Compute
     N = len(cs)
+    last_d = next((j for j in range(N - 1, 0, -1) if cs[j] == "d"), 0)
+    if last_d == 0 or i > last_d:
+        spl = [-1] * N
+        spl[i] = 0
+        return spl
+
     spl = [2] * N  # length 2 to every node
     spl[i] = 0  # except self which is 0
     # 1 for all d's to the right
-    for j in range(i + 1, N):
+    for j in range(i + 1, last_d + 1):
         if cs[j] == "d":
             spl[j] = 1
     if cs[i] == "d":  # 1 for all nodes to the left
         for j in range(i):
             spl[j] = 1
     # and -1 for any trailing i to indicate unreachable
-    for j in range(N - 1, 0, -1):
-        if cs[j] == "d":
-            break
+    for j in range(last_d + 1, N):
         spl[j] = -1
     return spl
 

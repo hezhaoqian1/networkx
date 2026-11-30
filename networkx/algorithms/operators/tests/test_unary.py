@@ -67,3 +67,18 @@ def test_reverse_preserves_attrs(copy):
     assert R[1][0]["weight"] == 2.0
     assert R[2][1]["weight"] == 3.0
     assert R.graph == {"foo": "bar"}
+
+
+def test_complement_multigraph_no_parallel_edges():
+    G = nx.MultiGraph([(0, 1), (0, 1), (1, 2)])
+    C = nx.complement(G)
+    assert sorted(C.edges(keys=True)) == [(0, 2, 0)]
+
+    E = nx.empty_graph(3, create_using=nx.MultiGraph)
+    EC = nx.complement(E)
+    assert EC.number_of_edges() == 3
+    assert sorted(EC.edges(keys=True)) == [(0, 1, 0), (0, 2, 0), (1, 2, 0)]
+
+    MD = nx.MultiDiGraph([(0, 1), (0, 1)])
+    MDC = nx.complement(MD)
+    assert sorted(MDC.edges(keys=True)) == [(1, 0, 0)]

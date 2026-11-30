@@ -196,3 +196,43 @@ def test_connected_double_edge_swap_self_loops_preserves_degrees(threshold):
     nx.connected_double_edge_swap(G, nswap=1, _window_threshold=threshold, seed=23)
     assert dict(G.degree()) == orig_degrees
     assert G.number_of_edges() == orig_edges
+
+
+def test_double_edge_swap_self_loops_max_tries_terminates():
+    G = nx.MultiGraph([(0, 0), (0, 0)])
+    G.add_nodes_from([1, 2, 3])
+    with pytest.raises(nx.NetworkXAlgorithmError):
+        nx.double_edge_swap(G, nswap=1, max_tries=1, seed=0)
+    assert nx.double_edge_swap(G, nswap=0, max_tries=0, seed=0) is G
+    assert G.number_of_edges() == 2
+
+
+def test_double_edge_swap_max_tries_boundary():
+    # Non-degenerate attempt 1 fails for seed=0 on C4: must fail without mutating G
+    G = nx.cycle_graph(4)
+    orig_edges = set(G.edges())
+    with pytest.raises(nx.NetworkXAlgorithmError):
+        nx.double_edge_swap(G, nswap=1, max_tries=1, seed=0)
+    assert set(G.edges()) == orig_edges
+
+    # Non-degenerate attempt 2 succeeds right at max_tries=2 for seed=0 on C4
+    # (earlier ui == xi skips must not consume max_tries)
+    G = nx.cycle_graph(4)
+    nx.double_edge_swap(G, nswap=1, max_tries=2, seed=0)
+    assert set(G.edges()) != orig_edges
+    assert sorted(d for _, d in G.degree()) == [2, 2, 2, 2]
+
+    # Attempt 1 succeeds for seed=14 on C4: must succeed without raising
+    G = nx.cycle_graph(4)
+    nx.double_edge_swap(G, nswap=1, max_tries=1, seed=14)
+    assert set(G.edges()) != orig_edges
+    assert sorted(d for _, d in G.degree()) == [2, 2, 2, 2]
+
+
+def test_double_edge_swap_skips_do_not_consume_max_tries():
+    # Degenerate skips (ui == xi or v == y) must not count toward max_tries,
+    # preserving rich_club_coefficient swap budget on dense/high-degree graphs.
+    G = nx.wheel_graph(7)
+    for seed in range(10):
+        rc = nx.rich_club_coefficient(G, seed=seed)
+        assert rc[0] == pytest.approx(1.0)
