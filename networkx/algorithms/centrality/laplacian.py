@@ -139,6 +139,15 @@ def laplacian_centrality(
             raise ZeroDivisionError("graph with no edges has zero full energy")
         return dict.fromkeys(nodelist, 0.0)
 
+    G_mat = G
+    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+        if G.is_multigraph():
+            G_mat = nx.MultiDiGraph() if G.is_directed() else nx.MultiGraph()
+        else:
+            G_mat = nx.DiGraph() if G.is_directed() else nx.Graph()
+        G_mat.add_nodes_from(G)
+        G_mat.add_edges_from(G.edges())
+
     if G.is_directed():
         row_shifts = {
             u: -math.frexp(m)[1]
@@ -170,12 +179,12 @@ def laplacian_centrality(
             )
         else:
             lap_matrix = nx.directed_laplacian_matrix(
-                G, nodes, weight, walk_type, alpha
+                G_mat, nodes, weight, walk_type, alpha
             )
     else:
         try:
             A = nx.to_numpy_array(
-                G,
+                G_mat,
                 nodelist=nodes,
                 weight=weight,
                 dtype=float,

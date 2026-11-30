@@ -2,6 +2,7 @@ import itertools
 import math
 import time
 import warnings
+from decimal import Decimal
 from random import Random
 
 import pytest
@@ -935,6 +936,20 @@ class TestResistanceDistance:
                 G_barbell, weight="w", invert_weight=False
             ) == pytest.approx(2.5e301, rel=1e-12, abs=0)
 
+    def test_resistance_and_egr_decimal_snan_and_none_weights(self):
+        for bad_w in (Decimal("sNaN"), Decimal("NaN"), None):
+            for graph_cls in (nx.Graph, nx.MultiGraph):
+                G_bad = graph_cls([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
+                for invert_weight in (True, False):
+                    with pytest.raises(nx.NetworkXError, match="finite"):
+                        nx.resistance_distance(
+                            G_bad, 0, 2, weight="w", invert_weight=invert_weight
+                        )
+                    with pytest.raises(nx.NetworkXError, match="finite"):
+                        nx.effective_graph_resistance(
+                            G_bad, weight="w", invert_weight=invert_weight
+                        )
+
 
 class TestEffectiveGraphResistance:
     @classmethod
@@ -1428,3 +1443,39 @@ class TestKemenyConstant:
                 assert nx.kemeny_constant(G_tiny, weight="w") == pytest.approx(
                     1.5, rel=1e-12, abs=0
                 )
+
+    def test_kemeny_constant_mixed_extreme_scales_and_invalid_weights(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Mixed extreme scales must preserve local transition ratios via
+            # per-node binary-exponent scaling (exact limit is 4.5, not 2.5)
+            for big_w, small_w in (
+                (1e200, 1e-200),
+                (1e308, 1e-20),
+                (1e308, 5e-324),
+            ):
+                G_mix = nx.Graph(
+                    [
+                        (0, 1, {"w": big_w}),
+                        (1, 2, {"w": small_w}),
+                        (2, 3, {"w": small_w}),
+                    ]
+                )
+                assert nx.kemeny_constant(G_mix, weight="w") == pytest.approx(
+                    4.5, rel=1e-12, abs=0
+                )
+
+            # Uniform extreme float64 limits (1e308 and 5e-324) on P3 -> 1.5
+            for w in (1e308, 5e-324):
+                G_unif = nx.Graph([(0, 1, {"w": w}), (1, 2, {"w": w})])
+                assert nx.kemeny_constant(G_unif, weight="w") == pytest.approx(
+                    1.5, rel=1e-12, abs=0
+                )
+
+            # Decimal("sNaN"), Decimal("NaN"), and None must raise NetworkXError
+            for bad_w in (Decimal("sNaN"), Decimal("NaN"), None):
+                for graph_cls in (nx.Graph, nx.MultiGraph):
+                    G_bad = graph_cls([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
+                    with pytest.raises(nx.NetworkXError, match="finite"):
+                        nx.kemeny_constant(G_bad, weight="w")

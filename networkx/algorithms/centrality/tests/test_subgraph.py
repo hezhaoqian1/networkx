@@ -1,3 +1,5 @@
+import warnings
+
 import pytest
 
 pytest.importorskip("numpy")
@@ -221,3 +223,35 @@ class TestSubgraph:
         assert estrada_index(G_attrs) == pytest.approx(
             estrada_index(G_plain), abs=1e-12
         )
+
+    def test_subgraph_algorithms_ignore_none_key_edge_attr(self):
+        G_plain = nx.path_graph(4)
+        G_none = nx.Graph(
+            [
+                (0, 1, {None: 0}),
+                (1, 2, {None: 5}),
+                (2, 3, {None: "ignored"}),
+            ]
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for normalized in (False, True):
+                sc_plain = subgraph_centrality(G_plain, normalized=normalized)
+                sc_none = subgraph_centrality(G_none, normalized=normalized)
+                sc_exp_plain = subgraph_centrality_exp(G_plain, normalized=normalized)
+                sc_exp_none = subgraph_centrality_exp(G_none, normalized=normalized)
+                for node in G_plain:
+                    assert sc_none[node] == pytest.approx(sc_plain[node], abs=1e-12)
+                    assert sc_exp_none[node] == pytest.approx(
+                        sc_exp_plain[node], abs=1e-12
+                    )
+
+            cbc_plain = communicability_betweenness_centrality(G_plain)
+            cbc_none = communicability_betweenness_centrality(G_none)
+            for node in G_plain:
+                assert cbc_none[node] == pytest.approx(cbc_plain[node], abs=1e-12)
+
+            assert estrada_index(G_none) == pytest.approx(
+                estrada_index(G_plain), abs=1e-12
+            )

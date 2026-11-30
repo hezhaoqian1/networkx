@@ -13,6 +13,15 @@ __all__ = [
 ]
 
 
+def _unweighted_adjacency_array(G, nodelist):
+    G_mat = G
+    if any(None in d for _, _, d in G.edges(data=True)):
+        G_mat = nx.Graph()
+        G_mat.add_nodes_from(G)
+        G_mat.add_edges_from(G.edges())
+    return nx.to_numpy_array(G_mat, nodelist, weight=None)
+
+
 @not_implemented_for("directed")
 @not_implemented_for("multigraph")
 @nx._dispatchable
@@ -99,7 +108,7 @@ def subgraph_centrality_exp(G, *, normalized=False):
     nodelist = list(G)  # ordering of nodes in matrix
     if not nodelist:
         return {}
-    A = nx.to_numpy_array(G, nodelist, weight=None)
+    A = _unweighted_adjacency_array(G, nodelist)
     if normalized:
         largest_eigval = sp.linalg.eigvalsh(
             A, subset_by_index=[len(nodelist) - 1, len(nodelist) - 1]
@@ -200,7 +209,7 @@ def subgraph_centrality(G, *, normalized=False):
     nodelist = list(G)  # ordering of nodes in matrix
     if not nodelist:
         return {}
-    A = nx.to_numpy_array(G, nodelist, weight=None)
+    A = _unweighted_adjacency_array(G, nodelist)
     w, v = np.linalg.eigh(A)
     vsquare = np.array(v) ** 2
     if normalized:
@@ -288,7 +297,7 @@ def communicability_betweenness_centrality(G):
     n = len(nodelist)
     if n <= 2:
         return dict.fromkeys(nodelist, 0.0)
-    A = nx.to_numpy_array(G, nodelist, weight=None)
+    A = _unweighted_adjacency_array(G, nodelist)
     expA = sp.linalg.expm(A)
     mapping = dict(zip(nodelist, range(n)))
     cbc = {}

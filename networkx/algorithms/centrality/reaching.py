@@ -8,11 +8,13 @@ from networkx.utils import pairwise
 __all__ = ["global_reaching_centrality", "local_reaching_centrality"]
 
 
-def _total_weight(G, weight):
-    """Validate edge weights and return the total weight of G."""
+def _total_weight_and_exps(G, weight):
+    """Validate edge weights and return total weight and binary exponent bounds."""
     if weight is None:
-        return G.size()
+        return G.size(), 0, 0
     total_weight = 0.0
+    min_exp = None
+    max_exp = None
     for _, _, w in G.edges(data=weight, default=1):
         if w is None or (isinstance(w, bool) and not w):
             raise nx.NetworkXError("edge weights must be positive")
@@ -26,22 +28,51 @@ def _total_weight(G, weight):
         if not math.isfinite(w) or w <= 0:
             raise nx.NetworkXError("edge weights must be positive")
         total_weight += w
+        _, exp = math.frexp(w)
+        if min_exp is None or exp < min_exp:
+            min_exp = exp
+        if max_exp is None or exp > max_exp:
+            max_exp = exp
     if not math.isfinite(total_weight):
         raise nx.NetworkXError("edge weights must be positive and finite")
-    return total_weight
+    if min_exp is None or max_exp is None:
+        return total_weight, 0, 0
+    return total_weight, min_exp, max_exp
 
 
-def _distance_func(G, weight, total_weight):
+def _distance_func(G, weight, min_exp, max_exp):
     """Return a shortest-path distance callable inverting edge weights."""
+    if max_exp - min_exp > 2000:
+        if G.is_multigraph():
+
+            def as_int_distance(u, v, d):
+                w = max(float(ed.get(weight, 1)) for ed in d.values())
+                m, e = math.frexp(w)
+                return int(math.ldexp(1.0 / m, 53)) << (max_exp - e)
+
+        else:
+
+            def as_int_distance(u, v, d):
+                w = float(d.get(weight, 1))
+                m, e = math.frexp(w)
+                return int(math.ldexp(1.0 / m, 53)) << (max_exp - e)
+
+        return as_int_distance
+
+    exp_shift = (min_exp + max_exp) // 2
     if G.is_multigraph():
 
         def as_distance(u, v, d):
-            return total_weight / max(float(ed.get(weight, 1)) for ed in d.values())
+            w = max(float(ed.get(weight, 1)) for ed in d.values())
+            m, e = math.frexp(w)
+            return math.ldexp(1.0 / m, exp_shift - e)
 
     else:
 
         def as_distance(u, v, d):
-            return total_weight / float(d.get(weight, 1))
+            w = float(d.get(weight, 1))
+            m, e = math.frexp(w)
+            return math.ldexp(1.0 / m, exp_shift - e)
 
     return as_distance
 
@@ -132,7 +163,7 @@ def global_reaching_centrality(G, weight=None, normalized=True):
            *PLoS ONE* 7.3 (2012): e33799.
            https://doi.org/10.1371/journal.pone.0033799
     """
-    total_weight = _total_weight(G, weight)
+    total_weight, min_exp, max_exp = _total_weight_and_exps(G, weight)
     if total_weight <= 0:
         raise nx.NetworkXError("Size of G must be positive")
     # If provided, weights must be interpreted as connection strength
@@ -145,7 +176,7 @@ def global_reaching_centrality(G, weight=None, normalized=True):
     # If weight is None, we leave it as-is so that the shortest path
     # algorithm can use a faster, unweighted algorithm.
     if weight is not None:
-        as_distance = _distance_func(G, weight, total_weight)
+        as_distance = _distance_func(G, weight, min_exp, max_exp)
         shortest_paths = dict(nx.shortest_path(G, weight=as_distance))
     else:
         shortest_paths = dict(nx.shortest_path(G))
@@ -220,7 +251,7 @@ def local_reaching_centrality(G, v, paths=None, weight=None, normalized=True):
            *PLoS ONE* 7.3 (2012): e33799.
            https://doi.org/10.1371/journal.pone.0033799
     """
-    total_weight = _total_weight(G, weight)
+    total_weight, min_exp, max_exp = _total_weight_and_exps(G, weight)
     # Corner case: graph with single node containing a self-loop
     if total_weight > 0 and len(G) == 1:
         raise nx.NetworkXError(
@@ -231,7 +262,7 @@ def local_reaching_centrality(G, v, paths=None, weight=None, normalized=True):
             raise nx.NetworkXError("Size of G must be positive")
         if weight is not None:
             # Interpret weights as lengths.
-            as_distance = _distance_func(G, weight, total_weight)
+            as_distance = _distance_func(G, weight, min_exp, max_exp)
             paths = nx.shortest_path(G, source=v, weight=as_distance)
         else:
             paths = nx.shortest_path(G, source=v)
@@ -239,6 +270,8 @@ def local_reaching_centrality(G, v, paths=None, weight=None, normalized=True):
     # reachable from the source node ``v``.
     if weight is None and G.is_directed():
         return (len(paths) - 1) / (len(G) - 1)
+    if weight is not None and G.size() == 0:
+        raise nx.NetworkXError("Size of G must be positive")
     if normalized and weight is not None:
         norm = total_weight / G.size()
     else:

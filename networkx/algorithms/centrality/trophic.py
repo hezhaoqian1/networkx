@@ -51,10 +51,16 @@ def trophic_levels(G, weight="weight"):
             "Trophic levels are not defined without at least one basal node."
         )
 
+    G_mat = G
+    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+        G_mat = nx.MultiDiGraph() if G.is_multigraph() else nx.DiGraph()
+        G_mat.add_nodes_from(G)
+        G_mat.add_edges_from(G.edges())
+
     # find adjacency matrix (transposed so row i has incoming weights to node i)
     try:
         a = nx.to_numpy_array(
-            G,
+            G_mat,
             nodelist=nodelist,
             weight=weight,
             dtype=float,
@@ -116,14 +122,12 @@ def trophic_levels(G, weight="weight"):
         raise nx.NetworkXError(msg) from err
     y = n.sum(axis=1) + 1
 
-    levels = {}
-    nonbasal_idx = 0
-    for node_id, is_basal in zip(nodelist, basal_mask):
-        if is_basal:
-            levels[node_id] = 1
-        else:
-            levels[node_id] = y.item(nonbasal_idx)
-            nonbasal_idx += 1
+    levels = {node_id: 1 for node_id, is_basal in zip(nodelist, basal_mask) if is_basal}
+    nonbasal_nodes = [
+        node_id for node_id, is_basal in zip(nodelist, basal_mask) if not is_basal
+    ]
+    for nonbasal_idx, node_id in enumerate(nonbasal_nodes):
+        levels[node_id] = y.item(nonbasal_idx)
 
     return levels
 
@@ -209,4 +213,6 @@ def trophic_incoherence_parameter(G, weight="weight", cannibalism=False):
             # Avoid copy otherwise
             G_2 = G
         diffs = trophic_differences(G_2, weight=weight)
+    if not diffs:
+        return float("nan")
     return float(np.std(list(diffs.values())))

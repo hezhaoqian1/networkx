@@ -862,11 +862,29 @@ def _conductance_adjacency(G, node_list, weight, invert_weight):
             w = d.get(weight, 1)
             if isinstance(w, np.number):
                 w = w.item()
-            if w == 0:
+            if w is None:
+                raise nx.NetworkXError("The weights of graph G must be finite.")
+            try:
+                is_zero = w == 0
+            except (TypeError, ValueError, ArithmeticError) as err:
+                raise nx.NetworkXError(
+                    "The weights of graph G must be finite."
+                ) from err
+            if is_zero:
                 raise ZeroDivisionError("division by zero")
-            d[weight] = 1 / w
+            try:
+                d[weight] = 1 / w
+            except ZeroDivisionError:
+                raise
+            except (TypeError, ValueError, ArithmeticError) as err:
+                raise nx.NetworkXError(
+                    "The weights of graph G must be finite."
+                ) from err
 
-    A = nx.adjacency_matrix(H, nodelist=node_list, dtype=float, weight=weight)
+    try:
+        A = nx.adjacency_matrix(H, nodelist=node_list, dtype=float, weight=weight)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("The weights of graph G must be finite.") from err
     if len(A.data) and not np.all(np.isfinite(A.data)):
         raise nx.NetworkXError("The weights of graph G must be finite.")
     A.eliminate_zeros()
@@ -1340,11 +1358,19 @@ def kemeny_constant(G, *, weight=None):
         raise nx.NetworkXError("Graph G must contain at least one node.")
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph G must be connected.")
-    if weight is not None and nx.is_negatively_weighted(G, weight=weight):
-        raise nx.NetworkXError("The weights of graph G must be nonnegative.")
+    if weight is not None:
+        try:
+            is_neg = nx.is_negatively_weighted(G, weight=weight)
+        except (TypeError, ValueError, ArithmeticError) as err:
+            raise nx.NetworkXError("The weights of graph G must be finite.") from err
+        if is_neg:
+            raise nx.NetworkXError("The weights of graph G must be nonnegative.")
 
     # Compute matrix H = D^-1/2 A D^-1/2
-    A = nx.adjacency_matrix(G, dtype=float, weight=weight)
+    try:
+        A = nx.adjacency_matrix(G, dtype=float, weight=weight)
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+        raise nx.NetworkXError("The weights of graph G must be finite.") from err
     if len(A.data) and not np.all(np.isfinite(A.data)):
         raise nx.NetworkXError("The weights of graph G must be finite.")
     if len(G) == 1:
@@ -1355,18 +1381,28 @@ def kemeny_constant(G, *, weight=None):
         > 1
     ):
         raise nx.NetworkXError("Graph G must be connected.")
-    # Scale A by its maximum entry so row sums never overflow float64
-    A.data = A.data / float(np.max(A.data))
-    n, m = A.shape
-    diags = A.sum(axis=1)
-    with np.errstate(divide="ignore"):
-        diags_sqrt = 1.0 / np.sqrt(diags)
-    diags_sqrt[np.isinf(diags_sqrt)] = 0
-    DH = sp.sparse.dia_array((diags_sqrt, 0), shape=(m, n)).tocsr()
-    H = DH @ (A @ DH)
+    # Per-node binary-exponent scaling avoids both overflow and underflow
+    # when edge weights span extreme orders of magnitude.
+    n = A.shape[0]
+    A_coo = A.tocoo()
+    rows = A_coo.row
+    cols = A_coo.col
+    data = A_coo.data
+    row_max = np.zeros(n, dtype=float)
+    np.maximum.at(row_max, rows, data)
+    _, exps = np.frexp(row_max)
+    exps = exps.astype(np.int64)
+    d_tilde = np.bincount(rows, weights=np.ldexp(data, -exps[rows]), minlength=n)
+    exp_sum = exps[rows] + exps[cols]
+    h_data = (
+        np.ldexp(data, -(exp_sum // 2))
+        * np.where(exp_sum & 1, math.sqrt(0.5), 1.0)
+        / np.sqrt(d_tilde[rows] * d_tilde[cols])
+    )
+    H = sp.sparse.coo_array((h_data, (rows, cols)), shape=(n, n)).toarray()
 
     # Compute eigenvalues of H
-    eig = np.sort(sp.linalg.eigvalsh(H.toarray()))
+    eig = np.sort(sp.linalg.eigvalsh(H))
 
     # Compute the Kemeny constant
     return float(np.sum(1 / (1 - eig[:-1])))

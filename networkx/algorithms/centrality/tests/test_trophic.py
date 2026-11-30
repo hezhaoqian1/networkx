@@ -1,5 +1,6 @@
 """Test trophic levels, trophic differences and trophic coherence"""
 
+import math
 import warnings
 from decimal import Decimal
 
@@ -408,3 +409,68 @@ def test_trophic_levels_extreme_scales_and_decimal():
             )
             levels = nx.trophic_levels(G_mixed)
             assert levels == {0: 1, 1: 2.0, 2: 2.0}
+
+
+def test_trophic_weight_none_ignores_none_key_attr():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        G_plain = nx.DiGraph([(0, 1), (0, 2), (1, 2)])
+        G_none = nx.DiGraph(
+            [
+                (0, 1, {None: 5}),
+                (0, 2, {None: 0}),
+                (1, 2, {None: "ignored"}),
+            ]
+        )
+        assert nx.trophic_levels(G_none, weight=None) == pytest.approx(
+            nx.trophic_levels(G_plain, weight=None), abs=1e-12
+        )
+        assert nx.trophic_differences(G_none, weight=None) == pytest.approx(
+            nx.trophic_differences(G_plain, weight=None), abs=1e-12
+        )
+        assert nx.trophic_incoherence_parameter(G_none, weight=None) == pytest.approx(
+            nx.trophic_incoherence_parameter(G_plain, weight=None), abs=1e-12
+        )
+
+        # Parallel edge multiplicity must be preserved on MultiDiGraph
+        MG_plain = nx.MultiDiGraph([(0, 1), (0, 2), (0, 2), (1, 2)])
+        MG_none = nx.MultiDiGraph(
+            [
+                (0, 1, {None: 5}),
+                (0, 2, {None: "ignored"}),
+                (0, 2, {None: 0}),
+                (1, 2, {None: float("nan")}),
+            ]
+        )
+        expected_mg = nx.trophic_levels(MG_plain, weight=None)
+        actual_mg = nx.trophic_levels(MG_none, weight=None)
+        assert expected_mg[2] == pytest.approx(7 / 3, abs=1e-12)
+        for node in MG_plain:
+            assert actual_mg[node] == pytest.approx(expected_mg[node], abs=1e-12)
+
+
+def test_trophic_levels_key_order_and_empty_incoherence_warning_free():
+    # Basal nodes come first in nodelist order, followed by non-basal nodes
+    G_chain = nx.DiGraph([(1, 2), (0, 1)])
+    levels_chain = nx.trophic_levels(G_chain)
+    assert list(levels_chain.keys()) == [0, 1, 2]
+    assert levels_chain == {0: 1, 1: 2.0, 2: 3.0}
+
+    G_two_basal = nx.DiGraph([(2, 3), (1, 3), (0, 2)])
+    assert list(nx.trophic_levels(G_two_basal).keys()) == [1, 0, 2, 3]
+
+    # Empty diffs after removing self-loops or on edgeless graph must return nan warning-free
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert math.isnan(
+            nx.trophic_incoherence_parameter(nx.DiGraph([(0, 0)]), cannibalism=False)
+        )
+        G_edgeless = nx.DiGraph()
+        G_edgeless.add_nodes_from([0, 1])
+        assert math.isnan(
+            nx.trophic_incoherence_parameter(G_edgeless, cannibalism=False)
+        )
+        assert math.isnan(
+            nx.trophic_incoherence_parameter(G_edgeless, cannibalism=True)
+        )

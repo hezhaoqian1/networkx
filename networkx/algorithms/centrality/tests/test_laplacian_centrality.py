@@ -428,3 +428,63 @@ def test_laplacian_centrality_subnormal_and_mixed_row_scales():
                 actual = nx.laplacian_centrality(cycle_mixed, normalized=normalized)
                 for node in cycle_ref:
                     assert actual[node] == pytest.approx(expected[node], abs=1e-7)
+
+
+def test_laplacian_centrality_weight_none_ignores_none_key_attr():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        G_plain = nx.path_graph(4)
+        G_none = nx.Graph(
+            [
+                (0, 1, {None: 0}),
+                (1, 2, {None: 5}),
+                (2, 3, {None: "ignored"}),
+            ]
+        )
+        for normalized in (True, False):
+            expected = nx.laplacian_centrality(
+                G_plain, normalized=normalized, weight=None
+            )
+            actual = nx.laplacian_centrality(G_none, normalized=normalized, weight=None)
+            for node in G_plain:
+                assert actual[node] == pytest.approx(expected[node], abs=1e-12)
+
+        # Parallel edge multiplicity must be preserved on MultiGraph
+        MG_plain = nx.MultiGraph([(0, 1), (0, 1), (1, 2)])
+        MG_none = nx.MultiGraph(
+            [
+                (0, 1, {None: 5}),
+                (0, 1, {None: "ignored"}),
+                (1, 2, {None: 0}),
+            ]
+        )
+        for normalized in (True, False):
+            expected_mg = nx.laplacian_centrality(
+                MG_plain, normalized=normalized, weight=None
+            )
+            actual_mg = nx.laplacian_centrality(
+                MG_none, normalized=normalized, weight=None
+            )
+            for node in MG_plain:
+                assert actual_mg[node] == pytest.approx(expected_mg[node], abs=1e-12)
+
+        # Directed graph with {None: ...} attributes
+        DG_plain = nx.DiGraph([(0, 1), (1, 2), (2, 0), (2, 3)])
+        DG_none = nx.DiGraph(
+            [
+                (0, 1, {None: 5}),
+                (1, 2, {None: 0}),
+                (2, 0, {None: "ignored"}),
+                (2, 3, {None: float("nan")}),
+            ]
+        )
+        for normalized in (True, False):
+            expected_dg = nx.laplacian_centrality(
+                DG_plain, normalized=normalized, weight=None
+            )
+            actual_dg = nx.laplacian_centrality(
+                DG_none, normalized=normalized, weight=None
+            )
+            for node in DG_plain:
+                assert actual_dg[node] == pytest.approx(expected_dg[node], abs=1e-7)
