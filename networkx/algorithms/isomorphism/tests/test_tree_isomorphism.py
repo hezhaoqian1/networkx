@@ -200,3 +200,57 @@ def test_long_paths_graphs():
     """Smoke test for potential RecursionError. See gh-7945."""
     G = nx.path_graph(10_000)
     nx.isomorphism.rooted_tree_isomorphism(G, 0, G, 0) == [(n, n) for n in G]
+
+
+def test_rooted_tree_isomorphism_mixed_directedness_raises():
+    t_undir = nx.Graph([(0, 1)])
+    t_dir = nx.DiGraph([(0, 1)])
+
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(t_undir, 0, t_dir, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(t_dir, 0, t_undir, 0)
+
+
+def test_rooted_tree_isomorphism_invalid_directed_orientation_raises():
+    valid_2 = nx.DiGraph([(0, 1)])
+    valid_3 = nx.DiGraph([(0, 1), (1, 2)])
+    # Node 2 has edge pointing toward 1 rather than away from root 0
+    bad_converging = nx.DiGraph([(0, 1), (2, 1)])
+    # Anti-arborescence: edges point toward root 0
+    anti = nx.DiGraph([(1, 0), (2, 1)])
+
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(bad_converging, 0, valid_2, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(valid_2, 0, bad_converging, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(anti, 0, valid_3, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(valid_3, 0, anti, 0)
+    # Valid arborescence, but given a non-root node
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(valid_3, 1, valid_3, 0)
+    with pytest.raises(nx.NetworkXError):
+        nx.isomorphism.rooted_tree_isomorphism(valid_3, 0, valid_3, 2)
+
+
+def test_rooted_tree_isomorphism_missing_root_raises():
+    for graph_cls in (nx.Graph, nx.DiGraph):
+        t1 = graph_cls([(0, 1)])
+        t2 = graph_cls([(0, 1)])
+        with pytest.raises(nx.NetworkXError):
+            nx.isomorphism.rooted_tree_isomorphism(t1, 99, t2, 0)
+        with pytest.raises(nx.NetworkXError):
+            nx.isomorphism.rooted_tree_isomorphism(t1, 0, t2, 99)
+
+
+def test_trivial_directed_rooted_tree_isomorphism():
+    t1 = nx.DiGraph()
+    t1.add_node("a")
+    t2 = nx.DiGraph()
+    t2.add_node("n")
+    assert nx.isomorphism.rooted_tree_isomorphism(t1, "a", t2, "n") == [("a", "n")]
+
+    t3 = nx.DiGraph([("n", "m")])
+    assert nx.isomorphism.rooted_tree_isomorphism(t1, "a", t3, "n") == []

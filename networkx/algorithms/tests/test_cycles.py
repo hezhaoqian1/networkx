@@ -190,6 +190,24 @@ class TestCycles:
         for rc in rcc:
             assert any(self.is_cyclic_permutation(rc, c) for c in cc)
 
+    def test_recursive_simple_cycles_multidigraph_parallel_selfloops(self):
+        G = nx.MultiDiGraph([(0, 0), (0, 0), (0, 1), (1, 0)])
+        expected = sorted(nx.simple_cycles(G))
+        rcc = sorted(nx.recursive_simple_cycles(G.copy()))
+        assert len(rcc) == len(expected) == 2
+        for c in expected:
+            assert any(self.is_cyclic_permutation(c, rc) for rc in rcc)
+
+        # Multiple parallel self-loops with custom edge keys
+        G2 = nx.MultiDiGraph([(0, 1), (1, 0)])
+        G2.add_edge(0, 0, key="k1")
+        G2.add_edge(0, 0, key="k2")
+        G2.add_edge(0, 0, key="k3")
+        rcc2 = sorted(nx.recursive_simple_cycles(G2))
+        assert len(rcc2) == 2
+        for c in expected:
+            assert any(self.is_cyclic_permutation(c, rc) for rc in rcc2)
+
 
 def pairwise(iterable):
     a, b = tee(iterable)
@@ -716,6 +734,57 @@ class TestCycleEnumeration:
             for c in nx.chordless_cycles(G, -1):
                 assert False
 
+    @pytest.mark.parametrize("chordless", [False, True])
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_cycles_fractional_and_special_length_bounds(self, chordless, graph_cls):
+        # Build a graph with cycles of length 1 (self-loop), 2 (digon / parallel),
+        # 3 (triangle), and 4 (chordless 4-cycle) on disjoint components.
+        G = graph_cls()
+        G.add_edge(0, 0)  # len 1
+        G.add_edges_from(
+            [(1, 2), (2, 1)]
+        )  # len 2 (digon in directed, multiedge in MultiGraph)
+        nx.add_cycle(G, [3, 4, 5])  # len 3
+        nx.add_cycle(G, [6, 7, 8, 9])  # len 4
+
+        alg = nx.chordless_cycles if chordless else nx.simple_cycles
+
+        # Fractional bounds must never yield cycles longer than length_bound
+        for bound, int_bound in ((0.5, 0), (1.5, 1), (2.5, 2), (3.5, 3)):
+            got = list(alg(G, length_bound=bound))
+            expected = list(alg(G, length_bound=int_bound))
+            assert all(len(c) <= bound for c in got)
+            assert len(got) == len(expected)
+
+        # +inf and huge int behave as unbounded
+        all_cycles = list(alg(G))
+        assert len(list(alg(G, length_bound=inf))) == len(all_cycles)
+        assert len(list(alg(G, length_bound=10**400))) == len(all_cycles)
+
+        # NaN, -inf, and negative floats must raise ValueError
+        for bad_bound in (float("nan"), -inf, -0.5):
+            with pytest.raises(ValueError):
+                list(alg(G, length_bound=bad_bound))
+
+    @pytest.mark.parametrize("alg", [nx.simple_cycles, nx.chordless_cycles])
+    def test_cycles_numpy_scalar_length_bounds(self, alg):
+        np = pytest.importorskip("numpy")
+        G = nx.DiGraph([(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)])
+
+        assert len(list(alg(G, length_bound=np.int64(2)))) == len(
+            list(alg(G, length_bound=2))
+        )
+        assert len(list(alg(G, length_bound=np.float64(2.5)))) == len(
+            list(alg(G, length_bound=2))
+        )
+        assert len(list(alg(G, length_bound=np.float64("inf")))) == len(list(alg(G)))
+
+        for bad_bound in (np.float64("nan"), np.float64("-inf"), np.int64(-1)):
+            with pytest.raises(ValueError):
+                list(alg(G, length_bound=bad_bound))
+
     def test_chordless_cycles_clique(self):
         g_family = [self.K(n) for n in range(2, 15)]
         expected = [0, 1, 4, 10, 20, 35, 56, 84, 120, 165, 220, 286, 364]
@@ -978,6 +1047,24 @@ class TestMinimumCycleBasis:
         assert all(
             Gw.has_edge(u, v) for u, v in nx.utils.pairwise(mcb_w[0], cyclic=True)
         )
+
+    def test_weight_none_ignores_none_edge_attr(self):
+        # Diamond graph: minimum unweighted cycle basis has total length 6 (two 3-cycles)
+        G = nx.Graph([(0, 1), (1, 2), (2, 3), (3, 0), (0, 2)])
+        G[0][2][None] = 100
+        mcb = nx.minimum_cycle_basis(G, weight=None)
+        assert sum(len(c) for c in mcb) == 6
+        check_independent(mcb)
+
+        # Non-numeric None attribute must not raise TypeError when weight=None
+        G[0][1][None] = "bad"
+        mcb_str = nx.minimum_cycle_basis(G, weight=None)
+        assert sum(len(c) for c in mcb_str) == 6
+
+        # NaN None attribute must not raise NetworkXNoPath when weight=None
+        G[1][2][None] = float("nan")
+        mcb_nan = nx.minimum_cycle_basis(G, weight=None)
+        assert sum(len(c) for c in mcb_nan) == 6
 
 
 class TestGirth:

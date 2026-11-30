@@ -118,13 +118,34 @@ def rooted_tree_isomorphism(t1, root1, t2, root2):
     Raises
     ------
     NetworkXError
-        If either `t1` or `t2` is not a tree
+        If either `t1` or `t2` is not a tree, if one is directed and the other
+        is undirected, if `root1` is not in `t1` or `root2` is not in `t2`, or
+        if a directed tree does not have all edges flowing away from its root.
     """
 
     if not nx.is_tree(t1):
         raise nx.NetworkXError("t1 is not a tree")
     if not nx.is_tree(t2):
         raise nx.NetworkXError("t2 is not a tree")
+    if t1.is_directed() != t2.is_directed():
+        raise nx.NetworkXError("t1 and t2 must both be directed or both be undirected")
+    if root1 not in t1:
+        raise nx.NetworkXError("root1 is not in t1")
+    if root2 not in t2:
+        raise nx.NetworkXError("root2 is not in t2")
+    if t1.is_directed():
+        if t1.in_degree(root1) != 0 or any(
+            d != 1 for n, d in t1.in_degree() if n != root1
+        ):
+            raise nx.NetworkXError(
+                "All edges in directed tree t1 must flow away from root1"
+            )
+        if t2.in_degree(root2) != 0 or any(
+            d != 1 for n, d in t2.in_degree() if n != root2
+        ):
+            raise nx.NetworkXError(
+                "All edges in directed tree t2 must flow away from root2"
+            )
 
     # get the rooted tree formed by combining them
     # with unique names

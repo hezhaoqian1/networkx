@@ -1670,3 +1670,108 @@ def test_isomorphvf2pp_multidigraphs():
 
     h = nx.MultiDiGraph({0: [1, 1, 2, 2, 3], 1: [2, 3, 3], 3: [2]})
     assert not nx.vf2pp_is_isomorphic(g, h)
+
+
+@pytest.mark.parametrize("pt", ["ISO", "IND", "MONO"])
+def test_feasible_look_ahead_predecessor_multiedge_direction(pt):
+    """Predecessor multiedge counts must check (x, u)/(x, v), not reversed (u, x)/(v, x)."""
+    from networkx.algorithms.isomorphism.vf2pp import _feasible_look_ahead, _init_info
+
+    # Same number of predecessors and same total in-degree (4), no reverse edges:
+    # SG has predecessor multiplicities [3, 1], FG has [2, 2].
+    SG = nx.MultiDiGraph([(1, 0), (1, 0), (1, 0), (2, 0)])
+    FG = nx.MultiDiGraph([(1, 0), (1, 0), (2, 0), (2, 0)])
+    g_info, s_info = _init_info(FG, SG, None, None, pt)
+    assert not _feasible_look_ahead(0, 0, g_info, s_info)
+
+    # Matching predecessor multiplicities must remain feasible.
+    g_info_same, s_info_same = _init_info(SG.copy(), SG, None, None, pt)
+    assert _feasible_look_ahead(0, 0, g_info_same, s_info_same)
+
+
+@pytest.mark.parametrize(
+    ("graph_cls", "direction"),
+    [(nx.MultiGraph, "out"), (nx.MultiDiGraph, "out"), (nx.MultiDiGraph, "in")],
+)
+@pytest.mark.parametrize("pt", ["ISO", "IND", "MONO"])
+def test_feasible_look_ahead_multiedge_length_mismatch(graph_cls, direction, pt):
+    """Look-ahead multiedge check must compare neighbor count lengths, not silently zip."""
+    from networkx.algorithms.isomorphism.vf2pp import _feasible_look_ahead, _init_info
+
+    if direction == "out":
+        sg_edges = [(0, 1), (0, 1), (0, 2)]
+        fg_edges = [(0, 1), (0, 1)]
+    else:
+        sg_edges = [(1, 0), (1, 0), (2, 0)]
+        fg_edges = [(1, 0), (1, 0)]
+
+    # len(ucnts) == 2 > len(vcnts) == 1 must fail for ISO, IND, and MONO
+    # (clear T1_tilde/T2_tilde to isolate the multiedge count check even for ISO/IND).
+    SG = graph_cls(sg_edges)
+    FG = graph_cls(fg_edges)
+    g_info, s_info = _init_info(FG, SG, None, None, pt)
+    s_info.T1_tilde.clear()
+    s_info.T2_tilde.clear()
+    assert not _feasible_look_ahead(0, 0, g_info, s_info)
+
+    # Reverse: len(ucnts) == 1 < len(vcnts) == 2 must fail for ISO, pass for IND/MONO.
+    g_info_rev, s_info_rev = _init_info(SG, FG, None, None, pt)
+    s_info_rev.T1_tilde.clear()
+    s_info_rev.T2_tilde.clear()
+    if pt == "ISO":
+        assert not _feasible_look_ahead(0, 0, g_info_rev, s_info_rev)
+    else:
+        assert _feasible_look_ahead(0, 0, g_info_rev, s_info_rev)
+
+
+def test_vf2pp_multidigraph_instar_prunes_at_root(monkeypatch):
+    """Non-isomorphic 12-node MultiDiGraph in-stars must prune on the first check."""
+    from networkx.algorithms.isomorphism import vf2pp
+
+    # 10 leaves (12 nodes total): leaves all have (in_deg=0, out_deg=5),
+    # center 0 has in_deg=30, sink 11 has in_deg=20.
+    # SG has incoming multiplicities [4, 3, ..., 3, 2] into 0; FG has [3, ..., 3].
+    k = 10
+    sink = k + 1
+    SG = nx.MultiDiGraph()
+    FG = nx.MultiDiGraph()
+    for i in range(1, k + 1):
+        FG.add_edges_from([(i, 0)] * 3 + [(i, sink)] * 2)
+        if i == k - 1:
+            SG.add_edges_from([(i, 0)] * 4 + [(i, sink)] * 1)
+        elif i == k:
+            SG.add_edges_from([(i, 0)] * 2 + [(i, sink)] * 3)
+        else:
+            SG.add_edges_from([(i, 0)] * 3 + [(i, sink)] * 2)
+
+    calls = 0
+    orig_feasibility = vf2pp._feasibility
+
+    def counting_feasibility(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_feasibility(*args, **kwargs)
+
+    monkeypatch.setattr(vf2pp, "_feasibility", counting_feasibility)
+    assert not nx.vf2pp_is_isomorphic(FG, SG)
+    assert calls == 1
+
+
+def test_vf2pp_multidigraph_morphisms_with_loops_and_parallel_edges():
+    """Verify ISO, IND, and MONO on MultiDiGraphs with parallel incoming edges and loops."""
+    FG = nx.MultiDiGraph(
+        [(0, 0), (0, 0), (1, 0), (1, 0), (1, 0), (2, 0), (2, 0), (2, 3)]
+    )
+    SG_sub = nx.MultiDiGraph([(0, 0), (0, 0), (1, 0), (1, 0), (1, 0), (2, 0), (2, 0)])
+    SG_mono = nx.MultiDiGraph([(0, 0), (1, 0), (1, 0), (2, 0)])
+
+    assert nx.vf2pp_is_isomorphic(FG, FG.copy())
+    assert nx.vf2pp_subgraph_is_isomorphic(FG, SG_sub)
+    assert not nx.vf2pp_subgraph_is_isomorphic(FG, SG_mono)
+    assert nx.vf2pp_is_monomorphic(FG, SG_mono)
+    assert nx.vf2pp_is_monomorphic(FG, SG_sub)
+
+    # Larger incoming multiplicity in SG_bad than any incoming edge in FG
+    SG_bad = nx.MultiDiGraph([(1, 0), (1, 0), (1, 0), (1, 0), (2, 0)])
+    assert not nx.vf2pp_is_monomorphic(FG, SG_bad)
+    assert not nx.vf2pp_subgraph_is_isomorphic(FG, SG_bad)

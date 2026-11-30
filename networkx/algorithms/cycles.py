@@ -6,7 +6,7 @@ Cycle finding algorithms
 
 from collections import defaultdict
 from itertools import combinations, product
-from math import inf
+from math import floor, inf, isinf, isnan
 
 import networkx as nx
 from networkx.utils import not_implemented_for, pairwise
@@ -102,6 +102,20 @@ def cycle_basis(G, root=None):
     return cycles
 
 
+def _normalize_length_bound(length_bound):
+    if length_bound is None:
+        return None
+    if isinstance(length_bound, int):
+        if length_bound < 0:
+            raise ValueError("length bound must be non-negative")
+        return length_bound
+    if isnan(length_bound) or length_bound < 0:
+        raise ValueError("length bound must be non-negative")
+    if isinf(length_bound):
+        return None
+    return floor(length_bound)
+
+
 @nx._dispatchable
 def simple_cycles(G, length_bound=None):
     """Find simple cycles (elementary circuits) of a graph.
@@ -195,16 +209,14 @@ def simple_cycles(G, length_bound=None):
     chordless_cycles
     """
 
-    if length_bound is not None:
-        if length_bound == 0:
-            return
-        elif length_bound < 0:
-            raise ValueError("length bound must be non-negative")
+    length_bound = _normalize_length_bound(length_bound)
+    if length_bound is not None and length_bound < 1:
+        return
 
     directed = G.is_directed()
     yield from ([v] for v, Gv in G.adj.items() if v in Gv)
 
-    if length_bound is not None and length_bound == 1:
+    if length_bound is not None and length_bound < 2:
         return
 
     if G.is_multigraph() and not directed:
@@ -221,7 +233,7 @@ def simple_cycles(G, length_bound=None):
         G = nx.Graph((u, v) for u, Gu in G.adj.items() for v in Gu if v != u)
 
     # this case is not strictly necessary but improves performance
-    if length_bound is not None and length_bound == 2:
+    if length_bound is not None and length_bound < 3:
         if directed:
             visited = set()
             for u, Gu in G.adj.items():
@@ -565,11 +577,9 @@ def chordless_cycles(G, length_bound=None):
     simple_cycles
     """
 
-    if length_bound is not None:
-        if length_bound == 0:
-            return
-        elif length_bound < 0:
-            raise ValueError("length bound must be non-negative")
+    length_bound = _normalize_length_bound(length_bound)
+    if length_bound is not None and length_bound < 1:
+        return
 
     directed = G.is_directed()
     multigraph = G.is_multigraph()
@@ -579,7 +589,7 @@ def chordless_cycles(G, length_bound=None):
     else:
         yield from ([v] for v, Gv in G.adj.items() if v in Gv)
 
-    if length_bound is not None and length_bound == 1:
+    if length_bound is not None and length_bound < 2:
         return
 
     # Nodes with loops cannot belong to longer cycles.  Let's delete them here.
@@ -644,7 +654,7 @@ def chordless_cycles(G, length_bound=None):
             F.remove_edges_from(digons)
             F.remove_edges_from(e[::-1] for e in digons)
 
-    if length_bound is not None and length_bound == 2:
+    if length_bound is not None and length_bound < 3:
         return
 
     # Now, we prepare to search for cycles.  We have removed all cycles of
@@ -860,7 +870,8 @@ def recursive_simple_cycles(G):
     for v in G:
         if G.has_edge(v, v):
             result.append([v])
-            G.remove_edge(v, v)
+            while G.has_edge(v, v):
+                G.remove_edge(v, v)
 
     # Johnson's algorithm requires some ordering of the nodes.
     # They might not be sortable so we assign an arbitrary ordering.
@@ -1130,7 +1141,12 @@ def _min_cycle(G, orth, weight):
 
     # Add 2 copies of each edge in G to Gi.
     # If edge is in orth, add cross edge; otherwise in-plane edge
-    for u, v, wt in G.edges(data=weight, default=1):
+    edges = (
+        ((u, v, 1) for u, v in G.edges())
+        if weight is None
+        else G.edges(data=weight, default=1)
+    )
+    for u, v, wt in edges:
         if (u, v) in orth or (v, u) in orth:
             Gi.add_edges_from([((0, u), (1, v)), ((1, u), (0, v))], Gi_weight=wt)
         else:

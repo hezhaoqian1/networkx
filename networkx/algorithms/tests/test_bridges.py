@@ -175,3 +175,18 @@ class TestLocalBridges:
         G.edges[0, 1][None] = 99
         expected = {(u, v, 3) for u, v in G.edges}
         assert set(nx.local_bridges(G, with_span=True, weight=None)) == expected
+
+    def test_with_span_truthy_and_falsy(self):
+        expected_with_span = {(u, v, 3) for u, v in self.square.edges}
+        assert set(nx.local_bridges(self.square, with_span=1)) == expected_with_span
+        assert set(nx.local_bridges(self.square, with_span=0)) == self.square.edges
+
+        np = pytest.importorskip("numpy")
+        assert (
+            set(nx.local_bridges(self.square, with_span=np.bool_(True)))
+            == expected_with_span
+        )
+        assert (
+            set(nx.local_bridges(self.square, with_span=np.bool_(False)))
+            == self.square.edges
+        )

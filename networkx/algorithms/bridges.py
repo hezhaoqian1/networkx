@@ -183,7 +183,7 @@ def local_bridges(G, with_span=True, weight=None):
        >>> (0, 8, 8) in set(nx.local_bridges(G))
        True
     """
-    if with_span is not True:
+    if not with_span:
         for u, v in G.edges:
             if u != v and not ((set(G[u]) & set(G[v])) - {u, v}):
                 yield u, v
