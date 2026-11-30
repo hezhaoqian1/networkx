@@ -1,6 +1,7 @@
 """Asynchronous Fluid Communities algorithm for community detection."""
 
-from collections import Counter
+import math
+from collections import Counter, deque
 
 import networkx as nx
 from networkx.algorithms.components import is_connected
@@ -107,6 +108,8 @@ def asyn_fluidc(G, k, max_iter=100, seed=None):
                 pass
             # Gather neighbor vertex communities
             for v in G[vertex]:
+                if v == vertex:
+                    continue
                 try:
                     com_counter.update({communities[v]: density[communities[v]]})
                 except KeyError:
@@ -118,7 +121,7 @@ def asyn_fluidc(G, k, max_iter=100, seed=None):
                 best_communities = [
                     com
                     for com, freq in com_counter.items()
-                    if (max_freq - freq) < 0.0001
+                    if math.isclose(freq, max_freq, rel_tol=1e-9, abs_tol=0.0)
                 ]
                 # If actual vertex com in best communities, it is preserved
                 try:
@@ -147,6 +150,23 @@ def asyn_fluidc(G, k, max_iter=100, seed=None):
                     density[communities[vertex]] = (
                         max_density / com_to_numvertices[communities[vertex]]
                     )
-    # If maximum iterations reached --> output actual results
+    # If maximum iterations stopped before fluid reached every node, assign any
+    # remaining vertices via deterministic multi-source BFS from the assigned
+    # boundary so the result is always a valid partition.
+    if len(communities) < len(G):
+        frontier = deque(
+            u
+            for u in sorted(
+                (n for n in G if n in communities), key=communities.__getitem__
+            )
+            if any(v not in communities for v in G[u])
+        )
+        while frontier and len(communities) < len(G):
+            u = frontier.popleft()
+            com = communities[u]
+            for v in G[u]:
+                if v not in communities:
+                    communities[v] = com
+                    frontier.append(v)
     # Return results by grouping communities as list of vertices
     return iter(groups(communities).values())

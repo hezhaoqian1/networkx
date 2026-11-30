@@ -145,3 +145,54 @@ def test_asyn_fluidc_max_iter():
     c1 = asyn_fluidc(test, 2, max_iter=1, seed=42)
     c2 = asyn_fluidc(test, 2, max_iter=100, seed=42)
     assert {map(frozenset, c1)} != {map(frozenset, c2)}
+
+
+def test_asyn_fluidc_large_communities_scale_invariant():
+    """Communities larger than 10,000 nodes must not freeze due to absolute tol."""
+    n_leaves = 12_000
+    G = Graph()
+    G.add_edge("h1", "h2")
+    G.add_edges_from(("h1", f"a{i}") for i in range(n_leaves))
+    G.add_edges_from(("h2", f"b{i}") for i in range(n_leaves))
+
+    expected = {
+        frozenset({"h1", *(f"a{i}" for i in range(n_leaves))}),
+        frozenset({"h2", *(f"b{i}" for i in range(n_leaves))}),
+    }
+    result = {frozenset(c) for c in asyn_fluidc(G, 2, max_iter=100, seed=2)}
+    assert result == expected
+
+
+def test_asyn_fluidc_max_iter_returns_partition():
+    """Early `max_iter` termination must still return a valid k-partition."""
+    G = nx.path_graph(50)
+    cs_early = list(asyn_fluidc(G, 2, max_iter=1, seed=42))
+    assert len(cs_early) == 2
+    assert nx.community.is_partition(G, cs_early)
+    assert all(nx.is_connected(G.subgraph(c)) for c in cs_early)
+    assert isinstance(nx.community.modularity(G, cs_early), float)
+
+    # Also verify non-comparable node labels under early max_iter
+    G_mixed = Graph([(0, "a"), ("a", 1), (1, "b"), ("b", 2), (2, "c"), ("c", 3)])
+    cs_mixed = list(asyn_fluidc(G_mixed, 2, max_iter=1, seed=42))
+    assert len(cs_mixed) == 2
+    assert nx.community.is_partition(G_mixed, cs_mixed)
+    assert all(nx.is_connected(G_mixed.subgraph(c)) for c in cs_mixed)
+
+    # And barbell_graph(3, 2) with max_iter=1 is a valid partition
+    G_bb = nx.barbell_graph(3, 2)
+    cs_bb = list(asyn_fluidc(G_bb, 2, max_iter=1, seed=42))
+    assert len(cs_bb) == 2
+    assert nx.community.is_partition(G_bb, cs_bb)
+
+
+def test_asyn_fluidc_selfloops_not_double_counted():
+    """Self-loops must not double-count a vertex's own community density."""
+    G = nx.path_graph(8)
+    G_loop = G.copy()
+    G_loop.add_edges_from((u, u) for u in G)
+
+    for seed in (6, 7):
+        expected = {frozenset(c) for c in asyn_fluidc(G, 2, seed=seed)}
+        result = {frozenset(c) for c in asyn_fluidc(G_loop, 2, seed=seed)}
+        assert result == expected

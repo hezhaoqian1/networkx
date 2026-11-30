@@ -5,6 +5,8 @@ module.
 
 from operator import itemgetter
 
+import pytest
+
 import networkx as nx
 
 
@@ -83,3 +85,26 @@ class TestGirvanNewman:
         validate_communities(communities[0], [{0}, {1, 2, 3}])
         validate_communities(communities[1], [{0}, {1}, {2, 3}])
         validate_communities(communities[2], [{0}, {1}, {2}, {3}])
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_empty_and_edgeless_graphs(self, graph_cls):
+        empty = graph_cls()
+        assert list(nx.community.girvan_newman(empty)) == [()]
+
+        edgeless = nx.empty_graph(3, create_using=graph_cls)
+        communities = list(nx.community.girvan_newman(edgeless))
+        assert len(communities) == 1
+        validate_communities(communities[0], [{0}, {1}, {2}])
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_selfloop_only_graphs(self, graph_cls):
+        G = graph_cls([(0, 0), (1, 1)])
+        if G.is_multigraph():
+            G.add_edge(0, 0)
+        communities = list(nx.community.girvan_newman(G))
+        assert len(communities) == 1
+        validate_communities(communities[0], [{0}, {1}])

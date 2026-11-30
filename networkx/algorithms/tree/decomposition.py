@@ -9,6 +9,16 @@ from networkx.utils import not_implemented_for
 __all__ = ["junction_tree"]
 
 
+def _canonical_tuple(nodes, node_order):
+    """Return a canonical tuple for `nodes`, falling back to `node_order`
+    when node labels are not mutually comparable.
+    """
+    try:
+        return tuple(sorted(nodes))
+    except TypeError:
+        return tuple(sorted(nodes, key=node_order.__getitem__))
+
+
 @not_implemented_for("multigraph")
 @nx._dispatchable(returns_graph=True)
 def junction_tree(G):
@@ -62,19 +72,22 @@ def junction_tree(G):
     """
 
     clique_graph = nx.Graph()
+    node_order = {n: i for i, n in enumerate(G)}
 
     if G.is_directed():
         G = moral.moral_graph(G)
     chordal_graph, _ = complete_to_chordal_graph(G)
 
-    cliques = [tuple(sorted(i)) for i in chordal_graph_cliques(chordal_graph)]
+    cliques = [
+        _canonical_tuple(i, node_order) for i in chordal_graph_cliques(chordal_graph)
+    ]
     clique_graph.add_nodes_from(cliques, type="clique")
 
     for edge in combinations(cliques, 2):
         set_edge_0 = set(edge[0])
         set_edge_1 = set(edge[1])
         if not set_edge_0.isdisjoint(set_edge_1):
-            sepset = tuple(sorted(set_edge_0.intersection(set_edge_1)))
+            sepset = _canonical_tuple(set_edge_0.intersection(set_edge_1), node_order)
             clique_graph.add_edge(edge[0], edge[1], weight=len(sepset), sepset=sepset)
 
     junction_tree = nx.maximum_spanning_tree(clique_graph)

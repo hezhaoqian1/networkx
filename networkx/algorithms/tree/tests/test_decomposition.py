@@ -77,3 +77,49 @@ def test_junction_tree_undirected():
     )
 
     assert nx.is_isomorphic(G, J)
+
+
+def test_junction_tree_non_comparable_nodes_undirected():
+    B = nx.Graph([(0, "a"), ("a", 1)])
+    G = junction_tree(B)
+
+    J = nx.Graph([((0, "a"), ("a",)), (("a",), ("a", 1))])
+    assert nx.is_isomorphic(G, J)
+    assert G.nodes[("a",)]["type"] == "sepset"
+    cliques = [n for n, d in G.nodes(data=True) if d["type"] == "clique"]
+    assert {frozenset(c) for c in cliques} == {frozenset({0, "a"}), frozenset({"a", 1})}
+
+    # Three cliques sharing the same non-comparable sepset {0, "a"}
+    S = nx.Graph(
+        [
+            (0, "a"),
+            (0, 1),
+            ("a", 1),
+            (0, 2),
+            ("a", 2),
+            (0, "b"),
+            ("a", "b"),
+        ]
+    )
+    JS = junction_tree(S)
+    sepsets = [n for n, d in JS.nodes(data=True) if d["type"] == "sepset"]
+    cliques = [n for n, d in JS.nodes(data=True) if d["type"] == "clique"]
+    assert len(sepsets) == 1
+    assert set(sepsets[0]) == {0, "a"}
+    assert len(cliques) == 3
+    assert nx.is_isomorphic(JS, nx.star_graph(3))
+
+
+def test_junction_tree_non_comparable_nodes_directed():
+    B = nx.DiGraph([(0, "a"), (1, "a"), ("a", "b"), ("a", 2)])
+    G = junction_tree(B)
+
+    sepsets = [n for n, d in G.nodes(data=True) if d["type"] == "sepset"]
+    cliques = [n for n, d in G.nodes(data=True) if d["type"] == "clique"]
+    assert sepsets == [("a",)]
+    assert {frozenset(c) for c in cliques} == {
+        frozenset({0, 1, "a"}),
+        frozenset({"a", "b"}),
+        frozenset({"a", 2}),
+    }
+    assert nx.is_isomorphic(G, nx.star_graph(3))

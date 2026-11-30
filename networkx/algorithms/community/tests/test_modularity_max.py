@@ -694,3 +694,128 @@ def test_greedy_modularity_communities_narrow_numpy_and_subnormal_float64():
         assert greedy_modularity_communities(
             G_loop_i8, weight="weight"
         ) == greedy_modularity_communities(G_loop_py, weight="weight")
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_greedy_modularity_communities_decimal_float_resolution_interop(graph_cls):
+    edges = [
+        (0, 1, "2.5"),
+        (1, 2, "2.5"),
+        (2, 0, "2.5"),
+        (2, 3, "0.25"),
+        (3, 4, "2.5"),
+        (4, 5, "2.5"),
+        (5, 3, "2.5"),
+    ]
+    G_int = graph_cls([(u, v) for u, v, _ in edges])
+    G_flt = graph_cls([(u, v, {"weight": float(w)}) for u, v, w in edges])
+    G_dec = graph_cls([(u, v, {"weight": Decimal(w)}) for u, v, w in edges])
+    G_frac = graph_cls([(u, v, {"weight": Fraction(w)}) for u, v, w in edges])
+
+    for gamma_str in ("0.3", "1.5", "2.5"):
+        gamma_flt = float(gamma_str)
+        gamma_dec = Decimal(gamma_str)
+        gamma_frac = Fraction(gamma_str)
+
+        expected_w = greedy_modularity_communities(
+            G_flt, weight="weight", resolution=gamma_flt
+        )
+        assert (
+            greedy_modularity_communities(G_dec, weight="weight", resolution=gamma_flt)
+            == expected_w
+        )
+        assert (
+            greedy_modularity_communities(G_dec, weight="weight", resolution=gamma_frac)
+            == expected_w
+        )
+        assert (
+            greedy_modularity_communities(G_flt, weight="weight", resolution=gamma_dec)
+            == expected_w
+        )
+        assert (
+            greedy_modularity_communities(G_frac, weight="weight", resolution=gamma_dec)
+            == expected_w
+        )
+
+        expected_unw = greedy_modularity_communities(G_int, resolution=gamma_flt)
+        assert (
+            greedy_modularity_communities(G_int, resolution=gamma_dec) == expected_unw
+        )
+
+        if graph_cls is nx.Graph:
+            assert (
+                naive_greedy_modularity_communities(
+                    G_dec, weight="weight", resolution=gamma_flt
+                )
+                == expected_w
+            )
+            assert (
+                naive_greedy_modularity_communities(G_int, resolution=gamma_dec)
+                == expected_unw
+            )
+
+    # Mixed Decimal and float edge weights (Decimal-first and float-first)
+    G_mix_df = graph_cls(
+        [
+            (u, v, {"weight": Decimal(w) if i % 2 == 0 else float(w)})
+            for i, (u, v, w) in enumerate(edges)
+        ]
+    )
+    G_mix_fd = graph_cls(
+        [
+            (u, v, {"weight": float(w) if i % 2 == 0 else Decimal(w)})
+            for i, (u, v, w) in enumerate(edges)
+        ]
+    )
+    expected_mix = greedy_modularity_communities(G_flt, weight="weight", resolution=1.5)
+    assert (
+        greedy_modularity_communities(G_mix_df, weight="weight", resolution=1.5)
+        == expected_mix
+    )
+    assert (
+        greedy_modularity_communities(
+            G_mix_fd, weight="weight", resolution=Decimal("1.5")
+        )
+        == expected_mix
+    )
+
+    # Non-finite resolution values (float and Decimal including sNaN) return singletons
+    singletons = [frozenset({n}) for n in G_dec]
+    for bad_res in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
+        assert (
+            greedy_modularity_communities(G_dec, weight="weight", resolution=bad_res)
+            == singletons
+        )
+        assert (
+            greedy_modularity_communities(G_flt, weight="weight", resolution=bad_res)
+            == singletons
+        )
+        assert greedy_modularity_communities(G_int, resolution=bad_res) == singletons
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ],
+)
+def test_greedy_modularity_communities_invalid_nonfinite_cutoff_and_best_n(bad_val):
+    G = nx.barbell_graph(3, 0)
+    with pytest.raises(ValueError, match="cutoff must be between"):
+        greedy_modularity_communities(G, cutoff=bad_val)
+    with pytest.raises(ValueError, match="best_n must be between"):
+        greedy_modularity_communities(G, best_n=bad_val)
