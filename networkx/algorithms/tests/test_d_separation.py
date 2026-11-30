@@ -338,3 +338,44 @@ def test__reachable(large_collider_graph):
     ancestors = {"A", "B", "C", "D", "F"}
     assert reachable(g, x, ancestors, {"B"}) == {"B", "F", "D"}
     assert reachable(g, x, ancestors, set()) == ancestors
+
+
+def test_is_minimal_d_separator_invalid_z(path_graph):
+    with pytest.raises(nx.NodeNotFound):
+        nx.is_minimal_d_separator(path_graph, 0, 2, 999)
+    with pytest.raises(nx.NodeNotFound):
+        nx.is_minimal_d_separator(path_graph, 0, 2, {999})
+    with pytest.raises(nx.NodeNotFound):
+        nx.is_minimal_d_separator(path_graph, 0, 2, {1, 999})
+
+
+def test_is_minimal_d_separator_included_not_in_z_error_message():
+    G = nx.path_graph(4, create_using=nx.DiGraph)
+    with pytest.raises(nx.NetworkXError, match=r"separating set z \{2\}"):
+        nx.is_minimal_d_separator(G, 0, 3, {2}, included={1})
+
+
+def test__reachable_linear_lookups():
+    """Verify _reachable uses O(1) membership lookups instead of O(V) scans."""
+
+    class _CountingNode:
+        eq_calls = 0
+
+        def __init__(self, label):
+            self.label = label
+
+        def __hash__(self):
+            return hash(self.label)
+
+        def __eq__(self, other):
+            _CountingNode.eq_calls += 1
+            return isinstance(other, _CountingNode) and self.label == other.label
+
+    n = 300
+    nodes = [_CountingNode(i) for i in range(n)]
+    G = nx.DiGraph()
+    G.add_edges_from(zip(nodes, nodes[1:]))
+    _CountingNode.eq_calls = 0
+    res = nx.algorithms.d_separation._reachable(G, {nodes[0]}, set(nodes), set())
+    assert len(res) == n
+    assert _CountingNode.eq_calls < 20 * n

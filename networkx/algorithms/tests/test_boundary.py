@@ -152,3 +152,23 @@ class TestEdgeBoundary:
         boundary = list(nx.edge_boundary(G, S))
         expected = [(1, 2), (1, 2)]
         assert boundary == expected
+
+    def test_directed_with_nbunch2(self):
+        G = nx.DiGraph([(0, 1)])
+        assert list(nx.edge_boundary(G, {0, 1}, {0})) == []
+        assert list(nx.edge_boundary(G, {0, 1}, {1})) == [(0, 1)]
+
+        G2 = nx.DiGraph([(0, 1), (1, 0), (1, 2)])
+        assert list(nx.edge_boundary(G2, {0, 1}, {0})) == [(1, 0)]
+        assert sorted(nx.edge_boundary(G2, {0, 1}, {0, 2})) == [(1, 0), (1, 2)]
+
+        G3 = nx.DiGraph([(0, 1, {"w": 1}), (1, 0, {"w": 2})])
+        assert list(nx.edge_boundary(G3, {0, 1}, {0}, data=True)) == [(1, 0, {"w": 2})]
+
+    def test_multidigraph_with_nbunch2(self):
+        G = nx.MultiDiGraph([(0, 1), (0, 1)])
+        assert list(nx.edge_boundary(G, {0, 1}, {0})) == []
+        assert list(nx.edge_boundary(G, {0, 1}, {1})) == [(0, 1), (0, 1)]
+
+        G2 = nx.MultiDiGraph([(0, 1), (0, 1), (1, 0)])
+        assert list(nx.edge_boundary(G2, {0, 1}, {0}, keys=True)) == [(1, 0, 0)]

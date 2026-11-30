@@ -79,7 +79,9 @@ def min_edge_cover(G, matching_algorithm=None):
             "Graph has a node with no edge incident on it, so no edge cover exists."
         )
     if matching_algorithm is None:
-        matching_algorithm = partial(nx.max_weight_matching, maxcardinality=True)
+        matching_algorithm = partial(
+            nx.max_weight_matching, maxcardinality=True, weight=None
+        )
     maximum_matching = matching_algorithm(G)
     # ``min_cover`` is superset of ``maximum_matching``
     try:

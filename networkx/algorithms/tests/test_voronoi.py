@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 from networkx.utils import pairwise
 
@@ -101,3 +103,30 @@ class TestVoronoiCells:
         cells = nx.voronoi_cells(G, {0, 3})
         expected = {0: {0}, 3: {1, 2, 3}}
         assert expected == cells
+
+    def test_center_nodes_generator(self):
+        G = nx.path_graph(5)
+        cells = nx.voronoi_cells(G, (x for x in [0, 4]))
+        assert cells == nx.voronoi_cells(G, {0, 4})
+        assert "unreachable" not in cells
+        assert set(cells) == {0, 4}
+        assert cells[0] | cells[4] == set(G)
+
+        with pytest.raises(ValueError):
+            nx.voronoi_cells(G, (x for x in []))
+
+        with pytest.raises(nx.NodeNotFound):
+            nx.voronoi_cells(G, (x for x in [0, 99]))
+
+    def test_center_nodes_tie_breaking(self):
+        G = nx.path_graph(3)
+        assert nx.voronoi_cells(G, [2, 0]) == {2: {1, 2}, 0: {0}}
+        assert nx.voronoi_cells(G, (x for x in [2, 0])) == {2: {1, 2}, 0: {0}}
+        assert nx.voronoi_cells(G, [0, 2]) == {0: {0, 1}, 2: {2}}
+
+        H = nx.path_graph(["b", "m", "a"])
+        assert nx.voronoi_cells(H, ["b", "a"]) == {"b": {"b", "m"}, "a": {"a"}}
+
+    def test_center_nodes_unhashable(self):
+        with pytest.raises(nx.NodeNotFound):
+            nx.voronoi_cells(nx.path_graph(4), [[1, 2]])

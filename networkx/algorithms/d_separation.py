@@ -543,7 +543,7 @@ def is_minimal_d_separator(G, x, y, z, *, included=None, restricted=None):
         elif restricted in G:
             restricted = {restricted}
 
-        set_y = x | y | included | restricted
+        set_y = x | y | z | included | restricted
         if set_y - G.nodes:
             raise nx.NodeNotFound(f"The node(s) {set_y - G.nodes} are not found in G")
     except TypeError:
@@ -553,7 +553,7 @@ def is_minimal_d_separator(G, x, y, z, *, included=None, restricted=None):
 
     if not included <= z:
         raise nx.NetworkXError(
-            f"Included nodes {included} must be in proposed separating set z {x}"
+            f"Included nodes {included} must be in proposed separating set z {z}"
         )
     if not z <= restricted:
         raise nx.NetworkXError(
@@ -662,9 +662,9 @@ def _reachable(G, x, a, z):
             queue.append((True, node))
         if bool(G.succ[node]):
             queue.append((False, node))
-    processed = queue.copy()
+    processed = set(queue)
 
-    while any(queue):
+    while queue:
         e, v = queue.popleft()
         preds = ((False, n) for n in G.pred[v])
         succs = ((True, n) for n in G.succ[v])
@@ -672,6 +672,6 @@ def _reachable(G, x, a, z):
         for f, n in f_n_pairs:
             if (f, n) not in processed and _pass(e, v, f, n):
                 queue.append((f, n))
-                processed.append((f, n))
+                processed.add((f, n))
 
     return {w for (_, w) in processed}

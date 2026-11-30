@@ -63,6 +63,33 @@ class TestMinEdgeCover:
         assert nx.is_edge_cover(G, min_cover)
         assert len(min_cover) == 6
 
+    def test_ignores_edge_weight_attribute(self):
+        G = nx.path_graph(4)
+        G[0][1]["weight"] = None
+        cover = nx.min_edge_cover(G)
+        assert nx.is_edge_cover(G, cover)
+        assert len(cover) == 2
+
+        G_str = nx.path_graph(4)
+        G_str[0][1]["weight"] = "heavy"
+        cover_str = nx.min_edge_cover(G_str)
+        assert nx.is_edge_cover(G_str, cover_str)
+        assert len(cover_str) == 2
+
+        G_nan = nx.path_graph(4)
+        G_nan[0][1]["weight"] = float("nan")
+        cover_nan = nx.min_edge_cover(G_nan)
+        assert nx.is_edge_cover(G_nan, cover_nan)
+        assert len(cover_nan) == 2
+
+        C4_a = nx.cycle_graph(4)
+        C4_b = nx.cycle_graph(4)
+        C4_a[0][1]["weight"] = 1000
+        C4_a[2][3]["weight"] = 1000
+        C4_b[1][2]["weight"] = 1000
+        C4_b[3][0]["weight"] = 1000
+        assert nx.min_edge_cover(C4_a) == nx.min_edge_cover(C4_b)
+
 
 class TestIsEdgeCover:
     """Tests for :func:`networkx.algorithms.is_edge_cover`"""

@@ -60,3 +60,45 @@ def test_random_graphs():
         assert G.subgraph(IS).number_of_edges() == 0
         nbrs_of_MIS = set.union(*(set(G.neighbors(v)) for v in IS))
         assert all(v in nbrs_of_MIS for v in set(G.nodes()).difference(IS))
+
+
+def test_empty_graph():
+    G = nx.Graph()
+    assert nx.maximal_independent_set(G) == set()
+    assert nx.maximal_independent_set(G, nodes=[]) == set()
+    assert nx.maximal_independent_set(G, nodes=(n for n in G)) == set()
+    with pytest.raises(nx.NetworkXUnfeasible):
+        nx.maximal_independent_set(G, nodes=[0])
+
+
+def test_empty_generator_nodes():
+    G = nx.path_graph(5)
+    IS = nx.maximal_independent_set(G, nodes=(n for n in G if G.degree(n) > 10), seed=1)
+    assert G.subgraph(IS).number_of_edges() == 0
+    nbrs_of_MIS = set.union(*(set(G.neighbors(v)) for v in IS))
+    assert all(v in nbrs_of_MIS for v in set(G) - IS)
+    assert IS == nx.maximal_independent_set(G, seed=1)
+
+
+def test_self_loops():
+    G = nx.Graph([(0, 0), (1, 2)])
+    for seed in range(20):
+        IS = nx.maximal_independent_set(G, seed=seed)
+        assert 0 not in IS
+        assert IS in ({1}, {2})
+        assert G.subgraph(IS).number_of_edges() == 0
+    assert nx.maximal_independent_set(G, nodes=[1]) == {1}
+    with pytest.raises(nx.NetworkXUnfeasible):
+        nx.maximal_independent_set(G, nodes=[0])
+    with pytest.raises(nx.NetworkXUnfeasible):
+        nx.maximal_independent_set(G, nodes=[0, 1])
+
+    G_all_loops = nx.Graph([(0, 0), (1, 1)])
+    assert nx.maximal_independent_set(G_all_loops) == set()
+    assert nx.maximal_independent_set(G_all_loops, nodes=(n for n in [])) == set()
+    with pytest.raises(nx.NetworkXUnfeasible):
+        nx.maximal_independent_set(G_all_loops, nodes=[0])
+
+    MG = nx.MultiGraph([(0, 0), (0, 0), (1, 2), (1, 2)])
+    for seed in range(10):
+        assert nx.maximal_independent_set(MG, seed=seed) in ({1}, {2})

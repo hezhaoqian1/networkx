@@ -113,3 +113,46 @@ def test_connected_watts_strogatz_graph_connected_dominating_set(n, k, p, seed):
     G = nx.connected_watts_strogatz_graph(n, k, p, seed=seed)
     D = nx.connected_dominating_set(G)
     assert nx.is_connected_dominating_set(G, D)
+
+
+def test_dominating_set_empty_graph():
+    G = nx.Graph()
+    D = nx.dominating_set(G)
+    assert D == set()
+    assert nx.is_dominating_set(G, D)
+    with pytest.raises(nx.NetworkXError):
+        nx.dominating_set(G, start_with=0)
+    assert nx.dominating_set(nx.DiGraph()) == set()
+
+
+def test_is_connected_dominating_set_empty_graph():
+    G = nx.Graph()
+    CD = nx.connected_dominating_set(G)
+    assert CD == set()
+    assert nx.is_connected_dominating_set(G, CD)
+    assert nx.is_connected_dominating_set(G, (n for n in []))
+    assert not nx.is_connected_dominating_set(nx.path_graph(4), set())
+
+
+def test_is_connected_dominating_set_generator():
+    G = nx.path_graph(4)
+    assert nx.is_connected_dominating_set(G, (n for n in [1, 2]))
+    assert not nx.is_connected_dominating_set(G, (n for n in [1, 3]))
+    assert not nx.is_connected_dominating_set(G, (n for n in [2, 3]))
+    assert not nx.is_connected_dominating_set(G, (n for n in []))
+
+
+def test_connected_dominating_set_multigraph_and_selfloops():
+    MG = nx.MultiGraph(
+        [(0, 1), (1, 2), (1, 3), (1, 4), (4, 5)] + [(1, 2)] * 5 + [(1, 3)] * 5
+    )
+    CD = nx.connected_dominating_set(MG)
+    assert CD == {1, 4}
+    assert nx.is_connected_dominating_set(MG, CD)
+
+    G_sl = nx.path_graph(3)
+    G_sl.add_edge(0, 0)
+    assert nx.connected_dominating_set(G_sl) == {1}
+
+    MG_sl = nx.MultiGraph([(0, 1), (1, 2), (0, 0), (0, 0), (1, 1), (2, 2)])
+    assert nx.connected_dominating_set(MG_sl) == {1}

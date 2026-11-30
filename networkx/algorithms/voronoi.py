@@ -73,6 +73,7 @@ def voronoi_cells(G, center_nodes, weight="weight"):
     # every node in the graph.
     #
     # This raises `ValueError` if `center_nodes` is an empty set.
+    center_nodes = list(center_nodes)
     paths = nx.multi_source_dijkstra_path(G, center_nodes, weight=weight)
     # Determine the center node from which the shortest path originates.
     nearest = {v: p[0] for v, p in paths.items()}

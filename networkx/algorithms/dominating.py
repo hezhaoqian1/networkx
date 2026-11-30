@@ -52,6 +52,8 @@ def dominating_set(G, start_with=None):
     """
     all_nodes = set(G)
     if start_with is None:
+        if not all_nodes:
+            return set()
         start_with = nx.utils.arbitrary_element(all_nodes)
     if start_with not in G:
         raise nx.NetworkXError(f"node {start_with} is not in G")
@@ -199,12 +201,13 @@ def connected_dominating_set(G):
     c = count()
 
     # Keep track of the number of unseen nodes adjacent to each node
-    unseen_degree = dict(G.degree)
+    unseen_degree = {u: len(nbrs) - (u in nbrs) for u, nbrs in G_succ.items()}
 
     # Find node with highest degree and update its neighbors
     (max_deg_node, max_deg) = max(unseen_degree.items(), key=lambda x: x[1])
     for nbr in G_succ[max_deg_node]:
-        unseen_degree[nbr] -= 1
+        if nbr != max_deg_node:
+            unseen_degree[nbr] -= 1
 
     # Initially all nodes except max_deg_node are unseen
     unseen = set(G) - {max_deg_node}
@@ -227,7 +230,8 @@ def connected_dominating_set(G):
             if v in unseen:
                 unseen.remove(v)
                 for nbr in G_succ[v]:
-                    unseen_degree[nbr] -= 1
+                    if nbr != v:
+                        unseen_degree[nbr] -= 1
                 heappush(seen, (-unseen_degree[v], next(c), v))
         # Add u to the dominating set
         connected_dominating_set.add(u)
@@ -264,4 +268,7 @@ def is_connected_dominating_set(G, nbunch):
     .. [2] https://en.wikipedia.org/wiki/Connected_dominating_set
 
     """
+    nbunch = {n for n in nbunch if n in G}
+    if not nbunch:
+        return len(G) == 0
     return nx.is_dominating_set(G, nbunch) and nx.is_connected(nx.subgraph(G, nbunch))
