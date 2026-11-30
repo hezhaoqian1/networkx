@@ -87,6 +87,7 @@ def test_graph_no_edges(f):
 )
 def test_no_disjoint_edges_terminates(f, G):
     H = f(G, niter=1, seed=rng)
+    assert H is not G
     assert set(H) == set(G)
     assert H.number_of_edges() == G.number_of_edges()
     assert dict(H.degree()) == dict(G.degree())
@@ -121,3 +122,165 @@ def test_lattice_reference_distance_non_increasing():
     assert sum(D_custom[u, v] for u, v in Hl.edges()) <= sum(
         D_custom[u, v] for u, v in H.edges()
     )
+
+
+def test_has_disjoint_edges():
+    from networkx.algorithms.smallworld import _has_disjoint_edges
+
+    # Graphs with no two vertex-disjoint non-self-loop edges -> False
+    assert not _has_disjoint_edges(nx.Graph())
+    assert not _has_disjoint_edges(nx.Graph([(0, 1)]))
+    assert not _has_disjoint_edges(nx.star_graph(4))
+    assert not _has_disjoint_edges(nx.union(nx.complete_graph(3), nx.empty_graph([3])))
+    assert not _has_disjoint_edges(nx.Graph([(0, 0), (1, 1), (2, 2), (3, 3)]))
+    assert not _has_disjoint_edges(nx.Graph([(0, 1), (1, 2), (2, 0), (0, 0)]))
+
+    # Graphs with at least two vertex-disjoint non-self-loop edges -> True
+    assert _has_disjoint_edges(nx.path_graph(4))
+    assert _has_disjoint_edges(nx.complete_graph(4))
+    assert _has_disjoint_edges(nx.Graph([(0, 1), (2, 3)]))
+    # K3 + pendant attached to each vertex (exercises u_nbrs, v_nbrs, and disjoint branches)
+    for attach in (0, 1, 2):
+        G = nx.complete_graph(3)
+        G.add_edge(attach, 3)
+        assert _has_disjoint_edges(G)
+    # Exercises len(u_nbrs) == 2 and len(v_nbrs) == 2 cap branches
+    assert _has_disjoint_edges(nx.Graph([(0, 1), (0, 2), (0, 3), (0, 4), (1, 2)]))
+    assert _has_disjoint_edges(nx.Graph([(0, 1), (1, 2), (1, 3), (1, 4), (0, 2)]))
+
+
+def test_random_reference_seeded_parity_and_swap_budget():
+    # Exact pre-18030f57 seeded parity on karate_club_graph (niter=1, seed=42)
+    G_karate = nx.karate_club_graph()
+    Gr_karate = random_reference(G_karate, niter=1, seed=42)
+    expected_karate_edges = [
+        (0, 6),
+        (0, 7),
+        (0, 9),
+        (0, 13),
+        (0, 15),
+        (0, 16),
+        (0, 17),
+        (0, 19),
+        (0, 20),
+        (0, 21),
+        (0, 22),
+        (0, 25),
+        (0, 28),
+        (0, 30),
+        (0, 32),
+        (0, 33),
+        (1, 2),
+        (1, 4),
+        (1, 7),
+        (1, 18),
+        (1, 23),
+        (1, 26),
+        (1, 27),
+        (1, 28),
+        (1, 33),
+        (2, 3),
+        (2, 10),
+        (2, 12),
+        (2, 19),
+        (2, 21),
+        (2, 23),
+        (2, 27),
+        (2, 30),
+        (2, 32),
+        (3, 10),
+        (3, 15),
+        (3, 31),
+        (3, 32),
+        (3, 33),
+        (4, 17),
+        (4, 18),
+        (5, 14),
+        (5, 23),
+        (5, 25),
+        (5, 33),
+        (6, 24),
+        (6, 31),
+        (6, 33),
+        (7, 13),
+        (7, 33),
+        (8, 11),
+        (8, 29),
+        (8, 30),
+        (8, 31),
+        (8, 33),
+        (9, 32),
+        (10, 13),
+        (12, 33),
+        (13, 32),
+        (13, 33),
+        (14, 32),
+        (16, 33),
+        (19, 33),
+        (20, 26),
+        (22, 33),
+        (23, 24),
+        (23, 33),
+        (24, 29),
+        (25, 32),
+        (27, 32),
+        (27, 33),
+        (28, 33),
+        (29, 31),
+        (29, 32),
+        (30, 32),
+        (31, 32),
+        (31, 33),
+        (32, 33),
+    ]
+    assert sorted(tuple(sorted(e)) for e in Gr_karate.edges()) == expected_karate_edges
+    assert sigma(G_karate, niter=10, nrand=5, seed=42) == pytest.approx(
+        1.1212728143541921, rel=1e-12, abs=0
+    )
+
+    # Exact pre-18030f57 parity & non-degraded rewiring on sparse/hub graphs
+    G_path6 = nx.path_graph(6)
+    Gr_path6 = random_reference(G_path6, niter=1, seed=42)
+    assert sorted(tuple(sorted(e)) for e in Gr_path6.edges()) == [
+        (0, 3),
+        (1, 2),
+        (1, 4),
+        (2, 3),
+        (4, 5),
+    ]
+    orig_path6 = {tuple(sorted(e)) for e in G_path6.edges()}
+    # Avoid premature ntries budget exhaustion across seeds on path_graph(6)
+    total_rewired_path6 = sum(
+        len(
+            {
+                tuple(sorted(e))
+                for e in random_reference(G_path6, niter=1, seed=s).edges()
+            }
+            - orig_path6
+        )
+        for s in range(20)
+    )
+    assert total_rewired_path6 == 59
+
+    G_wheel10 = nx.wheel_graph(10)
+    Gr_wheel10 = random_reference(G_wheel10, niter=1, seed=42)
+    assert sorted(tuple(sorted(e)) for e in Gr_wheel10.edges()) == [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (0, 5),
+        (0, 6),
+        (0, 7),
+        (0, 8),
+        (0, 9),
+        (1, 4),
+        (1, 5),
+        (2, 6),
+        (2, 7),
+        (3, 4),
+        (3, 7),
+        (5, 9),
+        (6, 8),
+        (8, 9),
+    ]

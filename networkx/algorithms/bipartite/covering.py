@@ -55,8 +55,11 @@ def min_edge_cover(G, matching_algorithm=None):
     if matching_algorithm is None:
 
         def matching_algorithm(g):
-            color = nx.bipartite.color(g)
-            top_nodes = {n for n, c in color.items() if c == 0}
-            return hopcroft_karp_matching(g, top_nodes=top_nodes)
+            try:
+                return hopcroft_karp_matching(g)
+            except nx.AmbiguousSolution:
+                color = nx.bipartite.color(g)
+                top_nodes = {n for n, c in color.items() if c == 1}
+                return hopcroft_karp_matching(g, top_nodes=top_nodes)
 
     return _min_edge_cover(G, matching_algorithm=matching_algorithm)

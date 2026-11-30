@@ -21,6 +21,35 @@ from networkx.utils import not_implemented_for, py_random_state
 __all__ = ["random_reference", "lattice_reference", "sigma", "omega"]
 
 
+def _has_disjoint_edges(G):
+    """Return True iff simple undirected graph `G` has two vertex-disjoint non-self-loop edges."""
+    first = None
+    u_nbrs = set()
+    v_nbrs = set()
+    for x, y in G.edges():
+        if x == y:
+            continue
+        if first is None:
+            first = (x, y)
+            continue
+        u, v = first
+        if x != u and x != v and y != u and y != v:
+            return True
+        if x == u or y == u:
+            other = y if x == u else x
+            if any(w != other for w in v_nbrs):
+                return True
+            if len(u_nbrs) < 2:
+                u_nbrs.add(other)
+        else:
+            other = y if x == v else x
+            if any(w != other for w in u_nbrs):
+                return True
+            if len(v_nbrs) < 2:
+                v_nbrs.add(other)
+    return False
+
+
 @not_implemented_for("directed")
 @not_implemented_for("multigraph")
 @py_random_state(3)
@@ -72,6 +101,8 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
     from networkx.utils import cumulative_distribution, discrete_sequence
 
     G = G.copy()
+    if not _has_disjoint_edges(G):
+        return G
     keys, degrees = zip(*G.degree())  # keys, degree
     cdf = cumulative_distribution(degrees)  # cdf of degree
     nnodes = len(G)
@@ -83,7 +114,6 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
     for i in range(niter):
         n = 0
         while n < ntries:
-            n += 1
             # pick two random edges without creating edge list
             # choose source node indices from discrete distribution
             (ai, ci) = discrete_sequence(2, cdistribution=cdf, seed=seed)
@@ -114,6 +144,7 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
                 else:
                     swapcount += 1
                     break
+            n += 1
     return G
 
 
@@ -178,6 +209,8 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
     # this algorithm chooses nonuniformly from the set of nodes with
     # probability weighted by degree.
     G = G.copy()
+    if not _has_disjoint_edges(G):
+        return G
     keys, degrees = zip(*G.degree())  # keys, degree
     cdf = cumulative_distribution(degrees)  # cdf of degree
 
@@ -200,7 +233,6 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
     for _ in range(niter):
         n = 0
         while n < max_attempts:
-            n += 1
             # pick two random edges without creating edge list
             # choose source node indices from discrete distribution
             (ai, ci) = discrete_sequence(2, cdistribution=cdf, seed=seed)
@@ -235,6 +267,7 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
                         G.add_edge(c, d)
                     else:
                         break
+            n += 1
 
     return G
 

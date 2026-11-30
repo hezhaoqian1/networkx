@@ -47,9 +47,22 @@ class TestMinEdgeCover:
     def test_non_bipartite_raises(self):
         with pytest.raises(nx.NetworkXError):
             bipartite.min_edge_cover(nx.complete_graph(3))
+        H = nx.union(nx.complete_graph(3), nx.path_graph(2), rename=("a", "b"))
+        with pytest.raises(nx.NetworkXError):
+            bipartite.min_edge_cover(H)
 
     def test_isolated_node_raises(self):
         G = nx.Graph([(0, 1)])
         G.add_node(2)
         with pytest.raises(nx.NetworkXException):
             bipartite.min_edge_cover(G)
+
+    def test_connected_matches_hopcroft_karp(self):
+        for G in (
+            nx.davis_southern_women_graph(),
+            nx.bipartite.random_graph(6, 6, 0.5, seed=13),
+        ):
+            expected = nx.min_edge_cover(
+                G, matching_algorithm=bipartite.hopcroft_karp_matching
+            )
+            assert bipartite.min_edge_cover(G) == expected
