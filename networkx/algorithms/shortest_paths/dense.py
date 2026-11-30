@@ -95,11 +95,22 @@ def _multigraph_min_ignore_nan(ws, nonedge=math.inf):
     best = None
     saw_nan = False
     for w in ws:
-        if w is None:
-            continue
-        if _is_nan(w):
-            saw_nan = True
-            continue
+        tw = type(w)
+        if tw is float:
+            if w != w:
+                saw_nan = True
+                continue
+        elif tw is not int:
+            if w is None:
+                continue
+            item_fn = getattr(w, "item", None)
+            if callable(item_fn):
+                w = item_fn()
+                if w is None:
+                    continue
+            if _is_nan(w):
+                saw_nan = True
+                continue
         if best is None or w < best:
             best = w
     if best is not None:

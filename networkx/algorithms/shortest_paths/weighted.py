@@ -98,6 +98,11 @@ def _weight_function(G, weight):
                 elif tw is not int:
                     if w is None:
                         continue
+                    item_fn = getattr(w, "item", None)
+                    if callable(item_fn):
+                        w = item_fn()
+                        if w is None:
+                            continue
                     if _is_nan(w):
                         if nan_val is None:
                             nan_val = w

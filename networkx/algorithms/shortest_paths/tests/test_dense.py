@@ -2233,3 +2233,141 @@ def test_floyd_warshall_numpy_decimal_snan_simple_graphs():
     )
     with pytest.raises(ValueError):
         nx.floyd_warshall_numpy(G_bad_with_dec)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+@pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+def test_floyd_warshall_multigraph_mixed_narrow_numpy_weights(floyd_fn, graph_cls):
+    np = pytest.importorskip("numpy")
+
+    def _dist(res, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return res[u, v]
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Precision loss when comparing float32 with Python float (both orders)
+        for ws, expected in (
+            ((np.float32(1.0), 0.99999999), 0.99999999),
+            ((0.99999999, np.float32(1.0)), 0.99999999),
+            ((np.float32(1.0), 1.00000001), 1.0),
+            ((1.00000001, np.float32(1.0)), 1.0),
+            ((np.array(np.float32(1.0)), 0.99999999), 0.99999999),
+            ((0.99999999, np.array(np.float32(1.0))), 0.99999999),
+        ):
+            G = graph_cls()
+            for w in ws:
+                G.add_edge(0, 1, weight=w)
+            assert _dist(floyd_fn(G), 0, 1) == expected
+
+        # float16 vs out-of-range int must not emit RuntimeWarning
+        for ws in ((np.float16(1.5), 70000), (70000, np.float16(1.5))):
+            G_f16 = graph_cls()
+            for w in ws:
+                G_f16.add_edge(0, 1, weight=w)
+            assert _dist(floyd_fn(G_f16), 0, 1) == 1.5
+
+        # float32 vs huge Python int must not raise OverflowError
+        for ws in ((np.float32(1.0), 10**400), (10**400, np.float32(1.0))):
+            G_huge = graph_cls()
+            for w in ws:
+                G_huge.add_edge(0, 1, weight=w)
+            assert _dist(floyd_fn(G_huge), 0, 1) == 1.0
+
+            # Also exercise floyd_warshall_numpy OverflowError fallback path
+            G_huge_fb = graph_cls()
+            for w in ws:
+                G_huge_fb.add_edge(0, 1, weight=w)
+            G_huge_fb.add_edge(1, 2, weight=10**400)
+            res_fb = floyd_fn(G_huge_fb)
+            assert _dist(res_fb, 0, 1) == 1.0
+            if floyd_fn is nx.floyd_warshall_numpy:
+                assert _dist(res_fb, 1, 2) == np.inf
+            else:
+                assert _dist(res_fb, 1, 2) == 10**400
+
+        # Narrow integer scalars mixed with larger Python ints do not overflow
+        for pair, expected_sum in (
+            ((np.int8(100), 1000), 200),
+            ((1000, np.int8(100)), 200),
+            ((np.uint8(200), 300), 400),
+            ((300, np.uint8(200)), 400),
+        ):
+            G_int = graph_cls()
+            for w in pair:
+                G_int.add_edge(0, 1, weight=w)
+                G_int.add_edge(1, 2, weight=w)
+            assert _dist(floyd_fn(G_int), 0, 2) == expected_sum
+
+        # 0-d object None and NumPy NaN parallel edges are skipped cleanly
+        G_skip = graph_cls()
+        G_skip.add_edge(0, 1, weight=np.array(None, dtype=object))
+        G_skip.add_edge(0, 1, weight=np.float32("nan"))
+        G_skip.add_edge(0, 1, weight=np.float32(2.5))
+        assert _dist(floyd_fn(G_skip), 0, 1) == 2.5
+
+        # Decimal and Fraction parallel weights remain untouched
+        G_dec = graph_cls()
+        G_dec.add_edge(0, 1, weight=Decimal("1.50"))
+        G_dec.add_edge(0, 1, weight=Decimal("1.25"))
+        d_dec = _dist(floyd_fn(G_dec), 0, 1)
+        if floyd_fn is nx.floyd_warshall_numpy:
+            assert d_dec == 1.25
+        else:
+            assert isinstance(d_dec, Decimal) and d_dec == Decimal("1.25")
+
+        G_frac = graph_cls()
+        G_frac.add_edge(0, 1, weight=Fraction(1, 2))
+        G_frac.add_edge(0, 1, weight=Fraction(1, 3))
+        d_frac = _dist(floyd_fn(G_frac), 0, 1)
+        if floyd_fn is nx.floyd_warshall_numpy:
+            assert d_frac == pytest.approx(1 / 3)
+        else:
+            assert isinstance(d_frac, Fraction) and d_frac == Fraction(1, 3)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_multidigraph_negative_mixed_narrow_numpy_weights(floyd_fn):
+    np = pytest.importorskip("numpy")
+
+    def _dist(res, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return res[u, v]
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for ws, expected in (
+            ((np.float32(-1.0), -1.00000001), -1.00000001),
+            ((-1.00000001, np.float32(-1.0)), -1.00000001),
+            ((np.float32(-1.0), -0.99999999), -1.0),
+            ((-0.99999999, np.float32(-1.0)), -1.0),
+            ((np.uint8(10), -1), -1),
+            ((-1, np.uint8(10)), -1),
+        ):
+            G = nx.MultiDiGraph()
+            for w in ws:
+                G.add_edge(0, 1, weight=w)
+            assert _dist(floyd_fn(G), 0, 1) == expected

@@ -1,4 +1,5 @@
 import math
+import warnings
 from decimal import Decimal
 from fractions import Fraction
 
@@ -557,3 +558,87 @@ class TestAStar:
         )
         frac_len = nx.astar_path_length(G_frac, 0, 2)
         assert isinstance(frac_len, Fraction) and frac_len == huge_frac + Fraction(1, 2)
+
+    @pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+    def test_astar_multigraph_mixed_narrow_numpy_and_python_weights(self, graph_cls):
+        np = pytest.importorskip("numpy")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Precision loss when comparing float32 with Python float (both orders)
+            for ws, expected in (
+                ((np.float32(1.0), 0.99999999), 0.99999999),
+                ((0.99999999, np.float32(1.0)), 0.99999999),
+                ((np.float32(1.0), 1.00000001), 1.0),
+                ((1.00000001, np.float32(1.0)), 1.0),
+                ((np.array(np.float32(1.0)), 0.99999999), 0.99999999),
+                ((0.99999999, np.array(np.float32(1.0))), 0.99999999),
+            ):
+                G = graph_cls()
+                for w in ws:
+                    G.add_edge(0, 1, weight=w)
+                assert nx.astar_path_length(G, 0, 1) == expected
+
+            # Verify astar_path picks the strictly shorter parallel edge over a detour
+            for ws in (
+                (np.float32(1.0), 0.99999999),
+                (0.99999999, np.float32(1.0)),
+                (1.00000001, np.float32(1.0)),
+            ):
+                G_det = graph_cls()
+                for w in ws:
+                    G_det.add_edge(0, 2, weight=w)
+                G_det.add_edge(0, 1, weight=0.5)
+                G_det.add_edge(1, 2, weight=0.500000005)
+                assert nx.astar_path(G_det, 0, 2) == [0, 2]
+
+            # float16 vs out-of-range int must not emit RuntimeWarning
+            for ws in ((np.float16(1.5), 70000), (70000, np.float16(1.5))):
+                G_f16 = graph_cls()
+                for w in ws:
+                    G_f16.add_edge(0, 1, weight=w)
+                assert nx.astar_path(G_f16, 0, 1) == [0, 1]
+                assert nx.astar_path_length(G_f16, 0, 1) == 1.5
+
+            # float32 vs huge Python int must not raise OverflowError
+            for ws in ((np.float32(1.0), 10**400), (10**400, np.float32(1.0))):
+                G_huge = graph_cls()
+                for w in ws:
+                    G_huge.add_edge(0, 1, weight=w)
+                assert nx.astar_path(G_huge, 0, 1) == [0, 1]
+                assert nx.astar_path_length(G_huge, 0, 1) == 1.0
+
+            # Narrow integer scalars mixed with larger Python ints stay unwrapped ints
+            for pair, expected_sum in (
+                ((np.int8(100), 1000), 200),
+                ((1000, np.int8(100)), 200),
+                ((np.uint8(200), 300), 400),
+                ((300, np.uint8(200)), 400),
+            ):
+                G_int = graph_cls()
+                for w in pair:
+                    G_int.add_edge(0, 1, weight=w)
+                    G_int.add_edge(1, 2, weight=w)
+                res = nx.astar_path_length(G_int, 0, 2)
+                assert type(res) is int and res == expected_sum
+
+            # 0-d object None and NumPy NaN parallel edges are skipped cleanly
+            G_skip = graph_cls()
+            G_skip.add_edge(0, 1, weight=np.array(None, dtype=object))
+            G_skip.add_edge(0, 1, weight=np.float32("nan"))
+            G_skip.add_edge(0, 1, weight=np.float32(2.5))
+            assert nx.astar_path_length(G_skip, 0, 1) == 2.5
+
+            # Decimal and Fraction parallel weights remain exact and untouched
+            G_dec = graph_cls()
+            G_dec.add_edge(0, 1, weight=Decimal("1.50"))
+            G_dec.add_edge(0, 1, weight=Decimal("1.25"))
+            d_dec = nx.astar_path_length(G_dec, 0, 1)
+            assert isinstance(d_dec, Decimal) and d_dec == Decimal("1.25")
+
+            G_frac = graph_cls()
+            G_frac.add_edge(0, 1, weight=Fraction(1, 2))
+            G_frac.add_edge(0, 1, weight=Fraction(1, 3))
+            d_frac = nx.astar_path_length(G_frac, 0, 1)
+            assert isinstance(d_frac, Fraction) and d_frac == Fraction(1, 3)
