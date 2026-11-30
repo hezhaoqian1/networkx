@@ -129,8 +129,12 @@ def laplacian_matrix(G, nodelist=None, weight="weight"):
     if A.dtype.kind in ("u", "b"):
         A = A.astype(np.promote_types(A.dtype, np.int64))
     n, m = A.shape
-    D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(m, n)).tocsr()
-    return D - A
+    with np.errstate(over="ignore", invalid="ignore"):
+        diag = A.diagonal()
+        if np.any(diag != 0):
+            A = A - sp.sparse.dia_array((diag, 0), shape=(m, n)).tocsr()
+        D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(m, n)).tocsr()
+        return D - A
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -238,8 +242,18 @@ def normalized_laplacian_matrix(G, nodelist=None, weight="weight"):
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
     if A.dtype.kind in ("u", "b"):
         A = A.astype(np.promote_types(A.dtype, np.int64))
+    if A.nnz:
+        max_a = float(np.max(np.abs(A.data)))
+        if np.isfinite(max_a) and (max_a > 1e150 or (0.0 < max_a < 1e-150)):
+            A = A.astype(np.promote_types(A.dtype, float), copy=True)
+            if np.iscomplexobj(A.data):
+                A.data.real /= max_a
+                A.data.imag /= max_a
+            else:
+                A.data /= max_a
     n, _ = A.shape
-    diags = A.sum(axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        diags = A.sum(axis=1)
     D = sp.sparse.dia_array((diags, 0), shape=(n, n)).tocsr()
     L = D - A
     with np.errstate(divide="ignore"):
@@ -365,8 +379,9 @@ def magnetic_laplacian_matrix(
         ui, vi = node_index[u], node_index[v]
         delta_phase_edge[(ui, vi)] += 1
         delta_phase_edge[(vi, ui)] -= 1
-        matrix_weights[(ui, vi)] += 0.5 * wt
-        matrix_weights[(vi, ui)] += 0.5 * wt
+        half_wt = 0.5 * float(wt)
+        matrix_weights[(ui, vi)] += half_wt
+        matrix_weights[(vi, ui)] += half_wt
 
     rows, cols, data = [], [], []
     for u, v in G.edges():
@@ -393,8 +408,15 @@ def magnetic_laplacian_matrix(
 
     H = sp.sparse.csr_array((data, (rows, cols)), shape=(n, n), dtype=complex)
 
+    if normalized and H.nnz:
+        max_h = float(np.max(np.abs(H.data)))
+        if np.isfinite(max_h) and (max_h > 1e150 or (0.0 < max_h < 1e-150)):
+            H.data.real /= max_h
+            H.data.imag /= max_h
+
     # Build degree matrix D
-    diags = np.abs(H).sum(axis=1).ravel()
+    with np.errstate(over="ignore", invalid="ignore"):
+        diags = np.abs(H).sum(axis=1).ravel()
 
     if normalized:
         with np.errstate(divide="ignore"):
@@ -675,8 +697,22 @@ def _transition_matrix(G, nodelist=None, weight="weight", walk_type=None, alpha=
         G, nodelist=nodelist, weight=weight, dtype=float, format="csr"
     )
     A.eliminate_zeros()
+    if A.nnz:
+        abs_data = np.abs(A.data)
+        if np.any(
+            np.isfinite(abs_data)
+            & ((abs_data > 1e150) | ((abs_data > 0.0) & (abs_data < 1e-150)))
+        ):
+            row_max = np.abs(A).max(axis=1).toarray().ravel()
+            need_scale = np.isfinite(row_max) & (
+                (row_max > 1e150) | ((row_max > 0.0) & (row_max < 1e-150))
+            )
+            if np.any(need_scale):
+                scale = np.where(need_scale, row_max, 1.0)
+                A.data /= np.repeat(scale, np.diff(A.indptr))
     n, m = A.shape
-    row_sums = A.sum(axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        row_sums = A.sum(axis=1)
     n_components = None
 
     if walk_type is None:

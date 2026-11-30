@@ -143,9 +143,9 @@ def k_factor(G, k, matching_weight="weight"):
             if neighbor == node:
                 # A self-loop contributes 2 to node degree, so connect two
                 # outer gadget vertices together.
-                g.add_edge(next(outer_iter), next(outer_iter), **attrs)
+                g.add_edges_from([(next(outer_iter), next(outer_iter), attrs)])
             else:
-                g.add_edge(next(outer_iter), neighbor, **attrs)
+                g.add_edges_from([(next(outer_iter), neighbor, attrs)])
 
         # Add internal edges.
         g.add_edges_from((u, v) for u in core for v in (outer if is_large else inner))
@@ -174,9 +174,9 @@ def k_factor(G, k, matching_weight="weight"):
                     continue
                 if neighbor in outer_set:
                     if not g.has_edge(node, node):
-                        g.add_edge(node, node, **attrs)
+                        g.add_edges_from([(node, node, attrs)])
                 else:
-                    g.add_edge(node, neighbor, **attrs)
+                    g.add_edges_from([(node, neighbor, attrs)])
                 break
         g.remove_nodes_from(outer + core + inner)
 

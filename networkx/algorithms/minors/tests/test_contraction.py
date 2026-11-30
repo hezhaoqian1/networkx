@@ -650,3 +650,62 @@ def test_contracted_nodes_copy_does_not_alias_edge_attrs():
     H = nx.contracted_nodes(P3, 0, 2, copy=True)
     H[0][1]["contraction"][(2, 1)]["weight"] = 999
     assert P3[1][2]["weight"] == 100
+
+
+def test_quotient_graph_narrow_numpy_and_mixed_decimal_weights():
+    from decimal import Decimal
+
+    np = pytest.importorskip("numpy")
+
+    G_u8 = nx.Graph(
+        [
+            (0, 2, {"weight": np.uint8(200)}),
+            (1, 2, {"weight": np.uint8(100)}),
+            (0, 1, {"weight": np.uint8(10)}),
+        ]
+    )
+    Q_u8 = nx.quotient_graph(G_u8, [{0, 1}, {2}], weight="weight", relabel=True)
+    assert Q_u8[0][1]["weight"] == 300
+
+    G_i8 = nx.Graph([(0, 2, {"weight": np.int8(80)}), (1, 2, {"weight": np.int8(80)})])
+    Q_i8 = nx.quotient_graph(G_i8, [{0, 1}, {2}], weight="weight", relabel=True)
+    assert Q_i8[0][1]["weight"] == 160
+
+    DG_u8 = nx.DiGraph(
+        [(0, 2, {"weight": np.uint8(200)}), (2, 1, {"weight": np.uint8(100)})]
+    )
+    QU = nx.quotient_graph(
+        DG_u8, [{0, 1}, {2}], weight="weight", relabel=True, create_using=nx.Graph()
+    )
+    assert QU[0][1]["weight"] == 300
+
+    G_mix = nx.Graph([(0, 2, {"weight": Decimal("1.5")}), (1, 2, {"weight": 2.0})])
+    Q_mix = nx.quotient_graph(G_mix, [{0, 1}, {2}], weight="weight", relabel=True)
+    assert Q_mix[0][1]["weight"] == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize("copy", (True, False))
+def test_contracted_nodes_non_string_edge_attr_keys(graph_cls, copy):
+    G = graph_cls([(0, 1), (1, 2)])
+    if G.is_multigraph():
+        G[1][2][0][None] = 99
+        G[1][2][0][123] = "v"
+        G[1][2][0]["key"] = [1, 2]
+    else:
+        G[1][2][None] = 99
+        G[1][2][123] = "v"
+        G[1][2]["key"] = [1, 2]
+
+    H = nx.contracted_nodes(G, 0, 1, copy=copy)
+    assert H.has_edge(0, 2)
+    edge_dict = H[0][2][0] if H.is_multigraph() else H[0][2]
+    assert edge_dict[None] == 99
+    assert edge_dict[123] == "v"
+    assert edge_dict["key"] == [1, 2]
+    if copy:
+        edge_dict[None] = -1
+        orig_dict = G[1][2][0] if G.is_multigraph() else G[1][2]
+        assert orig_dict[None] == 99

@@ -1066,6 +1066,62 @@ class TestNumberSpanningTrees:
                         nx.number_of_spanning_trees(D, root=0, weight="w"), expected
                     )
 
+    def test_nst_extreme_1e308_parallel_edges_no_warning(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            MG = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": 1e308}),
+                    (2, 0, {"weight": 1e308}),
+                ]
+            )
+            assert nx.number_of_spanning_trees(MG, weight="weight") == math.inf
+
+            MD = nx.MultiDiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": 1e308}),
+                ]
+            )
+            assert nx.number_of_spanning_trees(MD, root=0, weight="weight") == math.inf
+
+            # True weighted count is finite despite parallel 1e308 edges
+            MG_fin = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": 1e-100}),
+                    (2, 0, {"weight": 1e-100}),
+                ]
+            )
+            assert math.isclose(
+                nx.number_of_spanning_trees(MG_fin, weight="weight"),
+                4e208,
+                rel_tol=1e-12,
+            )
+
+            # Parallel cancellation of 1e308 + 1e308 - 1e308 = 1e308
+            MG_cancel = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": 1e308}),
+                    (0, 1, {"weight": -1e308}),
+                    (1, 2, {"weight": 1.0}),
+                ]
+            )
+            assert math.isclose(
+                nx.number_of_spanning_trees(MG_cancel, weight="weight"),
+                1e308,
+                rel_tol=1e-12,
+            )
+
+            # Unweighted K_200 overflows float64 cleanly to inf without RuntimeWarning
+            assert nx.number_of_spanning_trees(nx.complete_graph(200)) == math.inf
+
 
 def test_boruvka_inf_bridge_and_disconnected_selfloop():
     G_min = nx.Graph()

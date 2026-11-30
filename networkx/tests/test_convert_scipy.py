@@ -446,3 +446,78 @@ def test_from_scipy_sparse_array_unsummed_nonfinite_duplicates_no_warning():
     assert G_cplx[0][1]["weight"].real == np.inf
     assert A_cplx.nnz == 2
     assert not A_cplx.has_canonical_format
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+@pytest.mark.parametrize("sparse_format", ("csr", "csc", "coo", "dok", "lil"))
+def test_to_scipy_sparse_array_multigraph_narrow_numpy_no_overflow(
+    graph_cls, sparse_format
+):
+    for w1, w2, expected in (
+        (np.uint8(200), np.uint8(100), 300),
+        (np.int8(80), np.int8(80), 160),
+        (np.int8(-80), np.int8(-80), -160),
+        (np.uint16(40000), np.uint16(40000), 80000),
+        (np.int16(20000), np.int16(20000), 40000),
+        (np.bool_(True), np.bool_(True), 2),
+    ):
+        MG = graph_cls([(0, 1, {"weight": w1}), (0, 1, {"weight": w2})])
+        A = nx.to_scipy_sparse_array(MG, format=sparse_format)
+        assert A.toarray()[0, 1] == expected
+        np.testing.assert_allclose(A.toarray(), nx.to_numpy_array(MG))
+
+    MG_sl = graph_cls(
+        [(0, 0, {"weight": np.uint8(200)}), (0, 0, {"weight": np.uint8(200)})]
+    )
+    A_sl = nx.to_scipy_sparse_array(MG_sl, format=sparse_format)
+    assert A_sl.toarray()[0, 0] == 400
+    np.testing.assert_allclose(A_sl.toarray(), nx.to_numpy_array(MG_sl))
+
+    MG_f32 = graph_cls(
+        [(0, 1, {"weight": np.float32(3e38)}), (0, 1, {"weight": np.float32(3e38)})]
+    )
+    A_f32 = nx.to_scipy_sparse_array(MG_f32, format=sparse_format)
+    assert np.isfinite(A_f32.toarray()[0, 1])
+    np.testing.assert_allclose(A_f32.toarray(), nx.to_numpy_array(MG_f32))
+
+    # Explicit dtype override must be respected
+    MG_u8 = graph_cls(
+        [(0, 1, {"weight": np.uint8(20)}), (0, 1, {"weight": np.uint8(30)})]
+    )
+    A_explicit = nx.to_scipy_sparse_array(MG_u8, dtype=np.uint8, format=sparse_format)
+    assert A_explicit.dtype == np.uint8
+    assert A_explicit.toarray()[0, 1] == 50
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize("sparse_format", ("csr", "csc", "coo", "dok", "lil"))
+def test_to_scipy_sparse_array_float16_decimal_fraction(graph_cls, sparse_format):
+    from decimal import Decimal
+    from fractions import Fraction
+
+    for wt in (np.float16(1.5), Decimal("1.5"), Fraction(1, 2)):
+        G = graph_cls([(0, 1, {"weight": wt})])
+        A = nx.to_scipy_sparse_array(G, format=sparse_format)
+        np.testing.assert_allclose(A.toarray(), nx.to_numpy_array(G))
+        assert A.toarray()[0, 1] == pytest.approx(float(wt))
+
+    if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+        MG = graph_cls([(0, 1, {"weight": Decimal("1.5")}), (0, 1, {"weight": 2.0})])
+        A_mix = nx.to_scipy_sparse_array(MG, format=sparse_format)
+        np.testing.assert_allclose(A_mix.toarray(), nx.to_numpy_array(MG))
+        assert A_mix.toarray()[0, 1] == pytest.approx(3.5)
+
+    G_cplx_bool = graph_cls(
+        [
+            (0, 1, {"weight": Decimal("1.5")}),
+            (1, 2, {"weight": 1j}),
+            (2, 3, {"weight": np.bool_(True)}),
+        ]
+    )
+    A_cb = nx.to_scipy_sparse_array(G_cplx_bool, format=sparse_format)
+    assert A_cb.dtype == np.complex128
+    assert A_cb.toarray()[0, 1] == pytest.approx(1.5 + 0j)
+    assert A_cb.toarray()[1, 2] == pytest.approx(1j)
+    assert A_cb.toarray()[2, 3] == pytest.approx(1.0 + 0j)

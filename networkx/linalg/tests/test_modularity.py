@@ -85,7 +85,7 @@ class TestModularity:
             B[np.ix_(idx_permutation, idx_permutation)],
         )
 
-    @pytest.mark.parametrize("w", [10**10, 1e200, 1e307, 1e-200, 1e-307])
+    @pytest.mark.parametrize("w", [10**10, 1e200, 1e307, 1e308, 1e-200, 1e-307, 1e-308])
     def test_modularity_extreme_weights(self, w):
         G_unit = nx.path_graph(12)
         B_unit = nx.modularity_matrix(G_unit)
@@ -105,6 +105,67 @@ class TestModularity:
         DB_w = nx.directed_modularity_matrix(DG_w, weight="weight")
         assert np.all(np.isfinite(DB_w))
         np.testing.assert_allclose(DB_w, DB_unit * float(w), rtol=1e-12)
+
+    def test_modularity_1e308_degree_overflow_no_warning(self):
+        import warnings
+
+        # Star graph where unscaled degree 3 * 1e308 overflows float64,
+        # yet the modularity matrix entries remain finite.
+        G_unit = nx.star_graph(3)
+        G_big = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (0, 3, {"weight": 1e308}),
+            ]
+        )
+        D_unit = nx.DiGraph([(0, 1), (0, 2), (1, 0), (2, 0)])
+        D_big = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (1, 0, {"weight": 1e308}),
+                (2, 0, {"weight": 1e308}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            B_unit = nx.modularity_matrix(G_unit)
+            B_big = nx.modularity_matrix(G_big, nodelist=[0, 1, 2, 3], weight="weight")
+            assert np.all(np.isfinite(B_big))
+            np.testing.assert_allclose(B_big, B_unit * 1e308, rtol=1e-12)
+
+            DB_unit = nx.directed_modularity_matrix(D_unit, nodelist=[0, 1, 2])
+            DB_big = nx.directed_modularity_matrix(
+                D_big, nodelist=[0, 1, 2], weight="weight"
+            )
+            assert np.all(np.isfinite(DB_big))
+            np.testing.assert_allclose(DB_big, DB_unit * 1e308, rtol=1e-12)
+
+    def test_modularity_cancelling_extreme_weights_no_warning(self):
+        import warnings
+
+        edges = [
+            (0, 1, {"weight": 1e308}),
+            (1, 2, {"weight": -1e308}),
+            (2, 3, {"weight": 1e-5}),
+        ]
+        G = nx.Graph(edges)
+        DG = nx.DiGraph(edges)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            B = nx.modularity_matrix(G, nodelist=[0, 1, 2, 3], weight="weight")
+            assert B.shape == (4, 4)
+            assert B[0, 0] == -np.inf
+            np.testing.assert_array_equal(B, B.T)
+
+            DB = nx.directed_modularity_matrix(
+                DG, nodelist=[0, 1, 2, 3], weight="weight"
+            )
+            assert DB.shape == (4, 4)
+            assert DB[0, 1] == -np.inf
 
     def test_modularity_edgeless_and_zero_weights(self):
         G_empty = nx.empty_graph(4)

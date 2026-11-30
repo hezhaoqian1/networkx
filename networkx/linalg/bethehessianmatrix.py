@@ -64,16 +64,64 @@ def bethe_hessian_matrix(G, r=None, nodelist=None):
        "Estimating the number of communities in networks by spectral methods"
        arXiv:1507.00827, 2015.
     """
+    import numpy as np
     import scipy as sp
 
     if nodelist is None:
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, dtype=float, format="csr")
     n, m = A.shape
-    d = A.sum(axis=1)
-    if r is None:
-        d_sum = float(d.sum())
-        r = float((d * (d / d_sum)).sum() - 1) if d_sum != 0 else 1.0
-    D = sp.sparse.dia_array((d, 0), shape=(m, n)).tocsr()
-    I = sp.sparse.eye_array(m, n, format="csr")
-    return (r**2 - 1) * I - r * A + D
+    with np.errstate(over="ignore", invalid="ignore"):
+        diag = A.diagonal()
+        if np.any(diag != 0):
+            A_off = A - sp.sparse.dia_array((diag, 0), shape=(m, n)).tocsr()
+            d_off = A_off.sum(axis=1)
+            d = None
+        else:
+            A_off = None
+            d_off = None
+            d = A.sum(axis=1)
+        if r is None:
+            max_a = float(np.max(np.abs(A.data))) if A.nnz else 0.0
+            if np.isfinite(max_a) and (max_a > 1e150 or (0.0 < max_a < 1e-150)):
+                A_scaled = A.copy()
+                A_scaled.data /= max_a
+                d_s = A_scaled.sum(axis=1)
+                d_sum_s = float(d_s.sum())
+                r = (
+                    float(
+                        np.float64((d_s * (d_s / d_sum_s)).sum()) * np.float64(max_a)
+                        - 1.0
+                    )
+                    if d_sum_s != 0.0
+                    else 1.0
+                )
+            else:
+                d_full = A.sum(axis=1) if d is None else d
+                d_sum = float(d_full.sum())
+                r = float((d_full * (d_full / d_sum)).sum() - 1) if d_sum != 0 else 1.0
+        r_arr = np.asarray(
+            r, dtype=complex if isinstance(r, complex | np.complexfloating) else float
+        )
+        r_val = r_arr.item()
+        r_sq = (r_arr**2).item()
+        if A_off is not None and d_off is not None:
+            if not np.isfinite(r_arr):
+                A_off.eliminate_zeros()
+            if not np.iscomplexobj(r_arr) and r_val == 1.0:
+                diag_vals = d_off
+            elif not np.isfinite(r_sq) and not np.iscomplexobj(r_arr):
+                diag_vals = r_arr * (r_arr - diag) + d_off + diag - 1
+            else:
+                diag_vals = (r_sq - 1) + (
+                    d_off + np.where(diag != 0, (1 - r_arr) * diag, 0)
+                )
+            D = sp.sparse.dia_array((diag_vals, 0), shape=(m, n)).tocsr()
+            return D - r_val * A_off
+        if not np.isfinite(r_arr):
+            A.eliminate_zeros()
+        D = sp.sparse.dia_array(
+            (A.sum(axis=1) if d is None else d, 0), shape=(m, n)
+        ).tocsr()
+        I = sp.sparse.eye_array(m, n, format="csr")
+        return (r_sq - 1) * I - r_val * A + D

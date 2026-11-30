@@ -1416,6 +1416,31 @@ class SpanningTreeIterator:
                 del d[partition_key]
 
 
+def _reduced_laplacian_scale_exp(G, *, weight=None):
+    """Choose a power-of-2 scale exponent so reduced-Laplacian sums do not overflow."""
+    if weight is None:
+        return 0
+    max_w = 0.0
+    m = 0
+    for u, v, wt in G.edges(data=weight, default=1.0):
+        if u != v:
+            w = abs(float(wt))
+            if not math.isfinite(w):
+                return 0
+            m += 1
+            if w > max_w:
+                max_w = w
+    if max_w == 0.0:
+        return 0
+    _, max_exp = math.frexp(max_w)
+    headroom = m.bit_length() + 4
+    if max_exp + headroom > 1020:
+        return max_exp + headroom - 1020
+    if max_exp < -900:
+        return max_exp
+    return 0
+
+
 def _reduced_laplacian(G, *, root=None, weight=None, scale_exp=0):
     """Build the float64 reduced Laplacian excluding self-loops."""
     import numpy as np
@@ -1437,28 +1462,52 @@ def _reduced_laplacian(G, *, root=None, weight=None, scale_exp=0):
         if weight is None
         else G.edges(data=weight, default=1.0)
     )
-    if directed:
-        for u, v, wt in edges:
-            if u != v:
-                w = float(wt)
-                if scale_exp:
-                    w = math.ldexp(w, -scale_exp)
-                A[index[u], index[v]] += w
-        deg = A.sum(axis=0)
-    else:
-        for u, v, wt in edges:
-            if u != v:
-                w = float(wt)
-                if scale_exp:
-                    w = math.ldexp(w, -scale_exp)
-                iu = index[u]
-                iv = index[v]
-                A[iu, iv] += w
-                A[iv, iu] += w
-        deg = A.sum(axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        if directed:
+            for u, v, wt in edges:
+                if u != v:
+                    w = float(wt)
+                    if scale_exp:
+                        w = math.ldexp(w, -scale_exp)
+                    A[index[u], index[v]] += w
+            deg = A.sum(axis=0)
+        else:
+            for u, v, wt in edges:
+                if u != v:
+                    w = float(wt)
+                    if scale_exp:
+                        w = math.ldexp(w, -scale_exp)
+                    iu = index[u]
+                    iv = index[v]
+                    A[iu, iv] += w
+                    A[iv, iu] += w
+            deg = A.sum(axis=1)
     L = -A
     np.fill_diagonal(L, deg)
     return L[1:, 1:]
+
+
+def _det_reduced_laplacian(G, *, root=None, weight=None):
+    """Compute the determinant of the reduced Laplacian without spurious overflow warnings."""
+    import numpy as np
+
+    scale_exp = _reduced_laplacian_scale_exp(G, weight=weight)
+    L_red = _reduced_laplacian(G, root=root, weight=weight, scale_exp=scale_exp)
+    with np.errstate(over="ignore", invalid="ignore"):
+        sign, logdet = np.linalg.slogdet(L_red)
+    sign_f = float(sign)
+    logdet_f = float(logdet)
+    if sign_f == 0.0:
+        return 0.0
+    if math.isnan(sign_f) or math.isnan(logdet_f):
+        return math.nan
+    total_log = logdet_f + (len(G) - 1) * scale_exp * math.log(2.0)
+    if math.isnan(total_log):
+        return math.nan
+    try:
+        return sign_f * math.exp(total_log)
+    except OverflowError:
+        return math.copysign(math.inf, sign_f)
 
 
 def _log_number_of_spanning_trees(G, *, weight=None):
@@ -1473,24 +1522,7 @@ def _log_number_of_spanning_trees(G, *, weight=None):
     if not nx.is_connected(G):
         return -math.inf
 
-    scale_exp = 0
-    if weight is not None:
-        max_w = 0.0
-        m = 0
-        for u, v, wt in G.edges(data=weight, default=1.0):
-            if u != v:
-                m += 1
-                if wt > max_w:
-                    max_w = wt
-        if max_w == 0.0:
-            return -math.inf
-        _, max_exp = math.frexp(max_w)
-        headroom = m.bit_length() + 4
-        if max_exp + headroom > 1020:
-            scale_exp = max_exp + headroom - 1020
-        elif max_exp < -900:
-            scale_exp = max_exp
-
+    scale_exp = _reduced_laplacian_scale_exp(G, weight=weight)
     L_red = _reduced_laplacian(G, weight=weight, scale_exp=scale_exp)
     sign, logdet = np.linalg.slogdet(L_red)
     if sign <= 0 or not math.isfinite(logdet):
@@ -1602,8 +1634,6 @@ def number_of_spanning_trees(G, *, root=None, weight=None):
         "Matrix-Tree Theorem for Directed Graphs"
         https://www.math.uchicago.edu/~may/VIGRE/VIGRE2010/REUPapers/Margoliash.pdf
     """
-    import numpy as np
-
     if len(G) == 0:
         raise nx.NetworkXPointlessConcept("Graph G must contain at least one node.")
 
@@ -1611,7 +1641,7 @@ def number_of_spanning_trees(G, *, root=None, weight=None):
     if not nx.is_directed(G):
         if not nx.is_connected(G):
             return 0
-        return float(np.linalg.det(_reduced_laplacian(G, weight=weight)))
+        return _det_reduced_laplacian(G, weight=weight)
 
     # directed G
     if root is None:
@@ -1621,4 +1651,4 @@ def number_of_spanning_trees(G, *, root=None, weight=None):
     if not nx.is_weakly_connected(G):
         return 0
 
-    return float(np.linalg.det(_reduced_laplacian(G, root=root, weight=weight)))
+    return _det_reduced_laplacian(G, root=root, weight=weight)

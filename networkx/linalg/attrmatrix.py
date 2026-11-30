@@ -2,9 +2,31 @@
 Functions for constructing matrix-like objects from graph attributes.
 """
 
+from contextlib import nullcontext
+from decimal import Decimal
+
 import networkx as nx
 
 __all__ = ["attr_matrix", "attr_sparse_matrix"]
+
+
+def _sum_edge_values(vals):
+    """Sum multigraph edge values without narrow NumPy overflow or Decimal+float crashes."""
+    unwrapped = [
+        w.item()
+        if type(w) not in (int, float, complex, bool)
+        and getattr(w, "ndim", None) == 0
+        and hasattr(w, "dtype")
+        and hasattr(w, "item")
+        else w
+        for w in vals
+    ]
+    try:
+        return sum(unwrapped)
+    except TypeError:
+        if any(isinstance(w, Decimal) for w in unwrapped):
+            return sum(float(w) if isinstance(w, Decimal) else w for w in unwrapped)
+        raise
 
 
 def _node_value(G, node_attr):
@@ -104,7 +126,9 @@ def _edge_value(G, edge_attr):
             if G.is_multigraph():
 
                 def value(u, v):
-                    return sum(d.get(edge_attr, 1) for d in G[u][v].values())
+                    return _sum_edge_values(
+                        d.get(edge_attr, 1) for d in G[u][v].values()
+                    )
 
             else:
 
@@ -116,7 +140,7 @@ def _edge_value(G, edge_attr):
             if G.is_multigraph():
 
                 def value(u, v):
-                    return sum(d[edge_attr] for d in G[u][v].values())
+                    return _sum_edge_values(d[edge_attr] for d in G[u][v].values())
 
             else:
 
@@ -287,21 +311,51 @@ def attr_matrix(
     M = np.zeros((N, N), dtype=dtype, order=order)
 
     seen = set()
-    for u, nbrdict in G.adjacency():
-        for v in nbrdict:
-            # Obtain the node attribute values.
-            i, j = index[node_value(u)], index[node_value(v)]
-            if v not in seen:
-                M[i, j] += edge_value(u, v)
-                if undirected:
-                    M[j, i] = M[i, j]
+    inexact = M.dtype.kind in ("f", "c")
+    err_ctx = np.errstate(over="ignore", invalid="ignore") if inexact else nullcontext()
+    with err_ctx:
+        for u, nbrdict in G.adjacency():
+            for v in nbrdict:
+                # Obtain the node attribute values.
+                i, j = index[node_value(u)], index[node_value(v)]
+                if v not in seen:
+                    val = edge_value(u, v)
+                    if inexact and isinstance(val, Decimal):
+                        val = float(val)
+                    M[i, j] += val
+                    if undirected:
+                        M[j, i] = M[i, j]
 
-        if undirected:
-            seen.add(u)
+            if undirected:
+                seen.add(u)
 
     if normalized:
-        row_sums = M.sum(axis=1, keepdims=True)
-        M = np.divide(M, row_sums, out=np.zeros_like(M), where=row_sums != 0)
+        out_dtype = M.dtype if np.issubdtype(M.dtype, np.inexact) else float
+        M_work = M.astype(out_dtype, copy=False)
+        if M_work.size:
+            row_max = np.max(np.abs(M_work), axis=1, keepdims=True)
+            finfo = np.finfo(row_max.dtype)
+            hi = np.sqrt(finfo.max) / 2
+            lo = np.sqrt(finfo.tiny) * 2
+            need_scale = np.isfinite(row_max) & (
+                (row_max > hi) | ((row_max > 0) & (row_max < lo))
+            )
+            if np.any(need_scale):
+                scale = np.where(need_scale, row_max, np.ones_like(row_max))
+                if np.iscomplexobj(M_work):
+                    M_work = M_work.copy()
+                    M_work.real /= scale
+                    M_work.imag /= scale
+                else:
+                    M_work = M_work / scale
+        with np.errstate(over="ignore", invalid="ignore"):
+            row_sums = M_work.sum(axis=1, keepdims=True)
+            M = np.divide(
+                M_work,
+                row_sums,
+                out=np.zeros_like(M_work, dtype=out_dtype),
+                where=row_sums != 0,
+            )
 
     if rc_order is None:
         return M, ordering
@@ -446,30 +500,60 @@ def attr_sparse_matrix(
     M = sp.sparse.lil_array((N, N), dtype=dtype)
 
     seen = set()
-    for u, nbrdict in G.adjacency():
-        for v in nbrdict:
-            # Obtain the node attribute values.
-            i, j = index[node_value(u)], index[node_value(v)]
-            if v not in seen:
-                M[i, j] += edge_value(u, v)
-                if undirected:
-                    M[j, i] = M[i, j]
+    inexact = M.dtype.kind in ("f", "c")
+    err_ctx = np.errstate(over="ignore", invalid="ignore") if inexact else nullcontext()
+    with err_ctx:
+        for u, nbrdict in G.adjacency():
+            for v in nbrdict:
+                # Obtain the node attribute values.
+                i, j = index[node_value(u)], index[node_value(v)]
+                if v not in seen:
+                    val = edge_value(u, v)
+                    if inexact and isinstance(val, Decimal):
+                        val = float(val)
+                    M[i, j] += val
+                    if undirected:
+                        M[j, i] = M[i, j]
 
-        if undirected:
-            seen.add(u)
+            if undirected:
+                seen.add(u)
 
     if normalized:
-        row_sums = M.sum(axis=1)
-        out_dtype = (
-            row_sums.dtype if np.issubdtype(row_sums.dtype, np.inexact) else float
-        )
-        inv_row_sums = np.divide(
-            1.0,
-            row_sums,
-            out=np.zeros(row_sums.shape, dtype=out_dtype),
-            where=row_sums != 0,
-        )
-        M *= inv_row_sums[:, np.newaxis]  # in-place mult preserves sparse
+        if M.nnz and inexact:
+            M_csr = M.tocsr()
+            abs_data = np.abs(M_csr.data)
+            finfo = np.finfo(M_csr.dtype)
+            hi = float(np.sqrt(finfo.max) / 2)
+            lo = float(np.sqrt(finfo.tiny) * 2)
+            if np.any(
+                np.isfinite(abs_data)
+                & ((abs_data > hi) | ((abs_data > 0) & (abs_data < lo)))
+            ):
+                row_max = np.abs(M_csr).max(axis=1).toarray().ravel()
+                need_scale = np.isfinite(row_max) & (
+                    (row_max > hi) | ((row_max > 0) & (row_max < lo))
+                )
+                if np.any(need_scale):
+                    scale = np.where(need_scale, row_max, np.ones_like(row_max))
+                    row_scales = np.repeat(scale, np.diff(M_csr.indptr))
+                    if np.iscomplexobj(M_csr.data):
+                        M_csr.data.real /= row_scales
+                        M_csr.data.imag /= row_scales
+                    else:
+                        M_csr.data /= row_scales
+                    M = M_csr
+        with np.errstate(over="ignore", invalid="ignore"):
+            row_sums = M.sum(axis=1)
+            out_dtype = (
+                row_sums.dtype if np.issubdtype(row_sums.dtype, np.inexact) else float
+            )
+            inv_row_sums = np.divide(
+                1.0,
+                row_sums,
+                out=np.zeros(row_sums.shape, dtype=out_dtype),
+                where=row_sums != 0,
+            )
+            M *= inv_row_sums[:, np.newaxis]  # in-place mult preserves sparse
 
     if rc_order is None:
         return M, ordering

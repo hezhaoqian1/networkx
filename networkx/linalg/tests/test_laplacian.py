@@ -684,3 +684,252 @@ def test_magnetic_laplacian_weight_none_ignores_none_attr():
                 G_ref, normalized=normalized, weight=None
             ).toarray(),
         )
+
+
+def test_laplacian_multigraph_narrow_int_and_exact_weights():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    MG_i8 = nx.MultiGraph(
+        [(0, 1, {"weight": np.int8(80)}), (0, 1, {"weight": np.int8(80)})]
+    )
+    np.testing.assert_equal(
+        nx.laplacian_matrix(MG_i8).toarray(), np.array([[160, -160], [-160, 160]])
+    )
+    np.testing.assert_allclose(
+        nx.normalized_laplacian_matrix(MG_i8).toarray(),
+        np.array([[1.0, -1.0], [-1.0, 1.0]]),
+    )
+
+    MG_u8 = nx.MultiGraph(
+        [(0, 1, {"weight": np.uint8(200)}), (0, 1, {"weight": np.uint8(100)})]
+    )
+    np.testing.assert_equal(
+        nx.laplacian_matrix(MG_u8).toarray(), np.array([[300, -300], [-300, 300]])
+    )
+
+    for wt in (np.float16(1.5), Decimal("1.5"), Fraction(3, 2)):
+        G = nx.Graph([(0, 1, {"weight": wt}), (1, 2, {"weight": wt})])
+        G_ref = nx.Graph([(0, 1, {"weight": float(wt)}), (1, 2, {"weight": float(wt)})])
+        np.testing.assert_allclose(
+            nx.laplacian_matrix(G).toarray(), nx.laplacian_matrix(G_ref).toarray()
+        )
+        np.testing.assert_allclose(
+            nx.normalized_laplacian_matrix(G).toarray(),
+            nx.normalized_laplacian_matrix(G_ref).toarray(),
+        )
+
+
+def test_laplacian_extreme_1e308_no_warning():
+    import warnings
+
+    G_unit = nx.star_graph(3)
+    G_big = nx.Graph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (0, 2, {"weight": 1e308}),
+            (0, 3, {"weight": 1e308}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        L_big = nx.laplacian_matrix(G_big, nodelist=[0, 1, 2, 3]).toarray()
+        assert np.isinf(L_big[0, 0]) and L_big[0, 0] > 0
+        assert L_big[0, 1] == -1e308
+        assert L_big[1, 1] == 1e308
+
+        # Self-loop of 1e308 plus single edge of 1e308 must cancel to finite 1e308
+        G_sl = nx.Graph([(0, 0, {"weight": 1e308}), (0, 1, {"weight": 1e308})])
+        np.testing.assert_array_equal(
+            nx.laplacian_matrix(G_sl, nodelist=[0, 1]).toarray(),
+            np.array([[1e308, -1e308], [-1e308, 1e308]]),
+        )
+
+        # Normalized Laplacian is scale-invariant -> exact finite match with unit weights
+        np.testing.assert_allclose(
+            nx.normalized_laplacian_matrix(G_big, nodelist=[0, 1, 2, 3]).toarray(),
+            nx.normalized_laplacian_matrix(G_unit, nodelist=[0, 1, 2, 3]).toarray(),
+            rtol=1e-12,
+        )
+
+        # Directed Laplacians are scale-invariant -> exact finite match with unit weights
+        D_unit = nx.DiGraph([(0, 1), (0, 2), (1, 0), (2, 0)])
+        D_big = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (1, 0, {"weight": 1e308}),
+                (2, 0, {"weight": 1e308}),
+            ]
+        )
+        for walk_type in (None, "lazy", "pagerank"):
+            np.testing.assert_allclose(
+                nx.directed_laplacian_matrix(
+                    D_big, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                nx.directed_laplacian_matrix(
+                    D_unit, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                rtol=1e-12,
+            )
+            np.testing.assert_allclose(
+                nx.directed_combinatorial_laplacian_matrix(
+                    D_big, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                nx.directed_combinatorial_laplacian_matrix(
+                    D_unit, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                rtol=1e-12,
+            )
+
+        M_big = nx.magnetic_laplacian_matrix(D_big, nodelist=[0, 1, 2]).toarray()
+        assert np.isinf(M_big[0, 0].real) and M_big[0, 0].real > 0
+        np.testing.assert_allclose(
+            nx.magnetic_laplacian_matrix(
+                D_big, nodelist=[0, 1, 2], normalized=True
+            ).toarray(),
+            nx.magnetic_laplacian_matrix(
+                D_unit, nodelist=[0, 1, 2], normalized=True
+            ).toarray(),
+            rtol=1e-12,
+        )
+
+
+def test_normalized_laplacian_complex_extreme_weights():
+    import warnings
+
+    G_im = nx.Graph([(0, 1, {"weight": 1e200j}), (1, 2, {"weight": 1e200j})])
+    G_im_ref = nx.Graph([(0, 1, {"weight": 1j}), (1, 2, {"weight": 1j})])
+
+    G_mix = nx.Graph([(0, 1, {"weight": 1e200j}), (1, 2, {"weight": 1e200})])
+    G_mix_ref = nx.Graph([(0, 1, {"weight": 1j}), (1, 2, {"weight": 1.0})])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        L_im = nx.normalized_laplacian_matrix(G_im, nodelist=[0, 1, 2])
+        L_im_ref = nx.normalized_laplacian_matrix(G_im_ref, nodelist=[0, 1, 2])
+        assert L_im.dtype == np.complex128
+        np.testing.assert_allclose(L_im.toarray(), L_im_ref.toarray(), rtol=1e-12)
+
+        L_mix = nx.normalized_laplacian_matrix(G_mix, nodelist=[0, 1, 2])
+        L_mix_ref = nx.normalized_laplacian_matrix(G_mix_ref, nodelist=[0, 1, 2])
+        assert L_mix.dtype == np.complex128
+        assert np.any(L_mix.toarray().imag != 0)
+        np.testing.assert_allclose(L_mix.toarray(), L_mix_ref.toarray(), rtol=1e-12)
+
+
+def test_directed_laplacian_mixed_scale_weights():
+    import warnings
+
+    from networkx.linalg.laplacianmatrix import _transition_matrix
+
+    D_mix = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (0, 0, {"weight": 1.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1e-315}),
+        ]
+    )
+    D_ref = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (0, 0, {"weight": 1.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for walk_type in ("random", "lazy", "pagerank", None):
+            np.testing.assert_allclose(
+                nx.directed_laplacian_matrix(
+                    D_mix, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                nx.directed_laplacian_matrix(
+                    D_ref, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                rtol=1e-12,
+            )
+            np.testing.assert_allclose(
+                nx.directed_combinatorial_laplacian_matrix(
+                    D_mix, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                nx.directed_combinatorial_laplacian_matrix(
+                    D_ref, nodelist=[0, 1, 2], walk_type=walk_type
+                ),
+                rtol=1e-12,
+            )
+
+        D_inf = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (1, 0, {"weight": 1.0}),
+                (2, 0, {"weight": np.inf}),
+            ]
+        )
+        P_inf = _transition_matrix(
+            D_inf, nodelist=[0, 1, 2], walk_type="random"
+        ).toarray()
+        np.testing.assert_allclose(P_inf[0], [0.0, 0.5, 0.5])
+        np.testing.assert_allclose(P_inf[1], [1.0, 0.0, 0.0])
+
+
+def test_magnetic_laplacian_decimal_fraction_narrow_numpy():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    for wt in (
+        Decimal("1.5"),
+        Fraction(3, 2),
+        np.uint8(200),
+        np.int8(80),
+        np.float16(1.5),
+    ):
+        G = nx.DiGraph([(0, 1, {"weight": wt}), (1, 2, {"weight": wt})])
+        G_ref = nx.DiGraph(
+            [(0, 1, {"weight": float(wt)}), (1, 2, {"weight": float(wt)})]
+        )
+        for normalized in (False, True):
+            for q in (0.0, 0.25):
+                np.testing.assert_allclose(
+                    nx.magnetic_laplacian_matrix(
+                        G, normalized=normalized, q=q
+                    ).toarray(),
+                    nx.magnetic_laplacian_matrix(
+                        G_ref, normalized=normalized, q=q
+                    ).toarray(),
+                )
+
+
+def test_magnetic_laplacian_subnormal_weights():
+    import warnings
+
+    D_unit = nx.DiGraph([(0, 1), (1, 2)])
+    expected = nx.magnetic_laplacian_matrix(
+        D_unit, nodelist=[0, 1, 2], normalized=True
+    ).toarray()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for wt in (1e-308, 1e-315):
+            D = nx.DiGraph([(0, 1, {"weight": wt}), (1, 2, {"weight": wt})])
+            L = nx.magnetic_laplacian_matrix(D, nodelist=[0, 1, 2], normalized=True)
+            assert L.dtype == np.complex128
+            np.testing.assert_allclose(L.toarray(), expected, rtol=1e-12)
+
+
+def test_normalized_laplacian_complex_subnormal_weights():
+    import warnings
+
+    G = nx.Graph([(0, 1, {"weight": 1e-315j}), (1, 2, {"weight": 1e-315j})])
+    G_ref = nx.Graph([(0, 1, {"weight": 1j}), (1, 2, {"weight": 1j})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        L = nx.normalized_laplacian_matrix(G, nodelist=[0, 1, 2])
+        L_ref = nx.normalized_laplacian_matrix(G_ref, nodelist=[0, 1, 2])
+        assert L.dtype == np.complex128
+        np.testing.assert_allclose(L.toarray(), L_ref.toarray(), rtol=1e-12)

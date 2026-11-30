@@ -717,7 +717,6 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
         except ValueError:
             # there is no edge in the subgraph
             row, col, data = [], [], []
-        A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
     else:
         # symmetrize matrix, duplicating only off-diagonal entries
         row, col, data = [], [], []
@@ -731,13 +730,68 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
                 row.append(iv)
                 col.append(iu)
                 data.append(wt)
-        A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
+    if dtype is None and len(data) > 0:
+        data = _prepare_sparse_data(data, G.is_multigraph())
+    A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
     if G.is_multigraph() and format not in ("csr", "csc", "bsr", "lil"):
         _sum_duplicates(A)
     try:
         return A.asformat(format)
     except ValueError as err:
         raise nx.NetworkXError(f"Unknown sparse matrix format: {format}") from err
+
+
+def _prepare_sparse_data(data, is_multigraph):
+    """Promote edge weights unsupported by SciPy sparse or prone to multigraph overflow."""
+    import numpy as np
+
+    data_arr = np.asarray(data)
+    kind = data_arr.dtype.kind
+    if kind == "O":
+        from decimal import Decimal
+        from fractions import Fraction
+
+        if any(isinstance(x, Decimal | Fraction) for x in data):
+            if any(isinstance(x, complex | np.complexfloating) for x in data):
+                if all(
+                    isinstance(
+                        x,
+                        Decimal
+                        | Fraction
+                        | int
+                        | float
+                        | complex
+                        | np.number
+                        | np.bool_,
+                    )
+                    for x in data
+                ):
+                    return np.array([complex(x) for x in data], dtype=complex)
+            elif all(
+                isinstance(
+                    x,
+                    Decimal
+                    | Fraction
+                    | int
+                    | float
+                    | np.integer
+                    | np.floating
+                    | np.bool_,
+                )
+                for x in data
+            ):
+                return np.array([float(x) for x in data], dtype=float)
+        return data
+    if kind == "f" and data_arr.dtype.itemsize < 4:
+        return data_arr.astype(float)
+    if is_multigraph:
+        if kind == "b" or (kind in ("i", "u") and data_arr.dtype.itemsize < 8):
+            return data_arr.astype(np.int64)
+        if kind == "f" and data_arr.dtype.itemsize < 8:
+            return data_arr.astype(float)
+        if kind == "c" and data_arr.dtype.itemsize < 16:
+            return data_arr.astype(complex)
+    return data_arr
 
 
 def _sum_duplicates(A):
@@ -923,6 +977,19 @@ def from_scipy_sparse_array(
         triples = ((u, v, d) for u, v, d in triples if u <= v)
     G.add_weighted_edges_from(triples, weight=edge_attribute)
     return G
+
+
+def _sum_multigraph_weights(ws, np):
+    """Sum parallel edge weights without narrow NumPy overflow or Decimal+float crashes."""
+    unwrapped = [w.item() if isinstance(w, np.number | np.bool_) else w for w in ws]
+    try:
+        return sum(unwrapped)
+    except TypeError:
+        from decimal import Decimal
+
+        if any(isinstance(w, Decimal) for w in unwrapped):
+            return sum(float(w) if isinstance(w, Decimal) else w for w in unwrapped)
+        raise
 
 
 def _structured_nonedge(nonedge, dtype):
@@ -1167,17 +1234,7 @@ def to_numpy_array(
             return A
         i, j = np.array(list(d.keys())).T  # indices
         if multigraph_weight is sum:
-            wts = [
-                sum(
-                    w.item()
-                    if isinstance(w, np.integer)
-                    or (isinstance(w, np.floating) and w.dtype.itemsize < 8)
-                    or (isinstance(w, np.complexfloating) and w.dtype.itemsize < 16)
-                    else w
-                    for w in ws
-                )
-                for ws in d.values()
-            ]
+            wts = [_sum_multigraph_weights(ws, np) for ws in d.values()]
         else:
             wts = [multigraph_weight(ws) for ws in d.values()]  # reduced weights
     else:

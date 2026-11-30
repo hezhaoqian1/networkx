@@ -17,6 +17,31 @@ __all__ = [
 chaini = chain.from_iterable
 
 
+def _sum_edge_weights(edgedata, weight):
+    """Sum edge weights without narrow NumPy overflow or Decimal+float crashes."""
+    if weight is None:
+        return sum(1 for _ in edgedata)
+    vals = []
+    for d in edgedata:
+        w = d.get(weight, 1)
+        if (
+            type(w) not in (int, float, complex, bool)
+            and getattr(w, "ndim", None) == 0
+            and hasattr(w, "dtype")
+            and hasattr(w, "item")
+        ):
+            w = w.item()
+        vals.append(w)
+    try:
+        return sum(vals)
+    except TypeError:
+        from decimal import Decimal
+
+        if any(isinstance(w, Decimal) for w in vals):
+            return sum(float(w) if isinstance(w, Decimal) else w for w in vals)
+        raise
+
+
 def equivalence_classes(iterable, relation):
     """Returns equivalence classes of `relation` when applied to `iterable`.
 
@@ -398,21 +423,13 @@ def _quotient_graph(
                     for u, v, d in G.edges(b | c, data=True)
                     if (u in b and v in c) or (u in c and v in b)
                 )
-                return {
-                    "weight": sum(
-                        1 if weight is None else d.get(weight, 1) for d in edgedata
-                    )
-                }
+                return {"weight": _sum_edge_weights(edgedata, weight)}
 
         else:
 
             def edge_data(b, c):
                 edgedata = (d for _, v, d in G.edges(b, data=True) if v in c)
-                return {
-                    "weight": sum(
-                        1 if weight is None else d.get(weight, 1) for d in edgedata
-                    )
-                }
+                return {"weight": _sum_edge_weights(edgedata, weight)}
 
     block_pairs = permutations(H, 2) if H.is_directed() else combinations(H, 2)
     # In a multigraph, add one edge in the quotient graph for each edge
@@ -669,7 +686,7 @@ def contracted_nodes(
             continue
 
         if not H.has_edge(w, x) or G.is_multigraph():
-            H.add_edge(w, x, **d)
+            H.add_edges_from([(w, x, d)])
             continue
 
         # Store information about the contracted edge iff `store_contraction` is not None

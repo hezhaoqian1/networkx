@@ -95,6 +95,25 @@ class TestKFactor:
         with pytest.raises(nx.NetworkXUnfeasible):
             nx.k_factor(nx.Graph(), -1)
 
+    def test_k_factor_non_string_edge_attr_keys(self):
+        g = nx.cycle_graph(4)
+        g[0][1][None] = 99
+        g[2][3][123] = "v"
+        for k in (1, 2):
+            kf = nx.k_factor(g, k=k)
+            assert kf.nodes == g.nodes
+            assert nx.is_k_regular(kf, k)
+            if kf.has_edge(0, 1):
+                assert kf[0][1][None] == 99
+            if kf.has_edge(2, 3):
+                assert kf[2][3][123] == "v"
+
+        g_sl = nx.Graph([(0, 0), (1, 1)])
+        g_sl[0][0][None] = 99
+        kf_sl = nx.k_factor(g_sl, k=2)
+        assert kf_sl.has_edge(0, 0)
+        assert kf_sl[0][0][None] == 99
+
 
 class TestIsRegular:
     @pytest.mark.parametrize(

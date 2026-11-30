@@ -99,3 +99,97 @@ class TestBetheHessian:
         r = d - 1.0
         np.testing.assert_allclose(H.diagonal(), np.full(n, r**2 - 1.0 + d), rtol=1e-12)
         assert H[0, 1] == pytest.approx(-r * w, rel=1e-12)
+
+    def test_bethe_hessian_extreme_1e308_no_warning(self):
+        import warnings
+
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (0, 3, {"weight": 1e308}),
+            ]
+        )
+        G_mid = nx.Graph(
+            [
+                (0, 1, {"weight": 1e155}),
+                (0, 2, {"weight": 1e155}),
+                (0, 3, {"weight": 1e155}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            H1 = nx.bethe_hessian_matrix(G, r=1.0).toarray()
+            L = nx.laplacian_matrix(G).toarray()
+            np.testing.assert_array_equal(H1, L)
+
+            H_def = nx.bethe_hessian_matrix(G).toarray()
+            assert not np.any(np.isnan(H_def))
+            np.testing.assert_array_equal(H_def, H_def.T)
+
+            # Moderate-extreme weights where r^2 overflows Python float **
+            H_mid = nx.bethe_hessian_matrix(G_mid).toarray()
+            assert not np.any(np.isnan(H_mid))
+            np.testing.assert_array_equal(H_mid, H_mid.T)
+
+    def test_bethe_hessian_selfloop_extreme_and_complex_r(self):
+        import warnings
+
+        G_sl = nx.Graph([(0, 0, {"weight": 1e308}), (0, 1, {"weight": 1e308})])
+        G_sl_unit = nx.Graph([(0, 0), (0, 1)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            H1 = nx.bethe_hessian_matrix(G_sl, r=1.0, nodelist=[0, 1]).toarray()
+            L = nx.laplacian_matrix(G_sl, nodelist=[0, 1]).toarray()
+            np.testing.assert_array_equal(H1, L)
+            np.testing.assert_array_equal(
+                H1, np.array([[1e308, -1e308], [-1e308, 1e308]])
+            )
+
+            H15 = nx.bethe_hessian_matrix(G_sl, r=1.5, nodelist=[0, 1]).toarray()
+            np.testing.assert_allclose(
+                H15, np.array([[0.5e308, -1.5e308], [-1.5e308, 1e308]]), rtol=1e-12
+            )
+
+            H2 = nx.bethe_hessian_matrix(G_sl, r=2.0, nodelist=[0, 1]).toarray()
+            assert H2[0, 0] == 3.0
+            assert H2[1, 1] == 1e308
+            assert H2[0, 1] == -np.inf and H2[1, 0] == -np.inf
+
+            r_c64 = np.complex64(1 + 2j)
+            H_c64 = nx.bethe_hessian_matrix(self.P, r=r_c64).toarray()
+            H_c128 = nx.bethe_hessian_matrix(self.P, r=complex(1, 2)).toarray()
+            assert np.iscomplexobj(H_c64)
+            np.testing.assert_allclose(H_c64, H_c128)
+
+            H_sl_c64 = nx.bethe_hessian_matrix(
+                G_sl_unit, r=r_c64, nodelist=[0, 1]
+            ).toarray()
+            H_sl_c128 = nx.bethe_hessian_matrix(
+                G_sl_unit, r=complex(1, 2), nodelist=[0, 1]
+            ).toarray()
+            assert np.iscomplexobj(H_sl_c64)
+            np.testing.assert_allclose(H_sl_c64, H_sl_c128)
+
+    def test_bethe_hessian_selfloop_overflow_r_sq(self):
+        import warnings
+
+        G_sl = nx.Graph([(0, 0, {"weight": 1e308}), (0, 1, {"weight": 1e308})])
+        G_sl_200 = nx.Graph([(0, 0, {"weight": 1e200}), (0, 1, {"weight": 1e200})])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            H_def = nx.bethe_hessian_matrix(G_sl, nodelist=[0, 1]).toarray()
+            assert not np.any(np.isnan(H_def))
+            assert H_def[0, 0] == np.inf
+            np.testing.assert_array_equal(H_def, H_def.T)
+
+            H_200 = nx.bethe_hessian_matrix(
+                G_sl_200, r=1e200, nodelist=[0, 1]
+            ).toarray()
+            assert np.isfinite(H_200[0, 0])
+            assert H_200[0, 0] == pytest.approx(2e200, rel=1e-12)
+            assert H_200[1, 1] == np.inf
+            assert H_200[0, 1] == -np.inf and H_200[1, 0] == -np.inf
