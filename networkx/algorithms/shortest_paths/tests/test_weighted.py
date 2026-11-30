@@ -2645,3 +2645,106 @@ class TestWeightedEdgeCasesAndFallback:
             nx.dijkstra_predecessor_and_distance(G, 99, cutoff=cutoff)
         with pytest.raises(ValueError):
             nx.multi_source_dijkstra(G, set(), cutoff=cutoff)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize(
+        ("dtype_name", "weights", "expected_total"),
+        [
+            ("int8", [60, 70, 50], 180),
+            ("uint8", [200, 100, 150], 450),
+            ("int16", [20000, 20000, 10000], 50000),
+            ("int64", [2**62, 2**62, 10], 2**63 + 10),
+            ("float16", [40000.0, 40000.0, 10000.0], 90000.0),
+            ("float32", [3e38, 3e38, 1e38], None),
+        ],
+    )
+    def test_dijkstra_narrow_numpy_weights_no_overflow(
+        self, graph_cls, dtype_name, weights, expected_total
+    ):
+        np = pytest.importorskip("numpy")
+        dtype = getattr(np, dtype_name)
+        G = graph_cls()
+        unwrapped = []
+        for i, val in enumerate(weights):
+            w = dtype(val)
+            unwrapped.append(w.item())
+            G.add_edge(i, i + 1, weight=w)
+            if G.is_multigraph():
+                G.add_edge(i, i + 1, key="alt", weight=w)
+        total = expected_total if expected_total is not None else sum(unwrapped)
+        first = unwrapped[0]
+
+        if G.is_multigraph():
+
+            def wf(u, v, d):
+                return min(a["weight"] for a in d.values())
+
+        else:
+
+            def wf(u, v, d):
+                return d["weight"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for w_arg in ("weight", wf):
+                assert nx.dijkstra_path_length(G, 0, 3, weight=w_arg) == total
+                assert nx.dijkstra_path(G, 0, 3, weight=w_arg) == [0, 1, 2, 3]
+                assert nx.bidirectional_dijkstra(G, 0, 3, weight=w_arg) == (
+                    total,
+                    [0, 1, 2, 3],
+                )
+                dist, paths = nx.single_source_dijkstra(G, 0, weight=w_arg)
+                assert dist[3] == total
+                assert paths[3] == [0, 1, 2, 3]
+                pred, pdist = nx.dijkstra_predecessor_and_distance(G, 0, weight=w_arg)
+                assert pdist[3] == total
+                assert pred[3] == [2]
+                cut_dist = nx.single_source_dijkstra_path_length(
+                    G, 0, cutoff=dtype(weights[0]), weight=w_arg
+                )
+                assert cut_dist == {0: 0, 1: first}
+
+    def test_dijkstra_narrow_numpy_eccentricity_no_overflow(self):
+        np = pytest.importorskip("numpy")
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": np.int8(60)}),
+                (1, 2, {"weight": np.int8(70)}),
+                (2, 3, {"weight": np.int8(50)}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            assert nx.eccentricity(G, weight="weight") == {
+                0: 180,
+                1: 120,
+                2: 130,
+                3: 180,
+            }
+
+    @pytest.mark.parametrize("graph_cls", [nx.MultiGraph, nx.MultiDiGraph])
+    def test_dijkstra_multigraph_custom_keys_and_weight_none(self, graph_cls):
+        G = graph_cls()
+        G.add_edge(0, 1, key="k1", weight=5)
+        G.add_edge(1, 2, key="k2", weight=3)
+        G.add_edge(0, 2, key="k3", weight=float("nan"))
+        G.add_edge(0, 2, key="k4", weight=None)
+        assert nx.dijkstra_path_length(G, 0, 2) == 8
+        assert nx.bidirectional_dijkstra(G, 0, 2) == (8, [0, 1, 2])
+        assert nx.single_source_dijkstra(G, 0, cutoff=8) == (
+            {0: 0, 1: 5, 2: 8},
+            {0: [0], 1: [0, 1], 2: [0, 1, 2]},
+        )
+
+        # weight=None looks up key None in edge attribute dict, matching _weight_function.
+        H = graph_cls()
+        ek01 = H.add_edge(0, 1, key="a")
+        H[0][1][ek01][None] = 7
+        ek12 = H.add_edge(1, 2, key="b")
+        H[1][2][ek12][None] = 2
+        ek02 = H.add_edge(0, 2, key="c")
+        H[0][2][ek02][None] = None
+        assert nx.dijkstra_path_length(H, 0, 2, weight=None) == 9
+        assert nx.bidirectional_dijkstra(H, 0, 2, weight=None) == (9, [0, 1, 2])

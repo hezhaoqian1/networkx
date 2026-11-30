@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from heapq import heappop, heappush
-from itertools import count, islice
+from itertools import islice
 from numbers import Integral
 
 import networkx as nx
@@ -81,28 +81,42 @@ def _weight_function(G, weight):
 
         def multigraph_weight(u, v, d):
             if len(d) == 1:
-                return next(iter(d.values())).get(weight, 1)
+                attr = d.get(0)
+                if attr is None:
+                    attr = next(iter(d.values()))
+                return attr.get(weight, 1)
             best = None
-            has_best = False
             nan_val = None
             for attr in d.values():
                 w = attr.get(weight, 1)
-                if w is None or _is_nan(w):
-                    if nan_val is None and w is not None:
-                        nan_val = w
-                    continue
-                if not has_best or w < best:
+                tw = type(w)
+                if tw is float:
+                    if w != w:
+                        if nan_val is None:
+                            nan_val = w
+                        continue
+                elif tw is not int:
+                    if w is None:
+                        continue
+                    if _is_nan(w):
+                        if nan_val is None:
+                            nan_val = w
+                        continue
+                if best is None or w < best:
                     best = w
-                    has_best = True
-            return best if has_best else nan_val
+            return best if best is not None else nan_val
 
         setattr(multigraph_weight, "_nx_internal_weight", True)
+        setattr(multigraph_weight, "_nx_weight_attr", weight)
+        setattr(multigraph_weight, "_nx_is_multigraph", True)
         return multigraph_weight
 
     def attr_weight(u, v, data):
         return data.get(weight, 1)
 
     setattr(attr_weight, "_nx_internal_weight", True)
+    setattr(attr_weight, "_nx_weight_attr", weight)
+    setattr(attr_weight, "_nx_is_multigraph", False)
     return attr_weight
 
 
@@ -117,6 +131,29 @@ def _is_nan(x):
     if isinstance(x, Decimal):
         return x.is_nan()
     return bool(x != x)
+
+
+def _unwrap_check_cost(cost):
+    """Unwrap scalar-like weights (e.g. NumPy scalars) and return None if NaN."""
+    item_fn = getattr(cost, "item", None)
+    if callable(item_fn):
+        cost = item_fn()
+    if cost is None or _is_nan(cost):
+        return None
+    return cost
+
+
+def _normalize_cutoff(cutoff):
+    """Unwrap scalar-like cutoff values (e.g. NumPy scalars)."""
+    tc = type(cutoff)
+    if tc is int or tc is float:
+        return cutoff
+    item_fn = getattr(cutoff, "item", None)
+    if callable(item_fn):
+        unwrapped = item_fn()
+        if unwrapped is not None:
+            return unwrapped
+    return cutoff
 
 
 def _to_fraction(w):
@@ -570,7 +607,6 @@ def dijkstra_path_length(G, source, target, weight="weight"):
         raise nx.NodeNotFound(f"Node {source} not found in graph")
     if source == target:
         return 0
-    weight = _weight_function(G, weight)
     length = _dijkstra(G, source, weight, target=target)
     try:
         return length[target]
@@ -969,7 +1005,6 @@ def multi_source_dijkstra_path_length(G, sources, cutoff=None, weight="weight"):
     for s in sources:
         if s not in G:
             raise nx.NodeNotFound(f"Node {s} not found in graph")
-    weight = _weight_function(G, weight)
     return _dijkstra_multisource(G, sources, weight, cutoff=cutoff)
 
 
@@ -1078,13 +1113,14 @@ def multi_source_dijkstra(G, sources, target=None, cutoff=None, weight="weight")
     for s in sources:
         if s not in G:
             raise nx.NodeNotFound(f"Node {s} not found in graph")
-    if cutoff is not None and _is_nan(cutoff):
-        if target is not None:
-            raise nx.NetworkXNoPath(f"No path to {target}.")
-        return ({}, {})
+    if cutoff is not None:
+        cutoff = _normalize_cutoff(cutoff)
+        if _is_nan(cutoff):
+            if target is not None:
+                raise nx.NetworkXNoPath(f"No path to {target}.")
+            return ({}, {})
     if target in sources:
         return (0, [target])
-    weight = _weight_function(G, weight)
     paths = {source: [source] for source in sources}  # dictionary of paths
     dist = _dijkstra_multisource(
         G, sources, weight, paths=paths, cutoff=cutoff, target=target
@@ -1164,83 +1200,391 @@ def _dijkstra_multisource(
     as arguments. No need to explicitly return pred or paths.
 
     """
-    if cutoff is not None and _is_nan(cutoff):
-        if pred is not None:
-            pred.clear()
-        if paths is not None:
-            paths.clear()
-        return {}
+    if cutoff is not None:
+        cutoff = _normalize_cutoff(cutoff)
+        if _is_nan(cutoff):
+            if pred is not None:
+                pred.clear()
+            if paths is not None:
+                paths.clear()
+            return {}
 
-    # If `paths` is specified, we use a temporary internal dictionary (`pred_dict`) to
-    # store predecessors, used to reconstruct paths. However, if the caller
-    # passed in a `pred` dictionary, we must compute *all* predecessors, since the caller
-    # expects the full predecessor structure.
-    pred_dict = pred if paths is None or pred is not None else {}
+    is_multigraph = bool(G.is_multigraph())
+    if callable(weight):
+        if (
+            getattr(weight, "_nx_internal_weight", False)
+            and getattr(weight, "_nx_is_multigraph", None) is is_multigraph
+        ):
+            weight_attr = getattr(weight, "_nx_weight_attr", None)
+            use_callable = False
+        else:
+            weight_attr = None
+            use_callable = True
+    else:
+        weight_attr = weight
+        use_callable = False
+
+    # If `paths` is specified without `pred`, track scalar parents in `parent`
+    # instead of single-element lists to avoid per-relaxation list allocations.
+    parent = {} if (paths is not None and pred is None) else None
 
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
 
     dist = {}  # dictionary of final distances
     seen = {}
-    # fringe is heapq with 3-tuples (distance,c,node)
+    seen_get = seen.get
+    push = heappush
+    pop = heappop
+    # fringe is heapq with 3-tuples (distance, c, node)
     # use the count c to avoid comparing nodes (may not be able to)
-    c = count()
+    c = 0
     fringe = []
     for source in sources:
         seen[source] = 0
-        heappush(fringe, (0, next(c), source))
+        c += 1
+        fringe.append((0, c, source))
     number_of_sources = len(seen)
-    while fringe:
-        (dist_v, _, v) = heappop(fringe)
-        if v in dist:
-            continue  # already searched this node.
-        dist[v] = dist_v
-        if v == target:
-            break
-        for u, e in G_succ[v].items():
-            cost = weight(v, u, e)
-            if cost is None or (
-                type(cost) is not int
-                and (cost != cost if type(cost) is float else _is_nan(cost))
-            ):
-                continue
-            vu_dist = dist_v + cost
-            if cutoff is not None and vu_dist > cutoff:
-                continue
-            if u in dist:
-                u_dist = dist[u]
-                if vu_dist < u_dist:
-                    raise ValueError("Contradictory paths found:", "negative weights?")
-                elif pred is not None and vu_dist == u_dist:
-                    # Found another shortest path to u with equal distance (including zero-weight edges).
-                    # We must store *all* predecessors because `pred` was provided by the caller.
-                    pred_dict[u].append(v)
-            elif u not in seen or vu_dist < seen[u]:
-                seen[u] = vu_dist
-                heappush(fringe, (vu_dist, next(c), u))
-                if pred_dict is not None:
-                    pred_dict[u] = [v]
-            elif pred is not None and vu_dist == seen[u]:
-                # Found another shortest path to u
-                # We must store *all* predecessors because `pred` was provided by the caller.
-                pred_dict[u].append(v)
+
+    if not use_callable and not is_multigraph and cutoff is None:
+        if pred is None:
+            if parent is None:
+                while fringe:
+                    (dist_v, _, v) = pop(fringe)
+                    if v in dist:
+                        continue  # already searched this node.
+                    dist[v] = dist_v
+                    seen[v] = dist_v
+                    if v == target:
+                        break
+                    for u, e in G_succ[v].items():
+                        cost = e.get(weight_attr, 1)
+                        tc = type(cost)
+                        if tc is float:
+                            if cost != cost:
+                                continue
+                        elif tc is not int:
+                            if cost is None:
+                                continue
+                            cost = _unwrap_check_cost(cost)
+                            if cost is None:
+                                continue
+                        vu_dist = dist_v + cost
+                        seen_u = seen_get(u)
+                        if seen_u is None:
+                            seen[u] = vu_dist
+                            c += 1
+                            push(fringe, (vu_dist, c, u))
+                        elif vu_dist < seen_u:
+                            if u in dist:
+                                raise ValueError(
+                                    "Contradictory paths found:", "negative weights?"
+                                )
+                            seen[u] = vu_dist
+                            c += 1
+                            push(fringe, (vu_dist, c, u))
+            else:
+                while fringe:
+                    (dist_v, _, v) = pop(fringe)
+                    if v in dist:
+                        continue  # already searched this node.
+                    dist[v] = dist_v
+                    seen[v] = dist_v
+                    if v == target:
+                        break
+                    for u, e in G_succ[v].items():
+                        cost = e.get(weight_attr, 1)
+                        tc = type(cost)
+                        if tc is float:
+                            if cost != cost:
+                                continue
+                        elif tc is not int:
+                            if cost is None:
+                                continue
+                            cost = _unwrap_check_cost(cost)
+                            if cost is None:
+                                continue
+                        vu_dist = dist_v + cost
+                        seen_u = seen_get(u)
+                        if seen_u is None:
+                            seen[u] = vu_dist
+                            c += 1
+                            push(fringe, (vu_dist, c, u))
+                            parent[u] = v
+                        elif vu_dist < seen_u:
+                            if u in dist:
+                                raise ValueError(
+                                    "Contradictory paths found:", "negative weights?"
+                                )
+                            seen[u] = vu_dist
+                            c += 1
+                            push(fringe, (vu_dist, c, u))
+                            parent[u] = v
+        else:
+            while fringe:
+                (dist_v, _, v) = pop(fringe)
+                if v in dist:
+                    continue  # already searched this node.
+                dist[v] = dist_v
+                seen[v] = dist_v
+                if v == target:
+                    break
+                for u, e in G_succ[v].items():
+                    cost = e.get(weight_attr, 1)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                    vu_dist = dist_v + cost
+                    seen_u = seen_get(u)
+                    if seen_u is None:
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        pred[u] = [v]
+                    elif vu_dist < seen_u:
+                        if u in dist:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        pred[u] = [v]
+                    elif vu_dist == seen_u:
+                        pred[u].append(v)
+    elif not use_callable and is_multigraph and cutoff is None and pred is None:
+        while fringe:
+            (dist_v, _, v) = pop(fringe)
+            if v in dist:
+                continue  # already searched this node.
+            dist[v] = dist_v
+            seen[v] = dist_v
+            if v == target:
+                break
+            for u, e in G_succ[v].items():
+                if len(e) == 1:
+                    attr = e.get(0)
+                    if attr is None:
+                        attr = next(iter(e.values()))
+                    cost = attr.get(weight_attr, 1)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                else:
+                    cost = None
+                    for attr in e.values():
+                        w = attr.get(weight_attr, 1)
+                        tw = type(w)
+                        if tw is float:
+                            if w != w:
+                                continue
+                        elif tw is not int:
+                            if w is None:
+                                continue
+                            w = _unwrap_check_cost(w)
+                            if w is None:
+                                continue
+                        if cost is None or w < cost:
+                            cost = w
+                    if cost is None:
+                        continue
+                vu_dist = dist_v + cost
+                seen_u = seen_get(u)
+                if seen_u is None:
+                    seen[u] = vu_dist
+                    c += 1
+                    push(fringe, (vu_dist, c, u))
+                    if parent is not None:
+                        parent[u] = v
+                elif vu_dist < seen_u:
+                    if u in dist:
+                        raise ValueError(
+                            "Contradictory paths found:", "negative weights?"
+                        )
+                    seen[u] = vu_dist
+                    c += 1
+                    push(fringe, (vu_dist, c, u))
+                    if parent is not None:
+                        parent[u] = v
+    elif use_callable and cutoff is None and pred is None:
+        while fringe:
+            (dist_v, _, v) = pop(fringe)
+            if v in dist:
+                continue  # already searched this node.
+            dist[v] = dist_v
+            seen[v] = dist_v
+            if v == target:
+                break
+            for u, e in G_succ[v].items():
+                cost = weight(v, u, e)
+                tc = type(cost)
+                if tc is float:
+                    if cost != cost:
+                        continue
+                elif tc is not int:
+                    if cost is None:
+                        continue
+                    cost = _unwrap_check_cost(cost)
+                    if cost is None:
+                        continue
+                vu_dist = dist_v + cost
+                seen_u = seen_get(u)
+                if seen_u is None:
+                    seen[u] = vu_dist
+                    c += 1
+                    push(fringe, (vu_dist, c, u))
+                    if parent is not None:
+                        parent[u] = v
+                elif vu_dist < seen_u:
+                    if u in dist:
+                        raise ValueError(
+                            "Contradictory paths found:", "negative weights?"
+                        )
+                    seen[u] = vu_dist
+                    c += 1
+                    push(fringe, (vu_dist, c, u))
+                    if parent is not None:
+                        parent[u] = v
+    else:
+        if not use_callable and is_multigraph:
+            if not callable(weight):
+                weight = _weight_function(G, weight_attr)
+            use_callable = True
+        if use_callable:
+            while fringe:
+                (dist_v, _, v) = pop(fringe)
+                if v in dist:
+                    continue  # already searched this node.
+                dist[v] = dist_v
+                seen[v] = dist_v
+                if v == target:
+                    break
+                for u, e in G_succ[v].items():
+                    cost = weight(v, u, e)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                    vu_dist = dist_v + cost
+                    if cutoff is not None and vu_dist > cutoff:
+                        continue
+                    seen_u = seen_get(u)
+                    if seen_u is None:
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        if pred is not None:
+                            pred[u] = [v]
+                        elif parent is not None:
+                            parent[u] = v
+                    elif vu_dist < seen_u:
+                        if u in dist:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        if pred is not None:
+                            pred[u] = [v]
+                        elif parent is not None:
+                            parent[u] = v
+                    elif pred is not None and vu_dist == seen_u:
+                        pred[u].append(v)
+        else:
+            while fringe:
+                (dist_v, _, v) = pop(fringe)
+                if v in dist:
+                    continue  # already searched this node.
+                dist[v] = dist_v
+                seen[v] = dist_v
+                if v == target:
+                    break
+                for u, e in G_succ[v].items():
+                    cost = e.get(weight_attr, 1)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                    vu_dist = dist_v + cost
+                    if cutoff is not None and vu_dist > cutoff:
+                        continue
+                    seen_u = seen_get(u)
+                    if seen_u is None:
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        if pred is not None:
+                            pred[u] = [v]
+                        elif parent is not None:
+                            parent[u] = v
+                    elif vu_dist < seen_u:
+                        if u in dist:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        seen[u] = vu_dist
+                        c += 1
+                        push(fringe, (vu_dist, c, u))
+                        if pred is not None:
+                            pred[u] = [v]
+                        elif parent is not None:
+                            parent[u] = v
+                    elif pred is not None and vu_dist == seen_u:
+                        pred[u].append(v)
 
     if paths is not None:
         # Reconstruct the path from source to target using the predecessor dictionary.
-        if target is None:
-            # Since `dist` is in increasing distance order, each predecessor's path is
-            # already computed by the time we process `v`. We skip the first
-            # `number_of_sources` entries because sources already have their paths defined.
-            for v in islice(dist, number_of_sources, None):
-                # `v` must be in `pred_dict`: any node with a distance (and not a source)
-                # has a predecessor.
-                paths[v] = paths[pred_dict[v][0]] + [v]
+        if parent is not None:
+            if target is None:
+                # Since `dist` is in increasing distance order, each predecessor's path is
+                # already computed by the time we process `v`. We skip the first
+                # `number_of_sources` entries because sources already have their paths defined.
+                for v in islice(dist, number_of_sources, None):
+                    paths[v] = [*paths[parent[v]], v]
+            else:
+                # Caller requested the path to a specific target node.
+                path = paths[target] = [target]
+                parent_get = parent.get
+                curr = target
+                while (curr := parent_get(curr)) is not None:
+                    path.append(curr)
+                # The path was built in reverse order, so reverse it at the end.
+                path.reverse()
         else:
-            # Caller requested the path to a specific target node.
-            path = paths[target] = [target]
-            while (current_preds := pred_dict.get(path[-1])) is not None:
-                path.append(current_preds[0])
-            # The path was built in reverse order, so reverse it at the end.
-            path.reverse()
+            if target is None:
+                for v in islice(dist, number_of_sources, None):
+                    paths[v] = [*paths[pred[v][0]], v]
+            else:
+                path = paths[target] = [target]
+                while (current_preds := pred.get(path[-1])) is not None:
+                    path.append(current_preds[0])
+                path.reverse()
 
     # The optional predecessor and path dictionaries can be accessed
     # by the caller via the pred and paths objects passed as arguments.
@@ -1315,7 +1659,6 @@ def dijkstra_predecessor_and_distance(G, source, cutoff=None, weight="weight"):
     """
     if source not in G:
         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
-    weight = _weight_function(G, weight)
     pred = {source: []}  # dictionary of predecessors
     return (pred, _dijkstra(G, source, weight, pred=pred, cutoff=cutoff))
 
@@ -3502,72 +3845,292 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
     if source == target:
         return (0, [source])
 
-    weight = _weight_function(G, weight)
-    # Init:  [Forward, Backward]
-    dists = [{}, {}]  # dictionary of final distances
-    preds = [{source: None}, {target: None}]  # dictionary of preds
+    is_multigraph = bool(G.is_multigraph())
+    if callable(weight):
+        if (
+            getattr(weight, "_nx_internal_weight", False)
+            and getattr(weight, "_nx_is_multigraph", None) is is_multigraph
+        ):
+            weight_attr = getattr(weight, "_nx_weight_attr", None)
+            use_callable = False
+        else:
+            weight_attr = None
+            use_callable = True
+    else:
+        weight_attr = weight
+        use_callable = False
 
-    def path(curr, direction):
-        ret = []
+    # Init: Forward (f) and Backward (b)
+    dists_f = {}  # dictionary of final distances
+    dists_b = {}
+    preds_f = {source: None}  # dictionary of preds
+    preds_b = {target: None}
+
+    def _build_path(meet):
+        fwd = []
+        curr = meet
         while curr is not None:
-            ret.append(curr)
-            curr = preds[direction][curr]
-        return list(reversed(ret)) if direction == 0 else ret
+            fwd.append(curr)
+            curr = preds_f[curr]
+        fwd.reverse()
+        curr = preds_b[meet]
+        while curr is not None:
+            fwd.append(curr)
+            curr = preds_b[curr]
+        return fwd
 
-    fringe = [[], []]  # heap of (distance, node) for choosing node to expand
-    seen = [{source: 0}, {target: 0}]  # dict of distances to seen nodes
-    c = count()
+    seen_f = {source: 0}  # dict of distances to seen nodes
+    seen_b = {target: 0}
+    push = heappush
+    pop = heappop
+    c = 1
     # initialize fringe heap
-    heappush(fringe[0], (0, next(c), source))
-    heappush(fringe[1], (0, next(c), target))
+    fringe_f = [(0, 0, source)]
+    fringe_b = [(0, 1, target)]
     # neighbors for extracting correct neighbor information
     if G.is_directed():
-        neighbors = [G._succ, G._pred]
+        adj_f = G._succ
+        adj_b = G._pred
     else:
-        neighbors = [G._adj, G._adj]
+        adj_f = G._adj
+        adj_b = G._adj
     # variables to hold shortest discovered path
     finaldist = None
     meetnode = None
-    direction = 1
-    while fringe[0] and fringe[1]:
-        # choose direction
-        # direction == 0 is forward direction and direction == 1 is back
-        direction = 1 - direction
-        # extract closest to expand
-        (dist, _, v) = heappop(fringe[direction])
-        if v in dists[direction]:
-            # Shortest path to v has already been found
-            continue
-        # update distance
-        dists[direction][v] = dist  # equal to seen[direction][v]
-        if v in dists[1 - direction]:
-            # if we have scanned v in both directions we are done
-            # we have now discovered the shortest path
-            return (finaldist, path(meetnode, 0) + path(preds[1][meetnode], 1))
 
-        for w, d in neighbors[direction][v].items():
-            # weight(v, w, d) for forward and weight(w, v, d) for back direction
-            cost = weight(v, w, d) if direction == 0 else weight(w, v, d)
-            if cost is None or (
-                type(cost) is not int
-                and (cost != cost if type(cost) is float else _is_nan(cost))
-            ):
+    # Initialize direction as backward so the first swap expands forward.
+    fringe_d, fringe_o = fringe_b, fringe_f
+    dists_d, dists_o = dists_b, dists_f
+    seen_d, seen_o = seen_b, seen_f
+    seen_d_get, seen_o_get = seen_b.get, seen_f.get
+    preds_d, preds_o = preds_b, preds_f
+    adj_d, adj_o = adj_b, adj_f
+
+    if not use_callable and not is_multigraph:
+        while fringe_d and fringe_o:
+            fringe_d, fringe_o = fringe_o, fringe_d
+            dists_d, dists_o = dists_o, dists_d
+            seen_d, seen_o = seen_o, seen_d
+            seen_d_get, seen_o_get = seen_o_get, seen_d_get
+            preds_d, preds_o = preds_o, preds_d
+            adj_d, adj_o = adj_o, adj_d
+
+            (dist, _, v) = pop(fringe_d)
+            if v in dists_d:
                 continue
-            vwLength = dist + cost
-            if w in dists[direction]:
-                if vwLength < dists[direction][w]:
-                    raise ValueError("Contradictory paths found: negative weights?")
-            elif w not in seen[direction] or vwLength < seen[direction][w]:
-                # relaxing
-                seen[direction][w] = vwLength
-                heappush(fringe[direction], (vwLength, next(c), w))
-                preds[direction][w] = v
-                if w in seen[1 - direction]:
-                    # see if this path is better than the already
-                    # discovered shortest path
-                    finaldist_w = vwLength + seen[1 - direction][w]
-                    if finaldist is None or finaldist > finaldist_w:
-                        finaldist, meetnode = finaldist_w, w
+            dists_d[v] = dist
+            seen_d[v] = dist
+            if v in dists_o:
+                return (finaldist, _build_path(meetnode))
+
+            for w, d in adj_d[v].items():
+                cost = d.get(weight_attr, 1)
+                tc = type(cost)
+                if tc is float:
+                    if cost != cost:
+                        continue
+                elif tc is not int:
+                    if cost is None:
+                        continue
+                    cost = _unwrap_check_cost(cost)
+                    if cost is None:
+                        continue
+                vw_length = dist + cost
+                seen_w = seen_d_get(w)
+                if seen_w is None:
+                    seen_d[w] = vw_length
+                    c += 1
+                    push(fringe_d, (vw_length, c, w))
+                    preds_d[w] = v
+                    other_w = seen_o_get(w)
+                    if other_w is not None:
+                        finaldist_w = vw_length + other_w
+                        if finaldist is None or finaldist > finaldist_w:
+                            finaldist, meetnode = finaldist_w, w
+                elif vw_length < seen_w:
+                    if w in dists_d:
+                        raise ValueError("Contradictory paths found: negative weights?")
+                    seen_d[w] = vw_length
+                    c += 1
+                    push(fringe_d, (vw_length, c, w))
+                    preds_d[w] = v
+                    other_w = seen_o_get(w)
+                    if other_w is not None:
+                        finaldist_w = vw_length + other_w
+                        if finaldist is None or finaldist > finaldist_w:
+                            finaldist, meetnode = finaldist_w, w
+    elif not use_callable and is_multigraph:
+        while fringe_d and fringe_o:
+            fringe_d, fringe_o = fringe_o, fringe_d
+            dists_d, dists_o = dists_o, dists_d
+            seen_d, seen_o = seen_o, seen_d
+            seen_d_get, seen_o_get = seen_o_get, seen_d_get
+            preds_d, preds_o = preds_o, preds_d
+            adj_d, adj_o = adj_o, adj_d
+
+            (dist, _, v) = pop(fringe_d)
+            if v in dists_d:
+                continue
+            dists_d[v] = dist
+            seen_d[v] = dist
+            if v in dists_o:
+                return (finaldist, _build_path(meetnode))
+
+            for w, d in adj_d[v].items():
+                if len(d) == 1:
+                    attr = d.get(0)
+                    if attr is None:
+                        attr = next(iter(d.values()))
+                    cost = attr.get(weight_attr, 1)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                else:
+                    cost = None
+                    for attr in d.values():
+                        wt = attr.get(weight_attr, 1)
+                        tw = type(wt)
+                        if tw is float:
+                            if wt != wt:
+                                continue
+                        elif tw is not int:
+                            if wt is None:
+                                continue
+                            wt = _unwrap_check_cost(wt)
+                            if wt is None:
+                                continue
+                        if cost is None or wt < cost:
+                            cost = wt
+                    if cost is None:
+                        continue
+                vw_length = dist + cost
+                seen_w = seen_d_get(w)
+                if seen_w is None:
+                    seen_d[w] = vw_length
+                    c += 1
+                    push(fringe_d, (vw_length, c, w))
+                    preds_d[w] = v
+                    other_w = seen_o_get(w)
+                    if other_w is not None:
+                        finaldist_w = vw_length + other_w
+                        if finaldist is None or finaldist > finaldist_w:
+                            finaldist, meetnode = finaldist_w, w
+                elif vw_length < seen_w:
+                    if w in dists_d:
+                        raise ValueError("Contradictory paths found: negative weights?")
+                    seen_d[w] = vw_length
+                    c += 1
+                    push(fringe_d, (vw_length, c, w))
+                    preds_d[w] = v
+                    other_w = seen_o_get(w)
+                    if other_w is not None:
+                        finaldist_w = vw_length + other_w
+                        if finaldist is None or finaldist > finaldist_w:
+                            finaldist, meetnode = finaldist_w, w
+    else:
+        forward = False
+        while fringe_d and fringe_o:
+            forward = not forward
+            fringe_d, fringe_o = fringe_o, fringe_d
+            dists_d, dists_o = dists_o, dists_d
+            seen_d, seen_o = seen_o, seen_d
+            seen_d_get, seen_o_get = seen_o_get, seen_d_get
+            preds_d, preds_o = preds_o, preds_d
+            adj_d, adj_o = adj_o, adj_d
+
+            (dist, _, v) = pop(fringe_d)
+            if v in dists_d:
+                continue
+            dists_d[v] = dist
+            seen_d[v] = dist
+            if v in dists_o:
+                return (finaldist, _build_path(meetnode))
+
+            if forward:
+                for w, d in adj_d[v].items():
+                    cost = weight(v, w, d)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                    vw_length = dist + cost
+                    seen_w = seen_d_get(w)
+                    if seen_w is None:
+                        seen_d[w] = vw_length
+                        c += 1
+                        push(fringe_d, (vw_length, c, w))
+                        preds_d[w] = v
+                        other_w = seen_o_get(w)
+                        if other_w is not None:
+                            finaldist_w = vw_length + other_w
+                            if finaldist is None or finaldist > finaldist_w:
+                                finaldist, meetnode = finaldist_w, w
+                    elif vw_length < seen_w:
+                        if w in dists_d:
+                            raise ValueError(
+                                "Contradictory paths found: negative weights?"
+                            )
+                        seen_d[w] = vw_length
+                        c += 1
+                        push(fringe_d, (vw_length, c, w))
+                        preds_d[w] = v
+                        other_w = seen_o_get(w)
+                        if other_w is not None:
+                            finaldist_w = vw_length + other_w
+                            if finaldist is None or finaldist > finaldist_w:
+                                finaldist, meetnode = finaldist_w, w
+            else:
+                for w, d in adj_d[v].items():
+                    cost = weight(w, v, d)
+                    tc = type(cost)
+                    if tc is float:
+                        if cost != cost:
+                            continue
+                    elif tc is not int:
+                        if cost is None:
+                            continue
+                        cost = _unwrap_check_cost(cost)
+                        if cost is None:
+                            continue
+                    vw_length = dist + cost
+                    seen_w = seen_d_get(w)
+                    if seen_w is None:
+                        seen_d[w] = vw_length
+                        c += 1
+                        push(fringe_d, (vw_length, c, w))
+                        preds_d[w] = v
+                        other_w = seen_o_get(w)
+                        if other_w is not None:
+                            finaldist_w = vw_length + other_w
+                            if finaldist is None or finaldist > finaldist_w:
+                                finaldist, meetnode = finaldist_w, w
+                    elif vw_length < seen_w:
+                        if w in dists_d:
+                            raise ValueError(
+                                "Contradictory paths found: negative weights?"
+                            )
+                        seen_d[w] = vw_length
+                        c += 1
+                        push(fringe_d, (vw_length, c, w))
+                        preds_d[w] = v
+                        other_w = seen_o_get(w)
+                        if other_w is not None:
+                            finaldist_w = vw_length + other_w
+                            if finaldist is None or finaldist > finaldist_w:
+                                finaldist, meetnode = finaldist_w, w
     raise nx.NetworkXNoPath(f"No path between {source} and {target}.")
 
 
