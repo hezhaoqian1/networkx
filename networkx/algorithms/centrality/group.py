@@ -1,5 +1,7 @@
 """Group centrality measures."""
 
+import math
+from collections.abc import Iterable
 from copy import deepcopy
 
 import networkx as nx
@@ -8,6 +10,7 @@ from networkx.algorithms.centrality.betweenness import (
     _single_source_dijkstra_path_basic,
     _single_source_shortest_path_basic,
 )
+from networkx.algorithms.shortest_paths.generic import _reversed_weight
 from networkx.utils.decorators import not_implemented_for
 
 __all__ = [
@@ -135,10 +138,15 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
     GBC = []  # initialize betweenness
     list_of_groups = True
     # check whether C contains one or many groups
-    if any(el in G for el in C):
+    C = list(C)
+    if any(
+        el in G or not isinstance(el, Iterable) or isinstance(el, (str, bytes))
+        for el in C
+    ):
         C = [C]
         list_of_groups = False
-    set_v = {node for group in C for node in group}
+    C = [set(group) for group in C]
+    set_v = set().union(*C)
     if set_v - G.nodes:  # element(s) of C not in G
         raise nx.NodeNotFound(f"The node(s) {set_v - G.nodes} are in C but not in G.")
 
@@ -151,7 +159,6 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
 
     # Run the algorithm for each group
     for group in C:
-        group = set(group)
         # initialize the matrices sigma_m and PB_m (path betweenness)
         GBC_group = 0
         sigma_m = deepcopy(sigma)
@@ -159,50 +166,7 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
         for v in group:
             # main point of this whole loop!
             GBC_group += PB_m[v][v]
-
-            # store lookups
-            Dv = D[v]
-            PB_v = PB_m[v]
-            sig_v = sigma_m[v]
-
-            for x in group:
-                # store lookups and set
-                Dx = D[x]
-                PB_x = PB_m[x]
-                sig_x = sigma_m[x]
-                sig_xv = sig_x[v]
-                sig_vx = sig_v[x]
-                x_in_Dv = x in Dv
-                v_in_Dx = v in Dx
-
-                for y in group:
-                    # ensure y is in Dx, otherwise none of 3 Orders occur so skip
-                    if y not in Dx:
-                        continue
-                    # store lookups
-                    Dy = D[y]
-                    sig_xy = sig_x[y]
-                    sig_vy = sig_v[y]
-                    v_in_Dy = v in Dy
-                    y_in_Dv = y in Dv
-
-                    # Order x-y-v  If v_in_Dy then v_in_Dx for sure.
-                    if v_in_Dy and Dx[v] == Dx[y] + Dy[v] and sig_xv:
-                        if y != v:
-                            PB_x[y] -= PB_x[v] * sig_xy * sigma_m[y][v] / sig_xv
-                    # Order v-x-y  If x_in_Dv then y_in_Dv for sure.
-                    if x_in_Dv and Dv[y] == Dv[x] + Dx[y] and sig_vy:
-                        if x != v:
-                            # fraction of v->y paths that pass through x
-                            PB_x[y] -= PB_v[y] * sig_vx * sig_xy / sig_vy
-                    # order x-v-y
-                    if v_in_Dx and y_in_Dv and Dx[y] == Dx[v] + Dv[y] and sig_xy:
-                        sig_xvy = sig_xv * sig_vy
-                        PB_x[y] *= 1 - sig_xvy / sig_xy
-                        sig_x[y] -= sig_xvy
-                        if y == v:
-                            # update sig_xv for future y-values
-                            sig_xv -= sig_xvy
+            _update_pb_sigma(PB_m, sigma_m, D, v, group)
         # endpoints
         if endpoints:
             Nscale = N
@@ -220,6 +184,50 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
     if list_of_groups:
         return GBC
     return GBC[0]
+
+
+def _update_pb_sigma(PB, sigma, D, v, active_nodes):
+    """Update path betweenness `PB` and path counts `sigma` after adding `v`."""
+    Dv = D[v]
+    PB_row_v = {y: PB[v][y] for y in active_nodes}
+    PB_col_v = {x: PB[x][v] for x in active_nodes}
+    sig_row_v = {y: sigma[v][y] for y in active_nodes}
+    sig_col_v = {x: sigma[x][v] for x in active_nodes}
+
+    for x in active_nodes:
+        Dx = D[x]
+        PB_x = PB[x]
+        sig_x = sigma[x]
+        PB_xv = PB_col_v[x]
+        sig_xv = sig_col_v[x]
+        sig_vx = sig_row_v[x]
+        x_in_Dv = x in Dv
+        v_in_Dx = v in Dx
+
+        for y in active_nodes:
+            # ensure y is in Dx, otherwise none of 3 Orders occur so skip
+            if y not in Dx:
+                continue
+            Dy = D[y]
+            sig_xy = sig_x[y]
+            sig_vy = sig_row_v[y]
+            v_in_Dy = v in Dy
+            y_in_Dv = y in Dv
+
+            # Order x-y-v  If v_in_Dy then v_in_Dx for sure.
+            if v_in_Dy and Dx[v] == Dx[y] + Dy[v] and sig_xv:
+                if y != v:
+                    PB_x[y] -= PB_xv * sig_xy * sig_col_v[y] / sig_xv
+            # Order v-x-y  If x_in_Dv then y_in_Dv for sure.
+            if x_in_Dv and Dv[y] == Dv[x] + Dx[y] and sig_vy:
+                if x != v:
+                    # fraction of v->y paths that pass through x
+                    PB_x[y] -= PB_row_v[y] * sig_vx * sig_xy / sig_vy
+            # Order x-v-y
+            if v_in_Dx and y_in_Dv and Dx[y] == Dx[v] + Dv[y] and sig_xy:
+                sig_xvy = sig_xv * sig_vy
+                PB_x[y] *= 1 - sig_xvy / sig_xy
+                sig_x[y] -= sig_xvy
 
 
 def _endpoint_extra(G, D, group, N, connected, is_directed, weight):
@@ -404,27 +412,51 @@ def prominent_group(
     else:
         nodes = list(G.nodes)
 
+    if k <= 0 or k > len(nodes):
+        return 0.0, []
+
     is_directed = G.is_directed()
 
-    PB, sigma, D = _group_preprocessing(G, nodes, weight)
+    PB, sigma, D = _group_preprocessing(G, set(nodes), weight)
     N = len(G)
     connected = all(len(d) == N for d in D.values())
-    # top remaining nodes sorted by partial betweenness (PB)
-    tops = sorted(nodes, key=lambda n: PB[n][n])
-    heu = sum(PB[node][node] for node in tops[-k:])
-    info = {"GBC": 0, "Grp": [], "tops": tops, "PB": PB, "sigma": sigma, "heu": heu}
+    track_extra = not endpoints and not connected
+    if track_extra:
+        Df = {v: D[v].keys() - {v} for v in nodes}
+        R = {v: set() for v in nodes}
+        for s, Ds in D.items():
+            for v in Ds.keys() & R.keys():
+                if s != v:
+                    R[v].add(s)
+        tops = sorted(nodes, key=lambda n: PB[n][n] - (len(Df[n]) + len(R[n])))
+        heu = sum(sorted((PB[n][n] for n in tops), reverse=True)[:k])
+    else:
+        Df = R = None
+        # top remaining nodes sorted by partial betweenness (PB)
+        tops = sorted(nodes, key=lambda n: PB[n][n])
+        heu = sum(PB[node][node] for node in tops[-k:])
+    info = {
+        "GBC": 0,
+        "extra": 0,
+        "Grp": [],
+        "tops": tops,
+        "PB": PB,
+        "sigma": sigma,
+        "heu": heu,
+    }
 
     # the algorithm
-    max_GBC, max_group = _prominent(k, info, D, nodes, greedy)
+    max_GBC, max_group = _prominent(k, info, D, nodes, greedy, Df, R)
 
     # endpoints
     if endpoints:
         Nscale = N
     else:
         Nscale = N - k
-        max_GBC -= _endpoint_extra(
-            G, D, set(max_group), N, connected, is_directed, weight
-        )
+        if connected:
+            max_GBC -= _endpoint_extra(
+                G, D, set(max_group), N, connected, is_directed, weight
+            )
 
     # normalize
     if normalized:
@@ -435,12 +467,12 @@ def prominent_group(
     return max_GBC, max_group
 
 
-def _prominent(k, info, D, nodes, greedy):
+def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
     """Return the GBC and the group of k nodes with the biggest GBC value"""
-    max_GBC = 0
+    max_GBC = -math.inf
     max_group = []
     queue = [info]
-    its = 0
+    track_extra = Df is not None and R is not None
 
     while queue:
         info = queue.pop()
@@ -449,18 +481,20 @@ def _prominent(k, info, D, nodes, greedy):
         #   "PB": path btwn, dod[s][v], fraction of paths from s through v
         Grp = info["Grp"]  # list : group being considered
         GBC = info["GBC"]  # number : group betweenness centrality of the group
+        extra = info["extra"]  # int : reachable endpoint pairs involving Grp
         tops = info["tops"]  # list : candidate nodes for Grp sorted by heuristic
-        heu = info["heu"]  # dict : {node: max GBC change when adding node}
+        heu = info["heu"]  # number : admissible upper bound on GBC gain
         # We use heuristic h4 from article: max sum_v PB[v][v] for best nodes
         # Names: the article uses names replaced here as:
         # GM<->Grp, CL<->tops, g<->GBC, h<->heu
 
+        score = GBC - extra
         # Stopping conditions: go to next item on queue
-        if GBC > max_GBC and len(Grp) == k:  # new max with group of size k found
-            max_GBC = GBC
+        if score > max_GBC and len(Grp) == k:  # new max with group of size k found
+            max_GBC = score
             max_group = Grp
             continue
-        if len(Grp) == k or len(tops) <= k - len(Grp) or GBC + heu <= max_GBC:
+        if len(Grp) == k or len(tops) < k - len(Grp) or score + heu <= max_GBC:
             continue
 
         # add to the queue
@@ -470,58 +504,34 @@ def _prominent(k, info, D, nodes, greedy):
         PB = new_info["PB"]
         tops = new_info["tops"]
         v = tops.pop()
+        if track_extra:
+            grp_set = set(new_info["Grp"])
+            new_info["extra"] += len(Df[v] - grp_set) + len(R[v] - grp_set)
+            grp_set.add(v)
         new_info["Grp"].append(v)
         # Key step in updating GBC
         new_info["GBC"] += PB[v][v]
 
         # loop over all pairs of nodes (x, y); update PB and sigma
-        Dv = D[v]
-        PB_v = PB[v]
-        sig_v = sigma[v]
-
-        for x in nodes:
-            # store lookups and set
-            Dx = D[x]
-            PB_x = PB[x]
-            sig_x = sigma[x]
-            sig_xv = sig_x[v]
-            sig_vx = sig_v[x]
-            x_in_Dv = x in Dv
-            v_in_Dx = v in Dx
-
-            # ensure y is in Dx otherwise none of the 3 Orders occur, so skip
-            for y in (n for n in nodes if n in Dx):
-                # store lookups
-                Dy = D[y]
-                sig_xy = sig_x[y]
-                sig_vy = sig_v[y]
-                v_in_Dy = v in Dy
-                y_in_Dv = y in Dv
-
-                # Order x-y-v  If v_in_Dy then v_in_Dx for sure.
-                if v_in_Dy and Dx[v] == Dx[y] + Dy[v] and sig_xv:
-                    if y != v:
-                        PB_x[y] -= PB_x[v] * sig_xy * sigma[y][v] / sig_xv
-                # Order v-x-y  If x_in_Dv then y_in_Dv for sure.
-                if x_in_Dv and Dv[y] == Dv[x] + Dx[y] and sig_vy:
-                    if x != v:
-                        # fraction of v->y paths that pass through x
-                        PB_x[y] -= PB_v[y] * sig_vx * sig_xy / sig_vy
-                # order x-v-y
-                if v_in_Dx and y_in_Dv and Dx[y] == Dx[v] + Dv[y] and sig_xy:
-                    sig_xvy = sig_xv * sig_vy
-                    PB_x[y] *= 1 - sig_xvy / sig_xy
-                    sig_x[y] -= sig_xvy
-                    if y == v:
-                        # update sig_xv for future y-values
-                        sig_xv -= sig_xvy
+        _update_pb_sigma(PB, sigma, D, v, nodes)
 
         # update tops and heu
-        new_info["tops"] = tops = sorted(tops, key=lambda n: PB[n][n])
         top_few = k - len(new_info["Grp"])
-        new_info["heu"] = sum(PB[n][n] for n in tops[-top_few:]) if top_few else 0
+        if track_extra:
+            new_info["tops"] = tops = sorted(
+                tops,
+                key=lambda n: PB[n][n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)),
+            )
+            new_info["heu"] = (
+                sum(sorted((PB[n][n] for n in tops), reverse=True)[:top_few])
+                if top_few
+                else 0
+            )
+        else:
+            new_info["tops"] = tops = sorted(tops, key=lambda n: PB[n][n])
+            new_info["heu"] = sum(PB[n][n] for n in tops[-top_few:]) if top_few else 0
 
-        if greedy:
+        if greedy or len(info["tops"]) <= k - len(Grp):
             queue.append(new_info)
             continue
 
@@ -531,9 +541,19 @@ def _prominent(k, info, D, nodes, greedy):
         m_tops = m_info["tops"]
         m_tops.pop()
         PB = m_info["PB"]
-        m_info["heu"] = sum(PB[n][n] for n in m_tops[-top_few:]) if top_few else 0
+        if track_extra:
+            m_info["heu"] = (
+                sum(sorted((PB[n][n] for n in m_tops), reverse=True)[:top_few])
+                if top_few
+                else 0
+            )
+        else:
+            m_info["heu"] = sum(PB[n][n] for n in m_tops[-top_few:]) if top_few else 0
 
-        if new_info["GBC"] + new_info["heu"] > m_info["GBC"] + m_info["heu"]:
+        if (
+            new_info["GBC"] - new_info["extra"] + new_info["heu"]
+            > m_info["GBC"] - m_info["extra"] + m_info["heu"]
+        ):
             queue.append(m_info)
             queue.append(new_info)
         else:
@@ -620,7 +640,9 @@ def group_closeness_centrality(G, S, weight=None):
        https://doi.org/10.1145/2567948.2579356
     """
     if G.is_directed():
-        G = G.reverse()  # reverse view
+        G = G.reverse(copy=False)  # reverse view
+        if callable(weight):
+            weight = _reversed_weight(weight)
     closeness = 0  # initialize to 0
     V = set(G)  # set of nodes in G
     S = set(S)  # set of nodes in group S
@@ -737,7 +759,7 @@ def group_in_degree_centrality(G, S):
     `G.neighbors(i)` gives nodes with an outward edge from i, in a DiGraph,
     so for group in-degree centrality, the reverse graph is used.
     """
-    return group_degree_centrality(G.reverse(), S)
+    return group_degree_centrality(G.reverse(copy=False), S)
 
 
 @not_implemented_for("undirected")

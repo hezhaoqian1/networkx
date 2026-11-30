@@ -147,3 +147,28 @@ def test_numpy_narrow_dtype_states():
         H = G.copy()
         nx.set_node_attributes(H, states, "percolation")
         assert nx.percolation_centrality(H) == pytest.approx(expected)
+
+
+def test_attribute_none_ignores_none_node_key():
+    G = nx.path_graph(4)
+    G.nodes[0][None] = 99
+    assert nx.percolation_centrality(G, attribute=None) == pytest.approx(
+        nx.betweenness_centrality(G)
+    )
+
+
+def test_extreme_finite_float_states_scale_invariance():
+    G = nx.path_graph(4)
+    expected_uniform = nx.betweenness_centrality(G)
+    for scale in (1e308, 1e-308, 1e-320):
+        got = nx.percolation_centrality(G, states={u: scale for u in G})
+        assert got == pytest.approx(expected_uniform)
+
+    expected_weighted = nx.percolation_centrality(
+        G, states={0: 1.0, 1: 2.0, 2: 1.0, 3: 3.0}
+    )
+    for scale in (1e307, 1e-307):
+        got = nx.percolation_centrality(
+            G, states={0: 1.0 * scale, 1: 2.0 * scale, 2: 1.0 * scale, 3: 3.0 * scale}
+        )
+        assert got == pytest.approx(expected_weighted)

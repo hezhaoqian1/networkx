@@ -277,7 +277,7 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
 
                 # BFS to determine B_cal': the set of colors reachable from V+
                 B_cal_prime = set()
-                T_cal_prime = {}
+                parent_prime = {}
 
                 reachable = [V_plus]
                 marked = set(reachable)
@@ -288,16 +288,17 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
 
                     B_cal_prime.add(pop)
 
-                    # No need to check for excluded_colors here because
-                    # they only exclude colors from A_cal
                     next_layer = [
                         k
                         for k in C
-                        if H[(pop, k)] > 0 and k not in B_cal_prime and k not in marked
+                        if H[(pop, k)] > 0
+                        and k not in B_cal_prime
+                        and k not in excluded_colors
+                        and k not in marked
                     ]
 
                     for dst in next_layer:
-                        T_cal_prime[pop] = dst
+                        parent_prime[dst] = pop
 
                     marked.update(next_layer)
                     reachable.extend(next_layer)
@@ -336,6 +337,14 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
                                     W, V_minus, N=N, H=H, F=F, C=C, T_cal=T_cal, L=L
                                 )
 
+                                # Reconstruct the exact BFS path from V+ to Z
+                                path_prime = {}
+                                cur = Z
+                                while cur != V_plus:
+                                    prev = parent_prime[cur]
+                                    path_prime[prev] = cur
+                                    cur = prev
+
                                 # shift nodes along V+ to Z
                                 move_witnesses(
                                     V_plus,
@@ -344,7 +353,7 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
                                     H=H,
                                     F=F,
                                     C=C,
-                                    T_cal=T_cal_prime,
+                                    T_cal=path_prime,
                                     L=L,
                                 )
 

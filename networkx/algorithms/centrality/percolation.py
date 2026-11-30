@@ -1,5 +1,7 @@
 """Percolation centrality measures."""
 
+import math
+
 import networkx as nx
 from networkx.algorithms.centrality.betweenness import (
     _single_source_dijkstra_path_basic as dijkstra,
@@ -88,9 +90,17 @@ def percolation_centrality(G, attribute="percolation", states=None, weight=None)
     nodes = G
 
     if states is None:
-        states = nx.get_node_attributes(nodes, attribute, default=1)
+        if attribute is None:
+            states = dict.fromkeys(G, 1.0)
+        else:
+            states = nx.get_node_attributes(nodes, attribute, default=1)
 
     states = {u: float(states[u]) for u in G}
+    if states:
+        max_abs = max(abs(v) for v in states.values())
+        if math.isfinite(max_abs) and (max_abs > 1e150 or 0.0 < max_abs < 1e-150):
+            _, max_exp = math.frexp(max_abs)
+            states = {u: math.ldexp(v, -max_exp) for u, v in states.items()}
 
     # sum of percolation states for nodes in G
     p_sigma_x_t = sum(states.values())

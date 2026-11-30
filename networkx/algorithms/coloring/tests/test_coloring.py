@@ -269,156 +269,7 @@ class TestColoring:
         num_colors, s = 10, 4
 
         G = nx.Graph()
-        G.add_edges_from(
-            [
-                (0, 19),
-                (0, 24),
-                (0, 29),
-                (0, 30),
-                (0, 35),
-                (19, 3),
-                (19, 7),
-                (19, 9),
-                (19, 15),
-                (19, 21),
-                (19, 24),
-                (19, 30),
-                (19, 38),
-                (24, 5),
-                (24, 11),
-                (24, 13),
-                (24, 20),
-                (24, 30),
-                (24, 37),
-                (24, 38),
-                (29, 6),
-                (29, 10),
-                (29, 13),
-                (29, 15),
-                (29, 16),
-                (29, 17),
-                (29, 20),
-                (29, 26),
-                (30, 6),
-                (30, 10),
-                (30, 15),
-                (30, 22),
-                (30, 23),
-                (30, 39),
-                (35, 6),
-                (35, 9),
-                (35, 14),
-                (35, 18),
-                (35, 22),
-                (35, 23),
-                (35, 25),
-                (35, 27),
-                (1, 20),
-                (1, 26),
-                (1, 31),
-                (1, 34),
-                (1, 38),
-                (20, 4),
-                (20, 8),
-                (20, 14),
-                (20, 18),
-                (20, 28),
-                (20, 33),
-                (26, 7),
-                (26, 10),
-                (26, 14),
-                (26, 18),
-                (26, 21),
-                (26, 32),
-                (26, 39),
-                (31, 5),
-                (31, 8),
-                (31, 13),
-                (31, 16),
-                (31, 17),
-                (31, 21),
-                (31, 25),
-                (31, 27),
-                (34, 7),
-                (34, 8),
-                (34, 13),
-                (34, 18),
-                (34, 22),
-                (34, 23),
-                (34, 25),
-                (34, 27),
-                (38, 4),
-                (38, 9),
-                (38, 12),
-                (38, 14),
-                (38, 21),
-                (38, 27),
-                (2, 3),
-                (2, 18),
-                (2, 21),
-                (2, 28),
-                (2, 32),
-                (2, 33),
-                (2, 36),
-                (2, 37),
-                (2, 39),
-                (3, 5),
-                (3, 9),
-                (3, 13),
-                (3, 22),
-                (3, 23),
-                (3, 25),
-                (3, 27),
-                (18, 6),
-                (18, 11),
-                (18, 15),
-                (18, 39),
-                (21, 4),
-                (21, 10),
-                (21, 14),
-                (21, 36),
-                (28, 6),
-                (28, 10),
-                (28, 14),
-                (28, 16),
-                (28, 17),
-                (28, 25),
-                (28, 27),
-                (32, 5),
-                (32, 10),
-                (32, 12),
-                (32, 16),
-                (32, 17),
-                (32, 22),
-                (32, 23),
-                (33, 7),
-                (33, 10),
-                (33, 12),
-                (33, 16),
-                (33, 17),
-                (33, 25),
-                (33, 27),
-                (36, 5),
-                (36, 8),
-                (36, 15),
-                (36, 16),
-                (36, 17),
-                (36, 25),
-                (36, 27),
-                (37, 5),
-                (37, 11),
-                (37, 15),
-                (37, 16),
-                (37, 17),
-                (37, 22),
-                (37, 23),
-                (39, 7),
-                (39, 8),
-                (39, 15),
-                (39, 22),
-                (39, 23),
-            ]
-        )
+        G.add_edges_from(_HARDEST_PROB_EDGES)
         F = {node: node // s for node in range(num_colors * s)}
         F[s - 1] = num_colors - 1  # V- = 0, V+ = num_colors - 1
 
@@ -428,6 +279,28 @@ class TestColoring:
             V_minus=0, V_plus=num_colors - 1, **params
         )
         check_state(**params)
+
+    def test_equitable_color_bfs_branch_reordered(self):
+        # Reordered node insertion triggers a Case II forward BFS from V_plus
+        # with multiple children where z_1 lies in an earlier branch.
+        buckets = {
+            0: [36, 37, 32, 34],
+            1: [28, 33, 29, 30],
+            2: [31, 38, 39, 35],
+            3: [4, 6, 7, 5],
+            4: [8, 9, 10, 11],
+            5: [13, 14, 15, 12],
+            6: [17, 18, 19, 16],
+            7: [21, 22, 23, 20],
+            8: [24, 25, 27, 26],
+            9: [0, 1, 3, 2],
+        }
+        H = nx.Graph()
+        H.add_nodes_from([buckets[c][s] for s in range(4) for c in range(10)])
+        H.add_edges_from(_HARDEST_PROB_EDGES)
+        coloring = nx.coloring.equitable_color(H, num_colors=10)
+        assert len(coloring) == 40
+        assert is_equitable(H, coloring, num_colors=10)
 
     def test_strategy_saturation_largest_first(self):
         def color_remaining_nodes(
@@ -627,6 +500,60 @@ class TestColoring:
         assert list(
             nx.coloring.strategy_smallest_last(G_rev, {})
         ) == reference_smallest_last(G_rev)
+
+    def test_strategy_saturation_largest_first_label_invariance(self):
+        # Non-zero / non-integer colors must not be corrupted by a phantom color 0.
+        G = nx.Graph(
+            [
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (0, 7),
+                (0, 14),
+                (2, 4),
+                (2, 8),
+                (2, 12),
+                (3, 4),
+                (3, 9),
+                (3, 13),
+                (1, 10),
+                (1, 11),
+            ]
+        )
+
+        def run_order(color_fn):
+            colors, seq = {}, []
+            for i, u in enumerate(
+                nx.coloring.strategy_saturation_largest_first(G, colors)
+            ):
+                seq.append(u)
+                colors[u] = color_fn(i)
+            return seq
+
+        order_zero = run_order(lambda i: i)
+        order_one = run_order(lambda i: i + 1)
+        order_str = run_order(lambda i: f"c{i}")
+        assert order_zero[:4] == [0, 2, 3, 4]
+        assert order_one == order_zero
+        assert order_str == order_zero
+
+        # Empty graph yields nothing.
+        assert list(nx.coloring.strategy_saturation_largest_first(nx.Graph(), {})) == []
+
+        # Mutating / shrinking colors between yields falls back safely.
+        colors = {}
+        gen = nx.coloring.strategy_saturation_largest_first(G, colors)
+        first = next(gen)
+        assert first == 0
+        colors[first] = 1
+        second = next(gen)
+        assert second == 2
+        # Overwrite and remove a previously assigned color before next yield.
+        colors[second] = 1
+        del colors[first]
+        third = next(gen)
+        # Only node 2 is currently colored (with 1); highest-degree neighbor of 2 is 0.
+        assert third == 0
 
 
 #  ############################  Utility functions ############################
@@ -990,3 +917,153 @@ def make_params_from_graph(G, F):
     H = nx.algorithms.coloring.equitable_coloring.make_H_from_C_N(C, N)
 
     return {"N": N, "F": F, "C": C, "H": H, "L": L}
+
+
+_HARDEST_PROB_EDGES = [
+    (0, 19),
+    (0, 24),
+    (0, 29),
+    (0, 30),
+    (0, 35),
+    (19, 3),
+    (19, 7),
+    (19, 9),
+    (19, 15),
+    (19, 21),
+    (19, 24),
+    (19, 30),
+    (19, 38),
+    (24, 5),
+    (24, 11),
+    (24, 13),
+    (24, 20),
+    (24, 30),
+    (24, 37),
+    (24, 38),
+    (29, 6),
+    (29, 10),
+    (29, 13),
+    (29, 15),
+    (29, 16),
+    (29, 17),
+    (29, 20),
+    (29, 26),
+    (30, 6),
+    (30, 10),
+    (30, 15),
+    (30, 22),
+    (30, 23),
+    (30, 39),
+    (35, 6),
+    (35, 9),
+    (35, 14),
+    (35, 18),
+    (35, 22),
+    (35, 23),
+    (35, 25),
+    (35, 27),
+    (1, 20),
+    (1, 26),
+    (1, 31),
+    (1, 34),
+    (1, 38),
+    (20, 4),
+    (20, 8),
+    (20, 14),
+    (20, 18),
+    (20, 28),
+    (20, 33),
+    (26, 7),
+    (26, 10),
+    (26, 14),
+    (26, 18),
+    (26, 21),
+    (26, 32),
+    (26, 39),
+    (31, 5),
+    (31, 8),
+    (31, 13),
+    (31, 16),
+    (31, 17),
+    (31, 21),
+    (31, 25),
+    (31, 27),
+    (34, 7),
+    (34, 8),
+    (34, 13),
+    (34, 18),
+    (34, 22),
+    (34, 23),
+    (34, 25),
+    (34, 27),
+    (38, 4),
+    (38, 9),
+    (38, 12),
+    (38, 14),
+    (38, 21),
+    (38, 27),
+    (2, 3),
+    (2, 18),
+    (2, 21),
+    (2, 28),
+    (2, 32),
+    (2, 33),
+    (2, 36),
+    (2, 37),
+    (2, 39),
+    (3, 5),
+    (3, 9),
+    (3, 13),
+    (3, 22),
+    (3, 23),
+    (3, 25),
+    (3, 27),
+    (18, 6),
+    (18, 11),
+    (18, 15),
+    (18, 39),
+    (21, 4),
+    (21, 10),
+    (21, 14),
+    (21, 36),
+    (28, 6),
+    (28, 10),
+    (28, 14),
+    (28, 16),
+    (28, 17),
+    (28, 25),
+    (28, 27),
+    (32, 5),
+    (32, 10),
+    (32, 12),
+    (32, 16),
+    (32, 17),
+    (32, 22),
+    (32, 23),
+    (33, 7),
+    (33, 10),
+    (33, 12),
+    (33, 16),
+    (33, 17),
+    (33, 25),
+    (33, 27),
+    (36, 5),
+    (36, 8),
+    (36, 15),
+    (36, 16),
+    (36, 17),
+    (36, 25),
+    (36, 27),
+    (37, 5),
+    (37, 11),
+    (37, 15),
+    (37, 16),
+    (37, 17),
+    (37, 22),
+    (37, 23),
+    (39, 7),
+    (39, 8),
+    (39, 15),
+    (39, 22),
+    (39, 23),
+]

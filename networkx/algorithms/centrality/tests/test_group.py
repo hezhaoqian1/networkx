@@ -398,6 +398,73 @@ class TestGroupBetweennessCentrality:
             G_asym, [2], normalized=False, weight=asym_w
         ) == pytest.approx(1.0)
 
+    def test_group_betweenness_insertion_order_invariance(self):
+        edges = [
+            (0, 5),
+            (1, 5),
+            (1, 6),
+            (2, 4),
+            (2, 5),
+            (3, 4),
+            (3, 5),
+            (3, 6),
+            (4, 6),
+            (5, 6),
+        ]
+        G1 = nx.Graph()
+        G1.add_nodes_from(range(7))
+        G1.add_edges_from(edges)
+        G2 = nx.Graph(edges)
+
+        for group in ([5, 6, 4], [4, 5, 6], [6, 4, 5]):
+            b1 = nx.group_betweenness_centrality(G1, group, normalized=True)
+            b2 = nx.group_betweenness_centrality(G2, group, normalized=True)
+            assert b1 == pytest.approx(1.0)
+            assert b2 == pytest.approx(1.0)
+
+    def test_group_betweenness_missing_and_container_nodes(self):
+        G = nx.path_graph(4)
+        with pytest.raises(nx.NodeNotFound):
+            nx.group_betweenness_centrality(G, [999])
+        with pytest.raises(nx.NodeNotFound):
+            nx.group_betweenness_centrality(G, (999,))
+        with pytest.raises(nx.NodeNotFound):
+            nx.group_betweenness_centrality(G, [[999]])
+
+        # String node not in graph must not be iterated character-by-character.
+        G_str = nx.path_graph(["a", "b", "c"])
+        with pytest.raises(nx.NodeNotFound):
+            nx.group_betweenness_centrality(G_str, ["ab"])
+
+        # List of tuple-groups on an int-node graph remains a list of groups.
+        assert nx.group_betweenness_centrality(
+            nx.path_graph(5), [(1, 2), (2, 3)], normalized=False
+        ) == nx.group_betweenness_centrality(
+            nx.path_graph(5), [[1, 2], [2, 3]], normalized=False
+        )
+
+        # Tuple and frozenset nodes present in G work as single or multiple groups.
+        G_grid = nx.grid_2d_graph(2, 3)
+        single = nx.group_betweenness_centrality(
+            G_grid, [(0, 1), (1, 1)], normalized=False
+        )
+        multi = nx.group_betweenness_centrality(
+            G_grid, [[(0, 1), (1, 1)], [(0, 0)]], normalized=False
+        )
+        assert isinstance(single, float)
+        assert multi[0] == pytest.approx(single)
+        with pytest.raises(nx.NodeNotFound):
+            nx.group_betweenness_centrality(G_grid, [(0, 1), (9, 9)])
+
+        f0, f1, f2 = frozenset({0}), frozenset({1}), frozenset({2})
+        G_fs = nx.Graph([(f0, f1), (f1, f2)])
+        assert nx.group_betweenness_centrality(
+            G_fs, [f1], normalized=False
+        ) == pytest.approx(1.0)
+        assert nx.group_betweenness_centrality(
+            G_fs, [[f1], [f0]], normalized=False
+        ) == pytest.approx([1.0, 0.0])
+
 
 def check_prominent(
     b_exp, g_exp, b, g, G, k, weight=None, normalized=True, endpoints=False
@@ -454,7 +521,7 @@ class TestProminentGroup:
         # y_in_Dx is enforced by the loop bounds. (KeyError if not enforced)
         # This checks v_in_Dy, y_in_Dv, x_in_Dv and v_in_Dx. Note: do not need x_in_Dy
         b, g = nx.prominent_group(G, k, normalized=False)
-        check_prominent(2, [3, 1, 0], b, g, G, k, normalized=False)
+        check_prominent(3, [2, 4, 0], b, g, G, k, normalized=False)
 
     def test_small_graph_and_group(self):
         # NScale == 0 or 1 gives trouble with denominator
@@ -634,6 +701,25 @@ class TestGroupClosenessCentrality:
         with pytest.raises(nx.NodeNotFound):
             nx.group_closeness_centrality(nx.path_graph(5), [6, 7, 8])
 
+    def test_group_closeness_directed_callable_weight(self):
+        D = nx.DiGraph([(0, 1), (1, 2)])
+
+        def w_fn(u, v, d):
+            return 10 if (u, v) == (0, 1) else 1
+
+        got = nx.group_closeness_centrality(D, [2], weight=w_fn)
+        assert got == pytest.approx(2 / 12)
+        assert got == pytest.approx(nx.closeness_centrality(D, 2, distance=w_fn))
+
+        MD = nx.MultiDiGraph([(0, 1, {"w": 10}), (0, 1, {"w": 20}), (1, 2, {"w": 1})])
+
+        def mw_fn(u, v, d):
+            return min(attr["w"] for attr in d.values()) if (u, v) == (0, 1) else 1
+
+        assert nx.group_closeness_centrality(MD, [2], weight=mw_fn) == pytest.approx(
+            2 / 12
+        )
+
 
 class TestGroupDegreeCentrality:
     def test_group_degree_centrality_single_node(self):
@@ -781,3 +867,77 @@ def test_prominent_group_weight_hidden_edges_disconnected():
     assert nx.group_betweenness_centrality(
         G_u, g_u, weight="w", normalized=False
     ) == pytest.approx(4.0)
+
+
+def test_prominent_group_insertion_order_invariance():
+    edges = [
+        (0, 5),
+        (1, 5),
+        (1, 6),
+        (2, 4),
+        (2, 5),
+        (3, 4),
+        (3, 5),
+        (3, 6),
+        (4, 6),
+        (5, 6),
+    ]
+    G1 = nx.Graph()
+    G1.add_nodes_from(range(7))
+    G1.add_edges_from(edges)
+    G2 = nx.Graph(edges)
+
+    for greedy in (False, True):
+        b1, g1 = nx.prominent_group(G1, 3, greedy=greedy)
+        b2, g2 = nx.prominent_group(G2, 3, greedy=greedy)
+        assert b1 == pytest.approx(1.0)
+        assert b2 == pytest.approx(1.0)
+        assert nx.group_betweenness_centrality(G1, g1) == pytest.approx(b1)
+        assert nx.group_betweenness_centrality(G2, g2) == pytest.approx(b2)
+
+
+def test_prominent_group_exact_candidate_count_zero_gbc_and_k0():
+    # len(tops) == k - len(Grp) must not prune away the only valid group.
+    for greedy in (False, True):
+        b, g = nx.prominent_group(nx.path_graph(4), k=2, C={0, 3}, greedy=greedy)
+        assert b == pytest.approx(1.0)
+        assert set(g) == {1, 2}
+
+        # Zero-GBC graph must still return a valid k-node group.
+        b_empty, g_empty = nx.prominent_group(nx.empty_graph(5), k=2, greedy=greedy)
+        assert b_empty == 0.0
+        assert len(g_empty) == 2
+        assert len(set(g_empty)) == 2
+
+        # k=0 returns empty group with 0.0 centrality.
+        for endpoints in (False, True):
+            assert nx.prominent_group(
+                nx.path_graph(4), k=0, endpoints=endpoints, greedy=greedy
+            ) == (0.0, [])
+
+
+def test_prominent_group_disconnected_and_directed_no_endpoints():
+    # Disconnected K_7 + P_4: clique nodes have 0 non-endpoint betweenness,
+    # whereas nodes 8 and 9 are bridges on P_4.
+    G_disc = nx.Graph(itertools.combinations(range(7), 2))
+    nx.add_path(G_disc, [7, 8, 9, 10])
+    for greedy in (False, True):
+        b, g = nx.prominent_group(G_disc, k=1, endpoints=False, greedy=greedy)
+        assert g in ([8], [9])
+        assert b == pytest.approx(4 / 90)
+        assert nx.group_betweenness_centrality(
+            G_disc, g, endpoints=False
+        ) == pytest.approx(b)
+
+    # Disconnected & directed multi-node groups vs brute-force oracle.
+    D = nx.DiGraph(itertools.permutations(range(4), 2))
+    nx.add_path(D, [4, 5, 6, 7])
+    for k in (1, 2):
+        b_exp, g_exp = brute_force_prominent(D, k, norm=False, ep=False)
+        b, g = nx.prominent_group(D, k, normalized=False, endpoints=False)
+        check_prominent(b_exp, g_exp, b, g, D, k, normalized=False, endpoints=False)
+
+    # With excluded nodes C on disconnected directed graph.
+    b_c, g_c = nx.prominent_group(D, k=1, C={5}, normalized=False, endpoints=False)
+    assert g_c == [6]
+    assert b_c == pytest.approx(2.0)

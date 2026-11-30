@@ -222,11 +222,16 @@ def strategy_saturation_largest_first(G, colors):
     ``G`` to colors, for those nodes that have already been colored.
 
     """
+    if len(G) == 0:
+        return
+
     distinct_colors = {v: set() for v in G}
+    processed = {}
 
     # Add the node color assignments given in colors to the
     # distinct colors set for each neighbor of that node
     for node, color in colors.items():
+        processed[node] = color
         for neighbor in nx.all_neighbors(G, node):
             distinct_colors[neighbor].add(color)
 
@@ -237,27 +242,35 @@ def strategy_saturation_largest_first(G, colors):
             if color in distinct_colors[node]:
                 raise nx.NetworkXError("Neighboring nodes must have different colors")
 
+    degrees = dict(G.degree())
+
     # If 0 nodes have been colored, simply choose the node of highest degree.
     if not colors:
-        node = max(G, key=G.degree)
+        node = max(G, key=degrees.__getitem__)
         yield node
-        # Add the color 0 to the distinct colors set for each
-        # neighbor of that node.
-        for v in nx.all_neighbors(G, node):
-            distinct_colors[v].add(0)
 
     while len(G) != len(colors):
-        # Update the distinct color sets for the neighbors.
+        # Update the distinct color sets for uncolored neighbors incrementally.
+        # Fall back to a full rebuild if any processed assignment was removed or changed.
+        if len(colors) < len(processed) or any(
+            node not in colors or colors[node] != color
+            for node, color in processed.items()
+        ):
+            distinct_colors = {v: set() for v in G}
+            processed.clear()
         for node, color in colors.items():
-            for neighbor in nx.all_neighbors(G, node):
-                distinct_colors[neighbor].add(color)
+            if node not in processed:
+                processed[node] = color
+                for neighbor in nx.all_neighbors(G, node):
+                    if neighbor not in colors:
+                        distinct_colors[neighbor].add(color)
 
-        # Compute the maximum saturation and the set of nodes that
-        # achieve that saturation.
-        saturation = {v: len(c) for v, c in distinct_colors.items() if v not in colors}
-        # Yield the node with the highest saturation, and break ties by
-        # degree.
-        node = max(saturation, key=lambda v: (saturation[v], G.degree(v)))
+        # Yield the uncolored node with the highest saturation, breaking ties by
+        # degree (and then graph iteration order).
+        node = max(
+            (v for v in distinct_colors if v not in colors),
+            key=lambda v: (len(distinct_colors[v]), degrees[v]),
+        )
         yield node
 
 
