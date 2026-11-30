@@ -1,11 +1,16 @@
 """Node assortativity coefficients and correlation measures."""
 
+import math
+
 import networkx as nx
 from networkx.algorithms.assortativity.mixing import (
+    attribute_mixing_dict,
     attribute_mixing_matrix,
-    degree_mixing_matrix,
+    degree_mixing_dict,
+    mixing_dict,
 )
 from networkx.algorithms.assortativity.pairs import node_degree_xy
+from networkx.utils import dict_to_numpy_array
 
 __all__ = [
     "degree_pearson_correlation_coefficient",
@@ -13,6 +18,78 @@ __all__ = [
     "attribute_assortativity_coefficient",
     "numeric_assortativity_coefficient",
 ]
+
+
+def _weighted_degree_xy(G, x, y, weight, nodes):
+    """Yield scaled float ``(degree, degree)`` pairs for weighted graphs."""
+    is_directed = G.is_directed()
+    is_multigraph = G.is_multigraph()
+    if is_directed:
+        adj_map = {"out": G.succ, "in": G.pred}
+        _ = adj_map[x]
+        _ = adj_map[y]
+        kinds = {x, y}
+    else:
+        adj_map = {"deg": G.adj}
+        kinds = {"deg"}
+
+    node_set = set(G) if nodes is None else set(G.nbunch_iter(nodes))
+    if not node_set:
+        return
+
+    deg_maps = {}
+    for kind in kinds:
+        adj = adj_map[kind]
+        max_abs = 0.0
+        for u in node_set:
+            if is_multigraph:
+                for dd in adj[u].values():
+                    for ed in dd.values():
+                        aw = abs(float(ed.get(weight, 1)))
+                        if math.isnan(aw) or aw > max_abs:
+                            max_abs = aw
+            else:
+                for dd in adj[u].values():
+                    aw = abs(float(dd.get(weight, 1)))
+                    if math.isnan(aw) or aw > max_abs:
+                        max_abs = aw
+
+        shift = (
+            -math.frexp(max_abs)[1] if (max_abs > 0.0 and math.isfinite(max_abs)) else 0
+        )
+
+        dmap = {}
+        for u in node_set:
+            total = 0.0
+            if is_multigraph:
+                for nbr, dd in adj[u].items():
+                    factor = 2 if (not is_directed and nbr == u) else 1
+                    for ed in dd.values():
+                        w = float(ed.get(weight, 1))
+                        total += (math.ldexp(w, shift) if shift else w) * factor
+            else:
+                for nbr, dd in adj[u].items():
+                    factor = 2 if (not is_directed and nbr == u) else 1
+                    w = float(dd.get(weight, 1))
+                    total += (math.ldexp(w, shift) if shift else w) * factor
+            dmap[u] = total
+        deg_maps[kind] = dmap
+
+    xmap = deg_maps[x] if is_directed else deg_maps["deg"]
+    ymap = deg_maps[y] if is_directed else deg_maps["deg"]
+
+    for u in node_set:
+        degu = xmap[u]
+        if is_multigraph:
+            for v, keys in G.adj[u].items():
+                if v in node_set:
+                    degv = ymap[v]
+                    for _ in keys:
+                        yield degu, degv
+        else:
+            for v in G.adj[u]:
+                if v in node_set:
+                    yield degu, ymap[v]
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -74,29 +151,17 @@ def degree_assortativity_coefficient(G, x="out", y="in", weight=None, nodes=None
     .. [2] Foster, J.G., Foster, D.V., Grassberger, P. & Paczuski, M.
        Edge direction and the structure of networks, PNAS 107, 10815-20 (2010).
     """
-    if nodes is None:
-        nodes = G.nodes
-
-    degrees = None
-
-    if G.is_directed():
-        indeg = (
-            {d for _, d in G.in_degree(nodes, weight=weight)}
-            if "in" in (x, y)
-            else set()
-        )
-        outdeg = (
-            {d for _, d in G.out_degree(nodes, weight=weight)}
-            if "out" in (x, y)
-            else set()
-        )
-        degrees = set.union(indeg, outdeg)
+    if weight is None:
+        if nodes is not None:
+            nodes = set(G.nbunch_iter(nodes))
+        d = degree_mixing_dict(G, x=x, y=y, nodes=nodes, weight=None)
     else:
-        degrees = {d for _, d in G.degree(nodes, weight=weight)}
+        d = mixing_dict(_weighted_degree_xy(G, x, y, weight, nodes))
 
-    mapping = {d: i for i, d in enumerate(degrees)}
-    M = degree_mixing_matrix(G, x=x, y=y, nodes=nodes, weight=weight, mapping=mapping)
-
+    if not d:
+        return float("nan")
+    mapping = {k: i for i, k in enumerate(d)}
+    M = dict_to_numpy_array(d, mapping=mapping)
     return _numeric_ac(M, mapping=mapping)
 
 
@@ -156,13 +221,22 @@ def degree_pearson_correlation_coefficient(G, x="out", y="in", weight=None, node
     .. [2] Foster, J.G., Foster, D.V., Grassberger, P. & Paczuski, M.
        Edge direction and the structure of networks, PNAS 107, 10815-20 (2010).
     """
+    import numpy as np
     import scipy as sp
 
-    xy = list(node_degree_xy(G, x=x, y=y, nodes=nodes, weight=weight))
+    if weight is None:
+        xy = list(node_degree_xy(G, x=x, y=y, nodes=nodes, weight=None))
+    else:
+        xy = list(_weighted_degree_xy(G, x, y, weight, nodes))
     if len(xy) < 2:
         return float("nan")
-    x, y = zip(*xy)
-    return float(sp.stats.pearsonr(x, y)[0])
+    x_vals, y_vals = zip(*xy)
+    return float(
+        sp.stats.pearsonr(
+            np.asarray(x_vals, dtype=np.float64),
+            np.asarray(y_vals, dtype=np.float64),
+        )[0]
+    )
 
 
 @nx._dispatchable(node_attrs="attribute")
@@ -254,11 +328,14 @@ def numeric_assortativity_coefficient(G, attribute, nodes=None):
     .. [1] M. E. J. Newman, Mixing patterns in networks
            Physical Review E, 67 026126, 2003
     """
-    if nodes is None:
-        nodes = G.nodes
-    vals = {G.nodes[n][attribute] for n in nodes}
-    mapping = {d: i for i, d in enumerate(vals)}
-    M = attribute_mixing_matrix(G, attribute, nodes, mapping)
+    d = attribute_mixing_dict(G, attribute, nodes)
+    if not d:
+        return float("nan")
+    vals = set(d)
+    for inner in d.values():
+        vals.update(inner)
+    mapping = {v: i for i, v in enumerate(vals)}
+    M = dict_to_numpy_array(d, mapping=mapping)
     return _numeric_ac(M, mapping)
 
 
@@ -294,15 +371,68 @@ def _numeric_ac(M, mapping):
     # numeric assortativity coefficient, pearsonr
     import numpy as np
 
-    if M.sum() != 1.0:
-        M = M / M.sum()
-    x = np.array(list(mapping.keys()))
-    y = x  # x and y have the same support
-    idx = list(mapping.values())
-    a = M.sum(axis=0)
-    b = M.sum(axis=1)
-    vara = (a[idx] * x**2).sum() - ((a[idx] * x).sum()) ** 2
-    varb = (b[idx] * y**2).sum() - ((b[idx] * y).sum()) ** 2
-    xy = np.outer(x, y)
-    ab = np.outer(a[idx], b[idx])
-    return float((xy * (M - ab)).sum() / np.sqrt(vara * varb))
+    M = np.asarray(M, dtype=np.float64)
+    if M.size == 0:
+        return float("nan")
+    total = float(M.sum())
+    if total == 0.0 or not math.isfinite(total):
+        return float("nan")
+    if total != 1.0:
+        M = M / total
+
+    x = np.empty(M.shape[0], dtype=np.float64)
+    for val, idx in mapping.items():
+        x[idx] = float(val)
+
+    p = M.sum(axis=1)
+    q = M.sum(axis=0)
+    row_mask = p > 0
+    col_mask = q > 0
+    if not np.any(row_mask) or not np.any(col_mask):
+        return float("nan")
+
+    x_row = x[row_mask]
+    p_row = p[row_mask]
+    x_col = x[col_mask]
+    q_col = q[col_mask]
+    M_sub = M[np.ix_(row_mask, col_mask)]
+
+    if (
+        x_row.size < 2
+        or x_col.size < 2
+        or np.all(x_row == x_row[0])
+        or np.all(x_col == x_col[0])
+    ):
+        return float("nan")
+
+    max_x = float(np.max(np.abs(x_row)))
+    if max_x > 0.0 and math.isfinite(max_x):
+        x_row = np.ldexp(x_row, -math.frexp(max_x)[1])
+    max_y = float(np.max(np.abs(x_col)))
+    if max_y > 0.0 and math.isfinite(max_y):
+        x_col = np.ldexp(x_col, -math.frexp(max_y)[1])
+
+    dx = x_row - float(p_row @ x_row)
+    dy = x_col - float(q_col @ x_col)
+
+    max_dx = float(np.max(np.abs(dx)))
+    max_dy = float(np.max(np.abs(dy)))
+    if max_dx == 0.0 or max_dy == 0.0:
+        return float("nan")
+    if math.isfinite(max_dx):
+        dx = np.ldexp(dx, -math.frexp(max_dx)[1])
+    if math.isfinite(max_dy):
+        dy = np.ldexp(dy, -math.frexp(max_dy)[1])
+
+    var_x = float(p_row @ (dx * dx))
+    var_y = float(q_col @ (dy * dy))
+    if var_x <= 0.0 or var_y <= 0.0:
+        return float("nan")
+
+    cov = float(dx @ (M_sub @ dy))
+    r = cov / math.sqrt(var_x * var_y)
+    if r > 1.0:
+        r = 1.0
+    elif r < -1.0:
+        r = -1.0
+    return float(r)

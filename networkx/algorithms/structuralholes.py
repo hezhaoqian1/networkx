@@ -1,8 +1,125 @@
 """Functions for computing measures of structural holes."""
 
+import math
+
 import networkx as nx
 
 __all__ = ["constraint", "local_constraint", "effective_size"]
+
+
+def _edge_weights(G, u, v, weight):
+    if v not in G[u]:
+        return ()
+    if G.is_multigraph():
+        return tuple(float(d.get(weight, 1)) for d in G[u][v].values())
+    return (float(G[u][v].get(weight, 1)),)
+
+
+def _scaled_mutual_weights(G, weight):
+    import numpy as np
+
+    P = nx.adjacency_matrix(G, weight=weight, dtype=float)
+    if weight is None or P.nnz == 0:
+        return (P + P.T).tocsr()
+
+    if G.is_multigraph() and not np.all(np.isfinite(P.data)):
+        import scipy.sparse as sp
+
+        idx = {node: i for i, node in enumerate(G)}
+        n = len(G)
+        raw_row_max = [0.0] * n
+        for u, v, w in G.edges(data=weight, default=1):
+            aw = abs(float(w))
+            iu, iv = idx[u], idx[v]
+            if math.isnan(aw) or aw > raw_row_max[iu]:
+                raw_row_max[iu] = aw
+            if math.isnan(aw) or aw > raw_row_max[iv]:
+                raw_row_max[iv] = aw
+
+        row_shift = [
+            -math.frexp(m)[1]
+            if (math.isfinite(m) and (m > 1e150 or 0.0 < m < 1e-150))
+            else 0
+            for m in raw_row_max
+        ]
+        rows = []
+        cols = []
+        data = []
+        is_directed = G.is_directed()
+        for u, v, w in G.edges(data=weight, default=1):
+            iu, iv = idx[u], idx[v]
+            wf = float(w)
+            su = row_shift[iu]
+            sw_u = math.ldexp(wf, su) if su else wf
+            if is_directed:
+                sv = row_shift[iv]
+                sw_v = math.ldexp(wf, sv) if sv else wf
+                rows.append(iu)
+                cols.append(iv)
+                data.append(sw_u)
+                rows.append(iv)
+                cols.append(iu)
+                data.append(sw_v)
+            else:
+                rows.append(iu)
+                cols.append(iv)
+                data.append(2.0 * sw_u)
+                if iu != iv:
+                    sv = row_shift[iv]
+                    sw_v = math.ldexp(wf, sv) if sv else wf
+                    rows.append(iv)
+                    cols.append(iu)
+                    data.append(2.0 * sw_v)
+        return sp.csr_array((data, (rows, cols)), shape=(n, n), dtype=float)
+
+    P = P.tocsr()
+    PT = P.T.tocsr()
+    n = P.shape[0]
+    p_rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(P.indptr))
+    pt_rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(PT.indptr))
+    row_max_abs = np.zeros(n, dtype=float)
+    row_nonfinite = np.zeros(n, dtype=bool)
+    p_abs = np.abs(P.data)
+    p_fin = np.isfinite(p_abs)
+    np.maximum.at(row_max_abs, p_rows[p_fin], p_abs[p_fin])
+    row_nonfinite[p_rows[~p_fin]] = True
+
+    pt_abs = np.abs(PT.data)
+    pt_fin = np.isfinite(pt_abs)
+    np.maximum.at(row_max_abs, pt_rows[pt_fin], pt_abs[pt_fin])
+    row_nonfinite[pt_rows[~pt_fin]] = True
+
+    need_shift = (~row_nonfinite) & (
+        (row_max_abs > 1e150) | ((row_max_abs > 0.0) & (row_max_abs < 1e-150))
+    )
+    if np.any(need_shift):
+        _, exps = np.frexp(row_max_abs[need_shift])
+        row_shift = np.zeros(n, dtype=exps.dtype)
+        row_shift[need_shift] = -exps
+        P.data = np.ldexp(P.data, row_shift[p_rows])
+        PT.data = np.ldexp(PT.data, row_shift[pt_rows])
+
+    return (P + PT).tocsr()
+
+
+def _normalize_csr_rows(M, denom):
+    import numpy as np
+
+    M = M.tocsr().astype(float, copy=True)
+    row_denoms = np.repeat(np.asarray(denom, dtype=float), np.diff(M.indptr))
+    np.divide(M.data, row_denoms, out=M.data, where=row_denoms != 0)
+    M.data[row_denoms == 0] = 0.0
+    return M
+
+
+def _isolated_mask(M):
+    import numpy as np
+
+    coo = M.tocoo()
+    off_diag = (coo.row != coo.col) & (coo.data != 0)
+    has_off_diag = np.zeros(M.shape[0], dtype=bool)
+    has_off_diag[coo.row[off_diag]] = True
+    return ~has_off_diag
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -17,14 +134,28 @@ def mutual_weight(G, u, v, weight=None):
     Pre-conditions: `u` and `v` must both be in `G`.
 
     """
-    try:
-        a_uv = G[u][v].get(weight, 1)
-    except KeyError:
-        a_uv = 0
-    try:
-        a_vu = G[v][u].get(weight, 1)
-    except KeyError:
-        a_vu = 0
+    if G.is_multigraph():
+        if weight is None:
+            a_uv = len(G[u][v]) if v in G[u] else 0
+            a_vu = len(G[v][u]) if u in G[v] else 0
+        else:
+            a_uv = (
+                sum(float(d.get(weight, 1)) for d in G[u][v].values())
+                if v in G[u]
+                else 0.0
+            )
+            a_vu = (
+                sum(float(d.get(weight, 1)) for d in G[v][u].values())
+                if u in G[v]
+                else 0.0
+            )
+    else:
+        if weight is None:
+            a_uv = 1 if v in G[u] else 0
+            a_vu = 1 if u in G[v] else 0
+        else:
+            a_uv = float(G[u][v].get(weight, 1)) if v in G[u] else 0.0
+            a_vu = float(G[v][u].get(weight, 1)) if u in G[v] else 0.0
     return a_uv + a_vu
 
 
@@ -45,8 +176,37 @@ def normalized_mutual_weight(G, u, v, norm=sum, weight=None):
     attribute used as weight.
 
     """
-    scale = norm(mutual_weight(G, u, w, weight) for w in set(nx.all_neighbors(G, u)))
-    return 0 if scale == 0 else mutual_weight(G, u, v, weight) / scale
+    nbrs = set(nx.all_neighbors(G, u))
+    if not nbrs:
+        return 0
+    if weight is None or norm not in (sum, max):
+        scale = norm(mutual_weight(G, u, w, weight) for w in nbrs)
+        return 0 if scale == 0 else mutual_weight(G, u, v, weight) / scale
+
+    max_abs = 0.0
+    edge_lists = {}
+    for w in nbrs:
+        ws = _edge_weights(G, u, w, weight) + _edge_weights(G, w, u, weight)
+        edge_lists[w] = ws
+        for val in ws:
+            av = abs(val)
+            if math.isnan(av) or av > max_abs:
+                max_abs = av
+
+    if max_abs == 0.0:
+        return 0
+    if math.isfinite(max_abs) and (max_abs > 1e150 or max_abs < 1e-150):
+        shift = -math.frexp(max_abs)[1]
+        mw = {
+            w: sum(math.ldexp(val, shift) for val in ws) for w, ws in edge_lists.items()
+        }
+    else:
+        mw = {w: sum(ws) for w, ws in edge_lists.items()}
+
+    scale = norm(mw.values())
+    if scale == 0:
+        return 0
+    return mw.get(v, 0.0) / scale
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -146,9 +306,12 @@ def effective_size(G, nodes=None, weight=None):
         )
         return 1 - r
 
+    if len(G) == 0 and nodes is None:
+        return {}
+
     # Check if scipy is available
     try:
-        # Needed for errstate
+        # Needed for sparse normalization
         import numpy as np
 
         # make sure nx.adjacency_matrix will not raise
@@ -159,31 +322,28 @@ def effective_size(G, nodes=None, weight=None):
         has_scipy = False
 
     if nodes is None and has_scipy:
-        # In order to compute constraint of all nodes,
+        # In order to compute effective size of all nodes,
         # algorithms based on sparse matrices can be much faster
 
-        # Obtain the adjacency matrix
-        P = nx.adjacency_matrix(G, weight=weight)
+        # Calculate per-row scaled mutual weights
+        mutual_weights = _scaled_mutual_weights(G, weight)
 
-        # Calculate mutual weights
-        mutual_weights1 = P + P.T
-        mutual_weights2 = mutual_weights1.copy()
+        # Mutual_weights1 = Normalize mutual weights by row sums
+        mutual_weights1 = _normalize_csr_rows(
+            mutual_weights, mutual_weights.sum(axis=1)
+        )
 
-        with np.errstate(divide="ignore"):
-            # Mutual_weights1 = Normalize mutual weights by row sums
-            mutual_weights1 /= mutual_weights1.sum(axis=1)[:, np.newaxis]
-
-            # Mutual_weights2 = Normalize mutual weights by row max
-            mutual_weights2 /= mutual_weights2.max(axis=1).toarray()[:, np.newaxis]
+        # Mutual_weights2 = Normalize mutual weights by row max
+        mutual_weights2 = _normalize_csr_rows(
+            mutual_weights, mutual_weights.max(axis=1).toarray().ravel()
+        )
 
         # Calculate effective sizes
         r = 1 - (mutual_weights1 @ mutual_weights2.T).toarray()
         effective_size = ((mutual_weights1 > 0) * r).sum(axis=1)
 
         # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
-        sum_mutual_weights = mutual_weights1.sum(axis=1) - mutual_weights1.diagonal()
-        isolated_nodes = sum_mutual_weights == 0
-        effective_size[isolated_nodes] = float("nan")
+        effective_size[_isolated_mask(mutual_weights1)] = float("nan")
         # Use tolist() to automatically convert numpy scalars -> Python scalars
         return dict(zip(G, effective_size.tolist()))
 
@@ -191,13 +351,18 @@ def effective_size(G, nodes=None, weight=None):
     effective_size = {}
     if nodes is None:
         nodes = G
-    # Use Borgatti's simplified formula for unweighted and undirected graphs
-    if not G.is_directed() and weight is None:
+    # Use Borgatti's simplified formula for simple unweighted undirected graphs
+    if not G.is_directed() and not G.is_multigraph() and weight is None:
         for v in nodes:
-            # Effective size is not defined for isolated nodes, including nodes
-            # with only self-edges
-            if all(u == v for u in G[v]):
+            nbrs = G[v]
+            if len(nbrs) == 0:
                 effective_size[v] = float("nan")
+                continue
+            if v in nbrs or any(u in G[u] for u in nbrs):
+                if len(nbrs) == 1 and v in nbrs:
+                    effective_size[v] = float("nan")
+                else:
+                    effective_size[v] = sum(redundancy(G, v, u, weight) for u in nbrs)
                 continue
             E = nx.ego_graph(G, v, center=False, undirected=True)
             effective_size[v] = len(E) - (2 * E.size()) / len(E)
@@ -205,12 +370,11 @@ def effective_size(G, nodes=None, weight=None):
         for v in nodes:
             # Effective size is not defined for isolated nodes, including nodes
             # with only self-edges
-            if all(u == v for u in G[v]):
+            nbrs = set(nx.all_neighbors(G, v))
+            if all(u == v for u in nbrs):
                 effective_size[v] = float("nan")
                 continue
-            effective_size[v] = sum(
-                redundancy(G, v, u, weight) for u in set(nx.all_neighbors(G, v))
-            )
+            effective_size[v] = sum(redundancy(G, v, u, weight) for u in nbrs)
     return effective_size
 
 
@@ -262,9 +426,12 @@ def constraint(G, nodes=None, weight=None):
 
     """
 
+    if len(G) == 0 and nodes is None:
+        return {}
+
     # Check if scipy is available
     try:
-        # Needed for errstate
+        # Needed for sparse normalization
         import numpy as np
 
         # make sure nx.adjacency_matrix will not raise
@@ -278,24 +445,16 @@ def constraint(G, nodes=None, weight=None):
         # In order to compute constraint of all nodes,
         # algorithms based on sparse matrices can be much faster
 
-        # Obtain the adjacency matrix
-        P = nx.adjacency_matrix(G, weight=weight)
-
-        # Calculate mutual weights
-        mutual_weights = P + P.T
-
-        # Normalize mutual weights by row sums
-        sum_mutual_weights = mutual_weights.sum(axis=1)
-        with np.errstate(divide="ignore"):
-            mutual_weights /= sum_mutual_weights[:, np.newaxis]
+        # Calculate per-row scaled mutual weights and normalize by row sums
+        mutual_weights = _scaled_mutual_weights(G, weight)
+        mutual_weights = _normalize_csr_rows(mutual_weights, mutual_weights.sum(axis=1))
 
         # Calculate local constraints and constraints
         local_constraints = (mutual_weights + mutual_weights @ mutual_weights) ** 2
         constraints = ((mutual_weights > 0) * local_constraints).sum(axis=1)
 
-        # Special treatment: isolated nodes marked with "nan"
-        isolated_nodes = sum_mutual_weights - 2 * mutual_weights.diagonal() == 0
-        constraints[isolated_nodes] = float("nan")
+        # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
+        constraints[_isolated_mask(mutual_weights)] = float("nan")
         # Use tolist() to automatically convert numpy scalars -> Python scalars
         return dict(zip(G, constraints.tolist()))
 
@@ -305,12 +464,11 @@ def constraint(G, nodes=None, weight=None):
         nodes = G
     for v in nodes:
         # Constraint is not defined for isolated nodes
-        if len(G[v]) == 0:
+        nbrs = set(nx.all_neighbors(G, v))
+        if not nbrs:
             constraint[v] = float("nan")
             continue
-        constraint[v] = sum(
-            local_constraint(G, v, n, weight) for n in set(nx.all_neighbors(G, v))
-        )
+        constraint[v] = sum(local_constraint(G, v, n, weight) for n in nbrs)
     return constraint
 
 

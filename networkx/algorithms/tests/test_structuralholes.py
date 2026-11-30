@@ -1,10 +1,16 @@
 """Unit tests for the :mod:`networkx.algorithms.structuralholes` module."""
 
 import math
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
 import networkx as nx
+from networkx.algorithms.structuralholes import (
+    mutual_weight,
+    normalized_mutual_weight,
+)
 from networkx.classes.tests import dispatch_interface
 
 
@@ -197,3 +203,275 @@ def test_constraint_isolated_node_with_selfloop_weighted_using_nodes_kwarg(graph
     G = graph()
     G.add_weighted_edges_from([(0, 0, 10)])
     assert nx.constraint(G, nodes=[0])[0] == 4
+
+
+def test_digraph_sink_parity():
+    D = nx.DiGraph([(0, 1)])
+    assert nx.effective_size(D) == {0: 1.0, 1: 1.0}
+    assert nx.effective_size(D, nodes=[0, 1]) == {0: 1.0, 1: 1.0}
+    assert nx.constraint(D) == {0: 1.0, 1: 1.0}
+    assert nx.constraint(D, nodes=[0, 1]) == {0: 1.0, 1: 1.0}
+
+
+def test_constraint_weighted_selfloop_with_neighbor():
+    G = nx.Graph([(0, 0, {"weight": 0.25}), (0, 1, {"weight": 0.25})])
+    expected = {0: pytest.approx(2.125), 1: pytest.approx(2.25)}
+    assert nx.constraint(G, weight="weight") == expected
+    assert nx.constraint(G, nodes=[0, 1], weight="weight") == expected
+
+
+@pytest.mark.parametrize("graph", (nx.Graph, nx.DiGraph))
+def test_constraint_isolated_node_with_selfloop_explicit_weight(graph):
+    G = graph()
+    G.add_weighted_edges_from([(0, 0, 10)])
+    assert math.isnan(nx.constraint(G, weight="weight")[0])
+    assert nx.constraint(G, nodes=[0], weight="weight")[0] == 4
+
+
+def test_multigraph_parity_and_key_equals_weight():
+    MG = nx.MultiGraph([(0, 1), (0, 1), (0, 2), (1, 2)])
+    expected_es = {
+        0: pytest.approx(7 / 6),
+        1: pytest.approx(7 / 6),
+        2: pytest.approx(1.0),
+    }
+    assert nx.effective_size(MG) == expected_es
+    assert nx.effective_size(MG, nodes=[0, 1, 2]) == expected_es
+
+    c_none = nx.constraint(MG)
+    c_nodes = nx.constraint(MG, nodes=[0, 1, 2])
+    assert c_nodes == pytest.approx(c_none)
+
+    MGk = nx.MultiGraph()
+    MGk.add_edge(0, 1, key="w", w=5)
+    MGk.add_edge(0, 2, key="w", w=5)
+    MGk.add_edge(1, 2, key="w", w=5)
+    assert nx.local_constraint(MGk, 0, 1, weight="w") == pytest.approx(0.5625)
+    assert nx.constraint(MGk, weight="w") == pytest.approx(
+        nx.constraint(MGk, nodes=[0, 1, 2], weight="w")
+    )
+    assert nx.effective_size(MGk, weight="w") == pytest.approx(
+        nx.effective_size(MGk, nodes=[0, 1, 2], weight="w")
+    )
+
+
+def test_effective_size_selfloop_with_neighbors_no_negative():
+    G = nx.Graph([(0, 1), (0, 2), (0, 0)])
+    expected = {0: pytest.approx(4 / 3), 1: pytest.approx(0.0), 2: pytest.approx(0.0)}
+    assert nx.effective_size(G) == expected
+    assert nx.effective_size(G, nodes=[0, 1, 2]) == expected
+
+
+def test_weight_none_ignores_none_attribute():
+    G = nx.Graph([(0, 1, {None: 999}), (0, 2), (1, 2)])
+    assert mutual_weight(G, 0, 1, weight=None) == 2
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(1.0), 2: pytest.approx(1.0)}
+    expected_c = {
+        0: pytest.approx(1.125),
+        1: pytest.approx(1.125),
+        2: pytest.approx(1.125),
+    }
+    assert nx.effective_size(G, weight=None) == expected_es
+    assert nx.effective_size(G, nodes=[0, 1, 2], weight=None) == expected_es
+    assert nx.constraint(G, weight=None) == expected_c
+    assert nx.constraint(G, nodes=[0, 1, 2], weight=None) == expected_c
+
+
+@pytest.mark.parametrize("graph", (nx.Graph, nx.DiGraph, nx.MultiGraph))
+def test_empty_graph(graph):
+    G = graph()
+    assert nx.effective_size(G) == {}
+    assert nx.effective_size(G, nodes=[]) == {}
+    assert nx.constraint(G) == {}
+    assert nx.constraint(G, nodes=[]) == {}
+
+
+@pytest.mark.parametrize("w", [1e308, 5e-324])
+def test_extreme_float_weights(w):
+    G = nx.complete_graph(3)
+    nx.set_edge_attributes(G, w, "weight")
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(1.0), 2: pytest.approx(1.0)}
+    expected_c = {
+        0: pytest.approx(1.125),
+        1: pytest.approx(1.125),
+        2: pytest.approx(1.125),
+    }
+    assert nx.effective_size(G, weight="weight") == expected_es
+    assert nx.effective_size(G, nodes=[0, 1, 2], weight="weight") == expected_es
+    assert nx.constraint(G, weight="weight") == expected_c
+    assert nx.constraint(G, nodes=[0, 1, 2], weight="weight") == expected_c
+
+    MG = nx.MultiGraph([(0, 1), (0, 1), (0, 2), (0, 2), (1, 2), (1, 2)])
+    nx.set_edge_attributes(MG, w, "weight")
+    assert nx.effective_size(MG, weight="weight") == expected_es
+    assert nx.effective_size(MG, nodes=[0, 1, 2], weight="weight") == expected_es
+    assert nx.constraint(MG, weight="weight") == expected_c
+    assert nx.constraint(MG, nodes=[0, 1, 2], weight="weight") == expected_c
+
+
+def test_uint8_weights():
+    np = pytest.importorskip("numpy")
+    G = nx.complete_graph(3)
+    nx.set_edge_attributes(G, np.uint8(200), "weight")
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(1.0), 2: pytest.approx(1.0)}
+    expected_c = {
+        0: pytest.approx(1.125),
+        1: pytest.approx(1.125),
+        2: pytest.approx(1.125),
+    }
+    assert nx.effective_size(G, weight="weight") == expected_es
+    assert nx.effective_size(G, nodes=[0, 1, 2], weight="weight") == expected_es
+    assert nx.constraint(G, weight="weight") == expected_c
+    assert nx.constraint(G, nodes=[0, 1, 2], weight="weight") == expected_c
+
+
+@pytest.mark.parametrize("cls", [Decimal, Fraction])
+def test_decimal_and_fraction_weights(cls):
+    G = nx.complete_graph(3)
+    nx.set_edge_attributes(G, cls(3) / cls(2), "weight")
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(1.0), 2: pytest.approx(1.0)}
+    expected_c = {
+        0: pytest.approx(1.125),
+        1: pytest.approx(1.125),
+        2: pytest.approx(1.125),
+    }
+    assert nx.effective_size(G, weight="weight") == expected_es
+    assert nx.effective_size(G, nodes=[0, 1, 2], weight="weight") == expected_es
+    assert nx.constraint(G, weight="weight") == expected_c
+    assert nx.constraint(G, nodes=[0, 1, 2], weight="weight") == expected_c
+
+
+def test_mixed_scale_components_parity():
+    G = nx.Graph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 1e160),
+            (1, 2, 1e160),
+            (0, 2, 1e160),
+            (3, 4, 1e-170),
+            (4, 5, 1e-170),
+            (3, 5, 1e-170),
+        ]
+    )
+    expected_es = {n: pytest.approx(1.0) for n in range(6)}
+    expected_c = {n: pytest.approx(1.125) for n in range(6)}
+    assert nx.effective_size(G, weight="weight") == expected_es
+    assert nx.effective_size(G, nodes=list(G), weight="weight") == expected_es
+    assert nx.constraint(G, weight="weight") == expected_c
+    assert nx.constraint(G, nodes=list(G), weight="weight") == expected_c
+
+    D = nx.DiGraph()
+    D.add_weighted_edges_from(
+        [
+            (0, 1, 1e160),
+            (1, 2, 1e160),
+            (2, 0, 1e160),
+            (3, 4, 1e-170),
+            (4, 5, 1e-170),
+            (5, 3, 1e-170),
+        ]
+    )
+    assert nx.effective_size(D, weight="weight") == expected_es
+    assert nx.effective_size(D, nodes=list(D), weight="weight") == expected_es
+    assert nx.constraint(D, weight="weight") == expected_c
+    assert nx.constraint(D, nodes=list(D), weight="weight") == expected_c
+
+    D_conn = nx.DiGraph()
+    D_conn.add_weighted_edges_from(
+        [
+            (0, 1, 1e160),
+            (1, 2, 1e-100),
+            (2, 3, 1e-170),
+            (3, 2, 1e-170),
+        ]
+    )
+    assert nx.effective_size(D_conn, weight="weight") == pytest.approx(
+        nx.effective_size(D_conn, nodes=list(D_conn), weight="weight")
+    )
+    assert nx.constraint(D_conn, weight="weight") == pytest.approx(
+        nx.constraint(D_conn, nodes=list(D_conn), weight="weight")
+    )
+
+    MG = nx.MultiGraph()
+    MG.add_weighted_edges_from(
+        [
+            (0, 1, 1e308),
+            (0, 1, 1e308),
+            (1, 2, 1e308),
+            (1, 2, 1e308),
+            (0, 2, 1e308),
+            (0, 2, 1e308),
+            (3, 4, 1e-170),
+            (4, 5, 1e-170),
+            (3, 5, 1e-170),
+            (6, 7, 1.0),
+            (7, 8, 1.0),
+            (6, 8, 5e-324),
+        ]
+    )
+    assert nx.effective_size(MG, weight="weight") == pytest.approx(
+        nx.effective_size(MG, nodes=list(MG), weight="weight")
+    )
+    assert nx.constraint(MG, weight="weight") == pytest.approx(
+        nx.constraint(MG, nodes=list(MG), weight="weight")
+    )
+
+
+def test_normal_and_subnormal_triangle_parity():
+    G = nx.Graph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (1, 2, {"weight": 1.0}),
+            (0, 2, {"weight": 5e-324}),
+        ]
+    )
+    assert normalized_mutual_weight(G, 0, 2, weight="weight") == 5e-324
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(2.0), 2: pytest.approx(1.0)}
+    expected_c = {0: pytest.approx(1.25), 1: pytest.approx(0.5), 2: pytest.approx(1.25)}
+    assert nx.effective_size(G, weight="weight") == expected_es
+    assert nx.effective_size(G, nodes=[0, 1, 2], weight="weight") == expected_es
+    assert nx.constraint(G, weight="weight") == expected_c
+    assert nx.constraint(G, nodes=[0, 1, 2], weight="weight") == expected_c
+
+
+def test_nan_weights_propagate():
+    G_single = nx.Graph([(0, 1, {"weight": float("nan")})])
+    assert math.isnan(normalized_mutual_weight(G_single, 0, 1, weight="weight"))
+    assert math.isnan(
+        normalized_mutual_weight(G_single, 0, 1, norm=max, weight="weight")
+    )
+    es_single = nx.effective_size(G_single, nodes=[0, 1], weight="weight")
+    assert all(math.isnan(v) for v in es_single.values())
+    c_single_py = nx.constraint(G_single, nodes=[0, 1], weight="weight")
+    assert all(math.isnan(v) for v in c_single_py.values())
+    c_single_sp = nx.constraint(G_single, weight="weight")
+    assert all(math.isnan(v) for v in c_single_sp.values())
+
+    G_mixed = nx.Graph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (0, 2, {"weight": float("nan")}),
+            (1, 2, {"weight": 1.0}),
+        ]
+    )
+    assert math.isnan(normalized_mutual_weight(G_mixed, 0, 1, weight="weight"))
+    es_mixed_py = nx.effective_size(G_mixed, nodes=[0, 1, 2], weight="weight")
+    assert all(math.isnan(v) for v in es_mixed_py.values())
+    c_mixed_py = nx.constraint(G_mixed, nodes=[0, 1, 2], weight="weight")
+    assert all(math.isnan(v) for v in c_mixed_py.values())
+    c_mixed_sp = nx.constraint(G_mixed, weight="weight")
+    assert all(math.isnan(v) for v in c_mixed_sp.values())
+
+
+def test_effective_size_distant_selfloop_local_check(monkeypatch):
+    G = nx.path_graph(6)
+    G.add_edge(0, 0)
+    G.add_edge(3, 5)
+    expected = nx.effective_size(G)
+
+    def _forbid_global_scan(*args, **kwargs):
+        raise AssertionError("global number_of_selfloops scan should not be called")
+
+    monkeypatch.setattr(nx, "number_of_selfloops", _forbid_global_scan)
+    assert nx.effective_size(G, nodes=[4]) == {4: pytest.approx(expected[4])}
+    assert nx.effective_size(G, nodes=list(G)) == pytest.approx(expected)

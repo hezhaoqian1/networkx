@@ -1,3 +1,6 @@
+import math
+from decimal import Decimal
+from fractions import Fraction
 from itertools import permutations
 
 import pytest
@@ -141,3 +144,141 @@ class TestNeighborConnectivity:
         G = nx.trivial_graph()
         conn = nx.average_degree_connectivity(G, nodes=0)
         assert conn == {0: 0}
+
+    def test_multigraph_unweighted(self):
+        G = nx.MultiGraph([(0, 1), (0, 1), (0, 1)])
+        assert nx.average_degree_connectivity(G) == {3: 3.0}
+
+    def test_multigraph_weighted(self):
+        G = nx.MultiGraph()
+        G.add_edge(0, 1, weight=10)
+        G.add_edge(0, 1, weight=20)
+        G.add_edge(0, 2, weight=1)
+        assert nx.average_degree_connectivity(G, weight="weight") == {
+            3: pytest.approx(61 / 31),
+            2: 3.0,
+            1: 3.0,
+        }
+
+    def test_multigraph_edge_key_equals_weight(self):
+        G = nx.MultiGraph()
+        G.add_edge(0, 1, key="weight", weight=10)
+        assert nx.average_degree_connectivity(G, weight="weight") == {1: 1.0}
+
+    def test_multidigraph(self):
+        D = nx.MultiDiGraph([(0, 1), (0, 1), (0, 1), (1, 2)])
+        assert nx.average_degree_connectivity(D, source="out", target="out") == {
+            3: 1.0,
+            1: 0.0,
+            0: 0.0,
+        }
+        Dw = nx.MultiDiGraph()
+        Dw.add_edge(0, 1, weight=10)
+        Dw.add_edge(0, 1, weight=20)
+        Dw.add_edge(0, 2, weight=1)
+        assert nx.average_degree_connectivity(
+            Dw, source="out", target="in", weight="weight"
+        ) == {3: pytest.approx(61 / 31), 0: 0.0}
+
+    def test_undirected_selfloop(self):
+        assert nx.average_degree_connectivity(nx.Graph([(0, 0)])) == {2: 2.0}
+
+        G = nx.Graph([(0, 0, {"weight": 100}), (0, 1, {"weight": 1})])
+        assert nx.average_degree_connectivity(G, weight="weight") == {
+            3: pytest.approx(601 / 201),
+            1: 3.0,
+        }
+
+    def test_uint8_weights(self):
+        np = pytest.importorskip("numpy")
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (0, 2, {"weight": np.uint8(200)}),
+            ]
+        )
+        assert nx.average_degree_connectivity(G, weight="weight") == {2: 1.0, 1: 2.0}
+
+    @pytest.mark.parametrize("w", [1e308, 5e-324])
+    def test_extreme_float_weights(self, w):
+        G = nx.path_graph(4)
+        nx.set_edge_attributes(G, w, "weight")
+        assert nx.average_degree_connectivity(G, weight="weight") == {1: 2.0, 2: 1.5}
+        Gsl = nx.Graph([(0, 0, {"weight": w})])
+        assert nx.average_degree_connectivity(Gsl, weight="weight") == {2: 2.0}
+
+    @pytest.mark.parametrize("cls", [Decimal, Fraction])
+    def test_decimal_and_fraction_weights(self, cls):
+        G = nx.path_graph(4)
+        nx.set_edge_attributes(G, cls(1), "weight")
+        G[1][2]["weight"] = cls(4)
+        assert nx.average_degree_connectivity(G, weight="weight") == {
+            1: 2.0,
+            2: pytest.approx(1.8),
+        }
+
+    def test_weight_none_ignores_none_attribute(self):
+        G = nx.path_graph(4)
+        G[1][2][None] = 999
+        assert nx.average_degree_connectivity(G, weight=None) == {1: 2.0, 2: 1.5}
+
+    def test_generator_nodes(self):
+        G = nx.path_graph(4)
+        assert nx.average_degree_connectivity(G, nodes=(n for n in [0, 1])) == {
+            1: 2.0,
+            2: 1.5,
+        }
+
+    def test_nan_weights_propagate(self):
+        G_single = nx.Graph([(0, 1, {"weight": float("nan")})])
+        res_single = nx.average_degree_connectivity(G_single, weight="weight")
+        assert math.isnan(res_single[1])
+
+        G_mixed = nx.Graph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (0, 2, {"weight": float("nan")}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        res_mixed = nx.average_degree_connectivity(G_mixed, weight="weight")
+        assert math.isnan(res_mixed[2])
+
+        D = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (2, 0, {"weight": float("nan")}),
+            ]
+        )
+        res_dir = nx.average_degree_connectivity(
+            D, source="in+out", target="in+out", weight="weight"
+        )
+        assert math.isnan(res_dir[2])
+
+    def test_cancelling_and_tiny_weights_same_degree(self):
+        # Cancelling (+1e100, -1e100) degree-2 node must not underflow a
+        # tiny (1e-300) degree-2 node in either node order.
+        for nodes_order in ([0, 3], [3, 0]):
+            G = nx.Graph()
+            G.add_weighted_edges_from([(0, 1, 1e100), (0, 2, -1e100)])
+            G.add_weighted_edges_from(
+                [(3, 4, 1e-300), (3, 5, 1e-300), (5, 6, 1.0), (5, 7, 1.0)]
+            )
+            res = nx.average_degree_connectivity(G, nodes=nodes_order, weight="weight")
+            assert res[2] == pytest.approx(2.0)
+
+    def test_zero_norm_nonzero_sum_unscaled(self):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (0, 2, {"weight": -2.0}),
+                (2, 3, {"weight": 1.0}),
+                (2, 4, {"weight": 1.0}),
+            ]
+        )
+        res = nx.average_degree_connectivity(G, weight="weight")
+        assert res == {
+            2: pytest.approx(-4.0),
+            1: pytest.approx(2.5),
+            3: pytest.approx(-2.0),
+        }

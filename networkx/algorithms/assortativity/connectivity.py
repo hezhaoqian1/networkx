@@ -1,8 +1,18 @@
+import math
 from collections import defaultdict
 
 import networkx as nx
 
 __all__ = ["average_degree_connectivity"]
+
+
+def _unscale(val, exp):
+    if exp is None or val == 0.0:
+        return val
+    try:
+        return math.ldexp(val, exp)
+    except OverflowError:
+        return math.copysign(math.inf, val)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -74,23 +84,18 @@ def average_degree_connectivity(
        PNAS 101 (11): 3747–3752 (2004).
     """
     # First, determine the type of neighbors and the type of degree to use.
-    if G.is_directed():
+    is_directed = G.is_directed()
+    is_multigraph = G.is_multigraph()
+    if is_directed:
         if source not in ("in", "out", "in+out"):
             raise nx.NetworkXError('source must be one of "in", "out", or "in+out"')
         if target not in ("in", "out", "in+out"):
             raise nx.NetworkXError('target must be one of "in", "out", or "in+out"')
         direction = {"out": G.out_degree, "in": G.in_degree, "in+out": G.degree}
-        neighbor_funcs = {
-            "out": G.successors,
-            "in": G.predecessors,
-            "in+out": G.neighbors,
-        }
         source_degree = direction[source]
         target_degree = direction[target]
-        neighbors = neighbor_funcs[source]
-        # `reverse` indicates whether to look at the in-edge when
-        # computing the weight of an edge.
-        reverse = source == "in"
+        nbr_adj = G.pred if source == "in" else G.succ
+        extra_norm_adj = G.pred if source == "in+out" else None
     else:
         if source != "in+out" or target != "in+out":
             raise nx.NetworkXError(
@@ -98,25 +103,114 @@ def average_degree_connectivity(
             )
         source_degree = G.degree
         target_degree = G.degree
-        neighbors = G.neighbors
-        reverse = False
-    dsum = defaultdict(int)
-    dnorm = defaultdict(int)
-    # Check if `source_nodes` is actually a single node in the graph.
-    source_nodes = source_degree(nodes)
-    if nodes in G:
-        source_nodes = [(nodes, source_degree(nodes))]
-    for n, k in source_nodes:
-        nbrdeg = target_degree(neighbors(n))
-        if weight is None:
-            s = sum(d for n, d in nbrdeg)
-        else:  # weight nbr degree by weight of (n,nbr) edge
-            if reverse:
-                s = sum(G[nbr][n].get(weight, 1) * d for nbr, d in nbrdeg)
-            else:
-                s = sum(G[n][nbr].get(weight, 1) * d for nbr, d in nbrdeg)
-        dnorm[k] += source_degree(n, weight=weight)
-        dsum[k] += s
+        nbr_adj = G.adj
+        extra_norm_adj = None
 
-    # normalize
-    return {k: avg if dnorm[k] == 0 else avg / dnorm[k] for k, avg in dsum.items()}
+    if weight is None:
+        dsum = defaultdict(int)
+        dnorm = defaultdict(int)
+        for n in G.nbunch_iter(nodes):
+            k = source_degree[n]
+            s = 0
+            for nbr, dd in nbr_adj[n].items():
+                mult = len(dd) if is_multigraph else 1
+                if not is_directed and nbr == n:
+                    mult *= 2
+                s += mult * target_degree[nbr]
+            dnorm[k] += k
+            dsum[k] += s
+        return {k: avg if dnorm[k] == 0 else avg / dnorm[k] for k, avg in dsum.items()}
+
+    dsum_f = {}
+    dnorm_f = {}
+    dexp = {}
+    for n in G.nbunch_iter(nodes):
+        k = source_degree[n]
+        dsum_f.setdefault(k, 0.0)
+        dnorm_f.setdefault(k, 0.0)
+
+        terms = []
+        max_abs = 0.0
+        for nbr, dd in nbr_adj[n].items():
+            factor = 2 if (not is_directed and nbr == n) else 1
+            k_nbr = target_degree[nbr]
+            if is_multigraph:
+                for ed in dd.values():
+                    w = float(ed.get(weight, 1))
+                    aw = abs(w)
+                    if math.isnan(aw) or aw > max_abs:
+                        max_abs = aw
+                    terms.append((w, factor, k_nbr))
+            else:
+                w = float(dd.get(weight, 1))
+                aw = abs(w)
+                if math.isnan(aw) or aw > max_abs:
+                    max_abs = aw
+                terms.append((w, factor, k_nbr))
+
+        extra_weights = []
+        if extra_norm_adj is not None:
+            for dd in extra_norm_adj[n].values():
+                if is_multigraph:
+                    for ed in dd.values():
+                        w = float(ed.get(weight, 1))
+                        aw = abs(w)
+                        if math.isnan(aw) or aw > max_abs:
+                            max_abs = aw
+                        extra_weights.append(w)
+                else:
+                    w = float(dd.get(weight, 1))
+                    aw = abs(w)
+                    if math.isnan(aw) or aw > max_abs:
+                        max_abs = aw
+                    extra_weights.append(w)
+
+        if max_abs == 0.0:
+            continue
+
+        if math.isfinite(max_abs) and dexp.get(k, 0) is not None:
+            e = math.frexp(max_abs)[1]
+            s_n = 0.0
+            norm_n = 0.0
+            for w, factor, k_nbr in terms:
+                sw = math.ldexp(w, -e) * factor
+                s_n += sw * k_nbr
+                norm_n += sw
+            for w in extra_weights:
+                norm_n += math.ldexp(w, -e)
+
+            if s_n == 0.0 and norm_n == 0.0:
+                continue
+
+            if k not in dexp:
+                dexp[k] = e
+                dsum_f[k] = s_n
+                dnorm_f[k] = norm_n
+            elif e > dexp[k]:
+                delta = dexp[k] - e
+                dsum_f[k] = math.ldexp(dsum_f[k], delta) + s_n
+                dnorm_f[k] = math.ldexp(dnorm_f[k], delta) + norm_n
+                dexp[k] = e
+            else:
+                delta = e - dexp[k]
+                dsum_f[k] += math.ldexp(s_n, delta)
+                dnorm_f[k] += math.ldexp(norm_n, delta)
+            if dsum_f[k] == 0.0 and dnorm_f[k] == 0.0:
+                dexp.pop(k, None)
+        else:
+            prev_e = dexp.get(k)
+            if prev_e is not None:
+                dsum_f[k] = _unscale(dsum_f[k], prev_e)
+                dnorm_f[k] = _unscale(dnorm_f[k], prev_e)
+            dexp[k] = None
+            for w, factor, k_nbr in terms:
+                sw = w * factor
+                dsum_f[k] += sw * k_nbr
+                dnorm_f[k] += sw
+            for w in extra_weights:
+                dnorm_f[k] += w
+
+    return {
+        k: _unscale(avg, dexp.get(k)) if dnorm_f[k] == 0 else avg / dnorm_f[k]
+        for k, avg in dsum_f.items()
+    }

@@ -1,3 +1,5 @@
+import math
+
 import networkx as nx
 
 __all__ = ["average_neighbor_degree"]
@@ -94,14 +96,10 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
        "The architecture of complex weighted networks".
        PNAS 101 (11): 3747–3752 (2004).
     """
-    if G.is_directed():
-        if source == "in":
-            source_degree = G.in_degree
-        elif source == "out":
-            source_degree = G.out_degree
-        elif source == "in+out":
-            source_degree = G.degree
-        else:
+    is_directed = G.is_directed()
+    is_multigraph = G.is_multigraph()
+    if is_directed:
+        if source not in ("in", "out", "in+out"):
             raise nx.NetworkXError(
                 f"source argument {source} must be 'in', 'out' or 'in+out'"
             )
@@ -121,40 +119,87 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
             raise nx.NetworkXError(
                 f"source and target arguments are only supported for directed graphs"
             )
-        source_degree = target_degree = G.degree
+        target_degree = G.degree
 
     # precompute target degrees -- should *not* be weighted degree
     t_deg = dict(target_degree())
 
-    # Set up both predecessor and successor neighbor dicts leaving empty if not needed
-    G_P = G_S = {n: {} for n in G}
-    if G.is_directed():
-        # "in" or "in+out" cases: G_P contains predecessors
-        if "in" in source:
-            G_P = G.pred
-        # "out" or "in+out" cases: G_S contains successors
-        if "out" in source:
-            G_S = G.succ
-    else:
-        # undirected leave G_P empty but G_S is the adjacency
-        G_S = G.adj
+    G_P = G.pred if (is_directed and "in" in source) else None
+    G_S = (
+        (G.succ if is_directed else G.adj)
+        if (not is_directed or "out" in source)
+        else None
+    )
 
     # Main loop: Compute average degree of neighbors
     avg = {}
-    for n, deg in source_degree(nodes, weight=weight):
-        # handle degree zero average
-        if deg == 0:
-            avg[n] = 0.0
-            continue
-
-        # we sum over both G_P and G_S, but one of the two is usually empty.
+    for n in G.nbunch_iter(nodes):
         if weight is None:
-            avg[n] = (
-                sum(t_deg[nbr] for nbr in G_S[n]) + sum(t_deg[nbr] for nbr in G_P[n])
-            ) / deg
+            num = 0
+            deg = 0
+            if G_S is not None:
+                for nbr, dd in G_S[n].items():
+                    mult = len(dd) if is_multigraph else 1
+                    if not is_directed and nbr == n:
+                        mult *= 2
+                    deg += mult
+                    num += mult * t_deg[nbr]
+            if G_P is not None:
+                for nbr, dd in G_P[n].items():
+                    mult = len(dd) if is_multigraph else 1
+                    deg += mult
+                    num += mult * t_deg[nbr]
+            avg[n] = 0.0 if deg == 0 else num / deg
         else:
-            avg[n] = (
-                sum(dd.get(weight, 1) * t_deg[nbr] for nbr, dd in G_S[n].items())
-                + sum(dd.get(weight, 1) * t_deg[nbr] for nbr, dd in G_P[n].items())
-            ) / deg
+            terms = []
+            max_abs = 0.0
+            if G_S is not None:
+                for nbr, dd in G_S[n].items():
+                    factor = 2 if (not is_directed and nbr == n) else 1
+                    k_nbr = t_deg[nbr]
+                    if is_multigraph:
+                        for ed in dd.values():
+                            w = float(ed.get(weight, 1))
+                            aw = abs(w)
+                            if math.isnan(aw) or aw > max_abs:
+                                max_abs = aw
+                            terms.append((w, factor, k_nbr))
+                    else:
+                        w = float(dd.get(weight, 1))
+                        aw = abs(w)
+                        if math.isnan(aw) or aw > max_abs:
+                            max_abs = aw
+                        terms.append((w, factor, k_nbr))
+            if G_P is not None:
+                for nbr, dd in G_P[n].items():
+                    k_nbr = t_deg[nbr]
+                    if is_multigraph:
+                        for ed in dd.values():
+                            w = float(ed.get(weight, 1))
+                            aw = abs(w)
+                            if math.isnan(aw) or aw > max_abs:
+                                max_abs = aw
+                            terms.append((w, 1, k_nbr))
+                    else:
+                        w = float(dd.get(weight, 1))
+                        aw = abs(w)
+                        if math.isnan(aw) or aw > max_abs:
+                            max_abs = aw
+                        terms.append((w, 1, k_nbr))
+
+            if not terms or max_abs == 0.0:
+                avg[n] = 0.0
+                continue
+            shift = (
+                -math.frexp(max_abs)[1]
+                if (math.isfinite(max_abs) and (max_abs > 1e150 or max_abs < 1e-150))
+                else 0
+            )
+            num_f = 0.0
+            deg_f = 0.0
+            for w, factor, k_nbr in terms:
+                sw = (math.ldexp(w, shift) if shift else w) * factor
+                deg_f += sw
+                num_f += sw * k_nbr
+            avg[n] = 0.0 if deg_f == 0.0 else num_f / deg_f
     return avg
