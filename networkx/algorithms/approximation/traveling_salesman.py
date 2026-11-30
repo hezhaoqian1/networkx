@@ -734,6 +734,15 @@ def held_karp_ascent(G, weight="weight"):
                 original_edge_weights[(u, v)] = sw
                 H[u][v][w_key] = sw
 
+    # Cache numeric-category flags once original_edge_weights is finalized;
+    # pi_has_float / pi_has_decimal are updated in O(1) per entry on pi updates.
+    orig_has_float = any(isinstance(w, float) for w in original_edge_weights.values())
+    orig_has_decimal = any(
+        isinstance(w, Decimal) for w in original_edge_weights.values()
+    )
+    pi_has_float = False
+    pi_has_decimal = use_decimal
+
     # Map each node to its index, even for non-integer node labels.
     nodes_list = list(H)
     node_pos = {u: i for i, u in enumerate(nodes_list)}
@@ -784,43 +793,28 @@ def held_karp_ascent(G, weight="weight"):
             max(abs(original_edge_weights[(u, v)]) for v in H.successors(u)) for u in H
         )
 
-    def _has_float_state(extra=None):
-        return (
-            isinstance(extra, float)
-            or any(isinstance(w, float) for w in original_edge_weights.values())
-            or any(isinstance(p, float) for p in pi_dict.values())
-        )
-
-    def _has_decimal_state(extra=None):
-        return (
-            isinstance(extra, Decimal)
-            or any(isinstance(w, Decimal) for w in original_edge_weights.values())
-            or any(isinstance(p, Decimal) for p in pi_dict.values())
-        )
-
-    def _has_fraction_state(extra=None):
-        return (
-            isinstance(extra, Fraction)
-            or any(isinstance(w, Fraction) for w in original_edge_weights.values())
-            or any(isinstance(p, Fraction) for p in pi_dict.values())
-        )
-
     def _tol_value(scale, rel_tol, extra=None):
         if _is_nan(scale):
             return 0
-        if _has_float_state(extra):
+        if (
+            orig_has_float
+            or pi_has_float
+            or (extra is not None and isinstance(extra, float))
+        ):
             if not _is_finite(scale):
                 return rel_tol * sys.float_info.max
             return rel_tol * scale
-        if _has_decimal_state(extra):
+        if (
+            orig_has_decimal
+            or pi_has_decimal
+            or (extra is not None and isinstance(extra, Decimal))
+        ):
             ctx = decimal.getcontext()
             guard = 4 if rel_tol <= 1e-11 else 7
             exp = max(1, ctx.prec - guard)
             if not _is_finite(scale):
                 return Decimal(1).scaleb(ctx.Emax - exp)
             return Decimal(1).scaleb(-exp) * scale
-        if _has_fraction_state(extra):
-            return 0
         return 0
 
     def _arb_key(arb):
@@ -1673,8 +1667,15 @@ def held_karp_ascent(G, weight="weight"):
         ]
         max_distance = min(epsilons) if epsilons else None
         max_distance = _exact_step_distance(k_ref, dir_ascent, max_distance)
+        pi_has_float = False
+        pi_has_decimal = False
         for n, v in dir_ascent.items():
-            pi_dict[n] += max_distance * v
+            pi_val = pi_dict[n] + max_distance * v
+            pi_dict[n] = pi_val
+            if isinstance(pi_val, float):
+                pi_has_float = True
+            elif isinstance(pi_val, Decimal):
+                pi_has_decimal = True
         L_after = _sum_weights(
             original_edge_weights[(u, v)] + pi_dict[u] for u, v in k_ref.edges()
         )

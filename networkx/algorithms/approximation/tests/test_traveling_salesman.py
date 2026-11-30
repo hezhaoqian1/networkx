@@ -2058,3 +2058,82 @@ def test_held_karp_ascent_rejects_string_and_buffer_weights():
         G2.add_weighted_edges_from([(0, 1, bad_w), (1, 0, 1.0)])
         with pytest.raises(TypeError):
             tsp.held_karp_ascent(G2)
+
+
+def test_held_karp_ascent_numeric_state_transition_parity():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # 1. Non-trivial n=25 sparse integer-weighted directed graph where the first
+    # ascent step is non-dyadic (19/3), transitioning pi_dict from int to float
+    # with a 1-ULP float tie (1 + 2*(19/3) vs 20 - 19/3) that requires cached
+    # pi_has_float to update immediately.
+    n = 25
+    edges25 = {(i, (i + 1) % n): 10 for i in range(n)}
+    edges25[(2, 3)] = 20
+    edges25[(3, 4)] = 20
+    edges25[(1, 3)] = 1
+    edges25[(1, 4)] = 1
+    for i in range(0, n, 6):
+        edges25[(i, (i + 7) % n)] = 150 + i
+    G25 = nx.DiGraph()
+    G25.add_weighted_edges_from((u, v, w) for (u, v), w in edges25.items())
+    expected_tour25 = [(i, (i + 1) % n) for i in range(n)]
+    opt25, sol25 = tsp.held_karp_ascent(G25)
+    assert opt25 == pytest.approx(270.0, rel=1e-12, abs=0)
+    assert isinstance(sol25, nx.DiGraph)
+    assert nx.utils.edges_equal(sol25.edges, expected_tour25, directed=True)
+
+    # 2. Exact parity across int, float, mixed int+float, Decimal (with
+    # FloatOperation trap), Fraction, and weight=None on a non-dyadic step graph.
+    m = 6
+    edges6 = {(i, (i + 1) % m): 10 for i in range(m)}
+    edges6[(2, 3)] = 20
+    edges6[(3, 4)] = 20
+    edges6[(1, 3)] = 1
+    edges6[(1, 4)] = 1
+    for u, v, w in [(0, 3, 120), (3, 0, 130), (5, 2, 140)]:
+        edges6[(u, v)] = w
+    expected_tour6 = [(i, (i + 1) % m) for i in range(m)]
+    expected_opt6 = float((m - 2) * 10 + 2 * 20)
+
+    for label, make_w in (
+        ("int", lambda idx, w: int(w)),
+        ("float", lambda idx, w: float(w)),
+        ("mixed", lambda idx, w: float(w) if idx % 2 == 0 else int(w)),
+        ("Decimal", lambda idx, w: Decimal(w)),
+        ("Fraction", lambda idx, w: Fraction(w, 1)),
+    ):
+        G = nx.DiGraph()
+        for idx, ((u, v), w) in enumerate(edges6.items()):
+            G.add_edge(u, v, weight=make_w(idx, w))
+        if label == "Decimal":
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                opt, sol = tsp.held_karp_ascent(G)
+        else:
+            opt, sol = tsp.held_karp_ascent(G)
+        assert opt == pytest.approx(expected_opt6, rel=1e-12, abs=0)
+        assert isinstance(sol, nx.DiGraph)
+        assert nx.utils.edges_equal(sol.edges, expected_tour6, directed=True)
+
+    G_unw = nx.DiGraph()
+    G_unw.add_edges_from(edges6)
+    opt_u, sol_u = tsp.held_karp_ascent(G_unw, weight=None)
+    assert opt_u == pytest.approx(float(m), rel=1e-12, abs=0)
+    assert isinstance(sol_u, nx.DiGraph)
+    assert nx.utils.edges_equal(sol_u.edges, expected_tour6, directed=True)
+
+    # 3. Mixed int + extreme 1e308 float exercises exp_shift before flag caching.
+    G_shift = nx.DiGraph()
+    G_shift.add_weighted_edges_from(
+        [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 0, 1), (0, 2, 1e308), (2, 0, 1e308)]
+    )
+    opt_s, sol_s = tsp.held_karp_ascent(G_shift)
+    assert opt_s == pytest.approx(4.0, rel=1e-12, abs=0)
+    assert isinstance(sol_s, nx.DiGraph)
+    assert nx.utils.edges_equal(
+        sol_s.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+    )
