@@ -25,6 +25,7 @@ See Also
 nx_agraph, nx_pydot
 """
 
+import collections.abc
 import itertools
 from collections import defaultdict
 
@@ -286,26 +287,41 @@ def to_pandas_edgelist(
     """
     import pandas as pd
 
-    if nodelist is None:
-        edgelist = G.edges(data=True)
+    include_edge_key = G.is_multigraph() and edge_key is not None
+    if include_edge_key:
+        edgelist = (
+            G.edges(keys=True, data=True)
+            if nodelist is None
+            else G.edges(nodelist, keys=True, data=True)
+        )
+        source_nodes, target_nodes, edge_keys, edge_data = [], [], [], []
+        for s, t, k, d in edgelist:
+            source_nodes.append(s)
+            target_nodes.append(t)
+            edge_keys.append(k)
+            edge_data.append(d)
     else:
-        edgelist = G.edges(nodelist, data=True)
-    source_nodes = [s for s, _, _ in edgelist]
-    target_nodes = [t for _, t, _ in edgelist]
+        edgelist = (
+            G.edges(data=True) if nodelist is None else G.edges(nodelist, data=True)
+        )
+        source_nodes, target_nodes, edge_data = [], [], []
+        for s, t, d in edgelist:
+            source_nodes.append(s)
+            target_nodes.append(t)
+            edge_data.append(d)
 
-    all_attrs = set().union(*(d.keys() for _, _, d in edgelist))
+    all_attrs = set().union(*(d.keys() for d in edge_data))
     if source in all_attrs:
         raise nx.NetworkXError(f"Source name {source!r} is an edge attr name")
     if target in all_attrs:
         raise nx.NetworkXError(f"Target name {target!r} is an edge attr name")
 
     nan = float("nan")
-    edge_attr = {k: [d.get(k, nan) for _, _, d in edgelist] for k in all_attrs}
+    edge_attr = {k: [d.get(k, nan) for d in edge_data] for k in all_attrs}
 
-    if G.is_multigraph() and edge_key is not None:
+    if include_edge_key:
         if edge_key in all_attrs:
             raise nx.NetworkXError(f"Edge key name {edge_key!r} is an edge attr name")
-        edge_keys = [k for _, _, k in G.edges(keys=True)]
         edgelistdict = {source: source_nodes, target: target_nodes, edge_key: edge_keys}
     else:
         edgelistdict = {source: source_nodes, target: target_nodes}
@@ -451,8 +467,10 @@ def from_pandas_edgelist(
     attribute_data = []
     if edge_attr is True:
         attr_col_headings = [c for c in df.columns if c not in reserved_columns]
-    elif isinstance(edge_attr, list | tuple):
-        attr_col_headings = edge_attr
+    elif isinstance(edge_attr, collections.abc.Iterable) and not isinstance(
+        edge_attr, str | bytes
+    ):
+        attr_col_headings = list(edge_attr)
     else:
         attr_col_headings = [edge_attr]
     if len(attr_col_headings) == 0:
@@ -714,10 +732,23 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
                 col.append(iu)
                 data.append(wt)
         A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, nlen), dtype=dtype)
+    if G.is_multigraph() and format not in ("csr", "csc", "bsr", "lil"):
+        _sum_duplicates(A)
     try:
         return A.asformat(format)
     except ValueError as err:
         raise nx.NetworkXError(f"Unknown sparse matrix format: {format}") from err
+
+
+def _sum_duplicates(A):
+    """Sum duplicate sparse entries in-place without float reduceat warnings."""
+    if A.dtype.kind in ("f", "c"):
+        import numpy as np
+
+        with np.errstate(invalid="ignore", over="ignore"):
+            A.sum_duplicates()
+    else:
+        A.sum_duplicates()
 
 
 def _csr_gen_triples(A):
@@ -771,6 +802,9 @@ def _generate_weighted_edges(A):
     `A` is a SciPy sparse array (in any format).
 
     """
+    if not getattr(A, "has_canonical_format", True):
+        A = A.copy()
+        _sum_duplicates(A)
     if A.format == "csr":
         return _csr_gen_triples(A)
     if A.format == "csc":
@@ -889,6 +923,29 @@ def from_scipy_sparse_array(
         triples = ((u, v, d) for u, v, d in triples if u <= v)
     G.add_weighted_edges_from(triples, weight=edge_attribute)
     return G
+
+
+def _structured_nonedge(nonedge, dtype):
+    import numpy as np
+
+    if isinstance(nonedge, tuple) or (
+        isinstance(nonedge, np.ndarray | np.void) and nonedge.dtype.names
+    ):
+        return np.asarray(nonedge, dtype=dtype).reshape(())
+    arr = np.asarray(nonedge)
+    if arr.size != 1:
+        raise ValueError("cannot broadcast nonedge to structured dtype")
+    if arr.dtype.kind == "f" and not np.isfinite(arr):
+        stack = [dtype]
+        while stack:
+            dt = stack.pop()
+            if dt.names:
+                stack.extend(dt.fields[name][0] for name in dt.names)
+            elif dt.subdtype is not None:
+                stack.append(dt.subdtype[0])
+            elif dt.kind in ("i", "u"):
+                raise ValueError("cannot convert non-finite float to integer")
+    return np.full((), fill_value=arr.reshape(()), dtype=dtype)
 
 
 @nx._dispatchable(edge_attrs="weight")  # edge attrs may also be obtained from `dtype`
@@ -1064,6 +1121,11 @@ def to_numpy_array(
     if len(nodeset) < nlen:
         raise nx.NetworkXError("nodelist contains duplicates.")
 
+    if dtype is not None:
+        resolved_dtype = np.dtype(dtype)
+        if resolved_dtype.names:
+            nonedge = _structured_nonedge(nonedge, resolved_dtype)
+        dtype = resolved_dtype
     A = np.full((nlen, nlen), fill_value=nonedge, dtype=dtype, order=order)
 
     # Corner cases: empty nodelist or graph without any edges
@@ -1075,7 +1137,7 @@ def to_numpy_array(
     edge_attrs = None  # Only single edge attribute by default
     if A.dtype.names:
         if weight is None:
-            edge_attrs = dtype.names
+            edge_attrs = A.dtype.names
         else:
             raise ValueError(
                 "Specifying `weight` not supported for structured dtypes\n."
@@ -1093,11 +1155,31 @@ def to_numpy_array(
             raise nx.NetworkXError(
                 "Structured arrays are not supported for MultiGraphs"
             )
+        edges = (
+            ((u, v, 1.0) for u, v in G.edges())
+            if weight is None
+            else G.edges(data=weight, default=1.0)
+        )
         d = defaultdict(list)
-        for u, v, wt in G.edges(data=weight, default=1.0):
+        for u, v, wt in edges:
             d[(idx[u], idx[v])].append(wt)
+        if not d:
+            return A
         i, j = np.array(list(d.keys())).T  # indices
-        wts = [multigraph_weight(ws) for ws in d.values()]  # reduced weights
+        if multigraph_weight is sum:
+            wts = [
+                sum(
+                    w.item()
+                    if isinstance(w, np.integer)
+                    or (isinstance(w, np.floating) and w.dtype.itemsize < 8)
+                    or (isinstance(w, np.complexfloating) and w.dtype.itemsize < 16)
+                    else w
+                    for w in ws
+                )
+                for ws in d.values()
+            ]
+        else:
+            wts = [multigraph_weight(ws) for ws in d.values()]  # reduced weights
     else:
         i, j, wts = [], [], []
 
@@ -1117,7 +1199,12 @@ def to_numpy_array(
                     A[attr][j, i] = attr_data
             return A
 
-        for u, v, wt in G.edges(data=weight, default=1.0):
+        edges = (
+            ((u, v, 1.0) for u, v in G.edges())
+            if weight is None
+            else G.edges(data=weight, default=1.0)
+        )
+        for u, v, wt in edges:
             i.append(idx[u])
             j.append(idx[v])
             wts.append(wt)
@@ -1286,7 +1373,40 @@ def from_numpy_array(
     # Get a list of all the entries in the array with nonzero entries which are not equal
     # to the nonedge sentinel. These coordinates become edges in the graph. (convert to int from np.int64)
     if python_type == "void":
-        edges = ((int(e[0]), int(e[1])) for e in zip(*A.nonzero()))
+        if isinstance(nonedge, int) and not isinstance(nonedge, bool) and nonedge == 0:
+            edges = ((int(e[0]), int(e[1])) for e in zip(*A.nonzero()))
+        else:
+            import numpy as np
+
+            ne = _structured_nonedge(nonedge, A.dtype)
+            mask = np.zeros(A.shape, dtype=bool)
+            stack = [(A, ne)]
+            while stack:
+                arr, sentinel = stack.pop()
+                if arr.dtype.names:
+                    for name in arr.dtype.names:
+                        stack.append((arr[name], sentinel[name]))
+                    continue
+                if arr.dtype.kind == "f":
+                    diff = np.where(np.isnan(sentinel), ~np.isnan(arr), arr != sentinel)
+                elif arr.dtype.kind == "c":
+                    diff = np.where(
+                        np.isnan(sentinel.real),
+                        ~np.isnan(arr.real),
+                        arr.real != sentinel.real,
+                    ) | np.where(
+                        np.isnan(sentinel.imag),
+                        ~np.isnan(arr.imag),
+                        arr.imag != sentinel.imag,
+                    )
+                elif arr.dtype.kind in ("M", "m"):
+                    diff = np.where(np.isnat(sentinel), ~np.isnat(arr), arr != sentinel)
+                else:
+                    diff = arr != sentinel
+                if diff.ndim > 2:
+                    diff = np.any(diff, axis=tuple(range(2, diff.ndim)))
+                mask |= diff
+            edges = ((int(e[0]), int(e[1])) for e in zip(*mask.nonzero()))
     elif nonedge != nonedge:  # to check if nonedge is nan
         edges = ((int(e[0]), int(e[1])) for e in zip(*(A == A).nonzero()))
     else:

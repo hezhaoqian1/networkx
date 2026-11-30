@@ -83,3 +83,39 @@ class TestStronglyRegular:
         """Tests that the path graph is not strongly regular."""
         G = nx.path_graph(4)
         assert not is_strongly_regular(G)
+
+
+@pytest.mark.parametrize("n", (26, 27, 50, 51))
+def test_large_cycle_distance_regular(n):
+    G = nx.cycle_graph(n)
+    assert nx.is_distance_regular(G)
+    b, c = nx.intersection_array(G)
+    d = n // 2
+    assert b == [2] + [1] * (d - 1)
+    assert c == [1] * (d - 1) + [2 if n % 2 == 0 else 1]
+    params = list(nx.global_parameters(b, c))
+    assert len(params) == d + 1
+    assert all(ci + ai + bi == 2 for ci, ai, bi in params)
+
+
+def test_global_parameters_single_node():
+    G = nx.empty_graph(1)
+    assert nx.is_distance_regular(G)
+    b, c = nx.intersection_array(G)
+    assert (b, c) == ([], [])
+    assert list(nx.global_parameters(b, c)) == [(0, 0, 0)]
+
+
+def test_selfloops_not_distance_or_strongly_regular():
+    G = nx.cycle_graph(5)
+    G.add_edges_from((u, u) for u in G)
+    assert not nx.is_distance_regular(G)
+    assert not nx.is_strongly_regular(G)
+    with pytest.raises(nx.NetworkXError):
+        nx.intersection_array(G)
+
+    K1_loop = nx.Graph([(0, 0)])
+    assert not nx.is_distance_regular(K1_loop)
+    assert not nx.is_strongly_regular(K1_loop)
+    with pytest.raises(nx.NetworkXError):
+        nx.intersection_array(K1_loop)

@@ -353,3 +353,96 @@ def test_to_scipy_sparse_array_weight_none_ignores_none_attr(graph_cls):
             else np.array([[0, 2], [2, 0]])
         )
         np.testing.assert_array_equal(A_mg.toarray(), expected_mg)
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_to_scipy_sparse_array_multigraph_coo_sums_duplicates(graph_cls):
+    MG = graph_cls([(0, 1, {"weight": 2}), (0, 1, {"weight": 3})])
+    A = nx.to_scipy_sparse_array(MG, format="coo")
+    assert A.has_canonical_format
+    expected_nnz = 1 if MG.is_directed() else 2
+    assert A.nnz == expected_nnz
+    np.testing.assert_array_equal(A.data, [5] * expected_nnz)
+
+    target_cls = nx.DiGraph if MG.is_directed() else nx.Graph
+    H = nx.from_scipy_sparse_array(A, create_using=target_cls)
+    assert H[0][1]["weight"] == 5
+
+
+def test_from_scipy_sparse_array_unsummed_duplicates_no_mutation():
+    A_coo = sp.sparse.coo_array(([2, 3], ([0, 0], [1, 1])), shape=(2, 2))
+    assert not A_coo.has_canonical_format
+    G_coo = nx.from_scipy_sparse_array(A_coo, create_using=nx.DiGraph)
+    assert G_coo[0][1]["weight"] == 5
+    # Must not mutate caller's sparse array
+    assert A_coo.nnz == 2
+    assert not A_coo.has_canonical_format
+
+    A_csr = sp.sparse.csr_array(([2, 3], [1, 1], [0, 2, 2]), shape=(2, 2))
+    assert not A_csr.has_canonical_format
+    G_csr = nx.from_scipy_sparse_array(A_csr, create_using=nx.DiGraph)
+    assert G_csr[0][1]["weight"] == 5
+    assert A_csr.nnz == 2
+    assert not A_csr.has_canonical_format
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+@pytest.mark.parametrize(
+    "sparse_format", ("coo", "csr", "csc", "bsr", "lil", "dia", "dok")
+)
+def test_to_scipy_sparse_array_multigraph_nonfinite_sum_no_warning(
+    graph_cls, sparse_format
+):
+    MG_nan = graph_cls([(0, 1, {"weight": np.inf}), (0, 1, {"weight": -np.inf})])
+    A_nan = nx.to_scipy_sparse_array(MG_nan, format=sparse_format)
+    arr_nan = A_nan.toarray()
+    assert np.isnan(arr_nan[0, 1])
+    if not MG_nan.is_directed():
+        assert np.isnan(arr_nan[1, 0])
+    if sparse_format == "coo":
+        assert A_nan.has_canonical_format
+        assert A_nan.nnz == (1 if MG_nan.is_directed() else 2)
+
+    MG_over = graph_cls([(0, 1, {"weight": 1e308}), (0, 1, {"weight": 1e308})])
+    A_over = nx.to_scipy_sparse_array(MG_over, format=sparse_format)
+    arr_over = A_over.toarray()
+    assert arr_over[0, 1] == np.inf
+    if not MG_over.is_directed():
+        assert arr_over[1, 0] == np.inf
+    if sparse_format == "coo":
+        assert A_over.has_canonical_format
+        assert A_over.nnz == (1 if MG_over.is_directed() else 2)
+
+    MG_cplx = graph_cls(
+        [
+            (0, 1, {"weight": complex(np.inf, 0.0)}),
+            (0, 1, {"weight": complex(-np.inf, 0.0)}),
+        ]
+    )
+    A_cplx = nx.to_scipy_sparse_array(MG_cplx, format=sparse_format)
+    assert np.isnan(A_cplx.toarray()[0, 1].real)
+
+
+def test_from_scipy_sparse_array_unsummed_nonfinite_duplicates_no_warning():
+    A_nan = sp.sparse.coo_array(([np.inf, -np.inf], ([0, 0], [1, 1])), shape=(2, 2))
+    assert not A_nan.has_canonical_format
+    G_nan = nx.from_scipy_sparse_array(A_nan, create_using=nx.DiGraph)
+    assert np.isnan(G_nan[0][1]["weight"])
+    assert A_nan.nnz == 2
+    assert not A_nan.has_canonical_format
+
+    A_over = sp.sparse.coo_array(([1e308, 1e308], ([0, 0], [1, 1])), shape=(2, 2))
+    assert not A_over.has_canonical_format
+    G_over = nx.from_scipy_sparse_array(A_over, create_using=nx.DiGraph)
+    assert G_over[0][1]["weight"] == np.inf
+    assert A_over.nnz == 2
+    assert not A_over.has_canonical_format
+
+    A_cplx = sp.sparse.coo_array(
+        ([complex(1e308, 0.0), complex(1e308, 0.0)], ([0, 0], [1, 1])), shape=(2, 2)
+    )
+    assert not A_cplx.has_canonical_format
+    G_cplx = nx.from_scipy_sparse_array(A_cplx, create_using=nx.DiGraph)
+    assert G_cplx[0][1]["weight"].real == np.inf
+    assert A_cplx.nnz == 2
+    assert not A_cplx.has_canonical_format

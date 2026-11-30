@@ -14,13 +14,13 @@ __all__ = ["weisfeiler_lehman_graph_hash", "weisfeiler_lehman_subgraph_hashes"]
 
 
 def _hash_label(label, digest_size):
-    return blake2b(label.encode("ascii"), digest_size=digest_size).hexdigest()
+    return blake2b(label.encode("utf-8"), digest_size=digest_size).hexdigest()
 
 
 def _init_node_labels(G, edge_attr, node_attr):
-    if node_attr:
+    if node_attr is not None:
         return {u: str(dd[node_attr]) for u, dd in G.nodes(data=True)}
-    elif edge_attr:
+    elif edge_attr is not None:
         return {u: "" for u in G}
     else:
         warnings.warn(
@@ -215,12 +215,15 @@ def weisfeiler_lehman_graph_hash(
     # set initial node labels
     node_labels = _init_node_labels(G, edge_attr, node_attr)
 
-    # If the graph has no attributes, initial labels are the nodes' degrees.
-    # This is equivalent to doing the first iterations of WL.
-    if not edge_attr and not node_attr:
-        iterations -= 1
-
     subgraph_hash_counts = []
+    # If the graph has no attributes, initial labels are the nodes' degrees.
+    # This is equivalent to doing the first iteration of WL.
+    if edge_attr is None and node_attr is None:
+        iterations -= 1
+        if iterations == 0:
+            counter = Counter(_hash_label(v, digest_size) for v in node_labels.values())
+            subgraph_hash_counts.extend(sorted(counter.items(), key=lambda x: x[0]))
+
     for _ in range(iterations):
         node_labels = weisfeiler_lehman_step(G, node_labels, edge_attr=edge_attr)
         counter = Counter(node_labels.values())
@@ -423,15 +426,19 @@ def weisfeiler_lehman_subgraph_hashes(
     node_labels = _init_node_labels(G, edge_attr, node_attr)
 
     if include_initial_labels:
-        node_subgraph_hashes = {
-            k: [_hash_label(v, digest_size)] for k, v in node_labels.items()
-        }
+        if edge_attr is None and node_attr is None:
+            initial_hash = _hash_label("", digest_size)
+            node_subgraph_hashes = {k: [initial_hash] for k in G}
+        else:
+            node_subgraph_hashes = {
+                k: [_hash_label(v, digest_size)] for k, v in node_labels.items()
+            }
     else:
         node_subgraph_hashes = defaultdict(list)
 
     # If the graph has no attributes, initial labels are the nodes' degrees.
-    # This is equivalent to doing the first iterations of WL.
-    if not edge_attr and not node_attr:
+    # This is equivalent to doing the first iteration of WL.
+    if edge_attr is None and node_attr is None:
         iterations -= 1
         for node in G.nodes():
             hashed_label = _hash_label(node_labels[node], digest_size)

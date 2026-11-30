@@ -550,3 +550,320 @@ def test_from_numpy_array_nonedge_roundtrip(sentinel):
     H = nx.from_numpy_array(A, nonedge=sentinel)
     assert sorted(H.edges(data=True)) == sorted(G.edges(data=True))
     assert set(H.nodes()) == set(G.nodes())
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_to_numpy_array_multigraph_edgeless_subgraph(graph_cls):
+    MG = graph_cls([(0, 1), (1, 2)])
+    A = nx.to_numpy_array(MG, nodelist=[0, 2])
+    npt.assert_array_equal(A, np.zeros((2, 2)))
+
+    A_nan = nx.to_numpy_array(MG, nodelist=[0, 2], nonedge=np.nan)
+    npt.assert_array_equal(A_nan, np.full((2, 2), np.nan))
+
+
+@pytest.mark.parametrize("graph_cls", (nx.Graph, nx.DiGraph))
+@pytest.mark.parametrize(
+    "dtype_spec",
+    (
+        [("weight", float), ("cost", int)],
+        "f8, i4",
+        {"names": ["weight", "cost"], "formats": ["f8", "i4"]},
+    ),
+)
+def test_to_numpy_array_structured_dtype_specs(graph_cls, dtype_spec):
+    G = graph_cls([(0, 1, {"weight": 2.5, "cost": 7})])
+    A = nx.to_numpy_array(G, dtype=dtype_spec, weight=None)
+    expected = nx.to_numpy_array(G, dtype=np.dtype(dtype_spec), weight=None)
+    npt.assert_array_equal(A, expected)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_to_numpy_array_weight_none_ignores_none_attr(graph_cls):
+    G = graph_cls([(0, 1, {None: 5.0}), (0, 0, {None: -3.0})])
+    A = nx.to_numpy_array(G, weight=None)
+    expected = (
+        np.array([[1.0, 1.0], [0.0, 0.0]])
+        if G.is_directed()
+        else np.array([[1.0, 1.0], [1.0, 0.0]])
+    )
+    npt.assert_array_equal(A, expected)
+
+    if G.is_multigraph():
+        MG = graph_cls([(0, 1, {None: 5.0}), (0, 1, {None: -5.0})])
+        A_mg = nx.to_numpy_array(MG, weight=None)
+        expected_mg = (
+            np.array([[0.0, 2.0], [0.0, 0.0]])
+            if MG.is_directed()
+            else np.array([[0.0, 2.0], [2.0, 0.0]])
+        )
+        npt.assert_array_equal(A_mg, expected_mg)
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_to_numpy_array_multigraph_narrow_scalar_sum_no_overflow(graph_cls):
+    from decimal import Decimal
+
+    MG = graph_cls(
+        [
+            (0, 1, {"weight": np.uint8(200)}),
+            (0, 1, {"weight": np.uint8(200)}),
+        ]
+    )
+    A = nx.to_numpy_array(MG)
+    assert A[0, 1] == 400.0
+    if not MG.is_directed():
+        assert A[1, 0] == 400.0
+
+    A_int = nx.to_numpy_array(MG, dtype=int)
+    assert A_int[0, 1] == 400
+
+    MG_dec = graph_cls(
+        [
+            (0, 1, {"weight": Decimal("1.5")}),
+            (0, 1, {"weight": Decimal("2.5")}),
+        ]
+    )
+    assert nx.to_numpy_array(MG_dec)[0, 1] == 4.0
+
+    MG_c64 = graph_cls(
+        [
+            (0, 1, {"weight": np.complex64(3e38 + 0j)}),
+            (0, 1, {"weight": np.complex64(3e38 + 0j)}),
+        ]
+    )
+    A_c64 = nx.to_numpy_array(MG_c64, dtype=complex)
+    assert np.isfinite(A_c64[0, 1])
+    assert np.isclose(A_c64[0, 1], 6e38 + 0j, rtol=1e-6)
+    if not MG_c64.is_directed():
+        assert np.isclose(A_c64[1, 0], 6e38 + 0j, rtol=1e-6)
+
+
+@pytest.mark.parametrize("graph_cls", (nx.Graph, nx.DiGraph))
+@pytest.mark.parametrize("nonedge", (np.nan, -1.0))
+def test_from_numpy_array_structured_nonedge_scalar_roundtrip(graph_cls, nonedge):
+    G = graph_cls()
+    G.add_edge(0, 1, weight=0.0, cost=0.0)
+    G.add_edge(1, 2, weight=3.5, cost=-2.0)
+    G.add_node(3)
+    dt = np.dtype([("weight", float), ("cost", float)])
+    A = nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=nonedge)
+    H = nx.from_numpy_array(A, create_using=graph_cls, nonedge=nonedge)
+    assert graphs_equal(H, G)
+
+
+def test_from_numpy_array_structured_nonedge_per_field_and_partial_nan():
+    dt = np.dtype([("weight", float), ("cost", float)])
+    G = nx.DiGraph()
+    G.add_edge(0, 1, weight=0.0, cost=0.0)
+    G.add_edge(1, 2, weight=2.0, cost=np.inf)
+    G.add_node(3)
+    nonedges = np.array([(0.0, np.inf)], dtype=dt)
+    A = nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=nonedges)
+    H = nx.from_numpy_array(A, create_using=nx.DiGraph, nonedge=nonedges)
+    assert graphs_equal(H, G)
+
+    # Edge with one NaN field and one finite field must be preserved when nonedge=np.nan
+    B = np.full((2, 2), np.nan, dtype=dt)
+    B[0, 1] = (np.nan, 5.0)
+    H2 = nx.from_numpy_array(B, create_using=nx.DiGraph, nonedge=np.nan)
+    assert list(H2.edges()) == [(0, 1)]
+    assert np.isnan(H2[0][1]["weight"])
+    assert H2[0][1]["cost"] == 5.0
+
+
+@pytest.mark.parametrize("graph_cls", (nx.Graph, nx.DiGraph))
+@pytest.mark.parametrize("n", (2, 3))
+@pytest.mark.parametrize(
+    ("dtype_spec", "nonedge"),
+    (
+        ([("weight", float), ("cost", float)], (0.0, np.nan)),
+        ([("weight", float), ("cost", int)], (np.nan, -1)),
+    ),
+)
+def test_structured_nonedge_tuple_roundtrip(graph_cls, n, dtype_spec, nonedge):
+    dt = np.dtype(dtype_spec)
+    G = graph_cls()
+    G.add_nodes_from(range(n))
+    G.add_edge(0, 1, weight=0.0, cost=0)
+    A = nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=nonedge)
+    H = nx.from_numpy_array(A, create_using=graph_cls, nonedge=nonedge)
+    assert graphs_equal(H, G)
+
+    # Also verify np.void, 0-D / (1,) / (1, 1) structured arrays, and recarray sentinels
+    ne_void = np.void(nonedge, dtype=dt)
+    ne_0d = np.array(nonedge, dtype=dt)
+    ne_1d = np.array([nonedge], dtype=dt)
+    ne_2d = np.array([[nonedge]], dtype=dt)
+    ne_rec = np.rec.array([nonedge], dtype=dt)
+    for sentinel in (ne_void, ne_0d, ne_1d, ne_2d, ne_rec):
+        H_alt = nx.from_numpy_array(A, create_using=graph_cls, nonedge=sentinel)
+        assert graphs_equal(H_alt, G)
+
+    A_rec = A.view(np.recarray)
+    H_rec = nx.from_numpy_array(A_rec, create_using=graph_cls, nonedge=nonedge)
+    assert graphs_equal(H_rec, G)
+
+
+def test_from_numpy_array_structured_nonedge_nested_and_subarray():
+    # Nested structured dtype with NaN sentinel (mixed float + int)
+    dt_nested = np.dtype([("inner", [("x", float), ("y", float)]), ("cost", int)])
+    ne_nested = ((np.nan, 0.0), -1)
+    A_nested = np.full(
+        (3, 3), np.asarray(ne_nested, dtype=dt_nested).reshape(()), dtype=dt_nested
+    )
+    A_nested[0, 1] = ((1.0, 0.0), -1)
+    A_nested[1, 2] = ((np.nan, 0.0), 0)
+    H_nested = nx.from_numpy_array(
+        A_nested, create_using=nx.DiGraph, edge_attr=None, nonedge=ne_nested
+    )
+    assert sorted(H_nested.edges()) == [(0, 1), (1, 2)]
+
+    # All-float nested structured dtype with scalar NaN sentinel
+    dt_nested_f = np.dtype([("inner", [("x", float), ("y", float)]), ("cost", float)])
+    A_nested_f = np.full((2, 2), np.nan, dtype=dt_nested_f)
+    A_nested_f[0, 1] = ((np.nan, 2.5), np.nan)
+    H_nested_f = nx.from_numpy_array(
+        A_nested_f, create_using=nx.DiGraph, edge_attr=None, nonedge=np.nan
+    )
+    assert list(H_nested_f.edges()) == [(0, 1)]
+
+    # Float subarray structured field with NaN element
+    dt_sub_f = np.dtype([("vec", float, (2,)), ("cost", int)])
+    ne_sub_f = ((np.nan, 0.0), -1)
+    A_sub_f = np.full(
+        (3, 3), np.asarray(ne_sub_f, dtype=dt_sub_f).reshape(()), dtype=dt_sub_f
+    )
+    A_sub_f[0, 1] = ((1.0, 0.0), -1)
+    A_sub_f[2, 0] = ((np.nan, np.nan), -1)
+    H_sub_f = nx.from_numpy_array(
+        A_sub_f, create_using=nx.DiGraph, edge_attr=None, nonedge=ne_sub_f
+    )
+    assert sorted(H_sub_f.edges()) == [(0, 1), (2, 0)]
+
+    # Int subarray structured field with tuple and scalar sentinels
+    dt_sub_i = np.dtype([("vec", int, (2,)), ("cost", int)])
+    ne_sub_i = ((-1, -1), -1)
+    A_sub_i = np.full(
+        (2, 2), np.asarray(ne_sub_i, dtype=dt_sub_i).reshape(()), dtype=dt_sub_i
+    )
+    A_sub_i[0, 1] = ((-1, 0), -1)
+    for sentinel in (ne_sub_i, -1):
+        H_sub_i = nx.from_numpy_array(
+            A_sub_i, create_using=nx.DiGraph, edge_attr=None, nonedge=sentinel
+        )
+        assert list(H_sub_i.edges()) == [(0, 1)]
+
+    # Complex structured field with partial-NaN sentinel
+    dt_complex = np.dtype([("z", complex), ("cost", int)])
+    ne_complex = (complex(np.nan, 0.0), -1)
+    A_complex = np.full(
+        (2, 2),
+        np.asarray(ne_complex, dtype=dt_complex).reshape(()),
+        dtype=dt_complex,
+    )
+    A_complex[0, 1] = (complex(np.nan, 2.0), -1)
+    A_complex[1, 0] = (complex(1.0, 0.0), -1)
+    H_complex = nx.from_numpy_array(
+        A_complex, create_using=nx.DiGraph, nonedge=ne_complex
+    )
+    assert sorted(H_complex.edges()) == [(0, 1), (1, 0)]
+
+
+@pytest.mark.parametrize(
+    ("dtype_spec", "attr", "edge_val", "zero_val", "is_nat_on_nan"),
+    (
+        (
+            [("t", "M8[s]"), ("w", float)],
+            "t",
+            np.datetime64("2025-01-01", "s"),
+            np.datetime64(0, "s"),
+            True,
+        ),
+        (
+            [("dur", "m8[s]"), ("w", float)],
+            "dur",
+            np.timedelta64(5, "s"),
+            np.timedelta64(0, "s"),
+            True,
+        ),
+        (
+            [("raw", "V4"), ("w", float)],
+            "raw",
+            np.void(b"\x01\x02\x03\x04"),
+            np.void(b"\x00\x00\x00\x00"),
+            False,
+        ),
+    ),
+)
+def test_to_numpy_array_structured_nonedge_datetime_timedelta_void(
+    dtype_spec, attr, edge_val, zero_val, is_nat_on_nan
+):
+    dt = np.dtype(dtype_spec)
+    G = nx.DiGraph([(0, 1, {attr: edge_val, "w": 2.5})])
+
+    A_default = nx.to_numpy_array(G, dtype=dt, weight=None)
+    assert A_default[0, 1][attr] == edge_val
+    assert A_default[0, 1]["w"] == 2.5
+    assert A_default[0, 0][attr] == zero_val
+    assert A_default[0, 0]["w"] == 0.0
+
+    A_nan = nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=np.nan)
+    assert A_nan[0, 1][attr] == edge_val
+    assert A_nan[0, 1]["w"] == 2.5
+    assert np.isnan(A_nan[0, 0]["w"])
+    if is_nat_on_nan:
+        assert np.isnat(A_nan[0, 0][attr])
+    else:
+        assert A_nan[0, 0][attr] == zero_val
+
+
+@pytest.mark.parametrize(
+    ("dtype_spec", "attr", "edge_val", "nat_val"),
+    (
+        (
+            [("t", "M8[s]"), ("w", float)],
+            "t",
+            np.datetime64("2025-01-01", "s"),
+            np.datetime64("NaT", "s"),
+        ),
+        (
+            [("dur", "m8[s]"), ("w", float)],
+            "dur",
+            np.timedelta64(5, "s"),
+            np.timedelta64("NaT", "s"),
+        ),
+    ),
+)
+@pytest.mark.parametrize("use_tuple", (True, False))
+def test_structured_nonedge_nat_roundtrip(
+    dtype_spec, attr, edge_val, nat_val, use_tuple
+):
+    dt = np.dtype(dtype_spec)
+    nonedge = (nat_val, np.nan) if use_tuple else np.nan
+    G = nx.DiGraph()
+    G.add_nodes_from(range(3))
+    G.add_edge(0, 1, **{attr: edge_val, "w": 0.0})
+    G.add_edge(1, 2, **{attr: nat_val, "w": 1.5})
+    G.add_edge(2, 0, **{attr: edge_val, "w": np.nan})
+
+    A = nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=nonedge)
+    H = nx.from_numpy_array(A, create_using=nx.DiGraph, edge_attr=None, nonedge=nonedge)
+    assert sorted(H.edges()) == [(0, 1), (1, 2), (2, 0)]
+
+
+@pytest.mark.parametrize(
+    "nonedge", (np.nan, np.float64(np.nan), float("inf"), np.float64(-np.inf))
+)
+def test_structured_nonedge_nonfinite_float_int_field_raises_valueerror(nonedge):
+    dt = np.dtype([("weight", float), ("cost", int)])
+    G = nx.DiGraph([(0, 1, {"weight": 1.0, "cost": 2})])
+    with pytest.raises(ValueError, match="cannot convert non-finite float to integer"):
+        nx.to_numpy_array(G, dtype=dt, weight=None, nonedge=nonedge)
+
+    A = np.zeros((2, 2), dtype=dt)
+    A[0, 1] = (1.0, 2)
+    with pytest.raises(ValueError, match="cannot convert non-finite float to integer"):
+        nx.from_numpy_array(A, create_using=nx.DiGraph, nonedge=nonedge)

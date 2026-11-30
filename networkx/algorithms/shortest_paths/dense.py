@@ -216,6 +216,22 @@ def _has_decimal_snan_weight(G, weight):
     return False
 
 
+def _has_none_weight_attr(G):
+    """Return True if any edge in `G` has a literal ``None`` attribute key."""
+    if G.is_multigraph():
+        for _, nbrs in G._adj.items():
+            for keys in nbrs.values():
+                for attr in keys.values():
+                    if None in attr:
+                        return True
+    else:
+        for _, nbrs in G._adj.items():
+            for attr in nbrs.values():
+                if None in attr:
+                    return True
+    return False
+
+
 def _edge_w_weight(u, v, w):
     """Weight adapter reading pre-evaluated edge weights from ``edge_w``."""
     return w
@@ -756,11 +772,21 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
     import numpy as np
 
     if nodelist is not None:
-        if not (len(nodelist) == len(G) == len(set(nodelist))):
+        nodeset = set(nodelist)
+        if not (len(nodelist) == len(G) == len(nodeset)) or nodeset != set(G):
             raise nx.NetworkXError(
                 "nodelist must contain every node in G with no repeats."
                 "If you wanted a subgraph of G use G.subgraph(nodelist)"
             )
+
+    if weight is None and _has_none_weight_attr(G):
+        weight_fn = _floyd_numpy_weight(G, weight)
+        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
+        nodes = list(G) if nodelist is None else nodelist
+        return np.array(
+            [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
+            dtype=float,
+        )
 
     # To handle cases when an edge has weight=0, we must make sure that
     # nonedges are not given the value 0 as well.

@@ -110,7 +110,8 @@ def global_parameters(b, c):
     --------
     intersection_array
     """
-    return ((y, b[0] - x - y, x) for x, y in zip(b + [0], [0] + c))
+    k = b[0] if b else 0
+    return ((y, k - x - y, x) for x, y in zip(b + [0], [0] + c))
 
 
 @not_implemented_for("directed")
@@ -162,17 +163,28 @@ def intersection_array(G):
     #
     # in light of this, let's compute shortest path lengths as we go instead of
     # precomputing them all
-    # test for regular graph (all degrees must be equal)
-    if not nx.is_regular(G) or not nx.is_connected(G):
+    # test for regular simple connected graph (all degrees must be equal, no self-loops)
+    if not nx.is_regular(G) or not nx.is_connected(G) or nx.number_of_selfloops(G) > 0:
         raise nx.NetworkXError("Graph is not distance regular.")
+
+    # Every simple connected 2-regular graph is a cycle C_n (n >= 3), which is
+    # distance-regular with diameter d = n // 2 (the k >= 3 bound below does not apply).
+    k = next(iter(G.degree()))[1]
+    if k == 2:
+        n = len(G)
+        d = n // 2
+        return (
+            [2] + [1] * (d - 1),
+            [1] * (d - 1) + [2 if n % 2 == 0 else 1],
+        )
 
     path_length = defaultdict(dict)
     bint = {}  # 'b' intersection array
     cint = {}  # 'c' intersection array
 
     # see https://doi.org/10.1016/j.ejc.2004.07.004, Theorem 1.5, page 81:
-    # the diameter of a distance-regular graph is at most (8 log_2 n) / 3,
-    # so let's compute it as we go in the hope that we can stop early
+    # the diameter of a distance-regular graph with valency k >= 3 is at most
+    # (8 log_2 n) / 3, so let's compute it as we go in the hope that we can stop early
     diam = 0
     max_diameter_for_dr_graphs = (8 * log(len(G), 2)) / 3
     for u, v in combinations_with_replacement(G, 2):

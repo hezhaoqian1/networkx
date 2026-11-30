@@ -347,3 +347,71 @@ def test_from_pandas_adjacency_with_index_collisions():
     expected = nx.DiGraph([(1010001, 2), (2, 1), (1, 1010002)])
     assert nodes_equal(G.nodes, expected.nodes)
     assert edges_equal(G.edges, expected.edges, directed=True)
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_to_pandas_edgelist_multigraph_edge_key_with_nodelist(graph_cls):
+    G = graph_cls()
+    G.add_edge("A", "B", key="k1", weight=1)
+    G.add_edge("A", "B", key="k2", weight=2)
+    G.add_edge("C", "D", key="k3", weight=3)
+    G.add_node("E")
+
+    # Subset nodelist must not fail with length mismatch
+    df_sub = nx.to_pandas_edgelist(G, nodelist=["A"], edge_key="ekey")
+    assert len(df_sub) == 2
+    assert set(df_sub["ekey"]) == {"k1", "k2"}
+    assert list(
+        df_sub[["source", "target", "ekey", "weight"]].itertuples(index=False)
+    ) == [
+        ("A", "B", "k1", 1),
+        ("A", "B", "k2", 2),
+    ]
+
+    # Reordered nodelist must keep edge keys aligned with their edges
+    df_reord = nx.to_pandas_edgelist(G, nodelist=["C", "A"], edge_key="ekey")
+    rows = {
+        (row.source, row.target, row.ekey): row.weight
+        for row in df_reord.itertuples(index=False)
+    }
+    assert rows == {
+        ("C", "D", "k3"): 3,
+        ("A", "B", "k1"): 1,
+        ("A", "B", "k2"): 2,
+    }
+
+    # Nodelist with no incident edges must return empty DataFrame cleanly
+    df_empty = nx.to_pandas_edgelist(G, nodelist=["E"], edge_key="ekey")
+    assert len(df_empty) == 0
+    assert list(df_empty.columns) == ["source", "target", "ekey"]
+
+
+def test_from_pandas_edgelist_iterable_edge_attr():
+    df = pd.DataFrame(
+        {
+            "source": [0, 1],
+            "target": [1, 2],
+            "weight": [10, 20],
+            "cost": [1, 2],
+        }
+    )
+    expected = nx.Graph(
+        [
+            (0, 1, {"weight": 10, "cost": 1}),
+            (1, 2, {"weight": 20, "cost": 2}),
+        ]
+    )
+
+    for edge_attr in (
+        df.columns[2:],
+        {"weight", "cost"},
+        (c for c in ["weight", "cost"]),
+        {"weight": 1, "cost": 2}.keys(),
+    ):
+        G = nx.from_pandas_edgelist(df, edge_attr=edge_attr)
+        assert graphs_equal(G, expected)
+
+    # Empty iterables must raise NetworkXError
+    for empty_attr in (set(), (c for c in ()), df.columns[10:]):
+        with pytest.raises(nx.NetworkXError):
+            nx.from_pandas_edgelist(df, edge_attr=empty_attr)

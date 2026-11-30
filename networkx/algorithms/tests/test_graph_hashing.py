@@ -891,3 +891,105 @@ def test_labelled_directed_star_direction(node_attr, digest_size):
     renamed = nx.relabel_nodes(out_star, {0: "c", 1: "a", 2: "b"})
     renamed_hash = nx.weisfeiler_lehman_graph_hash(renamed, **kw)
     assert out_hash == renamed_hash
+
+
+def test_graph_hash_iterations_one_unattributed():
+    G_path = nx.path_graph(4)
+    G_star = nx.star_graph(3)
+    h_path = nx.weisfeiler_lehman_graph_hash(G_path, iterations=1)
+    h_star = nx.weisfeiler_lehman_graph_hash(G_star, iterations=1)
+    h_empty = nx.weisfeiler_lehman_graph_hash(nx.empty_graph(), iterations=1)
+    h_k1 = nx.weisfeiler_lehman_graph_hash(nx.empty_graph(1), iterations=1)
+
+    assert h_path != h_star
+    assert h_path != h_empty
+    assert h_k1 != h_empty
+    assert h_empty == nx.weisfeiler_lehman_graph_hash(nx.empty_graph(), iterations=3)
+
+    G_path_relabeled = nx.relabel_nodes(G_path, {i: f"n{i}" for i in G_path})
+    assert nx.weisfeiler_lehman_graph_hash(G_path_relabeled, iterations=1) == h_path
+
+    # Directed graphs distinguish in/out degree distributions at iterations=1
+    out_star = nx.DiGraph([(0, 1), (0, 2)])
+    in_star = nx.DiGraph([(1, 0), (2, 0)])
+    assert nx.weisfeiler_lehman_graph_hash(
+        out_star, iterations=1
+    ) != nx.weisfeiler_lehman_graph_hash(in_star, iterations=1)
+
+
+def test_unicode_node_and_edge_attrs():
+    G1 = nx.Graph([(0, 1, {"e": "→"})])
+    G1.nodes[0]["n"] = "α"
+    G1.nodes[1]["n"] = "β"
+
+    G2 = nx.Graph([(0, 1, {"e": "←"})])
+    G2.nodes[0]["n"] = "α"
+    G2.nodes[1]["n"] = "γ"
+
+    h1_n = nx.weisfeiler_lehman_graph_hash(G1, node_attr="n")
+    h2_n = nx.weisfeiler_lehman_graph_hash(G2, node_attr="n")
+    assert h1_n != h2_n
+
+    h1_e = nx.weisfeiler_lehman_graph_hash(G1, edge_attr="e")
+    h2_e = nx.weisfeiler_lehman_graph_hash(G2, edge_attr="e")
+    assert h1_e != h2_e
+
+    sub1 = nx.weisfeiler_lehman_subgraph_hashes(G1, edge_attr="e", node_attr="n")
+    sub2 = nx.weisfeiler_lehman_subgraph_hashes(G2, edge_attr="e", node_attr="n")
+    assert sub1 != sub2
+
+    G1_relabeled = nx.relabel_nodes(G1, {0: "x", 1: "y"})
+    assert nx.weisfeiler_lehman_graph_hash(
+        G1_relabeled, edge_attr="e", node_attr="n"
+    ) == nx.weisfeiler_lehman_graph_hash(G1, edge_attr="e", node_attr="n")
+
+
+def test_falsy_attribute_keys():
+    G_falsy = nx.Graph([(0, 1, {"": "edgeA"})])
+    G_falsy.nodes[0][0] = "nodeA"
+    G_falsy.nodes[1][0] = "nodeB"
+
+    G_truthy = nx.Graph([(0, 1, {"e": "edgeA"})])
+    G_truthy.nodes[0]["n"] = "nodeA"
+    G_truthy.nodes[1]["n"] = "nodeB"
+
+    assert nx.weisfeiler_lehman_graph_hash(
+        G_falsy, node_attr=0
+    ) == nx.weisfeiler_lehman_graph_hash(G_truthy, node_attr="n")
+    assert nx.weisfeiler_lehman_graph_hash(
+        G_falsy, edge_attr=""
+    ) == nx.weisfeiler_lehman_graph_hash(G_truthy, edge_attr="e")
+    assert nx.weisfeiler_lehman_graph_hash(
+        G_falsy, edge_attr="", node_attr=0
+    ) == nx.weisfeiler_lehman_graph_hash(G_truthy, edge_attr="e", node_attr="n")
+    assert nx.weisfeiler_lehman_graph_hash(
+        G_falsy, edge_attr="", iterations=1
+    ) == nx.weisfeiler_lehman_graph_hash(G_truthy, edge_attr="e", iterations=1)
+
+    assert nx.weisfeiler_lehman_subgraph_hashes(
+        G_falsy, node_attr=0
+    ) == nx.weisfeiler_lehman_subgraph_hashes(G_truthy, node_attr="n")
+    assert nx.weisfeiler_lehman_subgraph_hashes(
+        G_falsy, edge_attr=""
+    ) == nx.weisfeiler_lehman_subgraph_hashes(G_truthy, edge_attr="e")
+    assert nx.weisfeiler_lehman_subgraph_hashes(
+        G_falsy, edge_attr="", node_attr=0
+    ) == nx.weisfeiler_lehman_subgraph_hashes(G_truthy, edge_attr="e", node_attr="n")
+
+
+def test_initial_node_labels_subgraph_hash_unattributed():
+    G = nx.path_graph(5)
+    without_initial = nx.weisfeiler_lehman_subgraph_hashes(G, iterations=3)
+    with_initial = nx.weisfeiler_lehman_subgraph_hashes(
+        G, iterations=3, include_initial_labels=True
+    )
+
+    assert all(len(v) == 4 for v in with_initial.values())
+    # All unattributed nodes share the same depth-0 initial label hash
+    assert len({v[0] for v in with_initial.values()}) == 1
+    # Depth-0 hash must not duplicate depth-1 degree hash
+    assert all(v[0] != v[1] for v in with_initial.values())
+    # Depth-1 hashes distinguish degree-1 and degree-2 nodes
+    assert len({v[1] for v in with_initial.values()}) == 2
+    for u in G:
+        assert with_initial[u][1:] == without_initial[u]
