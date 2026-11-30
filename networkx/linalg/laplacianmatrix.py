@@ -487,18 +487,20 @@ def directed_laplacian_matrix(
 
     n, m = P.shape
 
-    evals, evecs = sp.sparse.linalg.eigs(P.T, k=1)
-    v = evecs.flatten().real
-    p = v / v.sum()
+    p = _perron_vector(P)
     # p>=0 by Perron-Frobenius Thm. Use abs() to fix roundoff across zero gh-6865
     sqrtp = np.sqrt(np.abs(p))
+    if np.any(sqrtp == 0):
+        raise nx.NetworkXError(
+            "Cannot compute directed Laplacian matrix: stationary distribution has zero entries."
+        )
     Q = (
         sp.sparse.dia_array((sqrtp, 0), shape=(n, n)).tocsr()
         @ P
         @ sp.sparse.dia_array((1.0 / sqrtp, 0), shape=(n, n)).tocsr()
     )
     # NOTE: This could be sparsified for the non-pagerank cases
-    I = np.identity(len(G))
+    I = np.identity(n)
 
     return I - (Q + Q.T) / 2.0
 
@@ -582,13 +584,32 @@ def directed_combinatorial_laplacian_matrix(
 
     n, m = P.shape
 
-    evals, evecs = sp.sparse.linalg.eigs(P.T, k=1)
-    v = evecs.flatten().real
-    p = v / v.sum()
+    p = _perron_vector(P)
     # NOTE: could be improved by not densifying
     Phi = sp.sparse.dia_array((p, 0), shape=(n, n)).toarray()
 
     return Phi - (Phi @ P + P.T @ Phi) / 2.0
+
+
+def _perron_vector(P):
+    """Return the normalized Perron vector of row-stochastic matrix P."""
+    import numpy as np
+    import scipy as sp
+
+    n = P.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=float)
+    if n == 1:
+        return np.ones(1, dtype=float)
+    if n == 2:
+        P_dense = P.toarray() if sp.sparse.issparse(P) else P
+        evals, evecs = sp.linalg.eig(P_dense.T)
+        idx = int(np.argmax(evals.real))
+        v = evecs[:, idx].real
+    else:
+        _, evecs = sp.sparse.linalg.eigs(P.T, k=1, which="LR")
+        v = evecs.flatten().real
+    return v / v.sum()
 
 
 def _transition_matrix(G, nodelist=None, weight="weight", walk_type=None, alpha=0.95):
@@ -635,19 +656,55 @@ def _transition_matrix(G, nodelist=None, weight="weight", walk_type=None, alpha=
     import numpy as np
     import scipy as sp
 
+    if len(G) == 0:
+        raise nx.NetworkXPointlessConcept(
+            "Connectivity is undefined for the null graph."
+        )
+
+    A = nx.to_scipy_sparse_array(
+        G, nodelist=nodelist, weight=weight, dtype=float, format="csr"
+    )
+    A.eliminate_zeros()
+    n, m = A.shape
+    row_sums = A.sum(axis=1)
+    n_components = None
+
     if walk_type is None:
-        if nx.is_strongly_connected(G):
-            if nx.is_aperiodic(G):
-                walk_type = "random"
+        n_components = sp.sparse.csgraph.connected_components(
+            A, directed=True, connection="strong", return_labels=False
+        )
+        if n_components == 1 and not np.any(row_sums == 0):
+            if (
+                A.nnz == G.number_of_edges()
+                and n == len(G)
+                and (nodelist is None or len(set(nodelist)) == n)
+            ):
+                aperiodic = nx.is_aperiodic(G)
             else:
-                walk_type = "lazy"
+                H_pos = nx.DiGraph()
+                H_pos.add_nodes_from(range(n))
+                H_pos.add_edges_from(zip(*A.nonzero()))
+                aperiodic = nx.is_aperiodic(H_pos)
+            walk_type = "random" if aperiodic else "lazy"
         else:
             walk_type = "pagerank"
 
-    A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, dtype=float)
-    n, m = A.shape
     if walk_type in ["random", "lazy"]:
-        DI = sp.sparse.dia_array((1.0 / A.sum(axis=1), 0), shape=(n, n)).tocsr()
+        if np.any(row_sums == 0):
+            raise nx.NetworkXError(
+                f"walk_type='{walk_type}' is not supported when nodes have zero "
+                "out-weight; use walk_type='pagerank'"
+            )
+        if n_components is None:
+            n_components = sp.sparse.csgraph.connected_components(
+                A, directed=True, connection="strong", return_labels=False
+            )
+        if n_components != 1:
+            raise nx.NetworkXError(
+                f"walk_type='{walk_type}' requires a strongly connected graph "
+                "with nonzero edge weights; use walk_type='pagerank'"
+            )
+        DI = sp.sparse.dia_array((1.0 / row_sums, 0), shape=(n, n)).tocsr()
         if walk_type == "random":
             P = DI @ A
         else:

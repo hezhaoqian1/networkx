@@ -142,12 +142,12 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
     if set_v - G.nodes:  # element(s) of C not in G
         raise nx.NodeNotFound(f"The node(s) {set_v - G.nodes} are in C but not in G.")
 
-    # pre-process connectedness for no endpoints treatment
     is_directed = G.is_directed()
-    connected = nx.is_strongly_connected(G) if is_directed else nx.is_connected(G)
 
     # pre-process dict-of-dicts: path btwn(PB), short path counts(sigma), distances(D)
     PB, sigma, D = _group_preprocessing(G, set_v, weight)
+    N = len(G)
+    connected = all(len(d) == N for d in D.values())
 
     # Run the algorithm for each group
     for group in C:
@@ -204,31 +204,11 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
                             # update sig_xv for future y-values
                             sig_xv -= sig_xvy
         # endpoints
-        N = len(G)
         if endpoints:
             Nscale = N
         else:  # No endpoints -- usual case
-            N_in = len(group)
-            N_out = Nscale = N - N_in
-            # if the graph is connected then subtract the endpoints from
-            # the count for all the nodes in the graph. else count how many
-            # nodes are connected to the group's nodes and subtract that.
-            if connected:
-                # N_in * (N_out + N_in-1 + N_out) : in*out + in*(in-1) + out*in
-                # same as N_in * (N-1 + N_out) : in*(all-1) + out*in
-                # paper uses equiv: N_in * (2 * N - N_in - 1)
-                extra = N_in * (N - 1 + N_out)
-            elif is_directed:
-                # count paths for group to or from anything
-                reachables = ((u, v) for u in G for v in D[u] if v != u)
-                extra = sum(1 for u, v in reachables if (u in group or v in group))
-            else:
-                # count paths for group to anything
-                # (use 2 if v not in group to shorten reachables)
-                reachables = ((u, v) for u in group for v in D[u] if v != u)
-                extra = sum((1 if v in group else 2) for u, v in reachables)
-
-            GBC_group -= extra
+            Nscale = N - len(group)
+            GBC_group -= _endpoint_extra(G, D, group, N, connected, is_directed, weight)
 
         # scale down for normalized or by 2 for undirected
         if normalized:
@@ -240,6 +220,27 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
     if list_of_groups:
         return GBC
     return GBC[0]
+
+
+def _endpoint_extra(G, D, group, N, connected, is_directed, weight):
+    """Count reachable endpoint pairs involving `group` when endpoints=False."""
+    if connected:
+        N_in = len(group)
+        N_out = N - N_in
+        # N_in * (N_out + N_in-1 + N_out) : in*out + in*(in-1) + out*in
+        # same as N_in * (N-1 + N_out) : in*(all-1) + out*in
+        # paper uses equiv: N_in * (2 * N - N_in - 1)
+        return N_in * (N - 1 + N_out)
+    if is_directed or callable(weight):
+        # count paths for group to or from anything
+        return sum(
+            len(D[u]) - 1 if u in group else sum(1 for v in group if v in D[u])
+            for u in G
+        )
+    # count paths for group to anything
+    # (use 2 if v not in group to shorten reachables)
+    reachables = ((u, v) for u in group for v in D[u] if v != u)
+    return sum((1 if v in group else 2) for u, v in reachables)
 
 
 def _group_preprocessing(G, set_v, weight):
@@ -403,11 +404,11 @@ def prominent_group(
     else:
         nodes = list(G.nodes)
 
-    # pre-process connectedness for no endpoints treatment
     is_directed = G.is_directed()
-    connected = nx.is_strongly_connected(G) if is_directed else nx.is_connected(G)
 
     PB, sigma, D = _group_preprocessing(G, nodes, weight)
+    N = len(G)
+    connected = all(len(d) == N for d in D.values())
     # top remaining nodes sorted by partial betweenness (PB)
     tops = sorted(nodes, key=lambda n: PB[n][n])
     heu = sum(PB[node][node] for node in tops[-k:])
@@ -417,27 +418,13 @@ def prominent_group(
     max_GBC, max_group = _prominent(k, info, D, nodes, greedy)
 
     # endpoints
-    N = len(G)
     if endpoints:
         Nscale = N
     else:
-        N_in = k
-        N_out = Nscale = N - N_in
-        # if the graph is connected then subtract the endpoints from
-        # the count for all the nodes in the graph. else count how many
-        # nodes are connected to the group's nodes and subtract that.
-        if connected:
-            extra = N_in * (N - 1 + N_out)
-        elif is_directed:
-            # count paths for group to or from anything
-            reachables = ((u, v) for u in G for v in D[u] if v != u)
-            extra = sum(1 for u, v in reachables if (u in max_group or v in max_group))
-        else:
-            # count paths for group to anything
-            # (use 2 if v not in group to shorten reachables)
-            reachables = ((u, v) for u in max_group for v in D[u] if v != u)
-            extra = sum((1 if v in max_group else 2) for u, v in reachables)
-        max_GBC -= extra
+        Nscale = N - k
+        max_GBC -= _endpoint_extra(
+            G, D, set(max_group), N, connected, is_directed, weight
+        )
 
     # normalize
     if normalized:

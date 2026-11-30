@@ -4,8 +4,31 @@ from functools import partial
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.generic import _reversed_weight
+from networkx.algorithms.shortest_paths.weighted import _weight_function
 
 __all__ = ["harmonic_centrality"]
+
+
+def _unwrap_scalar(value):
+    if type(value) in (int, float) or value is None:
+        return value
+    item = getattr(value, "item", None)
+    if callable(item):
+        return item()
+    return value
+
+
+def _unwrap_weight(G, weight):
+    if weight is None:
+        return None
+    weight_fn = _weight_function(G, weight)
+
+    def _wrapped(u, v, d):
+        return _unwrap_scalar(weight_fn(u, v, d))
+
+    if not callable(weight):
+        setattr(_wrapped, "_nx_internal_weight", True)
+    return _wrapped
 
 
 @nx._dispatchable(edge_attrs="distance")
@@ -80,12 +103,12 @@ def harmonic_centrality(G, nbunch=None, distance=None, sources=None):
         if callable(distance):
             distance = _reversed_weight(distance)
 
-    spl = partial(nx.shortest_path_length, G, weight=distance)
+    spl = partial(nx.shortest_path_length, G, weight=_unwrap_weight(G, distance))
     for v in sources:
         dist = spl(v)
         for u, d_uv in dist.items():
             # Ignore self-loops and edges with 0 weight
             if d_uv != 0 and u in nbunch:
-                centrality[v if transposed else u] += 1 / d_uv
+                centrality[v if transposed else u] += 1 / _unwrap_scalar(d_uv)
 
     return centrality

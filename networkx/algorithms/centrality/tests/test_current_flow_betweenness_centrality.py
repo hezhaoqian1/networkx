@@ -591,3 +591,59 @@ def test_cfbc_multigraph_narrow_numpy_weights():
             got_approx = approximate_cfbc(MG, weight="weight", epsilon=0.05, seed=42)
             for n in MG:
                 assert got_approx[n] == pytest.approx(exp_node[n], abs=0.1)
+
+
+def test_cfbc_zero_and_cancelling_weight_disconnected():
+    G_zero = nx.Graph([(0, 1, {"weight": 0}), (1, 2, {"weight": 1})])
+    G_zero_n2 = nx.Graph([(0, 1, {"weight": 0})])
+    MG_cancel = nx.MultiGraph(
+        [(0, 1, {"weight": 2}), (0, 1, {"weight": -2}), (1, 2, {"weight": 1})]
+    )
+
+    for G in (G_zero, G_zero_n2, MG_cancel):
+        for solver in ("full", "lu", "cg"):
+            with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+                nx.current_flow_betweenness_centrality(
+                    G, weight="weight", solver=solver
+                )
+            with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+                edge_current_flow(G, weight="weight", solver=solver)
+            with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+                approximate_cfbc(G, weight="weight", solver=solver, seed=42)
+
+    # Zero-weight edge with a positive-weight bypass stays connected
+    G_bypass = nx.Graph(
+        [
+            (0, 1, {"weight": 0}),
+            (0, 2, {"weight": 1}),
+            (2, 1, {"weight": 1}),
+        ]
+    )
+    G_ref = nx.Graph([(0, 2, {"weight": 1}), (2, 1, {"weight": 1})])
+    exp_node = nx.current_flow_betweenness_centrality(G_ref, weight="weight")
+    exp_edge = edge_current_flow(G_ref, weight="weight")
+    for solver in ("full", "lu", "cg"):
+        assert nx.current_flow_betweenness_centrality(
+            G_bypass, weight="weight", solver=solver
+        ) == pytest.approx(exp_node, abs=1e-7)
+        got_edge = edge_current_flow(G_bypass, weight="weight", solver=solver)
+        assert got_edge.get((0, 1), got_edge.get((1, 0))) == pytest.approx(
+            0.0, abs=1e-7
+        )
+        for (u, v), val in exp_edge.items():
+            assert got_edge.get((u, v), got_edge.get((v, u))) == pytest.approx(
+                val, abs=1e-7
+            )
+        got_approx = approximate_cfbc(
+            G_bypass, weight="weight", solver=solver, epsilon=0.05, seed=42
+        )
+        for n in G_bypass:
+            assert got_approx[n] == pytest.approx(exp_node[n], abs=0.1)
+
+    # N == 1 graphs with weight="weight" still succeed
+    for G1 in (nx.empty_graph(1), nx.Graph([(0, 0, {"weight": 0})])):
+        assert nx.current_flow_betweenness_centrality(G1, weight="weight") == {0: 0.0}
+        assert approximate_cfbc(G1, weight="weight", seed=42) == {0: 0.0}
+        assert edge_current_flow(G1, weight="weight") == {
+            (u, v): 0.0 for u, v in G1.edges()
+        }

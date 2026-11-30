@@ -522,3 +522,81 @@ def test_hits_overflow_power_iteration_and_svd_no_warning(monkeypatch):
         monkeypatch.setattr(sp.sparse.linalg, "svds", fake_svds)
         with pytest.raises(ValueError):
             _hits_svd(G_svd, normalized=True)
+
+
+def test_hits_numpy_negative_weights_eigenvector_and_singular_pair():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Mixed-sign graph where Perron-Frobenius fails; np.abs breaks eigenvector/singular pair
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (0, 2, {"weight": 1}),
+                (1, 2, {"weight": -2}),
+                (2, 1, {"weight": 1}),
+            ]
+        )
+        A = nx.to_numpy_array(G)
+        H = A @ A.T
+        M = A.T @ A
+        h_ref, a_ref = nx.hits(G, normalized=True, tol=1e-12)
+
+        for normalized in (True, False):
+            h, a = _hits_numpy(G, normalized=normalized)
+            hv = np.array([h[n] for n in G])
+            av = np.array([a[n] for n in G])
+
+            # True eigenvectors of H = A @ A.T and M = A.T @ A
+            Hh = H @ hv
+            lam_h = (hv @ Hh) / (hv @ hv)
+            assert np.linalg.norm(Hh - lam_h * hv) / np.linalg.norm(hv) < 1e-12
+
+            Ma = M @ av
+            lam_a = (av @ Ma) / (av @ av)
+            assert np.linalg.norm(Ma - lam_a * av) / np.linalg.norm(av) < 1e-12
+
+            # Consistent singular pair: A @ a || h and A.T @ h || a
+            Aa = A @ av
+            s1 = (hv @ Aa) / (hv @ hv)
+            assert np.linalg.norm(Aa - s1 * hv) / np.linalg.norm(hv) < 1e-12
+
+            ATh = A.T @ hv
+            s2 = (av @ ATh) / (av @ av)
+            assert np.linalg.norm(ATh - s2 * av) / np.linalg.norm(av) < 1e-12
+
+            if normalized:
+                for n in G:
+                    assert h[n] == pytest.approx(h_ref[n], abs=1e-7)
+                    assert a[n] == pytest.approx(a_ref[n], abs=1e-7)
+
+        # N=1 negative self-loop must match power/svd/python for normalized=True and False
+        for G_neg in (
+            nx.DiGraph([("a", "a", {"weight": -2.0})]),
+            nx.Graph([("a", "a", {"weight": -2.0})]),
+            nx.MultiDiGraph(
+                [("a", "a", {"weight": -3.0}), ("a", "a", {"weight": 1.0})]
+            ),
+        ):
+            assert _hits_numpy(G_neg, normalized=True) == ({"a": 1.0}, {"a": 1.0})
+            assert _hits_numpy(G_neg, normalized=False) == ({"a": 1.0}, {"a": -1.0})
+
+        # Zero-sum authority/hub vectors raise ZeroDivisionError when normalized=True
+        G_cancel_a = nx.DiGraph([(0, 1, {"weight": 1.0}), (0, 2, {"weight": -1.0})])
+        G_cancel_h = nx.DiGraph([(0, 2, {"weight": 1.0}), (1, 2, {"weight": -1.0})])
+        for G_cancel in (G_cancel_a, G_cancel_h):
+            with pytest.raises(ZeroDivisionError):
+                _hits_numpy(G_cancel, normalized=True)
+            h_u, a_u = _hits_numpy(G_cancel, normalized=False)
+            assert all(math.isfinite(v) for v in h_u.values())
+            assert all(math.isfinite(v) for v in a_u.values())
+
+        # Degenerate singular value with negative weights still produces a consistent pair
+        G_deg = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 0, {"weight": -1.0})])
+        A_deg = nx.to_numpy_array(G_deg)
+        h_d, a_d = _hits_numpy(G_deg, normalized=False)
+        hv_d = np.array([h_d[n] for n in G_deg])
+        av_d = np.array([a_d[n] for n in G_deg])
+        Aa_d = A_deg @ av_d
+        s_d = (hv_d @ Aa_d) / (hv_d @ hv_d)
+        assert np.linalg.norm(Aa_d - s_d * hv_d) / np.linalg.norm(hv_d) < 1e-12

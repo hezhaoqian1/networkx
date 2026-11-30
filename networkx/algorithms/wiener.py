@@ -16,8 +16,31 @@ References
 """
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.weighted import _weight_function
 
 __all__ = ["wiener_index", "schultz_index", "gutman_index", "hyper_wiener_index"]
+
+
+def _unwrap_scalar(value):
+    if type(value) in (int, float) or value is None:
+        return value
+    item = getattr(value, "item", None)
+    if callable(item):
+        return item()
+    return value
+
+
+def _unwrap_weight(G, weight):
+    if weight is None:
+        return None
+    weight_fn = _weight_function(G, weight)
+
+    def _wrapped(u, v, d):
+        return _unwrap_scalar(weight_fn(u, v, d))
+
+    if not callable(weight):
+        setattr(_wrapped, "_nx_internal_weight", True)
+    return _wrapped
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -86,10 +109,11 @@ def wiener_index(G, weight=None):
 
     n = len(G)
     total = 0
-    for _, nbrs in nx.shortest_path_length(G, weight=weight):
+    spl_weight = _unwrap_weight(G, weight)
+    for _, nbrs in nx.shortest_path_length(G, weight=spl_weight):
         if len(nbrs) < n:
             return float("inf")
-        total += sum(nbrs.values())
+        total += sum(map(_unwrap_scalar, nbrs.values()))
     # Need to account for double counting pairs of nodes in undirected graphs.
     return total if G.is_directed() else total / 2
 
@@ -160,11 +184,12 @@ def schultz_index(G, weight=None):
     n = len(G)
     d = dict(G.degree)
     total = 0
-    for u, info in nx.shortest_path_length(G, weight=weight):
+    spl_weight = _unwrap_weight(G, weight)
+    for u, info in nx.shortest_path_length(G, weight=spl_weight):
         if len(info) < n:
             return float("inf")
         du = d[u]
-        total += sum(dist * (du + d[v]) for v, dist in info.items())
+        total += sum(_unwrap_scalar(dist) * (du + d[v]) for v, dist in info.items())
     return total / 2
 
 
@@ -232,11 +257,12 @@ def gutman_index(G, weight=None):
     n = len(G)
     d = dict(G.degree)
     total = 0
-    for u, vinfo in nx.shortest_path_length(G, weight=weight):
+    spl_weight = _unwrap_weight(G, weight)
+    for u, vinfo in nx.shortest_path_length(G, weight=spl_weight):
         if len(vinfo) < n:
             return float("inf")
         du = d[u]
-        total += sum(dist * du * d[v] for v, dist in vinfo.items())
+        total += sum(_unwrap_scalar(dist) * du * d[v] for v, dist in vinfo.items())
     return total / 2
 
 
@@ -289,8 +315,9 @@ def hyper_wiener_index(G, weight=None):
 
     n = len(G)
     total = 0
-    for _, lengths in nx.shortest_path_length(G, weight=weight):
+    spl_weight = _unwrap_weight(G, weight)
+    for _, lengths in nx.shortest_path_length(G, weight=spl_weight):
         if len(lengths) < n:
             return float("inf")
-        total += sum(dist + dist**2 for dist in lengths.values())
+        total += sum(dist + dist**2 for dist in map(_unwrap_scalar, lengths.values()))
     return total / 2

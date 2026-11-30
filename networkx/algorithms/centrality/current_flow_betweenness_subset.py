@@ -1,33 +1,16 @@
 """Current-flow betweenness centrality measures for subsets of nodes."""
 
 import networkx as nx
-from networkx.algorithms.centrality.flow_matrix import _edge_weight, flow_matrix_row
+from networkx.algorithms.centrality.flow_matrix import (
+    _check_weighted_connected,
+    flow_matrix_row,
+)
 from networkx.utils import not_implemented_for, reverse_cuthill_mckee_ordering
 
 __all__ = [
     "current_flow_betweenness_centrality_subset",
     "edge_current_flow_betweenness_centrality_subset",
 ]
-
-
-def _check_weighted_connected(G, weight):
-    """Raise NetworkXError if nonzero-conductance edges do not connect G."""
-    if weight is None or G.number_of_nodes() < 2:
-        return
-    is_multigraph = G.is_multigraph()
-    start = next(iter(G))
-    visited = {start}
-    stack = [start]
-    adj = G._adj
-    while stack:
-        u = stack.pop()
-        for v, ed in adj[u].items():
-            if v != u and v not in visited:
-                if _edge_weight(ed, weight, is_multigraph) != 0:
-                    visited.add(v)
-                    stack.append(v)
-    if len(visited) != G.number_of_nodes():
-        raise nx.NetworkXError("Graph not connected.")
 
 
 @not_implemented_for("directed")

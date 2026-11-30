@@ -477,3 +477,179 @@ def test_directed_combinatorial_laplacian():
         nx.directed_combinatorial_laplacian_matrix(G, walk_type="pagerank", alpha=100)
     with pytest.raises(nx.NetworkXError):
         nx.directed_combinatorial_laplacian_matrix(G, walk_type="silly")
+
+
+def test_directed_laplacian_small_graphs():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # N=1 with self-loop
+        G1_loop = nx.DiGraph([(0, 0)])
+        for walk_type in (None, "random", "lazy", "pagerank"):
+            np.testing.assert_allclose(
+                nx.directed_laplacian_matrix(G1_loop, walk_type=walk_type),
+                np.array([[0.0]]),
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                nx.directed_combinatorial_laplacian_matrix(
+                    G1_loop, walk_type=walk_type
+                ),
+                np.array([[0.0]]),
+                atol=1e-12,
+            )
+
+        # N=1 without edges: default falls back to pagerank cleanly
+        G1_empty = nx.empty_graph(1, create_using=nx.DiGraph)
+        for walk_type in (None, "pagerank"):
+            np.testing.assert_allclose(
+                nx.directed_laplacian_matrix(G1_empty, walk_type=walk_type),
+                np.array([[0.0]]),
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                nx.directed_combinatorial_laplacian_matrix(
+                    G1_empty, walk_type=walk_type
+                ),
+                np.array([[0.0]]),
+                atol=1e-12,
+            )
+        for walk_type in ("random", "lazy"):
+            with pytest.raises(nx.NetworkXError):
+                nx.directed_laplacian_matrix(G1_empty, walk_type=walk_type)
+
+        # N=2 strongly connected periodic (2-cycle)
+        G2_cycle = nx.DiGraph([(0, 1), (1, 0)])
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G2_cycle),
+            np.array([[0.5, -0.5], [-0.5, 0.5]]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nx.directed_combinatorial_laplacian_matrix(G2_cycle),
+            np.array([[0.25, -0.25], [-0.25, 0.25]]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G2_cycle, walk_type="random"),
+            np.array([[1.0, -1.0], [-1.0, 1.0]]),
+            atol=1e-12,
+        )
+
+        # N=2 strongly connected aperiodic (with self-loop on node 0)
+        G2_aper = nx.DiGraph([(0, 1), (1, 0), (0, 0)])
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G2_aper, nodelist=[0, 1]),
+            np.array([[0.5, -inv_sqrt2], [-inv_sqrt2, 1.0]]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nx.directed_combinatorial_laplacian_matrix(G2_aper, nodelist=[0, 1]),
+            np.array([[1.0 / 3, -1.0 / 3], [-1.0 / 3, 1.0 / 3]]),
+            atol=1e-12,
+        )
+
+        # N=2 one-way edge (uses pagerank without k >= N - 1 RuntimeWarning)
+        G2_one = nx.DiGraph([(0, 1)])
+        L_one = nx.directed_laplacian_matrix(G2_one, nodelist=[0, 1], alpha=0.95)
+        assert L_one.shape == (2, 2)
+        np.testing.assert_allclose(L_one, L_one.T, atol=1e-12)
+        assert np.all(np.isfinite(L_one))
+
+
+def test_directed_laplacian_zero_weight_connectivity():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # weight=0 creates dangling row -> must fall back to pagerank matching edge removal
+        G_z1 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 0}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+            ]
+        )
+        G_z1_ref = nx.DiGraph([(1, 2, {"weight": 1}), (2, 0, {"weight": 1})])
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G_z1, nodelist=[0, 1, 2]),
+            nx.directed_laplacian_matrix(G_z1_ref, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nx.directed_combinatorial_laplacian_matrix(G_z1, nodelist=[0, 1, 2]),
+            nx.directed_combinatorial_laplacian_matrix(G_z1_ref, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )
+
+        # weight=0 breaks strong connectivity without dangling rows (sink component)
+        G_z2 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 1, {"weight": 1}),
+                (2, 0, {"weight": 0}),
+            ]
+        )
+        G_z2_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 1, {"weight": 1}),
+            ]
+        )
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G_z2, nodelist=[0, 1, 2]),
+            nx.directed_laplacian_matrix(G_z2_ref, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nx.directed_combinatorial_laplacian_matrix(G_z2, nodelist=[0, 1, 2]),
+            nx.directed_combinatorial_laplacian_matrix(G_z2_ref, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )
+
+        # weight=0 on self-loop makes positive-weight graph periodic -> selects lazy walk
+        G_z3 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+                (0, 0, {"weight": 0}),
+            ]
+        )
+        G_z3_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+            ]
+        )
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G_z3, nodelist=[0, 1, 2]),
+            nx.directed_laplacian_matrix(G_z3_ref, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )
+
+        # Explicit random/lazy walk on dangling or non-strongly-connected graph raises NetworkXError
+        for G_bad in (G_z1, G_z2):
+            for walk_type in ("random", "lazy"):
+                with pytest.raises(nx.NetworkXError):
+                    nx.directed_laplacian_matrix(G_bad, walk_type=walk_type)
+                with pytest.raises(nx.NetworkXError):
+                    nx.directed_combinatorial_laplacian_matrix(
+                        G_bad, walk_type=walk_type
+                    )
+
+        # nodelist subset breaking strong connectivity matches induced subgraph
+        G_c4 = nx.cycle_graph(4, create_using=nx.DiGraph)
+        G_sub = G_c4.subgraph([0, 1, 2]).copy()
+        np.testing.assert_allclose(
+            nx.directed_laplacian_matrix(G_c4, nodelist=[0, 1, 2]),
+            nx.directed_laplacian_matrix(G_sub, nodelist=[0, 1, 2]),
+            atol=1e-12,
+        )

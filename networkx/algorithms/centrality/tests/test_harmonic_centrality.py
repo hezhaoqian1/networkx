@@ -142,3 +142,89 @@ class TestClosenessCentrality:
         for n in G:
             sub = harmonic_centrality(G, nbunch=[n], distance=weight)
             assert sub[n] == pytest.approx(full[n])
+
+    def test_harmonic_centrality_narrow_numpy_weights(self):
+        import warnings
+
+        np = pytest.importorskip("numpy")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # float16 and float32 weights must promote to float64 precision
+            for dtype, val in (
+                (np.float16, 0.75),
+                (np.float32, 0.75),
+                (np.float16, 0.1),
+                (np.float16, 40000),
+                (np.uint8, 100),
+                (np.int8, 50),
+            ):
+                G = nx.path_graph(4)
+                G_ref = nx.path_graph(4)
+                w = dtype(val)
+                w_ref = float(w)
+                for u, v in G.edges():
+                    G[u][v]["weight"] = w
+                    G_ref[u][v]["weight"] = w_ref
+
+                got = harmonic_centrality(G, distance="weight")
+                expected = harmonic_centrality(G_ref, distance="weight")
+                for n in G:
+                    assert type(got[n]) is float
+                    assert got[n] == pytest.approx(expected[n], rel=1e-12, abs=1e-12)
+
+                # Transposed path (len(nbunch) < len(sources))
+                got_sub = harmonic_centrality(G, nbunch=[0], distance="weight")
+                assert type(got_sub[0]) is float
+                assert got_sub[0] == pytest.approx(expected[0], rel=1e-12, abs=1e-12)
+
+                # Callable distance returning narrow NumPy scalar
+                got_call = harmonic_centrality(G, distance=lambda u, v, d: d["weight"])
+                for n in G:
+                    assert type(got_call[n]) is float
+                    assert got_call[n] == pytest.approx(
+                        expected[n], rel=1e-12, abs=1e-12
+                    )
+
+            # MultiGraph with narrow NumPy weights
+            MG = nx.MultiGraph()
+            MG.add_edge(0, 1, weight=np.float16(0.75))
+            MG.add_edge(0, 1, weight=np.float16(2.0))
+            MG.add_edge(1, 2, weight=np.float16(0.75))
+            MG.add_edge(2, 3, weight=np.float16(0.75))
+            got_mg = harmonic_centrality(MG, distance="weight")
+            assert type(got_mg[0]) is float
+            assert got_mg[0] == pytest.approx(
+                1 / 0.75 + 1 / 1.5 + 1 / 2.25, rel=1e-12, abs=1e-12
+            )
+
+    def test_harmonic_centrality_decimal_fraction_and_special_distances(self):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        G_dec = nx.path_graph(4)
+        for u, v in G_dec.edges():
+            G_dec[u][v]["weight"] = Decimal("0.75")
+        hc_dec = harmonic_centrality(G_dec, distance="weight")
+        assert float(hc_dec[0]) == pytest.approx(1 / 0.75 + 1 / 1.5 + 1 / 2.25)
+
+        G_frac = nx.path_graph(4)
+        for u, v in G_frac.edges():
+            G_frac[u][v]["weight"] = Fraction(3, 4)
+        hc_frac = harmonic_centrality(G_frac, distance="weight")
+        assert hc_frac[0] == Fraction(22, 9)
+
+        G_inf = nx.path_graph(3)
+        for u, v in G_inf.edges():
+            G_inf[u][v]["weight"] = float("inf")
+        assert harmonic_centrality(G_inf, distance="weight") == {
+            0: 0.0,
+            1: 0.0,
+            2: 0.0,
+        }
+
+        G_zero = nx.Graph([(0, 1, {"weight": 0}), (1, 2, {"weight": 2})])
+        assert harmonic_centrality(G_zero, distance="weight") == pytest.approx(
+            {0: 0.5, 1: 0.5, 2: 1.0}
+        )

@@ -11,6 +11,26 @@ def _edge_weight(ed, weight, is_multigraph):
     return 1.0 if weight is None else float(ed.get(weight, 1.0))
 
 
+def _check_weighted_connected(G, weight):
+    """Raise NetworkXError if nonzero-conductance edges do not connect G."""
+    if weight is None or G.number_of_nodes() < 2:
+        return
+    is_multigraph = G.is_multigraph()
+    start = next(iter(G))
+    visited = {start}
+    stack = [start]
+    adj = G._adj
+    while stack:
+        u = stack.pop()
+        for v, ed in adj[u].items():
+            if v != u and v not in visited:
+                if _edge_weight(ed, weight, is_multigraph) != 0:
+                    visited.add(v)
+                    stack.append(v)
+    if len(visited) != G.number_of_nodes():
+        raise nx.NetworkXError("Graph not connected.")
+
+
 def _laplacian_matrix(G, nodelist, weight):
     if weight is None:
         if any(None in d for _, _, d in G.edges(data=True)):

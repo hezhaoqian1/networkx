@@ -5,6 +5,7 @@ from networkx.algorithms.centrality.flow_matrix import (
     CGInverseLaplacian,
     FullInverseLaplacian,
     SuperLUInverseLaplacian,
+    _check_weighted_connected,
     _laplacian_matrix,
 )
 from networkx.utils import not_implemented_for, reverse_cuthill_mckee_ordering
@@ -74,6 +75,7 @@ def current_flow_closeness_centrality(G, weight=None, dtype=float, solver="lu"):
         return {n: 1.0 for n in G}
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
     solvername = {
         "full": FullInverseLaplacian,
         "lu": SuperLUInverseLaplacian,

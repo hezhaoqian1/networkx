@@ -455,22 +455,46 @@ def _hits_numpy(G, normalized=True):
         _raise_nonfinite_weight_error(G)
     if not np.any(adj_ary):
         return dict.fromkeys(G, 0.0), dict.fromkeys(G, 0.0)
-    # Hub matrix
-    H = adj_ary @ adj_ary.T
-    e, ev = np.linalg.eigh(H)
-    # eigenvector for the maximum eigenvalue. All same sign by Perron-Frob. Make sign +.
-    h = np.abs(ev[:, np.argmax(e)])
-    # Authority matrix
-    A = adj_ary.T @ adj_ary
-    e, ev = np.linalg.eigh(A)
-    # eigenvector for the maximum eigenvalue. All same sign by Perron-Frob. Make sign +.
-    a = np.abs(ev[:, np.argmax(e)])
+    max_abs = float(np.max(np.abs(adj_ary)))
+    if max_abs > 1e150 or max_abs < 1e-150:
+        adj_ary = np.ldexp(adj_ary, -math.frexp(max_abs)[1])
+    if np.all(adj_ary >= 0):
+        # Hub matrix
+        H = adj_ary @ adj_ary.T
+        e, ev = np.linalg.eigh(H)
+        # eigenvector for the maximum eigenvalue. All same sign by Perron-Frob. Make sign +.
+        h = np.abs(ev[:, np.argmax(e)])
+        # Authority matrix
+        A = adj_ary.T @ adj_ary
+        e, ev = np.linalg.eigh(A)
+        # eigenvector for the maximum eigenvalue. All same sign by Perron-Frob. Make sign +.
+        a = np.abs(ev[:, np.argmax(e)])
+    else:
+        # With negative weights, Perron-Frobenius does not apply; preserve eigenvector
+        # signs and derive `a` from `adj_ary.T @ h` so `(h, a)` is a singular pair.
+        H = adj_ary @ adj_ary.T
+        e, ev = np.linalg.eigh(H)
+        h = ev[:, np.argmax(e)]
+        if h[np.argmax(np.abs(h))] < 0:
+            h = -h
+        a = adj_ary.T @ h
     if normalized:
-        h /= h.sum()
-        a /= a.sum()
+        with np.errstate(over="ignore", invalid="ignore"):
+            h_sum = h.sum()
+            a_sum = a.sum()
+            if h_sum == 0 or a_sum == 0:
+                raise ZeroDivisionError
+            if not (np.isfinite(h_sum) and np.isfinite(a_sum)):
+                raise ValueError("HITS values must normalize to finite numbers")
+            h /= h_sum
+            a /= a_sum
+        if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+            raise ValueError("HITS values must normalize to finite numbers")
     else:
         h /= np.max(np.abs(h))
-        a /= np.max(np.abs(a))
+        a_max = np.max(np.abs(a))
+        if a_max != 0:
+            a /= a_max
     hubs = dict(zip(nodelist, map(float, h)))
     authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities

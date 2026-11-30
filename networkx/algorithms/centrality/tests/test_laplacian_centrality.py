@@ -488,3 +488,194 @@ def test_laplacian_centrality_weight_none_ignores_none_key_attr():
             )
             for node in DG_plain:
                 assert actual_dg[node] == pytest.approx(expected_dg[node], abs=1e-7)
+
+
+def test_laplacian_centrality_small_directed_graphs():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        G1_loop = nx.DiGraph([(0, 0)])
+        assert nx.laplacian_centrality(G1_loop, normalized=False) == {0: 0.0}
+        with pytest.raises(ZeroDivisionError):
+            nx.laplacian_centrality(G1_loop, normalized=True)
+
+        G2_cycle = nx.DiGraph([(0, 1), (1, 0)])
+        assert nx.laplacian_centrality(G2_cycle, normalized=True) == pytest.approx(
+            {0: 1.0, 1: 1.0}, abs=1e-12
+        )
+        assert nx.laplacian_centrality(G2_cycle, normalized=False) == pytest.approx(
+            {0: 1.0, 1: 1.0}, abs=1e-12
+        )
+
+        G2_one = nx.DiGraph([(0, 1)])
+        res = nx.laplacian_centrality(G2_one, normalized=True)
+        assert all(np.isfinite(v) for v in res.values())
+
+
+def test_laplacian_centrality_multidigraph():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        MDG = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 2.0, "custom": 4.0}),
+                (0, 1, {"weight": 3.0}),
+                (0, 2, {"weight": 1.0, "custom": 2.0}),
+                (1, 2, {"weight": 2.5, "custom": 1.5}),
+                (2, 0, {"weight": 1.5, "custom": 3.0}),
+            ]
+        )
+        # directed_laplacian_matrix still rejects multigraphs
+        with pytest.raises(nx.NetworkXNotImplemented):
+            nx.directed_laplacian_matrix(MDG)
+
+        DG_w = nx.DiGraph(
+            [
+                (0, 1, {"weight": 5.0}),
+                (0, 2, {"weight": 1.0}),
+                (1, 2, {"weight": 2.5}),
+                (2, 0, {"weight": 1.5}),
+            ]
+        )
+        DG_c = nx.DiGraph(
+            [
+                (0, 1, {"custom": 5.0}),
+                (0, 2, {"custom": 2.0}),
+                (1, 2, {"custom": 1.5}),
+                (2, 0, {"custom": 3.0}),
+            ]
+        )
+        DG_u = nx.DiGraph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (0, 2, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 1.0}),
+            ]
+        )
+
+        for normalized in (True, False):
+            assert nx.laplacian_centrality(
+                MDG, normalized=normalized, weight="weight"
+            ) == pytest.approx(
+                nx.laplacian_centrality(DG_w, normalized=normalized, weight="weight"),
+                abs=1e-7,
+            )
+            assert nx.laplacian_centrality(
+                MDG, normalized=normalized, weight="custom"
+            ) == pytest.approx(
+                nx.laplacian_centrality(DG_c, normalized=normalized, weight="custom"),
+                abs=1e-7,
+            )
+            assert nx.laplacian_centrality(
+                MDG, normalized=normalized, weight=None
+            ) == pytest.approx(
+                nx.laplacian_centrality(DG_u, normalized=normalized, weight="weight"),
+                abs=1e-7,
+            )
+
+        # weight=None ignores None-keyed edge attributes on MultiDiGraph
+        MDG_none = nx.MultiDiGraph(
+            [
+                (0, 1, {None: 5}),
+                (0, 1, {None: "ignored"}),
+                (0, 2, {None: 0}),
+                (1, 2, {None: float("nan")}),
+                (2, 0, {None: 9}),
+            ]
+        )
+        assert nx.laplacian_centrality(MDG_none, weight=None) == pytest.approx(
+            nx.laplacian_centrality(DG_u, weight="weight"), abs=1e-7
+        )
+
+        # Narrow int8 parallel edges must not wrap (100 + 100 == 200)
+        MDG_i8 = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (0, 1, {"weight": np.int8(100)}),
+                (0, 2, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(100)}),
+                (2, 0, {"weight": np.int8(100)}),
+            ]
+        )
+        assert nx.laplacian_centrality(MDG_i8, weight="weight") == pytest.approx(
+            nx.laplacian_centrality(DG_u, weight="weight"), abs=1e-7
+        )
+
+        # Cancelling parallel edges (+2, -2) on MultiDiGraph fall back to pagerank cleanly
+        MDG_cancel = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (0, 1, {"weight": -2.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 1.0}),
+            ]
+        )
+        DG_cancel_ref = nx.DiGraph([(1, 2, {"weight": 1.0}), (2, 0, {"weight": 1.0})])
+        assert nx.laplacian_centrality(
+            MDG_cancel, nodelist=[0, 1, 2], weight="weight"
+        ) == pytest.approx(
+            nx.laplacian_centrality(DG_cancel_ref, nodelist=[0, 1, 2], weight="weight"),
+            abs=1e-7,
+        )
+
+        # Small MultiDiGraphs (N=1 self-loop, N=2 cycle)
+        MDG1 = nx.MultiDiGraph([(0, 0), (0, 0)])
+        assert nx.laplacian_centrality(MDG1, normalized=False) == {0: 0.0}
+        with pytest.raises(ZeroDivisionError):
+            nx.laplacian_centrality(MDG1, normalized=True)
+
+        MDG2 = nx.MultiDiGraph([(0, 1), (0, 1), (1, 0)])
+        assert nx.laplacian_centrality(MDG2, normalized=True) == pytest.approx(
+            {0: 1.0, 1: 1.0}, abs=1e-12
+        )
+
+
+def test_laplacian_centrality_directed_zero_weight_disconnected():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Dangling row created by weight=0
+        G_z1 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 0}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+            ]
+        )
+        G_z1_ref = nx.DiGraph([(1, 2, {"weight": 1}), (2, 0, {"weight": 1})])
+        for normalized in (True, False):
+            assert nx.laplacian_centrality(
+                G_z1, nodelist=[0, 1, 2], normalized=normalized
+            ) == pytest.approx(
+                nx.laplacian_centrality(
+                    G_z1_ref, nodelist=[0, 1, 2], normalized=normalized
+                ),
+                abs=1e-7,
+            )
+
+        # Sink component created by weight=0 (no dangling rows, breaks strong connectivity)
+        G_z2 = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 1, {"weight": 1}),
+                (2, 0, {"weight": 0}),
+            ]
+        )
+        G_z2_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 1, {"weight": 1}),
+            ]
+        )
+        for normalized in (True, False):
+            assert nx.laplacian_centrality(
+                G_z2, nodelist=[0, 1, 2], normalized=normalized
+            ) == pytest.approx(
+                nx.laplacian_centrality(
+                    G_z2_ref, nodelist=[0, 1, 2], normalized=normalized
+                ),
+                abs=1e-7,
+            )

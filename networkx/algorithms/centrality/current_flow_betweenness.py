@@ -5,6 +5,7 @@ from networkx.algorithms.centrality.flow_matrix import (
     CGInverseLaplacian,
     FullInverseLaplacian,
     SuperLUInverseLaplacian,
+    _check_weighted_connected,
     _edge_weight,
     _laplacian_matrix,
     flow_matrix_row,
@@ -113,6 +114,7 @@ def approximate_current_flow_betweenness_centrality(
 
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
 
     n = G.number_of_nodes()
 
@@ -249,6 +251,7 @@ def current_flow_betweenness_centrality(
     """
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
     N = G.number_of_nodes()
     if N < 3:
         return dict.fromkeys(G, 0.0)
@@ -354,6 +357,7 @@ def edge_current_flow_betweenness_centrality(
     """
     if not nx.is_connected(G):
         raise nx.NetworkXError("Graph not connected.")
+    _check_weighted_connected(G, weight)
     N = G.number_of_nodes()
     if N == 1:
         return {(u, v): 0.0 for u, v in G.edges()}

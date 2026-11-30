@@ -140,9 +140,13 @@ def laplacian_centrality(
         return dict.fromkeys(nodelist, 0.0)
 
     G_mat = G
-    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+    if (
+        not (G.is_directed() and G.is_multigraph())
+        and weight is None
+        and any(None in d for _, _, d in G.edges(data=True))
+    ):
         if G.is_multigraph():
-            G_mat = nx.MultiDiGraph() if G.is_directed() else nx.MultiGraph()
+            G_mat = nx.MultiGraph()
         else:
             G_mat = nx.DiGraph() if G.is_directed() else nx.Graph()
         G_mat.add_nodes_from(G)
@@ -154,11 +158,29 @@ def laplacian_centrality(
             for u, m in row_max.items()
             if m > 1e150 or (0 < m < 1e-150)
         }
-        if (
-            weight is not None
-            and not G.is_multigraph()
-            and (needs_directed_float_copy or row_shifts)
-        ):
+        if G.is_multigraph():
+            directed_graph = nx.DiGraph()
+            directed_graph.add_nodes_from(nodes)
+            for u, nbrs in G._adj.items():
+                shift = row_shifts.get(u)
+                for v, keydict in nbrs.items():
+                    if weight is None:
+                        total_w = float(len(keydict))
+                    elif shift is not None:
+                        total_w = sum(
+                            math.ldexp(float(d.get(weight, 1)), shift)
+                            for d in keydict.values()
+                        )
+                    else:
+                        total_w = sum(float(d.get(weight, 1)) for d in keydict.values())
+                    if not math.isfinite(total_w):
+                        raise nx.NetworkXError("Edge weights must be finite numbers.")
+                    if total_w != 0.0:
+                        directed_graph.add_edge(u, v, weight=total_w)
+            lap_matrix = nx.directed_laplacian_matrix(
+                directed_graph, nodes, "weight", walk_type, alpha
+            )
+        elif weight is not None and (needs_directed_float_copy or row_shifts):
             directed_graph = nx.DiGraph()
             directed_graph.add_nodes_from(nodes)
             directed_graph.add_weighted_edges_from(

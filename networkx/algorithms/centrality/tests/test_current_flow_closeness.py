@@ -140,6 +140,49 @@ class TestFlowClosenessCentrality:
         assert got_mg == pytest.approx(expected_mg, abs=1e-7)
         assert seen_weights == [None]
 
+    def test_cfc_zero_and_cancelling_weight_disconnected(self):
+        G_zero = nx.Graph([(0, 1, {"weight": 0}), (1, 2, {"weight": 1})])
+        G_zero_n2 = nx.Graph([(0, 1, {"weight": 0})])
+        MG_cancel = nx.MultiGraph(
+            [(0, 1, {"weight": 2}), (0, 1, {"weight": -2}), (1, 2, {"weight": 1})]
+        )
+
+        for G in (G_zero, G_zero_n2, MG_cancel):
+            for solver in ("full", "lu", "cg"):
+                with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+                    nx.current_flow_closeness_centrality(
+                        G, weight="weight", solver=solver
+                    )
+
+        # weight=None ignores zero-weight attributes and stays connected
+        assert nx.current_flow_closeness_centrality(
+            G_zero, weight=None
+        ) == pytest.approx(nx.current_flow_closeness_centrality(nx.path_graph(3)))
+
+        # Zero-weight edge with a positive-weight bypass stays connected
+        G_bypass = nx.Graph(
+            [
+                (0, 1, {"weight": 0}),
+                (0, 2, {"weight": 1}),
+                (2, 1, {"weight": 1}),
+            ]
+        )
+        G_ref = nx.Graph([(0, 2, {"weight": 1}), (2, 1, {"weight": 1})])
+        expected = nx.current_flow_closeness_centrality(G_ref, weight="weight")
+        for solver in ("full", "lu", "cg"):
+            got = nx.current_flow_closeness_centrality(
+                G_bypass, weight="weight", solver=solver
+            )
+            assert got == pytest.approx(expected, abs=1e-7)
+
+        # N == 1 graphs with weight="weight" still return {0: 1.0}
+        assert nx.current_flow_closeness_centrality(
+            nx.empty_graph(1), weight="weight"
+        ) == {0: 1.0}
+        assert nx.current_flow_closeness_centrality(
+            nx.Graph([(0, 0, {"weight": 0})]), weight="weight"
+        ) == {0: 1.0}
+
 
 class TestWeightedFlowClosenessCentrality:
     pass

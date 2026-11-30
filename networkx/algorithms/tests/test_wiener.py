@@ -189,3 +189,83 @@ def test_wiener_family_none_weight_disconnect():
 
     MDG = nx.MultiDiGraph([(0, 1, {"w": 1}), (1, 0, {"w": None})])
     assert nx.wiener_index(MDG, weight="w") == float("inf")
+
+
+def test_wiener_family_narrow_numpy_weights():
+    import warnings
+
+    import pytest
+
+    np = pytest.importorskip("numpy")
+
+    cases = [
+        (np.uint8, 10),
+        (np.uint8, 100),
+        (np.int8, 50),
+        (np.float16, 100),
+        (np.float16, 40000),
+        (np.float32, 1e20),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for dtype, val in cases:
+            G = nx.path_graph(4)
+            G_ref = nx.path_graph(4)
+            w = dtype(val)
+            w_ref = w.item()
+            for u, v in G.edges():
+                G[u][v]["weight"] = w
+                G_ref[u][v]["weight"] = w_ref
+
+            for fn in (
+                nx.wiener_index,
+                nx.schultz_index,
+                nx.gutman_index,
+                nx.hyper_wiener_index,
+            ):
+                expected = fn(G_ref, weight="weight")
+                got = fn(G, weight="weight")
+                assert type(got) in (int, float)
+                assert got == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+                # Callable weight returning narrow NumPy scalar
+                got_call = fn(G, weight=lambda u, v, d: d["weight"])
+                assert type(got_call) in (int, float)
+                assert got_call == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+            # Callable weight hiding an edge still returns inf
+            def hide_12(u, v, d):
+                return None if {u, v} == {1, 2} else d["weight"]
+
+            for fn in (
+                nx.wiener_index,
+                nx.schultz_index,
+                nx.gutman_index,
+                nx.hyper_wiener_index,
+            ):
+                assert fn(G, weight=hide_12) == float("inf")
+
+        # Directed and MultiGraph wiener_index with narrow NumPy weights
+        DG = nx.cycle_graph(4, create_using=nx.DiGraph)
+        DG_ref = nx.cycle_graph(4, create_using=nx.DiGraph)
+        for u, v in DG.edges():
+            DG[u][v]["weight"] = np.uint8(100)
+            DG_ref[u][v]["weight"] = 100
+        got_dg = nx.wiener_index(DG, weight="weight")
+        assert type(got_dg) is int
+        assert got_dg == nx.wiener_index(DG_ref, weight="weight")
+
+        MG = nx.MultiGraph(
+            [
+                (0, 1, {"weight": None}),
+                (0, 1, {"weight": np.uint8(100)}),
+                (0, 1, {"weight": np.uint8(200)}),
+                (1, 2, {"weight": np.uint8(100)}),
+                (2, 3, {"weight": np.uint8(100)}),
+            ]
+        )
+        got_mg = nx.wiener_index(MG, weight="weight")
+        assert type(got_mg) is float
+        assert got_mg == 1000.0

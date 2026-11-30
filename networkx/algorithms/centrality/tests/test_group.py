@@ -286,6 +286,118 @@ class TestGroupBetweennessCentrality:
         b = nx.group_betweenness_centrality(G, [1, 2, 3], normalized=False)
         assert b == pytest.approx(8 / 3)
 
+    def test_group_betweenness_weight_hidden_edges_disconnected(self):
+        # Directed cycle disconnected by callable weight returning None
+        G_di = nx.cycle_graph(4, create_using=nx.DiGraph)
+        G_di_removed = G_di.copy()
+        G_di_removed.remove_edge(0, 1)
+
+        def hide_01(u, v, d):
+            return None if (u, v) == (0, 1) else 1
+
+        for endpoints in (False, True):
+            for normalized in (False, True):
+                for group in ([2], [2, 3], [[0], [1], [2], [3]], [[0, 1], [2, 3]]):
+                    got = nx.group_betweenness_centrality(
+                        G_di,
+                        group,
+                        normalized=normalized,
+                        weight=hide_01,
+                        endpoints=endpoints,
+                    )
+                    expected = nx.group_betweenness_centrality(
+                        G_di_removed,
+                        group,
+                        normalized=normalized,
+                        endpoints=endpoints,
+                    )
+                    assert got == pytest.approx(expected)
+
+        # Singleton groups match regular betweenness_centrality
+        bc = nx.betweenness_centrality(G_di, normalized=False, weight=hide_01)
+        assert nx.group_betweenness_centrality(
+            G_di, [[n] for n in G_di], normalized=False, weight=hide_01
+        ) == pytest.approx([bc[n] for n in G_di])
+
+        # Directed cycle disconnected by None or NaN string weight attribute
+        for hidden_val in (None, float("nan")):
+            G_attr = nx.cycle_graph(4, create_using=nx.DiGraph)
+            G_attr[0][1]["w"] = hidden_val
+            assert nx.group_betweenness_centrality(
+                G_attr, [2], normalized=False, weight="w"
+            ) == pytest.approx(2.0)
+            assert nx.group_betweenness_centrality(
+                G_attr, [2, 3], normalized=False, weight="w"
+            ) == pytest.approx(1.0)
+
+        # Undirected path disconnected by None/NaN/callable weight
+        for hidden_val in (None, float("nan")):
+            G_u = nx.path_graph(4)
+            G_u[1][2]["w"] = hidden_val
+            assert nx.group_betweenness_centrality(
+                G_u, [1], normalized=False, weight="w"
+            ) == pytest.approx(0.0)
+            assert nx.group_betweenness_centrality(
+                G_u, [1, 2], normalized=False, weight="w"
+            ) == pytest.approx(0.0)
+
+        G_u_call = nx.path_graph(4)
+
+        def hide_12(u, v, d):
+            return None if {u, v} == {1, 2} else 1
+
+        assert nx.group_betweenness_centrality(
+            G_u_call, [1], normalized=False, weight=hide_12
+        ) == pytest.approx(0.0)
+
+        # MultiGraph and MultiDiGraph with all parallel cut edges hidden vs one active
+        MG_disc = nx.MultiGraph(
+            [
+                (0, 1, {"w": 1}),
+                (1, 2, {"w": None}),
+                (1, 2, {"w": float("nan")}),
+                (2, 3, {"w": 1}),
+            ]
+        )
+        assert nx.group_betweenness_centrality(
+            MG_disc, [1], normalized=False, weight="w"
+        ) == pytest.approx(0.0)
+
+        MG_conn = nx.MultiGraph(
+            [
+                (0, 1, {"w": 1}),
+                (1, 2, {"w": None}),
+                (1, 2, {"w": 1}),
+                (2, 3, {"w": 1}),
+            ]
+        )
+        assert nx.group_betweenness_centrality(
+            MG_conn, [1], normalized=False, weight="w"
+        ) == pytest.approx(2.0)
+
+        MDG_disc = nx.MultiDiGraph(
+            [
+                (0, 1, {"w": None}),
+                (0, 1, {"w": float("nan")}),
+                (1, 2, {"w": 1}),
+                (2, 3, {"w": 1}),
+                (3, 0, {"w": 1}),
+            ]
+        )
+        assert nx.group_betweenness_centrality(
+            MDG_disc, [2], normalized=False, weight="w"
+        ) == pytest.approx(2.0)
+
+        # Asymmetric callable weight on undirected Graph
+        G_asym = nx.cycle_graph(4)
+
+        def asym_w(u, v, d):
+            return 1 if (u, v) in {(1, 2), (2, 3), (3, 0)} else None
+
+        assert nx.group_betweenness_centrality(
+            G_asym, [2], normalized=False, weight=asym_w
+        ) == pytest.approx(1.0)
+
 
 def check_prominent(
     b_exp, g_exp, b, g, G, k, weight=None, normalized=True, endpoints=False
@@ -608,3 +720,64 @@ class TestGroupDegreeCentrality:
         assert nx.group_betweenness_centrality(
             G, [[1, 1], [1, 2, 1]], normalized=False
         ) == nx.group_betweenness_centrality(G, [[1], [1, 2]], normalized=False)
+
+
+def test_prominent_group_weight_hidden_edges_disconnected():
+    # Directed cycle disconnected by callable weight or None/NaN edge attribute
+    G_di = nx.cycle_graph(4, create_using=nx.DiGraph)
+    G_di_removed = G_di.copy()
+    G_di_removed.remove_edge(0, 1)
+
+    def hide_01(u, v, d):
+        return None if (u, v) == (0, 1) else 1
+
+    for k in (1, 2):
+        for endpoints in (False, True):
+            for normalized in (False, True):
+                for greedy in (False, True):
+                    b, g = nx.prominent_group(
+                        G_di,
+                        k,
+                        weight=hide_01,
+                        endpoints=endpoints,
+                        normalized=normalized,
+                        greedy=greedy,
+                    )
+                    b_exp, g_exp = nx.prominent_group(
+                        G_di_removed,
+                        k,
+                        endpoints=endpoints,
+                        normalized=normalized,
+                        greedy=greedy,
+                    )
+                    assert b == pytest.approx(b_exp)
+                    check_prominent(
+                        b_exp,
+                        g_exp,
+                        b,
+                        g,
+                        G_di,
+                        k,
+                        weight=hide_01,
+                        normalized=normalized,
+                        endpoints=endpoints,
+                    )
+
+    for hidden_val in (None, float("nan")):
+        G_attr = nx.cycle_graph(4, create_using=nx.DiGraph)
+        G_attr[0][1]["w"] = hidden_val
+        b, g = nx.prominent_group(G_attr, 1, weight="w", normalized=False)
+        assert b == pytest.approx(2.0)
+        assert nx.group_betweenness_centrality(
+            G_attr, g, weight="w", normalized=False
+        ) == pytest.approx(b)
+
+    # Undirected path disconnected by hidden edge weight
+    G_u = nx.path_graph(6)
+    G_u[0][1]["w"] = None
+    b_u, g_u = nx.prominent_group(G_u, 1, weight="w", normalized=False)
+    assert b_u == pytest.approx(4.0)
+    assert g_u == [3]
+    assert nx.group_betweenness_centrality(
+        G_u, g_u, weight="w", normalized=False
+    ) == pytest.approx(4.0)
