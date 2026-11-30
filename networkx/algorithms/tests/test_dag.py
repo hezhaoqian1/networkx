@@ -894,6 +894,24 @@ def test_colliders(edgelist, expected):
     assert colliders == expected
 
 
+def test_colliders_and_v_structures_selfloops():
+    D = nx.DiGraph([(0, 1), (1, 1), (2, 1)])
+    assert list(nx.dag.colliders(D)) == [(0, 1, 2)]
+    assert list(nx.dag.v_structures(D)) == [(0, 1, 2)]
+
+    for edges in ([(1, 1)], [(0, 1), (1, 1)]):
+        G_loop = nx.DiGraph(edges)
+        assert list(nx.dag.colliders(G_loop)) == []
+        assert list(nx.dag.v_structures(G_loop)) == []
+
+    MD = nx.MultiDiGraph([(0, 1), (0, 1), (1, 1), (2, 1)])
+    assert list(nx.dag.colliders(MD)) == [(0, 1, 2)]
+
+    # Non-self-loop cycles remain supported
+    D_cyc = nx.DiGraph([(0, 1), (1, 0), (2, 1)])
+    assert list(nx.dag.colliders(D_cyc)) == [(0, 1, 2)]
+
+
 def test_transitive_closure_reflexive_int_and_bool_like():
     from decimal import Decimal
 

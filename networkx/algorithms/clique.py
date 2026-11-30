@@ -10,6 +10,7 @@ see the `Wikipedia article on the clique problem <clique_wiki_>`_.
 
 from collections import Counter, defaultdict, deque
 from itertools import chain, combinations, islice
+from numbers import Integral
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -520,6 +521,7 @@ def make_clique_bipartite(G, fpos=None, create_using=None, name=None):
     return B
 
 
+@not_implemented_for("directed")
 @nx._dispatchable
 def node_clique_number(G, nodes=None, cliques=None, separate_nodes=False):
     """Returns the size of the largest maximal clique containing each given node.
@@ -558,7 +560,11 @@ def node_clique_number(G, nodes=None, cliques=None, separate_nodes=False):
         if nodes is not None:
             # Use ego_graph to decrease size of graph
             # check for single node
-            if nodes in G:
+            if nodes in G or isinstance(nodes, str | bytes):
+                return max(len(c) for c in find_cliques(nx.ego_graph(G, nodes)))
+            try:
+                nodes = iter(nodes)
+            except TypeError:
                 return max(len(c) for c in find_cliques(nx.ego_graph(G, nodes)))
             # handle multiple nodes
             return {
@@ -568,11 +574,16 @@ def node_clique_number(G, nodes=None, cliques=None, separate_nodes=False):
         # nodes is None--find all cliques
         cliques = list(find_cliques(G))
 
-    # single node requested
-    if nodes in G:
-        return max(len(c) for c in cliques if nodes in c)
+    if nodes is not None:
+        # single node requested
+        if nodes in G or isinstance(nodes, str | bytes):
+            return max((len(c) for c in cliques if nodes in c), default=0)
+        try:
+            nodes = iter(nodes)
+        except TypeError:
+            return max((len(c) for c in cliques if nodes in c), default=0)
 
-    # multiple nodes requested
+    # multiple nodes (or all nodes) requested
     # preprocess all nodes (faster than one at a time for even 2 nodes)
     size_for_n = defaultdict(int)
     for c in cliques:
@@ -585,6 +596,7 @@ def node_clique_number(G, nodes=None, cliques=None, separate_nodes=False):
     return {n: size_for_n[n] for n in nodes}
 
 
+@not_implemented_for("directed")
 def number_of_cliques(G, nodes=None, cliques=None):
     """Return the number of maximal cliques each node is part of.
 
@@ -699,14 +711,16 @@ class MaxWeightClique:
         if weight is None:
             self.node_weights = {v: 1 for v in G.nodes()}
         else:
+            self.node_weights = {}
             for v in G.nodes():
                 if weight not in G.nodes[v]:
                     errmsg = f"Node {v!r} does not have the requested weight field."
                     raise KeyError(errmsg)
-                if not isinstance(G.nodes[v][weight], int):
+                val = G.nodes[v][weight]
+                if not isinstance(val, Integral):
                     errmsg = f"The {weight!r} field of node {v!r} is not an integer."
                     raise ValueError(errmsg)
-            self.node_weights = {v: G.nodes[v][weight] for v in G.nodes()}
+                self.node_weights[v] = int(val)
 
     def update_incumbent_if_improved(self, C, C_weight):
         """Update the incumbent if the node set C has greater weight.

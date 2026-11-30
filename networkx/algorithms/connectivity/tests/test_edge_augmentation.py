@@ -659,3 +659,78 @@ def test_greedy_k_edge_augmentation_deterministic_tie_breaking():
     assert list(greedy_k_edge_augmentation(G_nc, k=1, avail=avail_rev, seed=0)) == [
         (0, "b")
     ]
+
+
+def test_avail_dict_of_dicts():
+    G = nx.path_graph(4)
+    avail_cost = {
+        (0, 3): {"cost": 10},
+        (0, 2): {"cost": 2},
+        (1, 3): {"cost": 2},
+    }
+    assert sorted(k_edge_augmentation(G, 2, avail=avail_cost, weight="cost")) == [
+        (0, 2),
+        (1, 3),
+    ]
+
+    avail_default = {
+        (0, 3): {"weight": 10},
+        (0, 2): {"weight": 2},
+        (1, 3): {"weight": 2},
+    }
+    assert sorted(k_edge_augmentation(G, 2, avail=avail_default)) == [(0, 2), (1, 3)]
+
+    G_disc = nx.Graph([(0, 1), (2, 3)])
+    avail_k1 = {(0, 2): {"cost": 5}, (1, 3): {"cost": 1}}
+    assert list(k_edge_augmentation(G_disc, 1, avail=avail_k1, weight="cost")) == [
+        (1, 3)
+    ]
+
+    # Partial and k=3 paths with dict-of-dicts avail
+    G_part = nx.path_graph([1, 2, 3, 4])
+    G_part.add_node(5)
+    avail_part = {(1, 4): {"cost": 1}, (1, 5): {"cost": 1}}
+    assert sorted(
+        k_edge_augmentation(G_part, 2, avail=avail_part, weight="cost", partial=True)
+    ) == [(1, 4), (1, 5)]
+
+
+def test_avail_numpy_scalar_weights():
+    np = pytest.importorskip("numpy")
+
+    G = nx.path_graph(4)
+    for scalar in (np.float64, np.float32, np.float16, np.int64, np.uint8, np.int8):
+        avail_tuples = [
+            (0, 3, scalar(10)),
+            (0, 2, scalar(3)),
+            (1, 3, scalar(3)),
+        ]
+        assert sorted(k_edge_augmentation(G, 2, avail=avail_tuples)) == [
+            (0, 2),
+            (1, 3),
+        ]
+        avail_dict = {
+            (0, 3): {"cost": scalar(10)},
+            (0, 2): {"cost": scalar(3)},
+            (1, 3): {"cost": scalar(3)},
+        }
+        assert sorted(k_edge_augmentation(G, 2, avail=avail_dict, weight="cost")) == [
+            (0, 2),
+            (1, 3),
+        ]
+
+    # Narrow unsigned/signed edge weights unwrap cleanly (no negation overflow)
+    avail_u8 = [(0, 3, np.uint8(250)), (0, 2, np.uint8(200)), (1, 3, np.uint8(200))]
+    avail_uv, avail_w = _unpack_available_edges(avail_u8, G=G)
+    assert avail_uv == [(0, 3), (0, 2), (1, 3)]
+    assert avail_w == [250, 200, 200]
+    assert all(type(w) is int for w in avail_w)
+    assert sorted(k_edge_augmentation(G, 2, avail=avail_u8)) == [(0, 3)]
+
+    for nan_val in (np.nan, np.float32("nan"), np.float16("nan")):
+        with pytest.raises(ValueError, match="NaN"):
+            _unpack_available_edges([(0, 2, nan_val)], G=G)
+        with pytest.raises(ValueError, match="NaN"):
+            list(k_edge_augmentation(G, 2, avail=[(0, 2, nan_val)]))
+        with pytest.raises(ValueError, match="NaN"):
+            _unpack_available_edges({(0, 2): {"w": nan_val}}, weight="w", G=G)

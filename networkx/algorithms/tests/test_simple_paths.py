@@ -926,3 +926,124 @@ def test_bidirectional_dijkstra_ignore():
     pytest.raises(
         nx.NetworkXNoPath, _bidirectional_dijkstra, G, 1, 2, ignore_nodes=[1, 2]
     )
+
+
+def test_shortest_simple_paths_narrow_numpy_weights():
+    np = pytest.importorskip("numpy")
+
+    # uint8 wrap-around: 200+200 wraps to 144 < 150+50=200 without unwrapping
+    G_u8 = nx.Graph(
+        [
+            (0, 1, {"w": np.uint8(200)}),
+            (1, 3, {"w": np.uint8(200)}),
+            (0, 2, {"w": np.uint8(150)}),
+            (2, 3, {"w": np.uint8(50)}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_u8, 0, 3, weight="w")) == [
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+    assert list(
+        nx.shortest_simple_paths(G_u8, 0, 3, weight=lambda u, v, d: d["w"])
+    ) == [[0, 2, 3], [0, 1, 3]]
+    assert _bidirectional_dijkstra(G_u8, 0, 3, weight="w") == (200, [0, 2, 3])
+
+    # Multi-hop uint8 root exercises length_func(root)
+    G_u8_root = nx.DiGraph(
+        [
+            (0, 1, {"w": np.uint8(200)}),
+            (1, 2, {"w": np.uint8(200)}),
+            (2, 4, {"w": np.uint8(10)}),
+            (2, 3, {"w": np.uint8(20)}),
+            (3, 4, {"w": np.uint8(20)}),
+            (0, 5, {"w": np.uint8(210)}),
+            (5, 4, {"w": np.uint8(210)}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_u8_root, 0, 4, weight="w")) == [
+        [0, 1, 2, 4],
+        [0, 5, 4],
+        [0, 1, 2, 3, 4],
+    ]
+
+    # int8 wrap-around: 100+100 wraps to -56
+    G_i8 = nx.Graph(
+        [
+            (0, 1, {"w": np.int8(100)}),
+            (1, 3, {"w": np.int8(100)}),
+            (0, 2, {"w": np.int8(60)}),
+            (2, 3, {"w": np.int8(60)}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_i8, 0, 3, weight="w")) == [
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+
+    # float16 and float32 overflow to inf
+    G_f16 = nx.Graph(
+        [
+            (0, 1, {"w": np.float16(40000)}),
+            (1, 3, {"w": np.float16(40000)}),
+            (0, 2, {"w": np.float16(35000)}),
+            (2, 3, {"w": np.float16(35000)}),
+            (0, 4, {"w": np.float16(10000)}),
+            (4, 3, {"w": np.float16(10000)}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_f16, 0, 3, weight="w")) == [
+        [0, 4, 3],
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+
+    G_f32 = nx.Graph(
+        [
+            (0, 1, {"w": np.float32(3e38)}),
+            (1, 3, {"w": np.float32(3e38)}),
+            (0, 2, {"w": np.float32(2e38)}),
+            (2, 3, {"w": np.float32(2e38)}),
+            (0, 4, {"w": np.float32(1e38)}),
+            (4, 3, {"w": np.float32(1e38)}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_f32, 0, 3, weight="w")) == [
+        [0, 4, 3],
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+
+
+@pytest.mark.parametrize("nan_val", [float("nan")])
+def test_shortest_simple_paths_nan_and_decimal_nan(nan_val):
+    from decimal import Decimal
+
+    G_nan = nx.Graph([(0, 1, {"w": nan_val}), (0, 2, {"w": 1.0}), (2, 1, {"w": 1.0})])
+    assert list(nx.shortest_simple_paths(G_nan, 0, 1, weight="w")) == [[0, 2, 1]]
+    assert list(
+        nx.shortest_simple_paths(G_nan, 0, 1, weight=lambda u, v, d: d["w"])
+    ) == [[0, 2, 1]]
+    assert _bidirectional_dijkstra(G_nan, 0, 1, weight="w") == (2.0, [0, 2, 1])
+
+    G_nan_only = nx.Graph([(0, 1, {"w": nan_val})])
+    with pytest.raises(nx.NetworkXNoPath):
+        list(nx.shortest_simple_paths(G_nan_only, 0, 1, weight="w"))
+
+    for d_nan in (Decimal("NaN"), Decimal("sNaN")):
+        G_dec = nx.Graph(
+            [
+                (0, 1, {"w": d_nan}),
+                (0, 2, {"w": Decimal(1)}),
+                (2, 1, {"w": Decimal(1)}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_dec, 0, 1, weight="w")) == [[0, 2, 1]]
+        assert _bidirectional_dijkstra(G_dec, 0, 1, weight="w") == (
+            Decimal(2),
+            [0, 2, 1],
+        )
+
+        G_dec_only = nx.Graph([(0, 1, {"w": d_nan})])
+        with pytest.raises(nx.NetworkXNoPath):
+            list(nx.shortest_simple_paths(G_dec_only, 0, 1, weight="w"))

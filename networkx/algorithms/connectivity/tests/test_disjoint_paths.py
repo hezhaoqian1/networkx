@@ -376,3 +376,85 @@ def test_edge_disjoint_paths_hub_order_multigraph_and_circulation():
         nx.edge_disjoint_paths(G_circ, "s", "t", flow_func=lambda *a, **kw: R)
     )
     assert circ_paths == [["s", "b", "t"]]
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+def test_disjoint_paths_fractional_nan_and_inf_cutoff(flow_func):
+    from decimal import Decimal
+    from fractions import Fraction
+
+    K5 = nx.complete_graph(5)
+
+    for nan_or_neg_inf in (
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        float("-inf"),
+        Decimal("-Infinity"),
+    ):
+        assert (
+            list(
+                nx.edge_disjoint_paths(
+                    K5, 0, 4, flow_func=flow_func, cutoff=nan_or_neg_inf
+                )
+            )
+            == []
+        )
+        assert (
+            list(
+                nx.node_disjoint_paths(
+                    K5, 0, 4, flow_func=flow_func, cutoff=nan_or_neg_inf
+                )
+            )
+            == []
+        )
+
+    for cutoff in (1.5, 2.0, Decimal("1.5"), Fraction(3, 2)):
+        ep = list(nx.edge_disjoint_paths(K5, 0, 4, flow_func=flow_func, cutoff=cutoff))
+        assert len(ep) == 2
+        assert are_edge_disjoint_paths(K5, ep)
+
+        np_paths = list(
+            nx.node_disjoint_paths(K5, 0, 4, flow_func=flow_func, cutoff=cutoff)
+        )
+        assert len(np_paths) == 2
+        assert are_node_disjoint_paths(K5, np_paths)
+
+    for pos_inf in (float("inf"), Decimal("Infinity")):
+        ep = list(nx.edge_disjoint_paths(K5, 0, 4, flow_func=flow_func, cutoff=pos_inf))
+        assert len(ep) == 4
+        assert are_edge_disjoint_paths(K5, ep)
+
+        np_paths = list(
+            nx.node_disjoint_paths(K5, 0, 4, flow_func=flow_func, cutoff=pos_inf)
+        )
+        assert len(np_paths) == 4
+        assert are_node_disjoint_paths(K5, np_paths)
+
+
+def test_disjoint_paths_numpy_float16_cutoff_no_warning():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    MG70 = nx.MultiGraph([(0, 1)] * 70000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        ep = list(nx.edge_disjoint_paths(MG70, 0, 1, cutoff=np.float16(1.5)))
+        ep_nan = list(nx.edge_disjoint_paths(MG70, 0, 1, cutoff=np.float16("nan")))
+    assert ep == [[0, 1], [0, 1]]
+    assert ep_nan == []
+
+    K5 = nx.complete_graph(5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert len(list(nx.edge_disjoint_paths(K5, 0, 4, cutoff=np.float16(1.5)))) == 2
+        assert list(nx.edge_disjoint_paths(K5, 0, 4, cutoff=np.float16("nan"))) == []
+        assert (
+            len(list(nx.edge_disjoint_paths(K5, 0, 4, cutoff=np.float16("inf")))) == 4
+        )
+        assert len(list(nx.node_disjoint_paths(K5, 0, 4, cutoff=np.float16(1.5)))) == 2
+        assert list(nx.node_disjoint_paths(K5, 0, 4, cutoff=np.float16("nan"))) == []
+        assert (
+            len(list(nx.node_disjoint_paths(K5, 0, 4, cutoff=np.float16("inf")))) == 4
+        )

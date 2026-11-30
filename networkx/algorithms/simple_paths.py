@@ -2,7 +2,10 @@ from heapq import heappop, heappush
 from itertools import count
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _weight_function
+from networkx.algorithms.shortest_paths.weighted import (
+    _unwrap_check_cost,
+    _weight_function,
+)
 from networkx.utils import not_implemented_for, pairwise
 
 __all__ = [
@@ -527,7 +530,8 @@ def shortest_simple_paths(G, source, target, weight=None):
 
         def length_func(path):
             return sum(
-                wt(u, v, G.get_edge_data(u, v)) for (u, v) in zip(path, path[1:])
+                _unwrap_check_cost(wt(u, v, G.get_edge_data(u, v)))
+                for (u, v) in zip(path, path[1:])
             )
 
         shortest_path_func = _bidirectional_dijkstra
@@ -944,6 +948,7 @@ def _bidirectional_dijkstra(
                 minweight = wt(v, w, G.get_edge_data(v, w))
             else:  # back, must remember to change v,w->w,v
                 minweight = wt(w, v, G.get_edge_data(w, v))
+            minweight = _unwrap_check_cost(minweight)
             if minweight is None:
                 continue
             vwLength = dists[dir][v] + minweight

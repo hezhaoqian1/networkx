@@ -1,6 +1,8 @@
 """Flow based node and edge disjoint paths."""
 
+import math
 from collections import OrderedDict
+from decimal import Decimal
 from itertools import filterfalse as _filterfalse
 
 import networkx as nx
@@ -18,6 +20,20 @@ from .utils import build_auxiliary_edge_connectivity, build_auxiliary_node_conne
 
 __all__ = ["edge_disjoint_paths", "node_disjoint_paths"]
 default_flow_func = edmonds_karp
+
+
+def _normalize_cutoff(cutoff):
+    """Unwrap scalar-like cutoffs; map NaN or non-positive values to 0."""
+    item = getattr(cutoff, "item", None)
+    if callable(item):
+        cutoff = item()
+    if (
+        (isinstance(cutoff, Decimal) and cutoff.is_nan())
+        or cutoff != cutoff
+        or cutoff <= 0
+    ):
+        return 0
+    return cutoff
 
 
 @nx._dispatchable(
@@ -168,8 +184,10 @@ def edge_disjoint_paths(
     else:
         H = auxiliary
 
-    if cutoff is not None and cutoff <= 0:
-        return
+    if cutoff is not None:
+        cutoff = _normalize_cutoff(cutoff)
+        if cutoff == 0:
+            return
 
     # Maximum possible edge disjoint paths
     possible = min(
@@ -178,10 +196,10 @@ def edge_disjoint_paths(
     if not possible:
         raise nx.NetworkXNoPath
 
-    if cutoff is None:
+    if cutoff is None or cutoff >= possible:
         cutoff = possible
     else:
-        cutoff = min(cutoff, possible)
+        cutoff = math.ceil(cutoff)
 
     # Compute maximum flow between source and target. Flow functions in
     # NetworkX return a residual network.
@@ -391,18 +409,20 @@ def node_disjoint_paths(
     if mapping is None:
         raise nx.NetworkXError("Invalid auxiliary digraph.")
 
-    if cutoff is not None and cutoff <= 0:
-        return
+    if cutoff is not None:
+        cutoff = _normalize_cutoff(cutoff)
+        if cutoff == 0:
+            return
 
     # Maximum possible edge disjoint paths
     possible = min(H.out_degree(f"{mapping[s]}B"), H.in_degree(f"{mapping[t]}A"))
     if not possible:
         raise nx.NetworkXNoPath
 
-    if cutoff is None:
+    if cutoff is None or cutoff >= possible:
         cutoff = possible
     else:
-        cutoff = min(cutoff, possible)
+        cutoff = math.ceil(cutoff)
 
     kwargs = {
         "flow_func": flow_func,

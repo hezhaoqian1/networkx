@@ -307,3 +307,71 @@ def test_number_of_cliques_string_and_bytes_nodes():
     assert nx.number_of_cliques(B, nodes=b"a") == 1
     assert nx.number_of_cliques(B, nodes=b"ab") == 0
     assert nx.number_of_cliques(B, nodes=[b"a", b"ab"]) == {b"a": 1, b"ab": 0}
+
+
+@pytest.mark.parametrize("graph_type", [nx.DiGraph, nx.MultiDiGraph])
+def test_node_clique_number_and_number_of_cliques_directed(graph_type):
+    DG = graph_type([(0, 1)])
+    msg = "not implemented for directed"
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.node_clique_number(DG)
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.node_clique_number(DG, cliques=[[0, 1]])
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.node_clique_number(DG, nodes=[])
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.number_of_cliques(DG)
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.number_of_cliques(DG, cliques=[[0, 1]])
+    with pytest.raises(nx.NetworkXNotImplemented, match=msg):
+        nx.number_of_cliques(DG, nodes=[])
+
+
+def test_node_clique_number_string_bytes_and_missing_nodes():
+    H = nx.Graph([("a", "b"), ("b", "c")])
+    hcl = list(nx.find_cliques(H))
+    assert nx.node_clique_number(H, nodes="a") == 2
+    assert nx.node_clique_number(H, nodes="a", cliques=hcl) == 2
+    with pytest.raises(nx.NodeNotFound):
+        nx.node_clique_number(H, nodes="ab")
+    with pytest.raises(nx.NodeNotFound):
+        nx.node_clique_number(H, nodes="")
+    assert nx.node_clique_number(H, nodes="ab", cliques=hcl) == 0
+    assert nx.node_clique_number(H, nodes="", cliques=hcl) == 0
+    assert nx.node_clique_number(H, nodes=["a", "ab"], cliques=hcl) == {
+        "a": 2,
+        "ab": 0,
+    }
+
+    # bytes iterates to ints (ord('a')=97, ord('b')=98); must not match int nodes
+    G_int = nx.Graph([(97, 98), (98, 99)])
+    icl = list(nx.find_cliques(G_int))
+    with pytest.raises(nx.NodeNotFound):
+        nx.node_clique_number(G_int, nodes=b"ab")
+    assert nx.node_clique_number(G_int, nodes=b"ab", cliques=icl) == 0
+    with pytest.raises(nx.NodeNotFound):
+        nx.node_clique_number(G_int, nodes=999)
+    assert nx.node_clique_number(G_int, nodes=999, cliques=icl) == 0
+
+    B = nx.Graph([(b"a", b"b"), (b"b", b"c")])
+    bcl = list(nx.find_cliques(B))
+    assert nx.node_clique_number(B, nodes=b"a") == 2
+    assert nx.node_clique_number(B, nodes=b"a", cliques=bcl) == 2
+    with pytest.raises(nx.NodeNotFound):
+        nx.node_clique_number(B, nodes=b"ab")
+    assert nx.node_clique_number(B, nodes=b"ab", cliques=bcl) == 0
+
+    # Iterables and tuple nodes still work cleanly
+    assert nx.node_clique_number(G_int, nodes=(v for v in [97, 98])) == {97: 2, 98: 2}
+    assert nx.node_clique_number(G_int, nodes=(v for v in [97, 98]), cliques=icl) == {
+        97: 2,
+        98: 2,
+    }
+    G_grid = nx.grid_2d_graph(2, 2)
+    gcl = list(nx.find_cliques(G_grid))
+    assert nx.node_clique_number(G_grid, nodes=(0, 0)) == 2
+    assert nx.node_clique_number(G_grid, nodes=(0, 0), cliques=gcl) == 2
+    assert nx.node_clique_number(G_grid, nodes=[(0, 0), (1, 1)], cliques=gcl) == {
+        (0, 0): 2,
+        (1, 1): 2,
+    }

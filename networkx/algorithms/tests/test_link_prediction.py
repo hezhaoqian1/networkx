@@ -218,6 +218,28 @@ class TestCommonNeighborCentrality:
             self.func(G, [(0, 99)])
         assert list(self.func(G, [])) == []
 
+    def test_decimal_and_fraction_alpha_disconnected(self):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        G_disc = nx.Graph([(0, 1), (2, 3)])
+        res_dec = list(self.func(G_disc, [(0, 2)], alpha=Decimal("0.8")))
+        assert res_dec == [(0, 2, Decimal("0.0"))]
+        assert isinstance(res_dec[0][2], Decimal)
+
+        res_all = list(self.func(G_disc, alpha=Decimal("0.8")))
+        assert len(res_all) == 4
+        assert all(score == Decimal("0.0") for _, _, score in res_all)
+
+        G_conn = nx.path_graph(3)
+        res_conn = list(self.func(G_conn, [(0, 2)], alpha=Decimal("0.5")))
+        assert res_conn == [(0, 2, Decimal("1.25"))]
+        assert isinstance(res_conn[0][2], Decimal)
+
+        res_frac = list(self.func(G_disc, [(0, 2)], alpha=Fraction(4, 5)))
+        assert res_frac == [(0, 2, Fraction(0, 1))]
+        assert isinstance(res_frac[0][2], Fraction)
+
 
 class TestPreferentialAttachment:
     @classmethod

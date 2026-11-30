@@ -1,6 +1,7 @@
 """Unit tests for the :mod:`networkx.algorithms.structuralholes` module."""
 
 import math
+import warnings
 from decimal import Decimal
 from fractions import Fraction
 
@@ -475,3 +476,289 @@ def test_effective_size_distant_selfloop_local_check(monkeypatch):
     monkeypatch.setattr(nx, "number_of_selfloops", _forbid_global_scan)
     assert nx.effective_size(G, nodes=[4]) == {4: pytest.approx(expected[4])}
     assert nx.effective_size(G, nodes=list(G)) == pytest.approx(expected)
+
+
+def test_negative_mixed_zero_and_cancelling_weights_parity():
+    pytest.importorskip("scipy")
+
+    graphs = [
+        # All-negative triangle (undirected and directed)
+        nx.Graph([(0, 1, {"w": -2}), (1, 2, {"w": -1}), (0, 2, {"w": -3})]),
+        nx.DiGraph([(0, 1, {"w": -2}), (1, 2, {"w": -1}), (2, 0, {"w": -3})]),
+        # Mixed-sign triangle (undirected and directed)
+        nx.Graph([(0, 1, {"w": -1}), (1, 2, {"w": 2}), (0, 2, {"w": 3})]),
+        nx.DiGraph([(0, 1, {"w": -1}), (1, 2, {"w": 2}), (0, 2, {"w": 3})]),
+        # Negative + zero-weight neighbor (row max must include structural 0)
+        nx.Graph([(0, 1, {"w": -2}), (0, 2, {"w": 0}), (1, 2, {"w": -1})]),
+        # Zero-weight edge in triangle
+        nx.Graph([(0, 1, {"w": 0}), (0, 2, {"w": 1}), (1, 2, {"w": 1})]),
+        # All-zero weights (non-isolated nodes must not become NaN)
+        nx.Graph([(0, 1, {"w": 0}), (1, 2, {"w": 0})]),
+        # Cancelling parallel MultiGraph edges
+        nx.MultiGraph(
+            [
+                (0, 1, {"w": 1}),
+                (0, 1, {"w": -1}),
+                (0, 2, {"w": 1}),
+                (1, 2, {"w": 1}),
+            ]
+        ),
+        # Cancelling opposing DiGraph edges
+        nx.DiGraph(
+            [
+                (0, 1, {"w": 1}),
+                (1, 0, {"w": -1}),
+                (0, 2, {"w": 1}),
+                (1, 2, {"w": 1}),
+            ]
+        ),
+        # Zero-weight self-loop with positive neighbor
+        nx.Graph([(0, 0, {"w": 0}), (0, 1, {"w": 1})]),
+    ]
+
+    for G in graphs:
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        es_sp = nx.effective_size(G, weight="w")
+        assert es_sp == pytest.approx(es_py)
+
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        c_sp = nx.constraint(G, weight="w")
+        assert c_sp == pytest.approx(c_py)
+
+
+def test_nan_and_inf_weights_scipy_parity():
+    pytest.importorskip("scipy")
+
+    def assert_dict_parity(sp_res, py_res):
+        assert sp_res.keys() == py_res.keys()
+        for k in py_res:
+            if math.isnan(py_res[k]):
+                assert math.isnan(sp_res[k])
+            else:
+                assert sp_res[k] == pytest.approx(py_res[k])
+
+    G_single = nx.Graph([(0, 1, {"w": float("nan")})])
+    es_single_sp = nx.effective_size(G_single, weight="w")
+    assert all(math.isnan(v) for v in es_single_sp.values())
+    assert_dict_parity(
+        es_single_sp, nx.effective_size(G_single, nodes=list(G_single), weight="w")
+    )
+
+    G_mixed = nx.Graph(
+        [
+            (0, 1, {"w": 1.0}),
+            (0, 2, {"w": float("nan")}),
+            (1, 2, {"w": 1.0}),
+        ]
+    )
+    es_mixed_sp = nx.effective_size(G_mixed, weight="w")
+    assert all(math.isnan(v) for v in es_mixed_sp.values())
+    assert_dict_parity(
+        es_mixed_sp, nx.effective_size(G_mixed, nodes=list(G_mixed), weight="w")
+    )
+
+    # Order-independent NaN propagation across distance-1 and distance-2 nodes
+    G_path4 = nx.Graph(
+        [(3, 1, {"w": 1.0}), (1, 0, {"w": 1.0}), (0, 2, {"w": float("nan")})]
+    )
+    G_path4_swapped = nx.Graph(
+        [(3, 2, {"w": 1.0}), (2, 0, {"w": 1.0}), (0, 1, {"w": float("nan")})]
+    )
+    for G in (G_path4, G_path4_swapped):
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        es_sp = nx.effective_size(G, weight="w")
+        assert_dict_parity(es_sp, es_py)
+        assert es_sp[3] == pytest.approx(1.0)
+        assert all(math.isnan(es_sp[n]) for n in (0, 1, 2))
+
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        c_sp = nx.constraint(G, weight="w")
+        assert_dict_parity(c_sp, c_py)
+        assert c_sp[3] == pytest.approx(1.0)
+        assert all(math.isnan(c_sp[n]) for n in (0, 1, 2))
+
+    # Infinite weights must not leak NaN from non-neighbors or emit warnings
+    G_inf = nx.Graph(
+        [
+            (0, 1, {"w": 1.0}),
+            (0, 2, {"w": float("inf")}),
+            (0, 3, {"w": float("inf")}),
+        ]
+    )
+    es_inf_py = nx.effective_size(G_inf, nodes=list(G_inf), weight="w")
+    es_inf_sp = nx.effective_size(G_inf, weight="w")
+    assert_dict_parity(es_inf_sp, es_inf_py)
+    assert es_inf_sp[1] == pytest.approx(1.0)
+
+    c_inf_py = nx.constraint(G_inf, nodes=list(G_inf), weight="w")
+    c_inf_sp = nx.constraint(G_inf, weight="w")
+    assert_dict_parity(c_inf_sp, c_inf_py)
+    assert c_inf_sp[1] == pytest.approx(1.0)
+
+    # Mixed +inf/-inf weights must not emit RuntimeWarning during row sums or
+    # effective_size accumulation across any graph class
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            G1 = graph_cls(
+                [
+                    (0, 1, {"w": float("inf")}),
+                    (0, 2, {"w": float("-inf")}),
+                    (0, 3, {"w": 1.0}),
+                ]
+            )
+            es1_py = nx.effective_size(G1, nodes=list(G1), weight="w")
+            es1_sp = nx.effective_size(G1, weight="w")
+            assert_dict_parity(es1_sp, es1_py)
+            assert es1_sp[3] == pytest.approx(1.0)
+            assert all(math.isnan(es1_sp[n]) for n in (0, 1, 2))
+
+            c1_py = nx.constraint(G1, nodes=list(G1), weight="w")
+            c1_sp = nx.constraint(G1, weight="w")
+            assert_dict_parity(c1_sp, c1_py)
+            assert all(math.isnan(c1_sp[n]) for n in (0, 1, 2, 3))
+
+        G2 = nx.Graph(
+            [
+                (2, 0, {"w": 1.0}),
+                (2, 1, {"w": 1.0}),
+                (2, 3, {"w": -1.0}),
+                (2, 4, {"w": 1.0}),
+                (0, 1, {"w": float("-inf")}),
+                (0, 5, {"w": 1.0}),
+                (4, 3, {"w": float("-inf")}),
+                (4, 6, {"w": 1.0}),
+            ]
+        )
+        es2_py = nx.effective_size(G2, nodes=list(G2), weight="w")
+        es2_sp = nx.effective_size(G2, weight="w")
+        assert_dict_parity(es2_sp, es2_py)
+        assert es2_sp[5] == pytest.approx(1.0)
+        assert es2_sp[6] == pytest.approx(1.0)
+        assert all(math.isnan(es2_sp[n]) for n in (0, 1, 2, 3, 4))
+
+
+def _assert_structuralholes_parity(sp_res, py_res):
+    assert sp_res.keys() == py_res.keys()
+    for k, py_val in py_res.items():
+        sp_val = sp_res[k]
+        if math.isnan(py_val):
+            assert math.isnan(sp_val)
+        elif math.isinf(py_val):
+            assert sp_val == py_val
+        else:
+            assert sp_val == pytest.approx(py_val)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_overflow_normalize_csr_rows_divide_no_warnings_parity(graph_cls):
+    pytest.importorskip("scipy")
+    G = graph_cls([(0, 1, {"w": -1e140}), (0, 2, {"w": -1e-200})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        es_sp = nx.effective_size(G, weight="w")
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert es_sp == {
+            0: pytest.approx(2.0),
+            1: pytest.approx(1.0),
+            2: pytest.approx(1.0),
+        }
+
+        c_sp = nx.constraint(G, weight="w")
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert c_sp == {
+            0: pytest.approx(1.0),
+            1: pytest.approx(1.0),
+            2: pytest.approx(1.0),
+        }
+
+
+@pytest.mark.parametrize("graph_cls", (nx.DiGraph, nx.MultiDiGraph))
+def test_overflow_row_sum_reduceat_no_warnings_parity(graph_cls):
+    pytest.importorskip("scipy")
+    G = graph_cls(
+        [
+            (0, 1, {"w": 1e308}),
+            (0, 2, {"w": 1e308}),
+            (0, 3, {"w": 1e308}),
+            (0, 4, {"w": float("nan")}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        es_sp = nx.effective_size(G, weight="w")
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert all(math.isnan(v) for v in es_sp.values())
+
+        c_sp = nx.constraint(G, weight="w")
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert all(math.isnan(v) for v in c_sp.values())
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_overflow_effective_size_add_no_warnings_parity(graph_cls):
+    pytest.importorskip("scipy")
+    G = graph_cls(
+        [
+            (0, 1, {"w": -1e154}),
+            (0, 2, {"w": 1e-154}),
+            (1, 2, {"w": 1.0}),
+            (3, 1, {"w": -1e154}),
+            (3, 2, {"w": 1e-154}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        es_sp = nx.effective_size(G, weight="w")
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert es_sp[2] == float("inf")
+        assert es_sp[0] == pytest.approx(1.0)
+        assert es_sp[1] == pytest.approx(3.0)
+        assert es_sp[3] == pytest.approx(1.0)
+
+        c_sp = nx.constraint(G, weight="w")
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize("tiny_w", (1e-154, 1e-160))
+def test_overflow_constraint_add_and_square_no_warnings_parity(graph_cls, tiny_w):
+    pytest.importorskip("scipy")
+    G = graph_cls(
+        [
+            (0, 1, {"w": tiny_w}),
+            (0, 2, {"w": 1.0}),
+            (0, 3, {"w": -1.0}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        c_sp = nx.constraint(G, weight="w")
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert c_sp[0] == float("inf")
+        assert c_sp[1] == pytest.approx(1.0)
+        assert c_sp[2] == pytest.approx(1.0)
+        assert c_sp[3] == pytest.approx(1.0)
+
+        es_sp = nx.effective_size(G, weight="w")
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert es_sp == {
+            0: pytest.approx(3.0),
+            1: pytest.approx(1.0),
+            2: pytest.approx(1.0),
+            3: pytest.approx(1.0),
+        }

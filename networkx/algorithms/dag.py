@@ -1609,5 +1609,5 @@ def colliders(G):
            `doi:10.5555/3023638.3023669 <https://dl.acm.org/doi/10.5555/3023638.3023669>`_
     """
     for node in G.nodes:
-        for p1, p2 in combinations(G.predecessors(node), 2):
+        for p1, p2 in combinations((p for p in G.predecessors(node) if p != node), 2):
             yield (p1, node, p2)

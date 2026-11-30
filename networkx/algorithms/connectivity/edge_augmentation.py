@@ -11,6 +11,7 @@ k-edge-augmentation exists.
 import itertools as it
 import math
 from collections import defaultdict, namedtuple
+from collections.abc import Mapping
 
 import networkx as nx
 from networkx.utils import not_implemented_for, py_random_state
@@ -497,19 +498,23 @@ def _unpack_available_edges(avail, weight=None, G=None):
     """Helper to separate avail into edges and corresponding weights"""
     if weight is None:
         weight = "weight"
-    if isinstance(avail, dict):
+
+    def _extract_weight(d):
+        w = d[weight] if isinstance(d, Mapping) else d
+        item = getattr(w, "item", None)
+        if callable(item):
+            w = item()
+        return w
+
+    if isinstance(avail, Mapping):
         avail_uv = list(avail.keys())
-        avail_w = list(avail.values())
+        avail_w = [_extract_weight(d) for d in avail.values()]
     else:
-
-        def _try_getitem(d):
-            try:
-                return d[weight]
-            except TypeError:
-                return d
-
-        avail_uv = [tup[0:2] for tup in avail]
-        avail_w = [1 if len(tup) == 2 else _try_getitem(tup[-1]) for tup in avail]
+        avail_uv = []
+        avail_w = []
+        for tup in avail:
+            avail_uv.append(tup[0:2])
+            avail_w.append(1 if len(tup) == 2 else _extract_weight(tup[-1]))
 
     for w in avail_w:
         is_nan = getattr(w, "is_nan", None)

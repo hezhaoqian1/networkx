@@ -347,14 +347,14 @@ def common_neighbor_centrality(G, ebunch=None, alpha=0.8):
 
     else:
         spl = dict(nx.shortest_path_length(G))
-        inf = float("inf")
 
         def predict(u, v):
             if u == v:
                 raise nx.NetworkXAlgorithmError("Self loops are not supported")
-            path_len = spl[u].get(v, inf)
-
             n_nbrs = len(nx.common_neighbors(G, u, v))
+            path_len = spl[u].get(v)
+            if path_len is None:
+                return alpha * n_nbrs
             return alpha * n_nbrs + (1 - alpha) * len(G) / path_len
 
     return ((u, v, predict(u, v)) for u, v in ebunch)

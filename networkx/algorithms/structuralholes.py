@@ -102,12 +102,50 @@ def _scaled_mutual_weights(G, weight):
     return (P + PT).tocsr()
 
 
+def _structural_adjacency(G):
+    P = nx.adjacency_matrix(G, weight=None)
+    A = ((P + P.T) > 0).tocsr()
+    A.eliminate_zeros()
+    return A
+
+
+def _align_to_adjacency(M, A):
+    import numpy as np
+    import scipy.sparse as sp
+
+    n = A.shape[0]
+    rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
+    if A.nnz:
+        data = np.asarray(M[rows, A.indices], dtype=float).ravel()
+    else:
+        data = np.empty(0, dtype=float)
+    return sp.csr_array((data, A.indices.copy(), A.indptr.copy()), shape=A.shape), rows
+
+
+def _structural_row_max(M, rows, indptr):
+    import numpy as np
+
+    n = M.shape[0]
+    row_max = np.full(n, -np.inf, dtype=float)
+    if M.nnz:
+        is_nan = np.isnan(M.data)
+        if np.any(is_nan):
+            not_nan = ~is_nan
+            np.maximum.at(row_max, rows[not_nan], M.data[not_nan])
+            row_max[rows[is_nan]] = float("nan")
+        else:
+            np.maximum.at(row_max, rows, M.data)
+    row_max[np.diff(indptr) == 0] = 0.0
+    return row_max
+
+
 def _normalize_csr_rows(M, denom):
     import numpy as np
 
     M = M.tocsr().astype(float, copy=True)
     row_denoms = np.repeat(np.asarray(denom, dtype=float), np.diff(M.indptr))
-    np.divide(M.data, row_denoms, out=M.data, where=row_denoms != 0)
+    with np.errstate(invalid="ignore", over="ignore"):
+        np.divide(M.data, row_denoms, out=M.data, where=row_denoms != 0)
     M.data[row_denoms == 0] = 0.0
     return M
 
@@ -203,6 +241,8 @@ def normalized_mutual_weight(G, u, v, norm=sum, weight=None):
     else:
         mw = {w: sum(ws) for w, ws in edge_lists.items()}
 
+    if any(math.isnan(x) for x in mw.values()):
+        return float("nan")
     scale = norm(mw.values())
     if scale == 0:
         return 0
@@ -324,26 +364,36 @@ def effective_size(G, nodes=None, weight=None):
     if nodes is None and has_scipy:
         # In order to compute effective size of all nodes,
         # algorithms based on sparse matrices can be much faster
+        A = _structural_adjacency(G)
 
-        # Calculate per-row scaled mutual weights
-        mutual_weights = _scaled_mutual_weights(G, weight)
+        # Calculate per-row scaled mutual weights aligned to structural neighbors
+        mutual_weights, rows = _align_to_adjacency(_scaled_mutual_weights(G, weight), A)
 
         # Mutual_weights1 = Normalize mutual weights by row sums
-        mutual_weights1 = _normalize_csr_rows(
-            mutual_weights, mutual_weights.sum(axis=1)
-        )
+        with np.errstate(invalid="ignore", over="ignore"):
+            row_sums = np.asarray(mutual_weights.sum(axis=1), dtype=float).ravel()
+        mutual_weights1 = _normalize_csr_rows(mutual_weights, row_sums)
 
-        # Mutual_weights2 = Normalize mutual weights by row max
-        mutual_weights2 = _normalize_csr_rows(
-            mutual_weights, mutual_weights.max(axis=1).toarray().ravel()
-        )
+        # Mutual_weights2 = Normalize mutual weights by structural row max
+        row_max = _structural_row_max(mutual_weights, rows, A.indptr)
+        mutual_weights2 = _normalize_csr_rows(mutual_weights, row_max)
 
-        # Calculate effective sizes
-        r = 1 - (mutual_weights1 @ mutual_weights2.T).toarray()
-        effective_size = ((mutual_weights1 > 0) * r).sum(axis=1)
+        # Calculate effective sizes strictly over structural neighbors
+        n = A.shape[0]
+        effective_size = np.zeros(n, dtype=float)
+        if A.nnz:
+            prod = (mutual_weights1 @ mutual_weights2.T).tocsr()
+            r = 1.0 - np.asarray(prod[rows, A.indices], dtype=float).ravel()
+            with np.errstate(invalid="ignore", over="ignore"):
+                np.add.at(effective_size, rows, r)
+
+            m1_has_nan = np.zeros(n, dtype=bool)
+            m1_has_nan[rows[np.isnan(mutual_weights1.data)]] = True
+            nbr_has_nan_max = (A @ np.isnan(row_max).astype(np.intp)) > 0
+            effective_size[m1_has_nan | nbr_has_nan_max] = float("nan")
 
         # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
-        effective_size[_isolated_mask(mutual_weights1)] = float("nan")
+        effective_size[_isolated_mask(A)] = float("nan")
         # Use tolist() to automatically convert numpy scalars -> Python scalars
         return dict(zip(G, effective_size.tolist()))
 
@@ -444,17 +494,29 @@ def constraint(G, nodes=None, weight=None):
     if nodes is None and has_scipy:
         # In order to compute constraint of all nodes,
         # algorithms based on sparse matrices can be much faster
+        A = _structural_adjacency(G)
 
         # Calculate per-row scaled mutual weights and normalize by row sums
-        mutual_weights = _scaled_mutual_weights(G, weight)
-        mutual_weights = _normalize_csr_rows(mutual_weights, mutual_weights.sum(axis=1))
+        mutual_weights, rows = _align_to_adjacency(_scaled_mutual_weights(G, weight), A)
+        with np.errstate(invalid="ignore", over="ignore"):
+            row_sums = np.asarray(mutual_weights.sum(axis=1), dtype=float).ravel()
+        mutual_weights = _normalize_csr_rows(mutual_weights, row_sums)
 
-        # Calculate local constraints and constraints
-        local_constraints = (mutual_weights + mutual_weights @ mutual_weights) ** 2
-        constraints = ((mutual_weights > 0) * local_constraints).sum(axis=1)
+        # Calculate local constraints and constraints strictly over structural neighbors
+        n = A.shape[0]
+        constraints = np.zeros(n, dtype=float)
+        if A.nnz:
+            total = (mutual_weights + mutual_weights @ mutual_weights).tocsr()
+            with np.errstate(invalid="ignore", over="ignore"):
+                lc = np.asarray(total[rows, A.indices], dtype=float).ravel() ** 2
+                np.add.at(constraints, rows, lc)
+
+            nan_sum = np.isnan(row_sums)
+            nbr_has_nan_sum = (A @ nan_sum.astype(np.intp)) > 0
+            constraints[nan_sum | nbr_has_nan_sum] = float("nan")
 
         # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
-        constraints[_isolated_mask(mutual_weights)] = float("nan")
+        constraints[_isolated_mask(A)] = float("nan")
         # Use tolist() to automatically convert numpy scalars -> Python scalars
         return dict(zip(G, constraints.tolist()))
 
@@ -529,4 +591,5 @@ def local_constraint(G, u, v, weight=None):
         nmw(G, u, w, weight=weight) * nmw(G, w, v, weight=weight)
         for w in set(nx.all_neighbors(G, u))
     )
-    return (direct + indirect) ** 2
+    total = direct + indirect
+    return total * total

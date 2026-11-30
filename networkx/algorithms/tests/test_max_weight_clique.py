@@ -86,6 +86,40 @@ class TestMaximumWeightClique:
         clique, weight = nx.algorithms.max_weight_clique(G)
         assert verify_clique(G, clique, weight, 111, "weight")
 
+    def test_numpy_integer_weights(self):
+        np = pytest.importorskip("numpy")
+
+        for dtype in (np.int64, np.int32, np.int8, np.uint8):
+            G = nx.complete_graph(3)
+            nx.set_node_attributes(
+                G, {0: dtype(10), 1: dtype(20), 2: dtype(5)}, "weight"
+            )
+            clique, weight = nx.max_weight_clique(G)
+            assert set(clique) == {0, 1, 2}
+            assert weight == 35
+            assert type(weight) is int
+
+        # Narrow uint8/int8 sums must not wrap around
+        G_u8 = nx.complete_graph(3)
+        nx.set_node_attributes(G_u8, np.uint8(200), "weight")
+        clique, weight = nx.max_weight_clique(G_u8)
+        assert set(clique) == {0, 1, 2}
+        assert weight == 600
+        assert type(weight) is int
+
+        G_i8 = nx.complete_graph(3)
+        nx.set_node_attributes(G_i8, np.int8(100), "weight")
+        clique, weight = nx.max_weight_clique(G_i8)
+        assert set(clique) == {0, 1, 2}
+        assert weight == 300
+        assert type(weight) is int
+
+        # NumPy floats are still rejected
+        G_f = nx.complete_graph(2)
+        nx.set_node_attributes(G_f, {0: np.float64(1.0), 1: np.float64(2.0)}, "weight")
+        with pytest.raises(ValueError):
+            nx.max_weight_clique(G_f)
+
 
 #  ############################  Utility functions ############################
 def verify_clique(
