@@ -37,6 +37,10 @@ from lab.suite_dist_comm_cycles import (
     check_dist_cluster_comm,
     generate_dist_cluster_comm_cases,
 )
+from lab.suite_hardened_matrix_iso import (
+    check_hardened_matrix_iso,
+    generate_hardened_matrix_iso_cases,
+)
 
 CaseGenerator = Callable[[int, int], list[GraphCase]]
 CaseChecker = Callable[[GraphCase], list[OracleDiscrepancy]]
@@ -53,6 +57,10 @@ SUITES: dict[str, tuple[CaseGenerator, CaseChecker]] = {
     "dist_cluster_comm_cycles": (
         generate_dist_cluster_comm_cases,
         check_dist_cluster_comm,
+    ),
+    "hardened_matrix_iso": (
+        generate_hardened_matrix_iso_cases,
+        check_hardened_matrix_iso,
     ),
 }
 
