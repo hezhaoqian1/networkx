@@ -54,6 +54,9 @@ def moral_graph(G):
     """
     H = G.to_undirected()
     for preds in G.pred.values():
-        predecessors_combinations = itertools.combinations(preds, r=2)
-        H.add_edges_from(predecessors_combinations)
+        H.add_edges_from(
+            (u, v)
+            for u, v in itertools.combinations(preds, r=2)
+            if not H.has_edge(u, v)
+        )
     return H

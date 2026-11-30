@@ -542,3 +542,111 @@ def test_nonexistent_edge():
     G = nx.cycle_graph(4)
     with pytest.raises(ValueError):
         nx.contracted_edge(G, (0, 2))
+
+
+def test_quotient_graph_multigraph_parallel_edges():
+    MG = nx.MultiGraph([(0, 1, {"weight": 5}), (0, 1, {"weight": 10})])
+    Q = nx.quotient_graph(MG, [{0}, {1}], relabel=True)
+    assert Q.is_multigraph()
+    assert Q.number_of_edges(0, 1) == 2
+    weights = sorted(d["weight"] for _, _, d in Q.edges(data=True))
+    assert weights == [5, 10]
+    # Edge attribute dicts in Q must not alias MG
+    Q[0][1][0]["weight"] = 999
+    assert sorted(d["weight"] for _, _, d in MG.edges(data=True)) == [5, 10]
+
+    MDG = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 5}),
+            (0, 1, {"weight": 10}),
+            (1, 0, {"weight": 3}),
+        ]
+    )
+    QD = nx.quotient_graph(MDG, [{0}, {1}], relabel=True)
+    assert QD.number_of_edges(0, 1) == 2
+    assert QD.number_of_edges(1, 0) == 1
+    assert sorted(d["weight"] for d in QD[0][1].values()) == [5, 10]
+    assert [d["weight"] for d in QD[1][0].values()] == [3]
+
+    QU = nx.quotient_graph(MDG, [{0}, {1}], relabel=True, create_using=nx.MultiGraph())
+    assert QU.number_of_edges(0, 1) == 3
+    assert sorted(d["weight"] for _, _, d in QU.edges(data=True)) == [3, 5, 10]
+
+
+def test_quotient_graph_directed_weights_and_undirected_target():
+    DG = nx.DiGraph([(0, 1, {"weight": 10}), (1, 0, {"weight": 1})])
+    Q = nx.quotient_graph(DG, [{0}, {1}], relabel=True)
+    assert Q[0][1]["weight"] == 10
+    assert Q[1][0]["weight"] == 1
+
+    QU = nx.quotient_graph(DG, [{0}, {1}], relabel=True, create_using=nx.Graph())
+    assert QU.has_edge(0, 1)
+    assert QU[0][1]["weight"] == 11
+
+    DG_rev = nx.DiGraph([(1, 0, {"weight": 7})])
+    Q_rev = nx.quotient_graph(DG_rev, [{0}, {1}], relabel=True, create_using=nx.Graph())
+    assert Q_rev.has_edge(0, 1)
+    assert Q_rev[0][1]["weight"] == 7
+
+
+@pytest.mark.parametrize(
+    "graph_type", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+@pytest.mark.parametrize("self_loops", [True, False])
+@pytest.mark.parametrize("copy", [True, False])
+@pytest.mark.parametrize("store_contraction_as", ["contraction", None])
+def test_contracted_nodes_same_node(graph_type, self_loops, copy, store_contraction_as):
+    G = graph_type()
+    G.add_node(0, color="red")
+    G.add_edge(0, 1, weight=2)
+    G.add_edge(0, 0, weight=5)
+    if G.is_multigraph():
+        G.add_edge(0, 0, weight=6)
+    expected_loops = 2 if G.is_multigraph() else 1
+
+    H = nx.contracted_nodes(
+        G,
+        0,
+        0,
+        self_loops=self_loops,
+        copy=copy,
+        store_contraction_as=store_contraction_as,
+    )
+    if not copy:
+        assert H is G
+    else:
+        assert G.number_of_edges(0, 0) == expected_loops
+    assert 0 in H
+    assert H.nodes[0] == {"color": "red"}
+    assert H.has_edge(0, 1)
+    if self_loops:
+        assert H.number_of_edges(0, 0) == expected_loops
+    else:
+        assert not H.has_edge(0, 0)
+
+
+@pytest.mark.parametrize(
+    "graph_type", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_contracted_edge_self_loop_and_isolated_same_node(graph_type):
+    G = graph_type([(0, 0)])
+    G.nodes[0]["label"] = "keep"
+    H = nx.contracted_edge(G, (0, 0), self_loops=False)
+    assert list(H.nodes()) == [0]
+    assert H.nodes[0] == {"label": "keep"}
+    assert H.number_of_edges() == 0
+
+    H_none = nx.contracted_edge(G, (0, 0), self_loops=False, store_contraction_as=None)
+    assert list(H_none.nodes()) == [0]
+    assert H_none.number_of_edges() == 0
+
+    with pytest.raises(KeyError):
+        nx.contracted_nodes(G, 99, 99)
+
+
+def test_contracted_nodes_copy_does_not_alias_edge_attrs():
+    P3 = nx.path_graph(3)
+    nx.set_edge_attributes(P3, {(0, 1): 10, (1, 2): 100}, name="weight")
+    H = nx.contracted_nodes(P3, 0, 2, copy=True)
+    H[0][1]["contraction"][(2, 1)]["weight"] = 999
+    assert P3[1][2]["weight"] == 100

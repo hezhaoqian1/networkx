@@ -4,11 +4,168 @@ graphs.
 
 """
 
-import copy
-
 import networkx as nx
 
 __all__ = ["kl_connected_subgraph", "is_kl_connected"]
+
+
+def _bounded_shortest_path(G, u, v, k):
+    """Return a shortest edge-simple path from `u` to `v` of length `1 <= len <= k`, or `None`."""
+    if k < 1:
+        return None
+    if u != v:
+        parent = {u: None}
+        frontier = [u]
+        for _ in range(k):
+            next_frontier = []
+            for node in frontier:
+                for nbr in G[node]:
+                    if nbr == v:
+                        path = [v]
+                        cur = node
+                        while cur is not None:
+                            path.append(cur)
+                            cur = parent[cur]
+                        path.reverse()
+                        return path
+                    if nbr not in parent:
+                        parent[nbr] = node
+                        next_frontier.append(nbr)
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        return None
+
+    # u == v: find a shortest nontrivial edge-simple closed walk of length 1..k
+    if G.has_edge(u, u):
+        return [u, u]
+    if k < 2:
+        return None
+
+    if G.is_directed():
+        parent = {}
+        frontier = []
+        for nbr in G[u]:
+            if nbr != u and nbr not in parent:
+                parent[nbr] = u
+                frontier.append(nbr)
+        for _ in range(k - 1):
+            next_frontier = []
+            for node in frontier:
+                for nbr in G[node]:
+                    if nbr == u:
+                        path = [u]
+                        cur = node
+                        while cur != u:
+                            path.append(cur)
+                            cur = parent[cur]
+                        path.append(u)
+                        path.reverse()
+                        return path
+                    if nbr not in parent:
+                        parent[nbr] = node
+                        next_frontier.append(nbr)
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        return None
+
+    if G.is_multigraph():
+        for nbr in G[u]:
+            if nbr != u and G.number_of_edges(u, nbr) >= 2:
+                return [u, nbr, u]
+    if k < 3:
+        return None
+
+    # Level-synchronous BFS from u tracking branch roots to find a shortest
+    # simple cycle through u of length at most k.
+    parent = {u: None}
+    dist = {u: 0}
+    root = {u: None}
+    frontier = []
+    for nbr in G[u]:
+        if nbr != u and nbr not in dist:
+            parent[nbr] = u
+            dist[nbr] = 1
+            root[nbr] = nbr
+            frontier.append(nbr)
+
+    d = 1
+    while frontier and 2 * d + 1 <= k:
+        next_frontier = []
+        best_len = k + 1
+        best_pair = None
+        for node in frontier:
+            r_node = root[node]
+            for nbr in G[node]:
+                if nbr == u:
+                    continue
+                if nbr not in dist:
+                    dist[nbr] = d + 1
+                    parent[nbr] = node
+                    root[nbr] = r_node
+                    next_frontier.append(nbr)
+                elif root[nbr] != r_node:
+                    cand_len = dist[node] + dist[nbr] + 1
+                    if cand_len < best_len:
+                        best_len = cand_len
+                        best_pair = (node, nbr)
+        if best_pair is not None:
+            x, y = best_pair
+            left = []
+            cur = x
+            while cur is not None:
+                left.append(cur)
+                cur = parent[cur]
+            left.reverse()
+            right = []
+            cur = y
+            while cur is not None:
+                right.append(cur)
+                cur = parent[cur]
+            return left + right
+        frontier = next_frontier
+        d += 1
+    return None
+
+
+def _has_kl_paths(G, u, v, k, l, low_memory):
+    """Return True if `(u, v)` has at least `l` edge-disjoint paths of length `<= k` in `G`."""
+    if l <= 0:
+        return True
+    if k < 1:
+        return False
+    if l == 1:
+        return True
+
+    if low_memory:
+        verts = {u, v}
+        frontier = {u}
+        for _ in range(k - 1):
+            next_frontier = set()
+            for w in frontier:
+                for nbr in G[w]:
+                    if nbr not in verts:
+                        verts.add(nbr)
+                        next_frontier.add(nbr)
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        G2 = G.subgraph(verts).copy()
+    else:
+        G2 = G.copy()
+
+    # Path 1 is the edge (u, v) itself (length 1 <= k).
+    G2.remove_edge(u, v)
+    cnt = 1
+    while cnt < l:
+        path = _bounded_shortest_path(G2, u, v, k)
+        if path is None:
+            return False
+        cnt += 1
+        for prev, w in nx.utils.pairwise(path):
+            G2.remove_edge(prev, w)
+    return True
 
 
 @nx._dispatchable(returns_graph=True)
@@ -62,7 +219,14 @@ def kl_connected_subgraph(G, k, l, low_memory=False, same_as_graph=False):
            2004. 89--104.
 
     """
-    H = copy.deepcopy(G)  # subgraph we construct by removing from G
+    H = G.copy()  # subgraph we construct by removing edges from G
+
+    if l <= 0:
+        return (H, True) if same_as_graph else H
+    if k < 1:
+        graphOK = H.number_of_edges() == 0
+        H.clear_edges()
+        return (H, graphOK) if same_as_graph else H
 
     graphOK = True
     deleted_some = True  # hack to start off the while loop
@@ -72,39 +236,8 @@ def kl_connected_subgraph(G, k, l, low_memory=False, same_as_graph=False):
         # `for edge in H.edges():` because we edit the graph `H` in
         # the loop. Hence using an iterator will result in
         # `RuntimeError: dictionary changed size during iteration`
-        for edge in list(H.edges()):
-            (u, v) = edge
-            # Get copy of graph needed for this search
-            if low_memory:
-                verts = {u, v}
-                for i in range(k):
-                    for w in verts.copy():
-                        verts.update(G[w])
-                G2 = G.subgraph(verts).copy()
-            else:
-                G2 = copy.deepcopy(G)
-            ###
-            path = [u, v]
-            cnt = 0
-            accept = 0
-            while path:
-                cnt += 1  # Found a path
-                if cnt >= l:
-                    accept = 1
-                    break
-                # record edges along this graph
-                prev = u
-                for w in path:
-                    if prev != w:
-                        G2.remove_edge(prev, w)
-                        prev = w
-                #                path = shortest_path(G2, u, v, k) # ??? should "Cutoff" be k+1?
-                try:
-                    path = nx.shortest_path(G2, u, v)  # ??? should "Cutoff" be k+1?
-                except nx.NetworkXNoPath:
-                    path = False
-            # No Other Paths
-            if accept == 0:
+        for u, v in list(H.edges()):
+            if not _has_kl_paths(H, u, v, k, l, low_memory):
                 H.remove_edge(u, v)
                 deleted_some = True
                 if graphOK:
@@ -157,40 +290,8 @@ def is_kl_connected(G, k, l, low_memory=False):
            2004. 89--104.
 
     """
-    graphOK = True
-    for edge in G.edges():
-        (u, v) = edge
-        # Get copy of graph needed for this search
-        if low_memory:
-            verts = {u, v}
-            for i in range(k):
-                [verts.update(G.neighbors(w)) for w in verts.copy()]
-            G2 = G.subgraph(verts)
-        else:
-            G2 = copy.deepcopy(G)
-        ###
-        path = [u, v]
-        cnt = 0
-        accept = 0
-        while path:
-            cnt += 1  # Found a path
-            if cnt >= l:
-                accept = 1
-                break
-            # record edges along this graph
-            prev = u
-            for w in path:
-                if w != prev:
-                    G2.remove_edge(prev, w)
-                    prev = w
-            #            path = shortest_path(G2, u, v, k) # ??? should "Cutoff" be k+1?
-            try:
-                path = nx.shortest_path(G2, u, v)  # ??? should "Cutoff" be k+1?
-            except nx.NetworkXNoPath:
-                path = False
-        # No Other Paths
-        if accept == 0:
-            graphOK = False
-            break
-    # return status
-    return graphOK
+    if l <= 0:
+        return True
+    if k < 1:
+        return G.number_of_edges() == 0
+    return all(_has_kl_paths(G, u, v, k, l, low_memory) for u, v in G.edges())

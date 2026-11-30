@@ -112,30 +112,40 @@ def k_factor(G, k, matching_weight="weight"):
        Meijer, Henk, Yurai Núñez-Rodríguez, and David Rappaport,
        Information processing letters, 2009.
     """
-    # Validate minimum degree requirement.
+    # Validate k and minimum degree requirement.
+    if k < 0:
+        raise nx.NetworkXUnfeasible("k must be non-negative")
     if any(d < k for _, d in G.degree):
         raise nx.NetworkXUnfeasible("Graph contains a vertex with degree less than k")
 
     g = G.copy()
     gadgets = []
+    sentinel = object()
 
     # Replace each node with a gadget.
     for node, degree in G.degree:
         is_large = k >= degree / 2.0
 
-        # Create gadget nodes.
-        outer = [(node, i) for i in range(degree)]
+        # Create gadget nodes using a private sentinel to avoid collisions with
+        # tuple nodes already present in G.
+        outer = [(sentinel, node, i) for i in range(degree)]
         if is_large:
-            core = [(node, i) for i in range(degree, 2 * degree - k)]
+            core = [(sentinel, node, i) for i in range(degree, 2 * degree - k)]
             inner = []
         else:
-            core = [(node, i) for i in range(2 * degree, 2 * degree + k)]
-            inner = [(node, i) for i in range(degree, 2 * degree)]
+            core = [(sentinel, node, i) for i in range(2 * degree, 2 * degree + k)]
+            inner = [(sentinel, node, i) for i in range(degree, 2 * degree)]
 
         # Connect gadget nodes to neighbors.
         g.add_edges_from(zip(outer, inner))
-        for outer_n, (neighbor, attrs) in zip(outer, g[node].items()):
-            g.add_edge(outer_n, neighbor, **attrs)
+        outer_iter = iter(outer)
+        for neighbor, attrs in list(g[node].items()):
+            if neighbor == node:
+                # A self-loop contributes 2 to node degree, so connect two
+                # outer gadget vertices together.
+                g.add_edge(next(outer_iter), next(outer_iter), **attrs)
+            else:
+                g.add_edge(next(outer_iter), neighbor, **attrs)
 
         # Add internal edges.
         g.add_edges_from((u, v) for u in core for v in (outer if is_large else inner))
@@ -156,12 +166,18 @@ def k_factor(G, k, matching_weight="weight"):
     # Restore original nodes and remove gadgets.
     for node, outer, core, inner in gadgets:
         g.add_node(node)
-        core_set = set(core)
+        outer_set = set(outer)
+        internal_set = set(core) | set(inner)
         for outer_n in outer:
             for neighbor, attrs in g._adj[outer_n].items():
-                if neighbor not in core_set:
+                if neighbor in internal_set:
+                    continue
+                if neighbor in outer_set:
+                    if not g.has_edge(node, node):
+                        g.add_edge(node, node, **attrs)
+                else:
                     g.add_edge(node, neighbor, **attrs)
-                    break
+                break
         g.remove_nodes_from(outer + core + inner)
 
     return g

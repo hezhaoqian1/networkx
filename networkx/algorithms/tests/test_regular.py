@@ -45,6 +45,56 @@ class TestKFactor:
         with pytest.raises(nx.NetworkXNotImplemented, match=r"not implemented for"):
             nx.k_factor(graph_type(), 2)
 
+    def test_k_factor_self_loops(self):
+        g = nx.Graph([(0, 0), (1, 1)])
+        g[0][0]["weight"] = 7
+        kf = nx.k_factor(g, 2)
+        assert g.nodes == kf.nodes
+        assert set(kf.edges) == {(0, 0), (1, 1)}
+        assert kf[0][0]["weight"] == 7
+        assert nx.is_k_regular(kf, 2)
+
+        # Mixed self-loops and ordinary edge: degrees are (3, 3)
+        g_mix = nx.Graph([(0, 0), (0, 1), (1, 1)])
+        for k in range(4):
+            kf_mix = nx.k_factor(g_mix, k)
+            assert kf_mix.nodes == g_mix.nodes
+            assert all(g_mix.has_edge(*e) for e in kf_mix.edges)
+            assert nx.is_k_regular(kf_mix, k)
+
+        # Triangle plus self-loop on node 0
+        g_tri = nx.Graph([(0, 0), (0, 1), (1, 2), (2, 0)])
+        kf_tri = nx.k_factor(g_tri, 2)
+        assert kf_tri.nodes == g_tri.nodes
+        assert all(g_tri.has_edge(*e) for e in kf_tri.edges)
+        assert nx.is_k_regular(kf_tri, 2)
+
+        # Only 2-factor must keep self-loop (0, 0) and triangle (1, 2, 3)
+        g_req = nx.Graph([(0, 0), (0, 1), (1, 2), (2, 3), (3, 1)])
+        kf_req = nx.k_factor(g_req, 2)
+        assert kf_req.nodes == g_req.nodes
+        assert all(g_req.has_edge(*e) for e in kf_req.edges)
+        assert nx.is_k_regular(kf_req, 2)
+        assert kf_req.has_edge(0, 0)
+        assert not kf_req.has_edge(0, 1)
+
+        # Single self-loop cannot yield a 1-factor (degree is 0 or 2)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.k_factor(nx.Graph([(0, 0)]), 1)
+
+    def test_k_factor_tuple_node_collision(self):
+        g = nx.Graph([(0, (0, 0)), ((0, 0), 1), (1, 0)])
+        kf = nx.k_factor(g, 2)
+        assert kf.nodes == g.nodes
+        assert set(kf.edges) == set(g.edges)
+        assert nx.is_k_regular(kf, 2)
+
+    def test_k_factor_negative_k(self):
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.k_factor(nx.cycle_graph(4), -1)
+        with pytest.raises(nx.NetworkXUnfeasible):
+            nx.k_factor(nx.Graph(), -1)
+
 
 class TestIsRegular:
     @pytest.mark.parametrize(

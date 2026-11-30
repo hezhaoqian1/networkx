@@ -377,35 +377,68 @@ def _quotient_graph(
     # there are O(n^2) pairs to check and each check may require O(log n) time
     # (to check set membership). This can certainly be parallelized.
     if edge_relation is None:
+        if G.is_directed() and not H.is_directed():
 
-        def edge_relation(b, c):
-            return any(v in G[u] for u, v in product(b, c))
+            def edge_relation(b, c):
+                return any(v in G[u] or u in G[v] for u, v in product(b, c))
+
+        else:
+
+            def edge_relation(b, c):
+                return any(v in G[u] for u, v in product(b, c))
 
     # By default, sum the weights of the edges joining pairs of nodes across
     # blocks to get the weight of the edge joining those two blocks.
     if edge_data is None:
+        if G.is_directed() and not H.is_directed():
 
-        def edge_data(b, c):
-            edgedata = (
-                d
-                for u, v, d in G.edges(b | c, data=True)
-                if (u in b and v in c) or (u in c and v in b)
-            )
-            return {"weight": sum(d.get(weight, 1) for d in edgedata)}
+            def edge_data(b, c):
+                edgedata = (
+                    d
+                    for u, v, d in G.edges(b | c, data=True)
+                    if (u in b and v in c) or (u in c and v in b)
+                )
+                return {
+                    "weight": sum(
+                        1 if weight is None else d.get(weight, 1) for d in edgedata
+                    )
+                }
+
+        else:
+
+            def edge_data(b, c):
+                edgedata = (d for _, v, d in G.edges(b, data=True) if v in c)
+                return {
+                    "weight": sum(
+                        1 if weight is None else d.get(weight, 1) for d in edgedata
+                    )
+                }
 
     block_pairs = permutations(H, 2) if H.is_directed() else combinations(H, 2)
     # In a multigraph, add one edge in the quotient graph for each edge
     # in the original graph.
     if H.is_multigraph():
-        edges = chaini(
-            (
-                (b, c, G.get_edge_data(u, v, default={}))
-                for u, v in product(b, c)
-                if v in G[u]
-            )
-            for b, c in block_pairs
-            if edge_relation(b, c)
-        )
+        if G.is_multigraph():
+
+            def _iter_edges(b, c):
+                for u, v in product(b, c):
+                    if v in G[u]:
+                        for d in G[u][v].values():
+                            yield (b, c, d.copy())
+                    if G.is_directed() and not H.is_directed() and u in G[v]:
+                        for d in G[v][u].values():
+                            yield (b, c, d.copy())
+
+        else:
+
+            def _iter_edges(b, c):
+                for u, v in product(b, c):
+                    if v in G[u]:
+                        yield (b, c, G[u][v].copy())
+                    if G.is_directed() and not H.is_directed() and u in G[v]:
+                        yield (b, c, G[v][u].copy())
+
+        edges = chaini(_iter_edges(b, c) for b, c in block_pairs if edge_relation(b, c))
     # In a simple graph, apply the edge data function to each pair of
     # blocks to determine the edge data attributes to apply to each edge
     # in the quotient graph.
@@ -601,6 +634,14 @@ def contracted_nodes(
     # Copying has significant overhead and can be disabled if needed
     H = G.copy() if copy else G
 
+    if u == v:
+        if u not in H:
+            raise KeyError(u)
+        if not self_loops:
+            while H.has_edge(u, u):
+                H.remove_edge(u, u)
+        return H
+
     # edge code uses G.edges(v) instead of G.adj[v] to handle multiedges
     if H.is_directed():
         edges_to_remap = chain(G.in_edges(v, data=True), G.out_edges(v, data=True))
@@ -633,10 +674,11 @@ def contracted_nodes(
 
         # Store information about the contracted edge iff `store_contraction` is not None
         if _store_contraction:
+            edge_data = d.copy() if copy else d
             if contraction in H.edges[(w, x)]:
-                H.edges[(w, x)][contraction][(prev_w, prev_x)] = d
+                H.edges[(w, x)][contraction][(prev_w, prev_x)] = edge_data
             else:
-                H.edges[(w, x)][contraction] = {(prev_w, prev_x): d}
+                H.edges[(w, x)][contraction] = {(prev_w, prev_x): edge_data}
 
     # Store information about the contracted node iff `store_contraction`
     if _store_contraction:
