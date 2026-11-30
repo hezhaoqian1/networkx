@@ -200,7 +200,6 @@ def _analyze_weights(
         "has_decimal": False,
         "has_fraction": False,
         "has_narrow_np": False,
-        "has_narrow_np_int": False,
         "has_narrow_np_float": False,
         "all_finite_pos": True,
         "all_finite_nonneg": True,
@@ -225,7 +224,6 @@ def _analyze_weights(
             info["has_fraction"] = True
         if isinstance(w, (np.uint8, np.int8, np.int16)):
             info["has_narrow_np"] = True
-            info["has_narrow_np_int"] = True
         elif isinstance(w, (np.float16, np.float32)):
             info["has_narrow_np"] = True
             info["has_narrow_np_float"] = True
@@ -982,26 +980,20 @@ def _check_distance_wiener_efficiency(
                     return
                 except nx.NetworkXError:
                     pass
-        # KNOWN_BUG: NX_DIJKSTRA_NARROW_NUMPY
-        # Raw Dijkstra (weighted.py:1206) preserves narrow NumPy int scalars
-        # (np.int8/np.uint8), so centroid/barycenter (distance_measures.py:827
-        # `sum(dists.values())`) overflows under -W error::RuntimeWarning on
-        # graphs where a node reaches all nodes with sum > 127/255.
-        if not (wm is not None and w_info["has_narrow_np_int"]):
-            for name, fn in (
-                ("barycenter", nx.barycenter),
-                ("centroid", nx.centroid),
-            ):
-                try:
-                    out = fn(G, weight=wm)
-                    diffs.append(
-                        _make_discrepancy(
-                            case, f"{name}_disconnected[{label}]", "NetworkXNoPath", out
-                        )
+        for name, fn in (
+            ("barycenter", nx.barycenter),
+            ("centroid", nx.centroid),
+        ):
+            try:
+                out = fn(G, weight=wm)
+                diffs.append(
+                    _make_discrepancy(
+                        case, f"{name}_disconnected[{label}]", "NetworkXNoPath", out
                     )
-                    return
-                except nx.NetworkXNoPath:
-                    pass
+                )
+                return
+            except nx.NetworkXNoPath:
+                pass
 
         wi = nx.wiener_index(G, weight=wm)
         if not _is_pos_inf(wi):
@@ -1182,50 +1174,42 @@ def _check_distance_wiener_efficiency(
     }
     min_bary = min(bary_sums.values())
     ref_bary = {u for u in nodes if bary_sums[u] == min_bary}
-    # KNOWN_BUG: NX_DIJKSTRA_NARROW_NUMPY
-    # Raw Dijkstra (weighted.py:1206) preserves narrow NumPy int scalars
-    # (np.int8/np.uint8), so centroid/barycenter (distance_measures.py:827
-    # `sum(dists.values())`) overflows under -W error::RuntimeWarning
-    # (repro: seed=24, case=93, DiGraph bipartite int8).
-    if not (wm is not None and w_info["has_narrow_np_int"]):
-        got_bary = set(nx.barycenter(G, weight=wm))
-        got_cent = set(nx.centroid(G, weight=wm))
-        if got_bary != got_cent:
+    got_bary = set(nx.barycenter(G, weight=wm))
+    got_cent = set(nx.centroid(G, weight=wm))
+    if got_bary != got_cent:
+        diffs.append(
+            _make_discrepancy(
+                case, f"barycenter_vs_centroid[{label}]", got_cent, got_bary
+            )
+        )
+        return
+    if use_exact_sp and got_bary != ref_bary:
+        diffs.append(
+            _make_discrepancy(case, f"barycenter[{label}]", ref_bary, got_bary)
+        )
+        return
+    if not got_bary:
+        diffs.append(
+            _make_discrepancy(case, f"barycenter_nonempty[{label}]", ref_bary, got_bary)
+        )
+        return
+    for u in got_bary:
+        if u not in bary_sums or not _num_close(bary_sums[u], min_bary):
             diffs.append(
                 _make_discrepancy(
-                    case, f"barycenter_vs_centroid[{label}]", got_cent, got_bary
+                    case, f"barycenter_val[{label}]", min_bary, bary_sums.get(u)
                 )
             )
             return
-        if use_exact_sp and got_bary != ref_bary:
-            diffs.append(
-                _make_discrepancy(case, f"barycenter[{label}]", ref_bary, got_bary)
-            )
-            return
-        if not got_bary:
+    if not use_exact_sp:
+        near_bary = {u for u in nodes if _num_close(bary_sums[u], min_bary)}
+        if len(near_bary) == 1 and got_bary != ref_bary:
             diffs.append(
                 _make_discrepancy(
-                    case, f"barycenter_nonempty[{label}]", ref_bary, got_bary
+                    case, f"barycenter_unique[{label}]", ref_bary, got_bary
                 )
             )
             return
-        for u in got_bary:
-            if u not in bary_sums or not _num_close(bary_sums[u], min_bary):
-                diffs.append(
-                    _make_discrepancy(
-                        case, f"barycenter_val[{label}]", min_bary, bary_sums.get(u)
-                    )
-                )
-                return
-        if not use_exact_sp:
-            near_bary = {u for u in nodes if _num_close(bary_sums[u], min_bary)}
-            if len(near_bary) == 1 and got_bary != ref_bary:
-                diffs.append(
-                    _make_discrepancy(
-                        case, f"barycenter_unique[{label}]", ref_bary, got_bary
-                    )
-                )
-                return
 
     total_d: Fraction | float = (
         sum(bary_sums.values(), Fraction(0))
