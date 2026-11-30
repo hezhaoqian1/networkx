@@ -67,10 +67,23 @@ def modularity_matrix(G, nodelist=None, weight=None):
     if nodelist is None:
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
-    k = A.sum(axis=1)
-    m = k.sum() * 0.5
-    # Expected adjacency matrix
-    X = np.outer(k, k) / (2 * m)
+    k = A.sum(axis=1, dtype=float)
+    max_k = float(np.max(np.abs(k))) if k.size else 0.0
+    if max_k == 0.0:
+        return A.toarray().astype(float)
+    if 1e-150 <= max_k <= 1e150:
+        total = k.sum()
+        if total == 0.0:
+            return A.toarray().astype(float)
+        # Expected adjacency matrix
+        X = np.outer(k, k) / total
+    else:
+        k_scaled = k / max_k
+        total_scaled = k_scaled.sum()
+        if total_scaled == 0.0:
+            return A.toarray().astype(float)
+        # Expected adjacency matrix (scaled to avoid float64 overflow/underflow)
+        X = (np.outer(k_scaled, k_scaled) / total_scaled) * max_k
 
     return A - X
 
@@ -157,10 +170,28 @@ def directed_modularity_matrix(G, nodelist=None, weight=None):
     if nodelist is None:
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
-    k_in = A.sum(axis=0)
-    k_out = A.sum(axis=1)
-    m = k_in.sum()
-    # Expected adjacency matrix
-    X = np.outer(k_out, k_in) / m
+    k_in = A.sum(axis=0, dtype=float)
+    k_out = A.sum(axis=1, dtype=float)
+    max_k = (
+        max(float(np.max(np.abs(k_in))), float(np.max(np.abs(k_out))))
+        if k_in.size
+        else 0.0
+    )
+    if max_k == 0.0:
+        return A.toarray().astype(float)
+    if 1e-150 <= max_k <= 1e150:
+        m = k_in.sum()
+        if m == 0.0:
+            return A.toarray().astype(float)
+        # Expected adjacency matrix
+        X = np.outer(k_out, k_in) / m
+    else:
+        k_in_scaled = k_in / max_k
+        k_out_scaled = k_out / max_k
+        m_scaled = k_in_scaled.sum()
+        if m_scaled == 0.0:
+            return A.toarray().astype(float)
+        # Expected adjacency matrix (scaled to avoid float64 overflow/underflow)
+        X = (np.outer(k_out_scaled, k_in_scaled) / m_scaled) * max_k
 
     return A - X

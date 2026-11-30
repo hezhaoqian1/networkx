@@ -55,7 +55,10 @@ def laplacian_spectrum(G, weight="weight"):
     """
     import scipy as sp
 
-    return sp.linalg.eigvalsh(nx.laplacian_matrix(G, weight=weight).todense())
+    L = nx.laplacian_matrix(G, weight=weight).todense()
+    if G.is_directed():
+        return sp.linalg.eigvals(L)
+    return sp.linalg.eigvalsh(L)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -87,9 +90,10 @@ def normalized_laplacian_spectrum(G, weight="weight"):
     """
     import scipy as sp
 
-    return sp.linalg.eigvalsh(
-        nx.normalized_laplacian_matrix(G, weight=weight).todense()
-    )
+    L = nx.normalized_laplacian_matrix(G, weight=weight).todense()
+    if G.is_directed():
+        return sp.linalg.eigvals(L)
+    return sp.linalg.eigvalsh(L)
 
 
 @nx._dispatchable(edge_attrs="weight")

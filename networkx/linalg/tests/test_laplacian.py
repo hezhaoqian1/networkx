@@ -653,3 +653,34 @@ def test_directed_laplacian_zero_weight_connectivity():
             nx.directed_laplacian_matrix(G_sub, nodelist=[0, 1, 2]),
             atol=1e-12,
         )
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+def test_laplacian_unsigned_integer_weights(dtype):
+    G = nx.Graph([(0, 1, {"weight": dtype(2)}), (1, 2, {"weight": dtype(2)})])
+    expected = np.array([[2, -2, 0], [-2, 4, -2], [0, -2, 2]])
+    np.testing.assert_equal(nx.laplacian_matrix(G).toarray(), expected)
+
+    G_ref = nx.Graph([(0, 1, {"weight": 2.0}), (1, 2, {"weight": 2.0})])
+    np.testing.assert_allclose(
+        nx.normalized_laplacian_matrix(G).toarray(),
+        nx.normalized_laplacian_matrix(G_ref).toarray(),
+    )
+
+    DG = nx.DiGraph([(0, 1, {"weight": dtype(2)}), (1, 2, {"weight": dtype(2)})])
+    expected_dg = np.array([[2, -2, 0], [0, 2, -2], [0, 0, 0]])
+    np.testing.assert_equal(nx.laplacian_matrix(DG).toarray(), expected_dg)
+
+
+def test_magnetic_laplacian_weight_none_ignores_none_attr():
+    G = nx.DiGraph([(0, 1, {None: 0}), (1, 2, {None: 5})])
+    G_ref = nx.DiGraph([(0, 1), (1, 2)])
+    for normalized in (False, True):
+        np.testing.assert_allclose(
+            nx.magnetic_laplacian_matrix(
+                G, normalized=normalized, weight=None
+            ).toarray(),
+            nx.magnetic_laplacian_matrix(
+                G_ref, normalized=normalized, weight=None
+            ).toarray(),
+        )

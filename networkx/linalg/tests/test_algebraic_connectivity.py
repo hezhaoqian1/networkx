@@ -59,6 +59,165 @@ def test_spectral_bisection():
     )
 
 
+def test_spectral_bisection_tuple_and_mixed_nodes():
+    pytest.importorskip("scipy")
+    G_grid = nx.grid_2d_graph(2, 2)
+    s1, s2 = nx.spectral_bisection(G_grid, seed=1)
+    assert s1 and s2
+    assert s1.isdisjoint(s2)
+    assert s1 | s2 == set(G_grid)
+    assert all(isinstance(n, tuple) for n in s1 | s2)
+
+    G_mixed = nx.path_graph([0, "a", 1, "b"])
+    m1, m2 = nx.spectral_bisection(G_mixed, seed=1)
+    assert m1.isdisjoint(m2)
+    assert m1 | m2 == {0, "a", 1, "b"}
+    assert {frozenset(m1), frozenset(m2)} == {frozenset({0, "a"}), frozenset({1, "b"})}
+
+
+def test_weight_none_ignores_none_edge_attr():
+    pytest.importorskip("scipy")
+    G = nx.Graph([(0, 1, {None: 0}), (1, 2, {None: 0})])
+    assert nx.algebraic_connectivity(G, weight=None, seed=1) == pytest.approx(
+        1.0, abs=1e-7
+    )
+    x = nx.fiedler_vector(G, weight=None, seed=1)
+    check_eigenvector(nx.laplacian_matrix(G, weight=None), 1.0, x)
+    assert nx.spectral_ordering(G, weight=None, seed=1) in ([0, 1, 2], [2, 1, 0])
+
+    MG = nx.MultiGraph([(0, 1, {None: 0}), (0, 1, {None: 0}), (1, 2, {None: 0})])
+    G_ref = nx.Graph([(0, 1, {"weight": 2.0}), (1, 2, {"weight": 1.0})])
+    assert nx.algebraic_connectivity(MG, weight=None, seed=1) == pytest.approx(
+        nx.algebraic_connectivity(G_ref, seed=1), abs=1e-7
+    )
+
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        DG = cls([(0, 1, {None: 0}), (1, 2, {None: 0})])
+        assert nx.spectral_ordering(DG, weight=None, seed=1) in ([0, 1, 2], [2, 1, 0])
+
+
+@pytest.mark.parametrize(
+    "weight_val",
+    [
+        np.uint8(2),
+        np.uint16(2),
+        np.int8(-128),
+        np.float16(2.5),
+    ],
+)
+def test_nonfloat_numpy_edge_weights(weight_val):
+    pytest.importorskip("scipy")
+    G = nx.path_graph(4)
+    for u, v in G.edges():
+        G[u][v]["weight"] = weight_val
+    expected = abs(float(weight_val)) * (2.0 - sqrt(2.0))
+    assert nx.algebraic_connectivity(G, seed=1) == pytest.approx(expected, rel=1e-6)
+    x = nx.fiedler_vector(G, seed=1)
+    assert len(x) == 4
+
+
+def test_decimal_and_fraction_edge_weights():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    pytest.importorskip("scipy")
+    for w in (Decimal("1.5"), Fraction(3, 2)):
+        G = nx.path_graph(4)
+        for u, v in G.edges():
+            G[u][v]["weight"] = w
+        expected = 1.5 * (2.0 - sqrt(2.0))
+        assert nx.algebraic_connectivity(G, seed=1) == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("method", methods)
+@pytest.mark.parametrize("normalized", (False, True))
+@pytest.mark.parametrize("exp", (-307, -300, -160, 160, 300, 307))
+def test_extreme_weight_scales(method, normalized, exp):
+    pytest.importorskip("scipy")
+    G_unit = nx.path_graph(12)
+    G = nx.path_graph(12)
+    w = 10.0**exp
+    for u, v in G.edges():
+        G[u][v]["weight"] = w
+    unit_ac = nx.algebraic_connectivity(
+        G_unit, normalized=normalized, tol=1e-12, method="tracemin_lu", seed=1
+    )
+    expected = unit_ac if normalized else unit_ac * w
+    ac = nx.algebraic_connectivity(
+        G, normalized=normalized, tol=1e-8, method=method, seed=1
+    )
+    assert ac == pytest.approx(expected, rel=1e-6, abs=0)
+
+
+def _make_multiscale_barbell(w_heavy, w_odd, w_even):
+    # 10-node graph (so lobpcg runs rather than falling back to lanczos)
+    # joining a heavy K_5 and a light K_5 via a single light bridge edge.
+    G = nx.Graph()
+    for i in range(5):
+        for j in range(i + 1, 5):
+            G.add_edge(i, j, weight=w_heavy)
+    G.add_edge(4, 5, weight=w_odd)
+    k = 0
+    for i in range(5, 10):
+        for j in range(i + 1, 10):
+            G.add_edge(i, j, weight=w_odd if k % 2 == 0 else w_even)
+            k += 1
+    return G
+
+
+@pytest.mark.parametrize("method", methods)
+def test_normalized_multiscale_underflow(method):
+    pytest.importorskip("scipy")
+    # Extreme scale separation (1e200 vs 1e-160): pre-dividing L by max(diag)
+    # would underflow small weights to 0 and disconnect the graph.
+    G = _make_multiscale_barbell(1e200, 1e-160, 1e-160)
+    G_ref = _make_multiscale_barbell(1e20, 1.0, 1.0)
+    expected = nx.algebraic_connectivity(
+        G_ref, normalized=True, tol=1e-12, method="tracemin_lu", seed=1
+    )
+    ac = nx.algebraic_connectivity(G, normalized=True, tol=1e-8, method=method, seed=1)
+    assert ac == pytest.approx(expected, rel=1e-7, abs=0)
+
+
+@pytest.mark.parametrize("method", methods)
+def test_normalized_multiscale_subnormal_precision(method):
+    pytest.importorskip("scipy")
+    # Subnormal-threshold separation (1e160 vs 1.3e-160 / 1.7e-160): pre-dividing
+    # L by max(diag) would push small weights into subnormals and lose ~11+ digits.
+    G = _make_multiscale_barbell(1e160, 1.3e-160, 1.7e-160)
+    G_ref = _make_multiscale_barbell(1e20, 1.3, 1.7)
+    expected = nx.algebraic_connectivity(
+        G_ref, normalized=True, tol=1e-12, method="tracemin_lu", seed=1
+    )
+    ac = nx.algebraic_connectivity(G, normalized=True, tol=1e-8, method=method, seed=1)
+    assert ac == pytest.approx(expected, rel=1e-7, abs=0)
+
+
+def test_multigraph_preprocess_linear_time():
+    import time
+
+    pytest.importorskip("scipy")
+    k = 3000
+    MG = nx.MultiGraph()
+    MG.add_edges_from([(0, 1)] * k + [(1, 2)] * k)
+    t0 = time.perf_counter()
+    H = nx.linalg.algebraicconnectivity._preprocess_graph(MG, "weight")
+    elapsed = time.perf_counter() - t0
+    assert H[0][1]["weight"] == float(k)
+    assert H[1][2]["weight"] == float(k)
+    assert elapsed < 0.5
+    assert nx.algebraic_connectivity(MG, seed=1) == pytest.approx(float(k), rel=1e-6)
+
+    MDG = nx.MultiDiGraph()
+    MDG.add_edges_from([(0, 1)] * k + [(1, 2)] * k)
+    t0 = time.perf_counter()
+    H_dir = nx.linalg.algebraicconnectivity._preprocess_graph(MDG, "weight")
+    elapsed_dir = time.perf_counter() - t0
+    assert H_dir[0][1]["weight"] == float(k)
+    assert H_dir[1][2]["weight"] == float(k)
+    assert elapsed_dir < 0.5
+
+
 def check_eigenvector(A, l, x):
     nx = np.linalg.norm(x)
     # Check zeroness.

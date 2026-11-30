@@ -277,7 +277,7 @@ def attr_matrix(
     node_value = _node_value(G, node_attr)
 
     if rc_order is None:
-        ordering = list({node_value(n) for n in G})
+        ordering = list(dict.fromkeys(node_value(n) for n in G))
     else:
         ordering = rc_order
 
@@ -300,7 +300,8 @@ def attr_matrix(
             seen.add(u)
 
     if normalized:
-        M /= M.sum(axis=1).reshape((N, 1))
+        row_sums = M.sum(axis=1, keepdims=True)
+        M = np.divide(M, row_sums, out=np.zeros_like(M), where=row_sums != 0)
 
     if rc_order is None:
         return M, ordering
@@ -435,7 +436,7 @@ def attr_sparse_matrix(
     node_value = _node_value(G, node_attr)
 
     if rc_order is None:
-        ordering = list({node_value(n) for n in G})
+        ordering = list(dict.fromkeys(node_value(n) for n in G))
     else:
         ordering = rc_order
 
@@ -458,7 +459,17 @@ def attr_sparse_matrix(
             seen.add(u)
 
     if normalized:
-        M *= 1 / M.sum(axis=1)[:, np.newaxis]  # in-place mult preserves sparse
+        row_sums = M.sum(axis=1)
+        out_dtype = (
+            row_sums.dtype if np.issubdtype(row_sums.dtype, np.inexact) else float
+        )
+        inv_row_sums = np.divide(
+            1.0,
+            row_sums,
+            out=np.zeros(row_sums.shape, dtype=out_dtype),
+            where=row_sums != 0,
+        )
+        M *= inv_row_sums[:, np.newaxis]  # in-place mult preserves sparse
 
     if rc_order is None:
         return M, ordering

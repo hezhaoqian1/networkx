@@ -68,10 +68,12 @@ def bethe_hessian_matrix(G, r=None, nodelist=None):
 
     if nodelist is None:
         nodelist = list(G)
-    if r is None:
-        r = sum(d**2 for v, d in nx.degree(G)) / sum(d for v, d in nx.degree(G)) - 1
-    A = nx.to_scipy_sparse_array(G, nodelist=nodelist, format="csr")
+    A = nx.to_scipy_sparse_array(G, nodelist=nodelist, dtype=float, format="csr")
     n, m = A.shape
-    D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(m, n)).tocsr()
+    d = A.sum(axis=1)
+    if r is None:
+        d_sum = float(d.sum())
+        r = float((d * (d / d_sum)).sum() - 1) if d_sum != 0 else 1.0
+    D = sp.sparse.dia_array((d, 0), shape=(m, n)).tocsr()
     I = sp.sparse.eye_array(m, n, format="csr")
     return (r**2 - 1) * I - r * A + D

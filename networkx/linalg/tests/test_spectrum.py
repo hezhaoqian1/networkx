@@ -90,3 +90,44 @@ class TestSpectrum:
         e1 = sorted(nx.bethe_hessian_spectrum(self.P, r=1))
         e2 = sorted(nx.laplacian_spectrum(self.P))
         np.testing.assert_almost_equal(e1, e2)
+
+    def test_directed_laplacian_spectrum_isomorphism_and_complex(self):
+        DG1 = nx.DiGraph([(0, 1), (1, 2)])
+        DG2 = nx.DiGraph([(2, 1), (1, 0)])
+
+        def key(z):
+            return (round(z.real, 8), round(z.imag, 8))
+
+        expected_path = np.array([0.0, 1.0, 1.0])
+        for fn in (nx.laplacian_spectrum, nx.normalized_laplacian_spectrum):
+            e1 = sorted(fn(DG1), key=key)
+            e2 = sorted(fn(DG2), key=key)
+            np.testing.assert_allclose(e1, expected_path, atol=1e-12)
+            np.testing.assert_allclose(e2, expected_path, atol=1e-12)
+
+        C3 = nx.cycle_graph(3, create_using=nx.DiGraph)
+        expected_c3 = np.array(
+            [0.0, 1.5 - 0.5j * np.sqrt(3.0), 1.5 + 0.5j * np.sqrt(3.0)]
+        )
+        for fn in (nx.laplacian_spectrum, nx.normalized_laplacian_spectrum):
+            e = sorted(fn(C3), key=key)
+            np.testing.assert_allclose(e, expected_c3, atol=1e-12)
+
+        MC3 = nx.MultiDiGraph([(0, 1), (0, 1), (1, 2), (1, 2), (2, 0), (2, 0)])
+        np.testing.assert_allclose(
+            sorted(nx.laplacian_spectrum(MC3), key=key), 2.0 * expected_c3, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            sorted(nx.normalized_laplacian_spectrum(MC3), key=key),
+            expected_c3,
+            atol=1e-12,
+        )
+
+    def test_laplacian_spectrum_unsigned_weights(self):
+        G = nx.Graph([(0, 1, {"weight": np.uint8(1)}), (1, 2, {"weight": np.uint8(1)})])
+        np.testing.assert_allclose(
+            sorted(nx.laplacian_spectrum(G)), [0.0, 1.0, 3.0], atol=1e-12
+        )
+        np.testing.assert_allclose(
+            sorted(nx.normalized_laplacian_spectrum(G)), [0.0, 1.0, 2.0], atol=1e-12
+        )

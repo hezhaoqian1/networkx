@@ -107,27 +107,57 @@ class _LUSolver:
 
 def _preprocess_graph(G, weight):
     """Compute edge weights and eliminate zero-weight edges."""
-    if G.is_directed():
-        H = nx.MultiGraph()
-        H.add_nodes_from(G)
-        H.add_weighted_edges_from(
-            ((u, v, e.get(weight, 1.0)) for u, v, e in G.edges(data=True) if u != v),
-            weight=weight,
-        )
-        G = H
-    if not G.is_multigraph():
-        edges = (
-            (u, v, abs(e.get(weight, 1.0))) for u, v, e in G.edges(data=True) if u != v
-        )
-    else:
-        edges = (
-            (u, v, sum(abs(e.get(weight, 1.0)) for e in G[u][v].values()))
-            for u, v in G.edges()
-            if u != v
-        )
     H = nx.Graph()
     H.add_nodes_from(G)
-    H.add_weighted_edges_from((u, v, e) for u, v, e in edges if e != 0)
+    if G.is_directed():
+        if G.is_multigraph():
+            for u, nbrs in G.adj.items():
+                for v, datadict in nbrs.items():
+                    if u == v:
+                        continue
+                    if weight is None:
+                        w = float(len(datadict))
+                    else:
+                        w = sum(
+                            abs(float(e.get(weight, 1.0))) for e in datadict.values()
+                        )
+                    if w != 0:
+                        if H.has_edge(u, v):
+                            H[u][v]["weight"] += w
+                        else:
+                            H.add_edge(u, v, weight=w)
+        else:
+            for u, v, e in G.edges(data=True):
+                if u == v:
+                    continue
+                w = 1.0 if weight is None else abs(float(e.get(weight, 1.0)))
+                if w != 0:
+                    if H.has_edge(u, v):
+                        H[u][v]["weight"] += w
+                    else:
+                        H.add_edge(u, v, weight=w)
+    elif G.is_multigraph():
+        seen = set()
+        for u, nbrs in G.adj.items():
+            for v, datadict in nbrs.items():
+                if u == v or v in seen:
+                    continue
+                if weight is None:
+                    w = float(len(datadict))
+                else:
+                    w = sum(abs(float(e.get(weight, 1.0))) for e in datadict.values())
+                if w != 0:
+                    H.add_edge(u, v, weight=w)
+            seen.add(u)
+    else:
+        if weight is None:
+            H.add_weighted_edges_from((u, v, 1.0) for u, v in G.edges() if u != v)
+        else:
+            H.add_weighted_edges_from(
+                (u, v, w)
+                for u, v, e in G.edges(data=True)
+                if u != v and (w := abs(float(e.get(weight, 1.0)))) != 0
+            )
     return H
 
 
@@ -191,6 +221,7 @@ def _tracemin_fiedler(L, X, normalized, tol, method):
         e = np.sqrt(L.diagonal())
         D = sp.sparse.dia_array((1 / e, 0), shape=(n, n)).tocsr()
         L = D @ L @ D
+        e /= e.max()
         e *= 1.0 / np.linalg.norm(e, 2)
 
     if normalized:
@@ -210,8 +241,8 @@ def _tracemin_fiedler(L, X, normalized, tol, method):
                 X[:, j] -= X[:, j].sum() / n
 
     if method == "tracemin_pcg":
-        D = L.diagonal().astype(float)
-        solver = _PCGSolver(lambda x: L @ x, lambda x: D * x)
+        inv_D = 1.0 / L.diagonal().astype(float)
+        solver = _PCGSolver(lambda x: L @ x, lambda x: inv_D * x)
     elif method == "tracemin_lu":
         # Convert A to CSC to suppress SparseEfficiencyWarning.
         A = sp.sparse.csc_array(L, dtype=float, copy=True)
@@ -261,7 +292,7 @@ def _get_fiedler_func(method):
         method = "tracemin_pcg"
     if method in ("tracemin_pcg", "tracemin_lu"):
 
-        def find_fiedler(L, x, normalized, tol, seed):
+        def _solve(L, x, normalized, tol, seed):
             q = 1 if method == "tracemin_pcg" else min(4, L.shape[0] - 1)
             X = np.asarray(seed.normal(size=(q, L.shape[0]))).T
             sigma, X = _tracemin_fiedler(L, X, normalized, tol, method)
@@ -269,7 +300,7 @@ def _get_fiedler_func(method):
 
     elif method == "lanczos" or method == "lobpcg":
 
-        def find_fiedler(L, x, normalized, tol, seed):
+        def _solve(L, x, normalized, tol, seed):
             import scipy as sp
 
             L = sp.sparse.csc_array(L, dtype=float)
@@ -293,6 +324,7 @@ def _get_fiedler_func(method):
                 Y = np.ones(n)
                 if normalized:
                     Y /= D.diagonal()
+                    Y /= Y.max()
                 sigma, X = sp.sparse.linalg.lobpcg(
                     L, X, M=M, Y=np.atleast_2d(Y).T, tol=tol, maxiter=n, largest=False
                 )
@@ -300,6 +332,19 @@ def _get_fiedler_func(method):
 
     else:
         raise nx.NetworkXError(f"unknown method {method!r}.")
+
+    def find_fiedler(L, x, normalized, tol, seed):
+        scale = 1.0
+        if not normalized:
+            s = float(L.diagonal().max())
+            if s > 0 and s != 1.0 and np.isfinite(s):
+                L = L.astype(float, copy=True)
+                L.data /= s
+                scale = s
+        sigma, fiedler = _solve(L, x, normalized, tol, seed)
+        if not normalized:
+            sigma *= scale
+        return sigma, fiedler
 
     return find_fiedler
 
@@ -641,10 +686,12 @@ def spectral_bisection(
     .. [1] M. E. J Newman 'Networks: An Introduction', pages 364-370
        Oxford University Press 2011.
     """
-    import numpy as np
-
     v = nx.fiedler_vector(G, weight, normalized, tol, method, seed)
-    nodes = np.array(list(G))
-    pos_vals = v >= 0
-
-    return set(nodes[~pos_vals].tolist()), set(nodes[pos_vals].tolist())
+    neg = set()
+    pos = set()
+    for node, val in zip(G, v):
+        if val >= 0:
+            pos.add(node)
+        else:
+            neg.add(node)
+    return neg, pos

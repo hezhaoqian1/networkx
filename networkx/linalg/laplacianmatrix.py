@@ -120,11 +120,14 @@ def laplacian_matrix(G, nodelist=None, weight="weight"):
        The Science of Search Engine Rankings. Princeton University Press, 2006.
 
     """
+    import numpy as np
     import scipy as sp
 
     if nodelist is None:
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
+    if A.dtype.kind in ("u", "b"):
+        A = A.astype(np.promote_types(A.dtype, np.int64))
     n, m = A.shape
     D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(m, n)).tocsr()
     return D - A
@@ -233,6 +236,8 @@ def normalized_laplacian_matrix(G, nodelist=None, weight="weight"):
     if nodelist is None:
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
+    if A.dtype.kind in ("u", "b"):
+        A = A.astype(np.promote_types(A.dtype, np.int64))
     n, _ = A.shape
     diags = A.sum(axis=1)
     D = sp.sparse.dia_array((diags, 0), shape=(n, n)).tocsr()
@@ -348,7 +353,12 @@ def magnetic_laplacian_matrix(
 
     phases = {1: np.exp(1j * phase), -1: np.exp(-1j * phase), 0: 1}
 
-    for u, v, wt in G.edges(data=weight, default=1):
+    edges = (
+        ((u, v, 1) for u, v in G.edges())
+        if weight is None
+        else G.edges(data=weight, default=1)
+    )
+    for u, v, wt in edges:
         if u not in node_index or v not in node_index:
             continue
 
