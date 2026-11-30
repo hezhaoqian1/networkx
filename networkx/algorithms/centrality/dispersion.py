@@ -56,15 +56,15 @@ def dispersion(G, u=None, v=None, normalized=True, alpha=1.0, b=0.0, c=0.0):
 
     def _dispersion(G_u, u, v):
         """dispersion for all nodes 'v' in a ego network G_u of node 'u'"""
-        u_nbrs = set(G_u[u])
-        ST = {n for n in G_u[v] if n in u_nbrs}
         set_uv = {u, v}
+        u_nbrs = set(G_u[u]) - set_uv
+        ST = u_nbrs.intersection(G_u[v])
         # all possible ties of connections that u and b share
         possib = combinations(ST, 2)
         total = 0
         for s, t in possib:
-            # neighbors of s that are in G_u, not including u and v
-            nbrs_s = u_nbrs.intersection(G_u[s]) - set_uv
+            # neighbors of s that are in G_u, not including u, v, or s
+            nbrs_s = u_nbrs.intersection(G_u[s]) - {s}
             # s and t are not directly connected
             if t not in nbrs_s:
                 # s and t do not share a connection
@@ -91,15 +91,12 @@ def dispersion(G, u=None, v=None, normalized=True, alpha=1.0, b=0.0, c=0.0):
                     results[u][v] = _dispersion(G, u, v)
         # u is not specified, but v is
         else:
-            results = dict.fromkeys(G[v], {})
-            for u in G[v]:
-                results[u] = _dispersion(G, v, u)
+            sources = G.predecessors(v) if G.is_directed() else G[v]
+            results = {u: _dispersion(G, u, v) for u in sources}
     else:
         # u is specified with no target v
         if v is None:
-            results = dict.fromkeys(G[u], {})
-            for v in G[u]:
-                results[v] = _dispersion(G, u, v)
+            results = {v: _dispersion(G, u, v) for v in G[u]}
         # both u and v are specified
         else:
             results = _dispersion(G, u, v)

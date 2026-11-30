@@ -90,10 +90,14 @@ def percolation_centrality(G, attribute="percolation", states=None, weight=None)
     if states is None:
         states = nx.get_node_attributes(nodes, attribute, default=1)
 
-    # sum of all percolation states
-    p_sigma_x_t = 0.0
-    for v in states.values():
-        p_sigma_x_t += v
+    states = {u: float(states[u]) for u in G}
+
+    # sum of percolation states for nodes in G
+    p_sigma_x_t = sum(states.values())
+
+    n = len(G)
+    if n <= 2 or p_sigma_x_t == 0:
+        return percolation
 
     for s in nodes:
         # single source shortest paths
@@ -105,8 +109,6 @@ def percolation_centrality(G, attribute="percolation", states=None, weight=None)
         percolation = _accumulate_percolation(
             percolation, S, P, sigma, s, states, p_sigma_x_t
         )
-
-    n = len(G)
 
     for v in percolation:
         percolation[v] *= 1 / (n - 2)
@@ -123,6 +125,7 @@ def _accumulate_percolation(percolation, S, P, sigma, s, states, p_sigma_x_t):
             delta[v] += sigma[v] * coeff
         if w != s:
             # percolation weight
-            pw_s_w = states[s] / (p_sigma_x_t - states[w])
-            percolation[w] += delta[w] * pw_s_w
+            denom = p_sigma_x_t - states[w]
+            if denom != 0 and states[s] != 0:
+                percolation[w] += delta[w] * (states[s] / denom)
     return percolation

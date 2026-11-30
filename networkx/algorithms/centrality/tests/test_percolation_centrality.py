@@ -1,3 +1,6 @@
+import math
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -85,3 +88,62 @@ def test_converge_to_betweenness():
 def test_default_percolation():
     G = nx.erdos_renyi_graph(42, 0.42, seed=42)
     assert nx.percolation_centrality(G) == pytest.approx(nx.betweenness_centrality(G))
+
+
+def test_small_graphs():
+    assert nx.percolation_centrality(nx.Graph()) == {}
+
+    res1 = nx.percolation_centrality(nx.empty_graph(1))
+    assert res1 == {0: 0.0}
+    assert math.copysign(1.0, res1[0]) > 0
+
+    assert nx.percolation_centrality(nx.path_graph(2)) == {0: 0.0, 1: 0.0}
+
+
+def test_single_and_zero_percolated_states():
+    G = nx.path_graph(3)
+    assert nx.percolation_centrality(G, states={0: 0, 1: 0, 2: 0}) == {
+        0: 0.0,
+        1: 0.0,
+        2: 0.0,
+    }
+    assert nx.percolation_centrality(G, states={0: 0, 1: 1, 2: 0}) == {
+        0: 0.0,
+        1: 0.0,
+        2: 0.0,
+    }
+    assert nx.percolation_centrality(G, states={0: 1, 1: 0, 2: 0}) == {
+        0: 0.0,
+        1: 1.0,
+        2: 0.0,
+    }
+
+
+def test_extra_keys_in_states_ignored():
+    G = nx.path_graph(3)
+    expected = nx.percolation_centrality(G, states={0: 1, 1: 1, 2: 1})
+    actual = nx.percolation_centrality(G, states={0: 1, 1: 1, 2: 1, 99: 100})
+    assert actual == pytest.approx(expected)
+
+
+def test_decimal_states():
+    G = nx.path_graph(3)
+    expected = nx.percolation_centrality(G, states={0: 0.1, 1: 0.2, 2: 0.3})
+    actual = nx.percolation_centrality(
+        G, states={0: Decimal("0.1"), 1: Decimal("0.2"), 2: Decimal("0.3")}
+    )
+    assert actual == pytest.approx(expected)
+
+
+def test_numpy_narrow_dtype_states():
+    np = pytest.importorskip("numpy")
+    G = nx.path_graph(3)
+    expected = {0: 0.0, 1: 1.0, 2: 0.0}
+
+    for val in (np.uint8(200), np.int8(100), np.float16(50000)):
+        states = {0: val, 1: val, 2: val}
+        assert nx.percolation_centrality(G, states=states) == pytest.approx(expected)
+
+        H = G.copy()
+        nx.set_node_attributes(H, states, "percolation")
+        assert nx.percolation_centrality(H) == pytest.approx(expected)

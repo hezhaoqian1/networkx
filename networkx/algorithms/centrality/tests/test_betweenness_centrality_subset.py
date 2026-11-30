@@ -352,3 +352,38 @@ def test_equivalence_non_subset():
     assert nx.edge_betweenness_centrality(G) == nx.edge_betweenness_centrality_subset(
         G, sources=G.nodes(), targets=G.nodes(), normalized=True
     )
+
+
+def test_generator_targets_and_duplicate_sources():
+    G = nx.path_graph(5)
+    expected_nodes = nx.betweenness_centrality_subset(G, sources=[0, 1], targets=[3, 4])
+    actual_nodes = nx.betweenness_centrality_subset(
+        G, sources=[0, 1], targets=(t for t in [3, 4])
+    )
+    assert actual_nodes == pytest.approx(expected_nodes)
+
+    expected_edges = nx.edge_betweenness_centrality_subset(
+        G, sources=[0, 1], targets=[3, 4]
+    )
+    actual_edges = nx.edge_betweenness_centrality_subset(
+        G, sources=[0, 1], targets=(t for t in [3, 4])
+    )
+    assert actual_edges == pytest.approx(expected_edges)
+
+    assert nx.betweenness_centrality_subset(
+        G, sources=[0, 0], targets=[4]
+    ) == pytest.approx(nx.betweenness_centrality_subset(G, sources=[0], targets=[4]))
+    assert nx.edge_betweenness_centrality_subset(
+        G, sources=[0, 0], targets=[4]
+    ) == pytest.approx(
+        nx.edge_betweenness_centrality_subset(G, sources=[0], targets=[4])
+    )
+
+
+def test_edge_betweenness_node_edge_tuple_collision():
+    G = nx.Graph([(0, 1), (1, (0, 1)), ((0, 1), 2)])
+    b = nx.edge_betweenness_centrality_subset(G, sources=[0], targets=[2])
+    assert set(b.keys()) == set(G.edges())
+    assert b[(0, 1)] == pytest.approx(0.5)
+    assert b[(1, (0, 1))] == pytest.approx(0.5)
+    assert b[((0, 1), 2)] == pytest.approx(0.5)

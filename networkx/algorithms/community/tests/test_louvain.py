@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -279,3 +281,72 @@ def test_petersen():
     expected = {frozenset(c) for c in ({0, 4, 5, 7, 9}, {1, 2, 3, 6, 8})}
     P = nx.community.louvain_communities(G, weight="weight", seed=111)
     assert {frozenset(C) for C in P} == expected
+
+
+def test_louvain_decimal_weights():
+    G = nx.barbell_graph(3, 0)
+    for u, v in G.edges():
+        G[u][v]["weight"] = Decimal("0.1") if {u, v} == {2, 3} else Decimal("10.0")
+    P = nx.community.louvain_communities(G, seed=42)
+    assert {frozenset(C) for C in P} == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+
+    DG = G.to_directed()
+    DP = nx.community.louvain_communities(DG, seed=42)
+    assert {frozenset(C) for C in DP} == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+
+
+@pytest.mark.parametrize("scale", [1e200, 1e-200, 1e308])
+def test_louvain_extreme_weight_scales(scale):
+    G = nx.barbell_graph(3, 0)
+    for u, v in G.edges():
+        G[u][v]["weight"] = scale
+    P = nx.community.louvain_communities(G, seed=42)
+    assert {frozenset(C) for C in P} == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+
+    DG = G.to_directed()
+    DP = nx.community.louvain_communities(DG, seed=42)
+    assert {frozenset(C) for C in DP} == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+
+
+def test_louvain_uint8_weights_no_wraparound():
+    np = pytest.importorskip("numpy")
+
+    G = nx.Graph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, np.uint8(200)),
+            (2, 3, np.uint8(200)),
+            (1, 2, np.uint8(1)),
+        ]
+    )
+    P = nx.community.louvain_communities(G, seed=42)
+    assert {frozenset(C) for C in P} == {frozenset({0, 1}), frozenset({2, 3})}
+
+    MG = nx.MultiGraph()
+    MG.add_weighted_edges_from(
+        [
+            (0, 1, np.uint8(200)),
+            (0, 1, np.uint8(200)),
+            (2, 3, np.uint8(200)),
+            (2, 3, np.uint8(200)),
+            (1, 2, np.uint8(1)),
+        ]
+    )
+    MP = nx.community.louvain_communities(MG, seed=42)
+    assert {frozenset(C) for C in MP} == {frozenset({0, 1}), frozenset({2, 3})}
+
+
+def test_louvain_weight_none_ignores_none_attr():
+    G = nx.barbell_graph(3, 0)
+    G[2][3][None] = 1e9
+    expected = nx.community.louvain_communities(
+        nx.barbell_graph(3, 0), weight=None, seed=42
+    )
+    assert nx.community.louvain_communities(G, weight=None, seed=42) == expected
+
+    MG = nx.MultiGraph(nx.barbell_graph(3, 0))
+    MG[2][3][0][None] = 1e9
+    expected_m = nx.community.louvain_communities(
+        nx.MultiGraph(nx.barbell_graph(3, 0)), weight=None, seed=42
+    )
+    assert nx.community.louvain_communities(MG, weight=None, seed=42) == expected_m

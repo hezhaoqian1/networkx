@@ -150,3 +150,173 @@ def test_mandatory_integrality():
         nx.community.lukes_partitioning(
             ex_1_broken, byte_block_size, node_weight=NWL, edge_weight=EWL
         )
+
+
+def test_single_node_tree():
+    assert nx.community.lukes_partitioning(nx.empty_graph(1), 5) == [{0}]
+    DG = nx.empty_graph(1, create_using=nx.DiGraph)
+    assert nx.community.lukes_partitioning(DG, 5) == [{0}]
+
+
+def test_directed_non_arborescence_raises_not_a_tree():
+    G = nx.DiGraph([(0, 1), (2, 1)])
+    with pytest.raises(nx.NotATree):
+        nx.community.lukes_partitioning(G, 2)
+
+
+def test_node_weight_validation():
+    # Internal node weight > max_size
+    G_internal = nx.DiGraph([(0, 1), (1, 2)])
+    nx.set_node_attributes(G_internal, {0: 1, 1: 10, 2: 1}, NWL)
+    with pytest.raises(ValueError, match="exceeding max_size"):
+        nx.community.lukes_partitioning(G_internal, 5, node_weight=NWL)
+
+    # Leaf node weight > max_size
+    G_leaf = nx.DiGraph([(0, 1), (1, 2)])
+    nx.set_node_attributes(G_leaf, {0: 1, 1: 1, 2: 10}, NWL)
+    with pytest.raises(ValueError, match="exceeding max_size"):
+        nx.community.lukes_partitioning(G_leaf, 5, node_weight=NWL)
+
+    # Single-node tree exceeding max_size
+    with pytest.raises(ValueError, match="exceeding max_size"):
+        nx.community.lukes_partitioning(nx.empty_graph(1), 0)
+
+    # Negative node weight
+    G_neg = nx.path_graph(2)
+    nx.set_node_attributes(G_neg, {0: -1, 1: 1}, NWL)
+    with pytest.raises(ValueError, match="non-negative"):
+        nx.community.lukes_partitioning(G_neg, 5, node_weight=NWL)
+
+    # Boolean node weight
+    G_bool = nx.path_graph(2)
+    nx.set_node_attributes(G_bool, {0: True, 1: 1}, NWL)
+    with pytest.raises(TypeError):
+        nx.community.lukes_partitioning(G_bool, 5, node_weight=NWL)
+
+
+def test_missing_edge_and_node_weights_use_defaults():
+    G = nx.DiGraph()
+    G.add_edge(0, 1, w=10.0)
+    G.add_edge(1, 2)  # missing 'w' defaults to 1.0
+    G.nodes[0]["nw"] = 1  # nodes 1, 2 missing 'nw' default to 1
+    part = {
+        frozenset(c)
+        for c in nx.community.lukes_partitioning(
+            G, 2, node_weight="nw", edge_weight="w"
+        )
+    }
+    assert part == {frozenset({0, 1}), frozenset({2})}
+
+
+def test_zero_weight_internal_node(monkeypatch):
+    DG = nx.DiGraph()
+    DG.add_edge(0, 1, w=100)
+    DG.add_edge(1, 2, w=10)
+    nx.set_node_attributes(DG, {0: 1, 1: 0, 2: 2}, "nw")
+
+    expected = {frozenset({0, 1}), frozenset({2})}
+    part_dir = {
+        frozenset(c)
+        for c in nx.community.lukes_partitioning(
+            DG, 2, node_weight="nw", edge_weight="w"
+        )
+    }
+    assert part_dir == expected
+
+    UG = DG.to_undirected()
+    for root in UG.nodes:
+        monkeypatch.setattr(
+            nx.algorithms.community.lukes, "choice", lambda seq, r=root: r
+        )
+        part_undir = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                UG, 2, node_weight="nw", edge_weight="w"
+            )
+        }
+        assert part_undir == expected
+
+
+def test_zero_weight_leaves_and_branches(monkeypatch):
+    DG = nx.DiGraph()
+    DG.add_edge(0, 1, w=100)
+    DG.add_edge(1, 2, w=10)
+    DG.add_edge(1, 3, w=50)
+    DG.add_edge(2, 4, w=200)
+    nx.set_node_attributes(DG, {0: 2, 1: 0, 2: 2, 3: 0, 4: 0}, "nw")
+
+    expected = {frozenset({0, 1, 3}), frozenset({2, 4})}
+    part_dir = {
+        frozenset(c)
+        for c in nx.community.lukes_partitioning(
+            DG, 2, node_weight="nw", edge_weight="w"
+        )
+    }
+    assert part_dir == expected
+
+    UG = DG.to_undirected()
+    for root in UG.nodes:
+        monkeypatch.setattr(
+            nx.algorithms.community.lukes, "choice", lambda seq, r=root: r
+        )
+        part_undir = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                UG, 2, node_weight="nw", edge_weight="w"
+            )
+        }
+        assert part_undir == expected
+
+    # Zero-weight leaf attached to a full-capacity internal node
+    DG_leaf = nx.DiGraph()
+    DG_leaf.add_edge(0, 1, w=10)
+    DG_leaf.add_edge(1, 2, w=100)
+    nx.set_node_attributes(DG_leaf, {0: 2, 1: 2, 2: 0}, "nw")
+    expected_leaf = {frozenset({0}), frozenset({1, 2})}
+    assert {
+        frozenset(c)
+        for c in nx.community.lukes_partitioning(
+            DG_leaf, 2, node_weight="nw", edge_weight="w"
+        )
+    } == expected_leaf
+
+    UG_leaf = DG_leaf.to_undirected()
+    for root in UG_leaf.nodes:
+        monkeypatch.setattr(
+            nx.algorithms.community.lukes, "choice", lambda seq, r=root: r
+        )
+        assert {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                UG_leaf, 2, node_weight="nw", edge_weight="w"
+            )
+        } == expected_leaf
+
+
+def test_all_zero_weight_tree(monkeypatch):
+    DG = nx.DiGraph()
+    DG.add_edge(0, 1, w=5)
+    DG.add_edge(1, 2, w=10)
+    DG.add_edge(1, 3, w=7)
+    nx.set_node_attributes(DG, 0, "nw")
+
+    expected = {frozenset({0, 1, 2, 3})}
+    for max_size in (0, 2):
+        assert {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                DG, max_size, node_weight="nw", edge_weight="w"
+            )
+        } == expected
+
+        UG = DG.to_undirected()
+        for root in UG.nodes:
+            monkeypatch.setattr(
+                nx.algorithms.community.lukes, "choice", lambda seq, r=root: r
+            )
+            assert {
+                frozenset(c)
+                for c in nx.community.lukes_partitioning(
+                    UG, max_size, node_weight="nw", edge_weight="w"
+                )
+            } == expected

@@ -14,15 +14,8 @@ D_EDGE_VALUE = 1.0
 D_NODE_W = "weight"
 D_NODE_VALUE = 1
 PKEY = "partitions"
+BEST_KEY = None
 CLUSTER_EVAL_CACHE_SIZE = 2048
-
-
-def _split_n_from(n, min_size_of_first_part):
-    # splits j in two parts of which the first is at least
-    # the second argument
-    assert n >= min_size_of_first_part
-    for p1 in range(min_size_of_first_part, n + 1):
-        yield p1, n - p1
 
 
 @nx._dispatchable(node_attrs="node_weight", edge_attrs="edge_weight")
@@ -74,16 +67,17 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
     # First sanity check and tree preparation
     if not nx.is_tree(G):
         raise nx.NotATree("lukes_partitioning works only on trees")
+    if nx.is_directed(G):
+        if not nx.is_arborescence(G):
+            raise nx.NotATree(
+                "lukes_partitioning works only on arborescences for directed graphs"
+            )
+        root = next(n for n, d in G.in_degree() if d == 0)
+        t_G = deepcopy(G)
     else:
-        if nx.is_directed(G):
-            root = [n for n, d in G.in_degree() if d == 0]
-            assert len(root) == 1
-            root = root[0]
-            t_G = deepcopy(G)
-        else:
-            root = choice(list(G.nodes))
-            # this has the desirable side effect of not inheriting attributes
-            t_G = nx.dfs_tree(G, root)
+        root = choice(list(G.nodes))
+        # this has the desirable side effect of not inheriting attributes
+        t_G = nx.dfs_tree(G, root)
 
     # Since we do not want to screw up the original graph,
     # if we have a blank attribute, we make a deepcopy
@@ -99,16 +93,25 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
         safe_G = G
 
     # Second sanity check
-    # The values of node_weight MUST BE int.
-    # I cannot see any room for duck typing without incurring serious
-    # danger of subtle bugs.
-    all_n_attr = nx.get_node_attributes(safe_G, node_weight).values()
-    for x in all_n_attr:
-        if not isinstance(x, int):
+    # The values of node_weight MUST BE non-negative int and <= max_size.
+    for n in safe_G:
+        w = safe_G.nodes[n].get(node_weight, D_NODE_VALUE)
+        if not isinstance(w, int) or isinstance(w, bool):
             raise TypeError(
                 "lukes_partitioning needs integer "
                 f"values for node_weight ({node_weight})"
             )
+        if w < 0:
+            raise ValueError(
+                f"lukes_partitioning needs non-negative node_weight values (got {w})"
+            )
+        if w > max_size:
+            raise ValueError(
+                f"node {n!r} has weight {w} exceeding max_size ({max_size})"
+            )
+
+    if len(t_G) == 1:
+        return [{root}]
 
     # SUBROUTINES -----------------------
     # these functions are defined here for two reasons:
@@ -132,96 +135,89 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
     @lru_cache(CLUSTER_EVAL_CACHE_SIZE)
     def _value_of_cluster(cluster):
         valid_edges = [e for e in safe_G.edges if e[0] in cluster and e[1] in cluster]
-        return sum(safe_G.edges[e][edge_weight] for e in valid_edges)
+        return sum(safe_G.edges[e].get(edge_weight, D_EDGE_VALUE) for e in valid_edges)
 
     def _value_of_partition(partition):
         return sum(_value_of_cluster(frozenset(c)) for c in partition)
-
-    @lru_cache(CLUSTER_EVAL_CACHE_SIZE)
-    def _weight_of_cluster(cluster):
-        return sum(safe_G.nodes[n][node_weight] for n in cluster)
 
     def _pivot(partition, node):
         ccx = [c for c in partition if node in c]
         assert len(ccx) == 1
         return ccx[0]
 
-    def _concatenate_or_merge(partition_1, partition_2, x, i, ref_weight):
+    def _merge(partition_1, partition_2, x, i):
         ccx = _pivot(partition_1, x)
         cci = _pivot(partition_2, i)
         merged_xi = ccx.union(cci)
-
-        # We first check if we can do the merge.
-        # If so, we do the actual calculations, otherwise we concatenate
-        if _weight_of_cluster(frozenset(merged_xi)) <= ref_weight:
-            cp1 = list(filter(lambda x: x != ccx, partition_1))
-            cp2 = list(filter(lambda x: x != cci, partition_2))
-
-            option_2 = [merged_xi] + cp1 + cp2
-            return option_2, _value_of_partition(option_2)
-        else:
-            option_1 = partition_1 + partition_2
-            return option_1, _value_of_partition(option_1)
+        cp1 = [c for c in partition_1 if c != ccx]
+        cp2 = [c for c in partition_2 if c != cci]
+        option = [merged_xi] + cp1 + cp2
+        return option, _value_of_partition(option)
 
     # INITIALIZATION -----------------------
     leaves = set(_leaves(t_G))
     for lv in leaves:
         t_G.nodes[lv][PKEY] = {}
-        slot = safe_G.nodes[lv][node_weight]
+        slot = safe_G.nodes[lv].get(node_weight, D_NODE_VALUE)
         t_G.nodes[lv][PKEY][slot] = [{lv}]
-        t_G.nodes[lv][PKEY][0] = [{lv}]
+        t_G.nodes[lv][PKEY][BEST_KEY] = [{lv}]
 
     for inner in [x for x in t_G.nodes if x not in leaves]:
         t_G.nodes[inner][PKEY] = {}
-        slot = safe_G.nodes[inner][node_weight]
+        slot = safe_G.nodes[inner].get(node_weight, D_NODE_VALUE)
         t_G.nodes[inner][PKEY][slot] = [{inner}]
     nx._clear_cache(t_G)
 
     # CORE ALGORITHM -----------------------
     while True:
         x_node = _a_parent_of_leaves_only(t_G)
-        weight_of_x = safe_G.nodes[x_node][node_weight]
-        best_value = 0
         best_partition = None
         bp_buffer = {}
         x_descendants = nx.descendants(t_G, x_node)
         for i_node in x_descendants:
-            for j in range(weight_of_x, max_size + 1):
-                for a, b in _split_n_from(j, weight_of_x):
-                    if (
-                        a not in t_G.nodes[x_node][PKEY]
-                        or b not in t_G.nodes[i_node][PKEY]
-                    ):
-                        # it's not possible to form this particular weight sum
+            x_parts = t_G.nodes[x_node][PKEY]
+            i_parts = t_G.nodes[i_node][PKEY]
+            i_best = i_parts[BEST_KEY]
+
+            # Option 1: cut edge (x_node, i_node) and concatenate with i_node's best
+            for a, part1 in x_parts.items():
+                if a is BEST_KEY:
+                    continue
+                part = part1 + i_best
+                value = _value_of_partition(part)
+                if a not in bp_buffer or bp_buffer[a][1] < value:
+                    bp_buffer[a] = (part, value)
+
+            # Option 2: keep edge (x_node, i_node) and merge their clusters
+            for a, part1 in x_parts.items():
+                if a is BEST_KEY:
+                    continue
+                for b, part2 in i_parts.items():
+                    if b is BEST_KEY:
                         continue
-
-                    part1 = t_G.nodes[x_node][PKEY][a]
-                    part2 = t_G.nodes[i_node][PKEY][b]
-                    part, value = _concatenate_or_merge(part1, part2, x_node, i_node, j)
-
+                    j = a + b
+                    if j > max_size:
+                        continue
+                    part, value = _merge(part1, part2, x_node, i_node)
                     if j not in bp_buffer or bp_buffer[j][1] < value:
-                        # we annotate in the buffer the best partition for j
-                        bp_buffer[j] = part, value
-
-                    # we also keep track of the overall best partition
-                    if best_value <= value:
-                        best_value = value
-                        best_partition = part
+                        bp_buffer[j] = (part, value)
 
             # as illustrated in Lukes, once we finished a child, we can
             # discharge the partitions we found into the graph
             # (the key phrase is make all x == x')
             # so that they are used by the subsequent children
-            for w, (best_part_for_vl, vl) in bp_buffer.items():
-                t_G.nodes[x_node][PKEY][w] = best_part_for_vl
+            t_G.nodes[x_node][PKEY] = {
+                w: best_part_for_vl for w, (best_part_for_vl, _) in bp_buffer.items()
+            }
+            best_partition = max(bp_buffer.values(), key=lambda item: item[1])[0]
             bp_buffer.clear()
 
         # the absolute best partition for this node
-        # across all weights has to be stored at 0
-        t_G.nodes[x_node][PKEY][0] = best_partition
+        # across all weights is stored at BEST_KEY
+        t_G.nodes[x_node][PKEY][BEST_KEY] = best_partition
         t_G.remove_nodes_from(x_descendants)
 
         if x_node == root:
-            # the 0-labeled partition of root
+            # the BEST_KEY-labeled partition of root
             # is the optimal one for the whole tree
-            return t_G.nodes[root][PKEY][0]
+            return t_G.nodes[root][PKEY][BEST_KEY]

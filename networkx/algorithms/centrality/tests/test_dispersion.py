@@ -1,3 +1,5 @@
+import pytest
+
 import networkx as nx
 
 
@@ -71,3 +73,22 @@ class TestDispersion:
         for u in disp:
             for v in disp[u]:
                 assert disp[u][v] >= 0
+
+    def test_self_loops_excluded_from_mutual_neighbors(self):
+        G = nx.Graph([(0, 1), (0, 2), (1, 2), (0, 3), (1, 3)])
+        assert nx.dispersion(G, 0, 1) == pytest.approx(0.5)
+        G.add_edge(0, 0)
+        G.add_edge(1, 1)
+        assert nx.dispersion(G, 0, 1) == pytest.approx(0.5)
+
+    def test_dispersion_v_only_asymmetric_undirected(self):
+        G = nx.Graph([(0, 1), (0, 2), (1, 2), (0, 3), (1, 3), (0, 4), (2, 4), (3, 4)])
+        all_disp = nx.dispersion(G, normalized=False)
+        assert all_disp[0][1] == 0
+        assert all_disp[1][0] == 1
+        assert nx.dispersion(G, v=1, normalized=False)[0] == 0
+        assert nx.dispersion(G, v=0, normalized=False)[1] == 1
+
+    def test_dispersion_v_only_directed(self):
+        G = nx.DiGraph([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)])
+        assert nx.dispersion(G, v=1) == {0: pytest.approx(0.5)}

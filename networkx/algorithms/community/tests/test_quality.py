@@ -3,6 +3,7 @@ module.
 
 """
 
+from decimal import Decimal
 from typing import NamedTuple
 
 import pytest
@@ -745,3 +746,208 @@ def test_map_equation_ground_truth_matches_cpp(case):
     Skipped when the `infomap` package is missing, so an unavailable or changed
     upstream stops guarding against drift rather than failing the suite."""
     assert _cpp_codelength(case) == pytest.approx(case.codelength, abs=1e-9)
+
+
+@pytest.mark.parametrize("scale", [1e200, 1e-200, 1e308])
+def test_modularity_extreme_weight_scales(scale):
+    G = nx.barbell_graph(3, 0)
+    for u, v in G.edges():
+        G[u][v]["weight"] = scale
+    C = [{0, 1, 2}, {3, 4, 5}]
+    assert modularity(G, C) == pytest.approx(5 / 14)
+
+    DG = nx.DiGraph([(2, 1), (2, 3), (3, 4)])
+    for u, v in DG.edges():
+        DG[u][v]["weight"] = scale
+    DC = [{1, 2}, {3, 4}]
+    assert modularity(DG, DC) == pytest.approx(2 / 9)
+
+
+def test_modularity_uint8_no_wraparound():
+    np = pytest.importorskip("numpy")
+    G_u8 = nx.barbell_graph(3, 0)
+    G_int = nx.barbell_graph(3, 0)
+    for u, v in G_u8.edges():
+        w = 1 if {u, v} == {2, 3} else 200
+        G_u8[u][v]["weight"] = np.uint8(w)
+        G_int[u][v]["weight"] = w
+    C = [{0, 1, 2}, {3, 4, 5}]
+    assert modularity(G_u8, C) == pytest.approx(modularity(G_int, C))
+
+
+def test_modularity_float16_no_precision_loss():
+    np = pytest.importorskip("numpy")
+    G_f16 = nx.barbell_graph(20, 0)
+    G_f64 = nx.barbell_graph(20, 0)
+    w16 = np.float16(0.1)
+    w64 = float(w16)
+    for u, v in G_f16.edges():
+        G_f16[u][v]["weight"] = w16
+        G_f64[u][v]["weight"] = w64
+    C_big = [set(range(20)), set(range(20, 40))]
+    assert modularity(G_f16, C_big) == pytest.approx(
+        modularity(G_f64, C_big), rel=1e-12, abs=1e-12
+    )
+
+
+def test_modularity_decimal_with_float_resolution():
+    G_dec = nx.barbell_graph(3, 0)
+    G_flt = nx.barbell_graph(3, 0)
+    for u, v in G_dec.edges():
+        G_dec[u][v]["weight"] = Decimal("2.5")
+        G_flt[u][v]["weight"] = 2.5
+    C = [{0, 1, 2}, {3, 4, 5}]
+    assert modularity(G_dec, C, resolution=0.5) == pytest.approx(
+        modularity(G_flt, C, resolution=0.5)
+    )
+
+
+def test_modularity_weight_none_ignores_none_attr():
+    G = nx.barbell_graph(3, 0)
+    G[0][1][None] = 1e9
+    C = [{0, 1, 2}, {3, 4, 5}]
+    assert modularity(G, C, weight=None) == pytest.approx(5 / 14)
+
+    DG = nx.DiGraph([(2, 1), (2, 3), (3, 4)])
+    DG[2][1][None] = 1e9
+    assert modularity(DG, [{1, 2}, {3, 4}], weight=None) == pytest.approx(2 / 9)
+
+
+def test_overlapping_modularity_narrow_numpy_and_extreme_scales():
+    np = pytest.importorskip("numpy")
+
+    G_u8 = nx.barbell_graph(3, 0)
+    G_int = nx.barbell_graph(3, 0)
+    for u, v in G_u8.edges():
+        w = 1 if {u, v} == {2, 3} else 200
+        G_u8[u][v]["weight"] = np.uint8(w)
+        G_int[u][v]["weight"] = w
+    cover = [{0, 1, 2, 3}, {2, 3, 4, 5}]
+    assert overlapping_modularity(G_u8, cover) == pytest.approx(
+        overlapping_modularity(G_int, cover)
+    )
+
+    expected = overlapping_modularity(nx.barbell_graph(3, 0), cover)
+    for scale in (1e200, 1e-200, 1e308):
+        G_s = nx.barbell_graph(3, 0)
+        for u, v in G_s.edges():
+            G_s[u][v]["weight"] = scale
+        assert overlapping_modularity(G_s, cover) == pytest.approx(expected)
+
+
+def test_overlapping_modularity_weight_none_ignores_none_attr():
+    G = nx.cycle_graph(4)
+    G[0][1][None] = 1e9
+    cover = [{0, 1, 2}, {2, 3, 0}]
+    assert overlapping_modularity(G, cover, weight=None) == pytest.approx(
+        overlapping_modularity(nx.cycle_graph(4), cover, weight=None)
+    )
+
+
+def test_overlapping_modularity_duplicate_nodes_in_community():
+    G = nx.cycle_graph(3)
+    assert overlapping_modularity(G, [[0, 0, 1], [1, 2]]) == pytest.approx(
+        overlapping_modularity(G, [{0, 1}, {1, 2}])
+    )
+
+
+def test_constant_potts_model_none_weights_ignore_none_attr():
+    G = nx.barbell_graph(3, 0)
+    G[0][1][None] = 1e9
+    G.nodes[0][None] = 1e9
+    partition = [{0, 1, 2}, {3, 4, 5}]
+    expected = constant_potts_model(
+        nx.barbell_graph(3, 0), partition, weight=None, node_weight=None, resolution=0.5
+    )
+    assert (
+        constant_potts_model(
+            G, partition, weight=None, node_weight=None, resolution=0.5
+        )
+        == expected
+    )
+
+    DG = nx.to_directed(nx.barbell_graph(3, 0))
+    DG[0][1][None] = 1e9
+    DG.nodes[0][None] = 1e9
+    expected_d = constant_potts_model(
+        nx.to_directed(nx.barbell_graph(3, 0)),
+        partition,
+        weight=None,
+        node_weight=None,
+        resolution=0.5,
+    )
+    assert (
+        constant_potts_model(
+            DG, partition, weight=None, node_weight=None, resolution=0.5
+        )
+        == expected_d
+    )
+
+
+def test_map_equation_weight_none_ignores_none_attr():
+    G = nx.barbell_graph(3, 0)
+    G.add_edge(0, 0)
+    G[2][3][None] = 1e9
+    G[0][0][None] = 1e9
+    G_clean = nx.barbell_graph(3, 0)
+    G_clean.add_edge(0, 0)
+    partition = [{0, 1, 2}, {3, 4, 5}]
+    assert map_equation(G, partition, weight=None) == pytest.approx(
+        map_equation(G_clean, partition, weight=None)
+    )
+
+    pytest.importorskip("scipy")
+    DG = _directed_cycles()
+    DG[2][3][None] = 1e9
+    assert map_equation(DG, partition, weight=None) == pytest.approx(
+        map_equation(_directed_cycles(), partition, weight=None)
+    )
+
+
+@pytest.mark.parametrize("bad_weight", ["bad", "1.5", None, 1 + 2j, Decimal("sNaN")])
+def test_map_equation_rejects_non_numeric_and_snan_weights(bad_weight):
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=bad_weight)
+    with pytest.raises(
+        ValueError, match="edge weights must be finite and non-negative"
+    ):
+        map_equation(G, [{0, 1}])
+
+
+def test_partition_quality_generator_partition():
+    G = barbell_graph(3, 0)
+    gen = (c for c in [{0, 1, 2}, {3, 4, 5}])
+    assert partition_quality(G, gen) == partition_quality(G, [{0, 1, 2}, {3, 4, 5}])
+
+
+def test_partition_quality_edgeless_and_small_graphs():
+    G3 = nx.empty_graph(3)
+    assert partition_quality(G3, [{0}, {1}, {2}]) == (0.0, 1.0)
+    assert partition_quality(G3, [{0, 1, 2}]) == (0.0, 0.0)
+
+    assert partition_quality(nx.Graph(), []) == (0.0, 0.0)
+    assert partition_quality(nx.empty_graph(1), [{0}]) == (0.0, 0.0)
+
+    G1_loop = nx.Graph([(0, 0)])
+    assert partition_quality(G1_loop, [{0}]) == (1.0, 0.0)
+
+    MG1_loop = nx.MultiGraph([(0, 0)])
+    assert partition_quality(MG1_loop, [{0}]) == (1.0, -1.0)
+
+
+def test_partition_quality_self_loops_excluded_from_performance():
+    G = nx.complete_graph(3)
+    G.add_edge(0, 0)
+    cov, perf = partition_quality(G, [{0, 1, 2}])
+    assert cov == pytest.approx(1.0)
+    assert perf == pytest.approx(1.0)
+
+    cov2, perf2 = partition_quality(G, [{0, 1}, {2}])
+    assert cov2 == pytest.approx(2 / 4)
+    assert perf2 == pytest.approx(1 / 3)
+
+    DG = nx.complete_graph(3, create_using=nx.DiGraph)
+    DG.add_edge(0, 0)
+    cov_d, perf_d = partition_quality(DG, [{0, 1, 2}])
+    assert cov_d == pytest.approx(1.0)
+    assert perf_d == pytest.approx(1.0)

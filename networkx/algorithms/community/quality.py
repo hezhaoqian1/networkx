@@ -6,6 +6,7 @@ communities).
 from collections import defaultdict
 from itertools import combinations
 from math import isfinite, log2
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.community.community_utils import is_cover, is_partition
@@ -26,6 +27,30 @@ class NotAPartition(nx.NetworkXError):
     def __init__(self, G, collection):
         msg = f"{collection} is not a valid partition of the graph {G}"
         super().__init__(msg)
+
+
+def _to_native_weight(wt):
+    """Promote narrow external numeric scalars to native Python int/float."""
+    t = type(wt)
+    if t is int or t is float:
+        return wt
+    if isinstance(wt, Integral):
+        return int(wt)
+    return float(wt)
+
+
+def _weight_scale(G, weight):
+    """Return max absolute edge weight when extreme scaling is needed, else None."""
+    max_abs = 0
+    for _, _, wt in G.edges(data=weight, default=1):
+        w = abs(_to_native_weight(wt))
+        if w > max_abs:
+            max_abs = w
+    if (max_abs > 1e100 or 0 < max_abs < 1e-100) and (
+        type(max_abs) is int or isfinite(max_abs)
+    ):
+        return max_abs
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -75,11 +100,18 @@ def _undirected_flow(G, weight):
     the walker enters or leaves it. A self-loop never crosses a boundary, so it
     appears once.
     """
-    visit_rate = dict(G.degree(weight=weight))
-    # Undo the second count of each self-loop, giving 2m with self-loops
-    # counted once (Infomap's undirected normalization).
-    for node, _, wt in nx.selfloop_edges(G, data=weight, default=1):
-        visit_rate[node] -= wt
+    visit_rate = dict.fromkeys(G, 0.0)
+    if weight is None:
+        for u, v in G.edges():
+            visit_rate[u] += 1.0
+            if u != v:
+                visit_rate[v] += 1.0
+    else:
+        for u, v, wt in G.edges(data=weight, default=1):
+            w = float(wt)
+            visit_rate[u] += w
+            if u != v:
+                visit_rate[v] += w
     total_strength = sum(visit_rate.values())
     if total_strength == 0:  # no edges (or only zero-weight edges), no flow
         return {node: 0.0 for node in G}, []
@@ -87,11 +119,18 @@ def _undirected_flow(G, weight):
         visit_rate[node] /= total_strength
 
     link_flows = []
-    for u, v, wt in G.edges(data=weight, default=1):
-        flow = wt / total_strength
-        link_flows.append((u, v, flow))
-        if u != v:
-            link_flows.append((v, u, flow))
+    if weight is None:
+        flow = 1.0 / total_strength
+        for u, v in G.edges():
+            link_flows.append((u, v, flow))
+            if u != v:
+                link_flows.append((v, u, flow))
+    else:
+        for u, v, wt in G.edges(data=weight, default=1):
+            flow = float(wt) / total_strength
+            link_flows.append((u, v, flow))
+            if u != v:
+                link_flows.append((v, u, flow))
     return visit_rate, link_flows
 
 
@@ -111,7 +150,12 @@ def _directed_flow(G, weight, teleportation_probability, tol=1e-13):
     one further link-following step (with no teleportation) on top of ``pi``
     yields the visit rates and link flows the codebooks are built from.
     """
-    out_strength = dict(G.out_degree(weight=weight))
+    if weight is None:
+        out_strength = dict(G.out_degree(weight=None))
+    else:
+        out_strength = dict.fromkeys(G, 0.0)
+        for u, _, wt in G.edges(data=weight, default=1):
+            out_strength[u] += float(wt)
     dangling = [u for u, strength in out_strength.items() if strength == 0]
     sum_out = sum(out_strength.values())
     if sum_out == 0:  # no positive-weight out-links, so there is no flow
@@ -136,15 +180,23 @@ def _directed_flow(G, weight, teleportation_probability, tol=1e-13):
     sum_node_rank = 1 - sum(pi[u] for u in dangling)
     visit_rate = {u: 0.0 for u in G}
     link_flows = []
-    for u, v, wt in G.edges(data=weight, default=1):
-        # A dangling source (zero out-strength) redistributes its flow purely by
-        # teleportation, already captured in ``pi``; its links carry no recorded
-        # flow, so skip them -- and avoid dividing by its zero out-strength.
-        if out_strength[u] == 0:
-            continue
-        flow = pi[u] * wt / out_strength[u] / sum_node_rank
-        visit_rate[v] += flow
-        link_flows.append((u, v, flow))
+    if weight is None:
+        for u, v in G.edges():
+            # A dangling source (zero out-strength) redistributes its flow purely by
+            # teleportation, already captured in ``pi``; its links carry no recorded
+            # flow, so skip them -- and avoid dividing by its zero out-strength.
+            if out_strength[u] == 0:
+                continue
+            flow = pi[u] / out_strength[u] / sum_node_rank
+            visit_rate[v] += flow
+            link_flows.append((u, v, flow))
+    else:
+        for u, v, wt in G.edges(data=weight, default=1):
+            if out_strength[u] == 0:
+                continue
+            flow = pi[u] * float(wt) / out_strength[u] / sum_node_rank
+            visit_rate[v] += flow
+            link_flows.append((u, v, flow))
     return visit_rate, link_flows
 
 
@@ -277,13 +329,22 @@ def _flow(G, weight="weight", teleportation_probability=0.15):
     # non-negative; reject ill-defined inputs instead of returning a
     # clean-looking but meaningless codelength. The same goes for finite
     # weights whose total overflows: normalizing by it would zero every flow.
-    total = 0.0
-    for _, _, wt in G.edges(data=weight, default=1):
-        if not isfinite(wt) or wt < 0:
-            raise ValueError("edge weights must be finite and non-negative")
-        total += wt
-    if not isfinite(2 * total):  # undirected flow normalized by 2m
-        raise ValueError("edge weights are too large to sum as floats")
+    if weight is not None:
+        total = 0.0
+        for _, _, wt in G.edges(data=weight, default=1):
+            try:
+                if not isfinite(wt):
+                    raise ValueError("edge weights must be finite and non-negative")
+                w = float(wt)
+            except (TypeError, ValueError, ArithmeticError) as err:
+                raise ValueError(
+                    "edge weights must be finite and non-negative"
+                ) from err
+            if w < 0:
+                raise ValueError("edge weights must be finite and non-negative")
+            total += w
+        if not isfinite(2 * total):  # undirected flow normalized by 2m
+            raise ValueError("edge weights are too large to sum as floats")
     _check_teleportation_probability(G, teleportation_probability)
     if G.is_directed():
         return _directed_flow(G, weight, teleportation_probability)
@@ -380,6 +441,8 @@ def _require_partition(G, partition):
         networkx.exception.NetworkXError: `partition` is not a valid partition of the nodes of G
 
     """
+    if not isinstance(partition, list):
+        partition = list(partition)
     if is_partition(G, partition):
         return G, partition
     raise nx.NetworkXError("`partition` is not a valid partition of the nodes of G")
@@ -562,31 +625,57 @@ def modularity(G, communities, weight="weight", resolution=1):
         raise NotAPartition(G, communities)
 
     directed = G.is_directed()
-    if directed:
-        out_degree = dict(G.out_degree(weight=weight))
-        in_degree = dict(G.in_degree(weight=weight))
-        m = sum(out_degree.values())
-        if m == 0:
-            return 0
-        norm = 1 / m**2
+    resolution = _to_native_weight(resolution)
+    node_to_com = {u: i for i, comm in enumerate(communities) for u in comm}
+    num_comms = len(communities)
+    L_c = [0.0] * num_comms
+    out_deg_sum = [0.0] * num_comms
+    in_deg_sum = [0.0] * num_comms if directed else out_deg_sum
+    m = 0.0
+
+    if weight is None:
+        for u, v in G.edges():
+            cu = node_to_com[u]
+            cv = node_to_com[v]
+            m += 1.0
+            if directed:
+                out_deg_sum[cu] += 1.0
+                in_deg_sum[cv] += 1.0
+            else:
+                out_deg_sum[cu] += 1.0
+                out_deg_sum[cv] += 1.0
+            if cu == cv:
+                L_c[cu] += 1.0
     else:
-        out_degree = in_degree = dict(G.degree(weight=weight))
-        deg_sum = sum(out_degree.values())
-        m = deg_sum / 2
-        if m == 0:
-            return 0
-        norm = 1 / deg_sum**2
+        scale = _weight_scale(G, weight)
+        for u, v, wt in G.edges(data=weight, default=1):
+            w = _to_native_weight(wt)
+            if scale is not None:
+                w /= scale
+            cu = node_to_com[u]
+            cv = node_to_com[v]
+            m += w
+            if directed:
+                out_deg_sum[cu] += w
+                in_deg_sum[cv] += w
+            else:
+                out_deg_sum[cu] += w
+                out_deg_sum[cv] += w
+            if cu == cv:
+                L_c[cu] += w
 
-    def community_contribution(community):
-        comm = set(community)
-        L_c = sum(wt for u, v, wt in G.edges(comm, data=weight, default=1) if v in comm)
-
-        out_degree_sum = sum(out_degree[u] for u in comm)
-        in_degree_sum = sum(in_degree[u] for u in comm) if directed else out_degree_sum
-
-        return L_c / m - resolution * out_degree_sum * in_degree_sum * norm
-
-    return sum(map(community_contribution, communities))
+    if m == 0:
+        return 0
+    if directed:
+        return sum(
+            (L_c[i] - resolution * out_deg_sum[i] * (in_deg_sum[i] / m)) / m
+            for i in range(num_comms)
+        )
+    denom = 2 * m
+    return sum(
+        (2 * L_c[i] - resolution * out_deg_sum[i] * (out_deg_sum[i] / denom)) / denom
+        for i in range(num_comms)
+    )
 
 
 @not_implemented_for("directed")
@@ -706,30 +795,57 @@ def overlapping_modularity(G, communities, *, weight="weight", resolution=1):
     if not is_cover(G, communities):
         raise nx.NetworkXError("`communities` is not a valid cover of the nodes of G")
 
+    comms = [{node for node in community if node in G} for community in communities]
+
     # Membership count O_v for each node
     membership = defaultdict(int)
-    for community in communities:
-        for node in community:
-            if node in G:
-                membership[node] += 1
+    for comm in comms:
+        for node in comm:
+            membership[node] += 1
 
-    degree = dict(G.degree(weight=weight))
+    resolution = _to_native_weight(resolution)
+    degree = dict.fromkeys(G, 0.0)
+    if weight is None:
+        for u, v in G.edges():
+            degree[u] += 1.0
+            degree[v] += 1.0
+        scale = None
+    else:
+        scale = _weight_scale(G, weight)
+        for u, v, wt in G.edges(data=weight, default=1):
+            w = _to_native_weight(wt)
+            if scale is not None:
+                w /= scale
+            degree[u] += w
+            degree[v] += w
+
     deg_sum = sum(degree.values())  # equals 2m for undirected
 
     if deg_sum == 0:
         return 0.0
 
-    def community_contribution(community):
-        comm = set(community)
-
+    def community_contribution(comm):
         # Tilde-L: overlap-discounted intra-community edge weight.
         # Each edge (u, v) with both endpoints in comm contributes
         # w_uv / (O_u * O_v) exactly once.
-        L_c_tilde = sum(
-            wt / (membership[u] * membership[v])
-            for u, v, wt in G.edges(comm, data=weight, default=1)
-            if v in comm
-        )
+        if weight is None:
+            L_c_tilde = sum(
+                1.0 / (membership[u] * membership[v])
+                for u, v in G.edges(comm)
+                if v in comm
+            )
+        elif scale is None:
+            L_c_tilde = sum(
+                _to_native_weight(wt) / (membership[u] * membership[v])
+                for u, v, wt in G.edges(comm, data=weight, default=1)
+                if v in comm
+            )
+        else:
+            L_c_tilde = sum(
+                (_to_native_weight(wt) / scale) / (membership[u] * membership[v])
+                for u, v, wt in G.edges(comm, data=weight, default=1)
+                if v in comm
+            )
 
         # Tilde-k: overlap-discounted degree sum.
         k_c_tilde = sum(degree[u] / membership[u] for u in comm)
@@ -737,7 +853,7 @@ def overlapping_modularity(G, communities, *, weight="weight", resolution=1):
         # Per-community contribution: 2*L_tilde/(2m) - gamma*(k_tilde/(2m))^2.
         return 2 * L_c_tilde / deg_sum - resolution * (k_c_tilde / deg_sum) ** 2
 
-    return sum(community_contribution(c) for c in communities)
+    return sum(community_contribution(c) for c in comms)
 
 
 def _cpm_delta_partial_eval_remove(
@@ -918,28 +1034,29 @@ def constant_potts_model(
        <https://arxiv.org/abs/1104.3083>
     """
     is_directed = G.is_directed()
-    if is_directed:
+    resolution = _to_native_weight(resolution)
 
-        def community_contribution(community):
-            comm = set(community)
+    def community_contribution(community):
+        comm = set(community)
+        if weight is None:
+            E_c = sum(1 for u, v in G.edges(comm) if v in comm)
+        else:
             E_c = sum(
-                wt for u, v, wt in G.edges(comm, data=weight, default=1) if v in comm
+                _to_native_weight(wt)
+                for u, v, wt in G.edges(comm, data=weight, default=1)
+                if v in comm
             )
 
-            n_c = sum(G.nodes[node].get(node_weight, 1) for node in community)
+        if node_weight is None:
+            n_c = len(comm)
+        else:
+            n_c = sum(
+                _to_native_weight(G.nodes[node].get(node_weight, 1)) for node in comm
+            )
 
+        if is_directed:
             return E_c - resolution * (n_c**2)
-    else:
-
-        def community_contribution(community):
-            comm = set(community)
-            E_c = sum(
-                wt for u, v, wt in G.edges(comm, data=weight, default=1) if v in comm
-            )
-
-            n_c = sum(G.nodes[node].get(node_weight, 1) for node in community)
-
-            return E_c - resolution * (n_c**2) / 2
+        return E_c - resolution * (n_c**2) / 2
 
     return sum(community_contribution(c) for c in communities)
 
@@ -1017,20 +1134,28 @@ def partition_quality(G, partition):
         total_pairs //= 2
 
     intra_community_edges = 0
+    intra_community_non_loop_edges = 0
     inter_community_non_edges = possible_inter_community_edges
 
     # Iterate over the links to count `intra_community_edges` and `inter_community_non_edges`
-    for e in G.edges():
-        if node_community[e[0]] == node_community[e[1]]:
+    for u, v in G.edges():
+        if node_community[u] == node_community[v]:
             intra_community_edges += 1
+            if u != v:
+                intra_community_non_loop_edges += 1
         else:
             inter_community_non_edges -= 1
 
-    coverage = intra_community_edges / len(G.edges)
+    num_edges = len(G.edges)
+    coverage = intra_community_edges / num_edges if num_edges else 0.0
 
     if G.is_multigraph():
         performance = -1.0
+    elif total_pairs == 0:
+        performance = 0.0
     else:
-        performance = (intra_community_edges + inter_community_non_edges) / total_pairs
+        performance = (
+            intra_community_non_loop_edges + inter_community_non_edges
+        ) / total_pairs
 
     return coverage, performance

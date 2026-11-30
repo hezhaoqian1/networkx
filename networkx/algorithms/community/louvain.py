@@ -1,13 +1,25 @@
 """Detecting communities based on the Louvain Community Detection algorithm"""
 
 import itertools
+import math
 from collections import defaultdict, deque
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.community import modularity
 from networkx.utils import py_random_state
 
 __all__ = ["louvain_communities", "louvain_partitions"]
+
+
+def _to_native_weight(wt):
+    """Promote narrow external numeric scalars to native Python int/float."""
+    t = type(wt)
+    if t is int or t is float:
+        return wt
+    if isinstance(wt, Integral):
+        return int(wt)
+    return float(wt)
 
 
 @py_random_state("seed")
@@ -203,23 +215,56 @@ def louvain_partitions(
         yield P
         return
 
-    mod = modularity(G, P, resolution=resolution, weight=weight)
-
     is_directed = G.is_directed()
     orig_G = G
     G = nx.DiGraph() if is_directed else nx.Graph()
     G.add_nodes_from(orig_G)
 
-    if orig_G.is_multigraph():
-        for u, v, wt in orig_G.edges(data=weight, default=1):
-            if G.has_edge(u, v):
-                G[u][v]["weight"] += wt
-            else:
-                G.add_edge(u, v, weight=wt)
+    if weight is None:
+        if orig_G.is_multigraph():
+            for u, v in orig_G.edges():
+                if G.has_edge(u, v):
+                    G[u][v]["weight"] += 1
+                else:
+                    G.add_edge(u, v, weight=1)
+        else:
+            G.add_edges_from(orig_G.edges(), weight=1)
     else:
-        G.add_weighted_edges_from(orig_G.edges(data=weight, default=1))
+        max_abs = 0
+        for _, _, wt in orig_G.edges(data=weight, default=1):
+            w = abs(_to_native_weight(wt))
+            if w > max_abs:
+                max_abs = w
+        scale = (
+            max_abs
+            if (max_abs > 1e100 or 0 < max_abs < 1e-100)
+            and (type(max_abs) is int or math.isfinite(max_abs))
+            else None
+        )
+        if orig_G.is_multigraph():
+            for u, v, wt in orig_G.edges(data=weight, default=1):
+                w = _to_native_weight(wt)
+                if scale is not None:
+                    w /= scale
+                if G.has_edge(u, v):
+                    G[u][v]["weight"] += w
+                else:
+                    G.add_edge(u, v, weight=w)
+        else:
+            G.add_weighted_edges_from(
+                (
+                    u,
+                    v,
+                    _to_native_weight(wt) / scale
+                    if scale is not None
+                    else _to_native_weight(wt),
+                )
+                for u, v, wt in orig_G.edges(data=weight, default=1)
+            )
 
-    m = orig_G.size(weight=weight)
+    resolution = _to_native_weight(resolution)
+    mod = modularity(G, P, resolution=resolution, weight="weight")
+    m = G.size(weight="weight")
     P, inner_P, _ = _one_level(G, P, m, resolution, is_directed, seed)
     improvement = True
     while improvement:

@@ -30,6 +30,9 @@ OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
 IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 
+import math
+from collections import deque
+
 import networkx as nx
 from networkx.utils import not_implemented_for
 
@@ -101,24 +104,89 @@ def second_order_centrality(G, weight="weight"):
     """
     import numpy as np
 
-    n = len(G)
+    nodes = list(G)
+    n = len(nodes)
 
     if n == 0:
         raise nx.NetworkXException("Empty graph.")
     if not nx.is_connected(G):
         raise nx.NetworkXException("Non connected graph.")
-    if any(d.get(weight, 0) < 0 for u, v, d in G.edges(data=True)):
-        raise nx.NetworkXException("Graph has negative edge weights.")
+
+    node_to_idx = {u: i for i, u in enumerate(nodes)}
+
+    def _parse_weight(val):
+        try:
+            if not math.isfinite(val):
+                raise nx.NetworkXException("Graph has non-finite edge weights.")
+            w = float(val)
+        except (TypeError, ValueError, ArithmeticError) as err:
+            raise nx.NetworkXException(
+                "Graph has invalid or non-finite edge weights."
+            ) from err
+        if w < 0:
+            raise nx.NetworkXException("Graph has negative edge weights.")
+        return w
+
+    if weight is None:
+        edge_records = [
+            (node_to_idx[u], node_to_idx[v], 1.0, 1.0) for u, v in G.edges()
+        ]
+        max_abs = 1.0 if edge_records else 0.0
+    else:
+        edge_records = []
+        max_abs = 0.0
+        custom_weight = weight != "weight"
+        for u, v, d in G.edges(data=True):
+            deg_w = _parse_weight(d.get(weight, 1))
+            mat_w = _parse_weight(d.get("weight", 1)) if custom_weight else deg_w
+            if deg_w > max_abs:
+                max_abs = deg_w
+            if mat_w > max_abs:
+                max_abs = mat_w
+            edge_records.append((node_to_idx[u], node_to_idx[v], deg_w, mat_w))
+
+    if n == 1:
+        return {nodes[0]: 0.0}
+
+    scale = max_abs if (max_abs > 1e100 or 0.0 < max_abs < 1e-100) else None
+
+    P = np.zeros((n, n), dtype=float)
+    in_deg = np.zeros(n, dtype=float)
+    pos_adj = [[] for _ in range(n)]
+    for i, j, deg_w, mat_w in edge_records:
+        if scale is not None:
+            deg_w /= scale
+            mat_w /= scale
+        if i == j:
+            P[i, i] += mat_w
+            in_deg[i] += deg_w
+        else:
+            P[i, j] += mat_w
+            P[j, i] += mat_w
+            in_deg[i] += deg_w
+            in_deg[j] += deg_w
+            if mat_w > 0.0:
+                pos_adj[i].append(j)
+                pos_adj[j].append(i)
+
+    # Verify the positive-weight support is connected so the walk is irreducible.
+    visited = {0}
+    queue = deque([0])
+    while queue:
+        curr = queue.popleft()
+        for nbr in pos_adj[curr]:
+            if nbr not in visited:
+                visited.add(nbr)
+                queue.append(nbr)
+    if len(visited) < n:
+        raise nx.NetworkXException("Non connected graph.")
 
     # balancing G for Metropolis-Hastings random walks
-    G = nx.DiGraph(G)
-    in_deg = dict(G.in_degree(weight=weight))
-    d_max = max(in_deg.values())
-    for i, deg in in_deg.items():
-        if deg < d_max:
-            G.add_edge(i, i, weight=d_max - deg)
+    d_max = float(in_deg.max())
+    for i in range(n):
+        if in_deg[i] < d_max:
+            P[i, i] += d_max - in_deg[i]
 
-    P = nx.to_numpy_array(G)
     P /= P.sum(axis=1)[:, np.newaxis]  # to transition probability matrix
 
     def _Qj(P, j):
@@ -129,13 +197,9 @@ def second_order_centrality(G, weight="weight"):
     M = np.empty([n, n])
 
     for i in range(n):
-        M[:, i] = np.linalg.solve(
-            np.identity(n) - _Qj(P, i), np.ones([n, 1])[:, 0]
-        )  # eq 3
+        M[:, i] = np.linalg.solve(np.identity(n) - _Qj(P, i), np.ones(n))  # eq 3
 
-    return dict(
-        zip(
-            G.nodes,
-            (float(np.sqrt(2 * np.sum(M[:, i]) - n * (n + 1))) for i in range(n)),
-        )
-    )  # eq 6
+    return {
+        nodes[i]: float(np.sqrt(max(0.0, 2 * float(np.sum(M[:, i])) - n * (n + 1))))
+        for i in range(n)
+    }  # eq 6
