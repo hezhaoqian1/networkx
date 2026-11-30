@@ -8,9 +8,11 @@ to the user to check for that.
 import heapq
 import math
 from collections import deque
-from decimal import InvalidOperation
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from itertools import combinations, product
 from math import gcd
+from numbers import Integral
 
 import networkx as nx
 from networkx.utils import not_implemented_for, pairwise
@@ -1107,6 +1109,74 @@ def _promote_weight(w):
     return w
 
 
+_FRAC_ZERO = Fraction(0)
+
+
+def _is_finite_number(val):
+    tv = type(val)
+    if tv is int:
+        return True
+    if tv is float:
+        return math.isfinite(val)
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    if isinstance(val, (Integral, Fraction)):
+        return True
+    return math.isfinite(val)
+
+
+def _to_exact_value(val):
+    tv = type(val)
+    if tv is float:
+        return val if math.isinf(val) else Fraction(val)
+    if isinstance(val, Decimal):
+        if val.is_infinite():
+            return -math.inf if val < 0 else math.inf
+        return Fraction(val)
+    if isinstance(val, (int, Fraction)):
+        return Fraction(val)
+    if isinstance(val, Integral):
+        return Fraction(int(val))
+    if math.isinf(val):
+        return -math.inf if val < 0 else math.inf
+    return Fraction(float(val))
+
+
+def _exact_add(a, b):
+    if isinstance(a, Fraction) and isinstance(b, Fraction):
+        return a + b
+    if a == math.inf:
+        return math.nan if b == -math.inf else math.inf
+    if a == -math.inf:
+        return math.nan if b == math.inf else -math.inf
+    return b
+
+
+def _dag_longest_path_exact_dist(G, topo_order, weight, default_weight, is_multigraph):
+    """Exact Fraction DP fallback used when float64 accumulation overflows."""
+    dist = {}  # stores {v : (length, u)}
+    for v in topo_order:
+        has_best = False
+        best_len = _FRAC_ZERO
+        best_pred = v
+        for u, data in G.pred[v].items():
+            w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
+            if w is None:
+                continue
+            cand = _exact_add(dist[u][0], _to_exact_value(w))
+            if _is_nan(cand):
+                continue
+            if not has_best or cand > best_len:
+                has_best = True
+                best_len = cand
+                best_pred = u
+
+        dist[v] = (
+            (best_len, best_pred) if has_best and best_len >= 0 else (_FRAC_ZERO, v)
+        )
+    return dist
+
+
 def _dag_edge_weight(data, weight, default_weight, is_multigraph):
     if weight is None:
         return _promote_weight(default_weight)
@@ -1187,8 +1257,10 @@ def dag_longest_path(G, weight="weight", default_weight=1, topo_order=None):
         topo_order = nx.topological_sort(G)
 
     is_multigraph = G.is_multigraph()
+    topo_iter = iter(topo_order)
     dist = {}  # stores {v : (length, u)}
-    for v in topo_order:
+    overflowed = False
+    for v in topo_iter:
         has_best = False
         best_len = 0
         best_pred = v
@@ -1196,16 +1268,35 @@ def dag_longest_path(G, weight="weight", default_weight=1, topo_order=None):
             w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
             if w is None:
                 continue
+            u_len = dist[u][0]
             try:
-                cand = dist[u][0] + w
+                cand = u_len + w
             except InvalidOperation:
                 continue
+            except OverflowError:
+                overflowed = True
+                break
+            if (
+                isinstance(cand, float)
+                and math.isinf(cand)
+                and _is_finite_number(u_len)
+                and _is_finite_number(w)
+            ):
+                overflowed = True
+                break
             if _is_nan(cand):
                 continue
             if not has_best or cand > best_len:
                 has_best = True
                 best_len = cand
                 best_pred = u
+
+        if overflowed:
+            full_order = [*dist, v, *topo_iter]
+            dist = _dag_longest_path_exact_dist(
+                G, full_order, weight, default_weight, is_multigraph
+            )
+            break
 
         # Use the best predecessor if there is one and its distance is
         # non-negative, otherwise terminate.
@@ -1268,8 +1359,20 @@ def dag_longest_path_length(G, weight="weight", default_weight=1):
     path = nx.dag_longest_path(G, weight, default_weight)
     is_multigraph = G.is_multigraph()
     path_length = 0
-    for u, v in pairwise(path):
-        path_length += _dag_edge_weight(G[u][v], weight, default_weight, is_multigraph)
+    try:
+        for u, v in pairwise(path):
+            path_length += _dag_edge_weight(
+                G[u][v], weight, default_weight, is_multigraph
+            )
+    except OverflowError:
+        exact_length = _FRAC_ZERO
+        for u, v in pairwise(path):
+            w = _dag_edge_weight(G[u][v], weight, default_weight, is_multigraph)
+            exact_length = _exact_add(exact_length, _to_exact_value(w))
+        try:
+            return float(exact_length)
+        except OverflowError:
+            return -math.inf if exact_length < 0 else math.inf
 
     return path_length
 

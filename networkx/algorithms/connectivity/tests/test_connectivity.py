@@ -1,4 +1,6 @@
 import itertools
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -592,3 +594,77 @@ def test_edge_connectivity_nonpositive_cutoff(flow_func, graph_cls):
     G = nx.complete_graph(4, create_using=graph_cls)
     assert nx.edge_connectivity(G, cutoff=0, flow_func=flow_func) == 0
     assert nx.edge_connectivity(G, cutoff=-1, flow_func=flow_func) == 0
+
+
+@pytest.mark.parametrize("flow_func", flow_funcs)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_edge_connectivity_fractional_nan_and_inf_cutoff(flow_func, graph_cls):
+    G = nx.complete_graph(5, create_using=graph_cls)
+
+    for cutoff in (1.5, 2.0, Decimal("1.5"), Fraction(3, 2)):
+        res = nx.edge_connectivity(G, cutoff=cutoff, flow_func=flow_func)
+        assert res == 2
+        assert type(res) is int
+
+    for nan_or_neg_inf in (
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        float("-inf"),
+        Decimal("-Infinity"),
+    ):
+        res = nx.edge_connectivity(G, cutoff=nan_or_neg_inf, flow_func=flow_func)
+        assert res == 0
+        assert type(res) is int
+
+    for pos_inf in (float("inf"), Decimal("Infinity")):
+        res = nx.edge_connectivity(G, cutoff=pos_inf, flow_func=flow_func)
+        assert res == 4
+        assert type(res) is int
+
+
+def test_edge_connectivity_fractional_and_nan_cutoff_noncomplete():
+    # Octahedral graph has edge connectivity 4 and non-trivial dominating set
+    G = nx.octahedral_graph()
+    res_frac = nx.edge_connectivity(G, cutoff=1.5)
+    assert res_frac == 2
+    assert type(res_frac) is int
+
+    res_nan = nx.edge_connectivity(G, cutoff=float("nan"))
+    assert res_nan == 0
+    assert type(res_nan) is int
+
+    res_snan = nx.edge_connectivity(G, cutoff=Decimal("sNaN"))
+    assert res_snan == 0
+    assert type(res_snan) is int
+
+    res_inf = nx.edge_connectivity(G, cutoff=float("inf"))
+    assert res_inf == 4
+    assert type(res_inf) is int
+
+
+def test_edge_connectivity_numpy_float16_cutoff_no_warning():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    # Min degree L = 70000 exceeds float16 max (65504); comparing np.float16(1.5) < L
+    # without unwrapping emits RuntimeWarning: overflow encountered in cast.
+    G_undir = nx.MultiGraph()
+    G_undir.add_edges_from([(0, 1)] * 70000)
+
+    G_dir = nx.MultiDiGraph()
+    G_dir.add_edges_from([(0, 1)] * 70000)
+    G_dir.add_edges_from([(1, 0)] * 70000)
+
+    for G in (G_undir, G_dir):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            res = nx.edge_connectivity(G, cutoff=np.float16(1.5))
+            res_nan = nx.edge_connectivity(G, cutoff=np.float16("nan"))
+        assert res == 2
+        assert type(res) is int
+        assert res_nan == 0
+        assert type(res_nan) is int

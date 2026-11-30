@@ -3,6 +3,8 @@ Flow based connectivity algorithms
 """
 
 import itertools
+import math
+from decimal import Decimal
 from operator import itemgetter
 
 import networkx as nx
@@ -823,6 +825,17 @@ def edge_connectivity(G, s=None, t=None, flow_func=None, cutoff=None):
     if len(G) == 1:
         return 0
 
+    if cutoff is not None:
+        item = getattr(cutoff, "item", None)
+        if callable(item):
+            cutoff = item()
+        if (
+            (isinstance(cutoff, Decimal) and cutoff.is_nan())
+            or cutoff != cutoff
+            or cutoff <= 0
+        ):
+            return 0
+
     # reuse auxiliary digraph and residual network
     H = build_auxiliary_edge_connectivity(G)
     R = build_residual_network(H, "capacity")
@@ -834,8 +847,8 @@ def edge_connectivity(G, s=None, t=None, flow_func=None, cutoff=None):
             min(H.in_degree(u, weight="capacity"), H.out_degree(u, weight="capacity"))
             for u in H
         )
-        if cutoff is not None:
-            L = min(max(cutoff, 0), L)
+        if cutoff is not None and cutoff < L:
+            L = math.ceil(cutoff)
         if L == 0:
             return 0
 
@@ -852,8 +865,8 @@ def edge_connectivity(G, s=None, t=None, flow_func=None, cutoff=None):
     else:  # undirected
         # initial value for \lambda is minimum degree
         L = min(d for _, d in H.out_degree(weight="capacity"))
-        if cutoff is not None:
-            L = min(max(cutoff, 0), L)
+        if cutoff is not None and cutoff < L:
+            L = math.ceil(cutoff)
         if L == 0:
             return 0
 

@@ -1108,6 +1108,118 @@ def test_dag_longest_path_numpy_float64_promotion_no_warning():
     assert nx.dag_longest_path_length(G_pybool) == 2
 
 
+def test_dag_longest_path_float64_overflow():
+    import math
+
+    # 1.5e308 + 1.5e308 == 3e308 > 1e308 + 1e308 == 2e308,
+    # but both overflow float64 to inf.
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (1, 2, {"weight": 1e308}),
+            (0, 3, {"weight": 1.5e308}),
+            (3, 4, {"weight": 1.5e308}),
+        ]
+    )
+    assert nx.dag_longest_path(G) == [0, 3, 4]
+    assert nx.dag_longest_path_length(G) == math.inf
+
+    # Generator topo_order must work without double-iterating an exhausted iterator
+    topo_gen = (node for node in [0, 1, 2, 3, 4])
+    assert nx.dag_longest_path(G, topo_order=topo_gen) == [0, 3, 4]
+
+    # Overflow followed by negative edge: 1e308 + 1e308 - 1.5e308 == 0.5e308 < 2e308
+    G_cancel = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (1, 2, {"weight": 1e308}),
+            (2, 3, {"weight": -1.5e308}),
+            (3, 4, {"weight": 1e308}),
+        ]
+    )
+    assert nx.dag_longest_path(G_cancel) == [0, 1, 2]
+
+    # Overflow followed by cancellation then larger edge:
+    # 1e308 + 1e308 - 1.5e308 + 1.6e308 == 2.1e308 > 2e308
+    G_cancel_longer = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (1, 2, {"weight": 1e308}),
+            (2, 3, {"weight": -1.5e308}),
+            (3, 4, {"weight": 1.6e308}),
+        ]
+    )
+    assert nx.dag_longest_path(G_cancel_longer) == [0, 1, 2, 3, 4]
+    assert nx.dag_longest_path_length(G_cancel_longer) == math.inf
+
+    # Explicit +inf edge still beats finite overflowing paths, and +inf + -inf is skipped
+    G_inf = G.copy()
+    G_inf.add_edge(0, 5, weight=math.inf)
+    G_inf.add_edge(5, 6, weight=-math.inf)
+    assert nx.dag_longest_path(G_inf) == [0, 5]
+    assert nx.dag_longest_path_length(G_inf) == math.inf
+
+    # MultiDiGraph with overflowing parallel edge weights
+    MG = nx.MultiDiGraph()
+    MG.add_edge(0, 1, weight=1e308)
+    MG.add_edge(1, 2, weight=1e308)
+    MG.add_edge(0, 3, weight=0.5e308)
+    MG.add_edge(0, 3, weight=1.5e308)
+    MG.add_edge(3, 4, weight=1.5e308)
+    assert nx.dag_longest_path(MG) == [0, 3, 4]
+    assert nx.dag_longest_path_length(MG) == math.inf
+
+
+def test_dag_longest_path_huge_int_and_fraction_mixed_float_overflow():
+    import math
+    from decimal import Decimal
+    from fractions import Fraction
+
+    huge_int = 10**400
+    huge_frac = Fraction(10**400, 1)
+
+    for w1, w2 in (
+        (huge_int, 1.0),
+        (1.0, huge_int),
+        (huge_frac, 1.0),
+        (1.0, huge_frac),
+    ):
+        G = nx.DiGraph([(0, 1, {"weight": w1}), (1, 2, {"weight": w2})])
+        assert nx.dag_longest_path(G) == [0, 1, 2]
+        length = nx.dag_longest_path_length(G)
+        assert length == math.inf
+        assert type(length) is float
+
+    # Competing overflowing mixed int/float branches
+    G_cmp = nx.DiGraph(
+        [
+            (0, 1, {"weight": huge_int}),
+            (1, 2, {"weight": 1.0}),
+            (0, 3, {"weight": huge_int}),
+            (3, 4, {"weight": 2.0}),
+        ]
+    )
+    assert nx.dag_longest_path(G_cmp) == [0, 3, 4]
+    assert nx.dag_longest_path_length(G_cmp) == math.inf
+
+    # Exact int, Fraction, and Decimal remain unchanged when no OverflowError occurs
+    G_int = nx.DiGraph([(0, 1, {"weight": huge_int}), (1, 2, {"weight": 1})])
+    int_len = nx.dag_longest_path_length(G_int)
+    assert type(int_len) is int and int_len == huge_int + 1
+
+    G_frac = nx.DiGraph(
+        [(0, 1, {"weight": huge_frac}), (1, 2, {"weight": Fraction(1, 2)})]
+    )
+    frac_len = nx.dag_longest_path_length(G_frac)
+    assert isinstance(frac_len, Fraction) and frac_len == huge_frac + Fraction(1, 2)
+
+    G_dec = nx.DiGraph(
+        [(0, 1, {"weight": Decimal("1.5")}), (1, 2, {"weight": Decimal("2.5")})]
+    )
+    dec_len = nx.dag_longest_path_length(G_dec)
+    assert isinstance(dec_len, Decimal) and dec_len == Decimal("4.0")
+
+
 def test_transitive_reduction_multidigraph_and_edge_cases():
     import tracemalloc
 

@@ -187,6 +187,24 @@ def _has_overflowing_finite_weight(G, weight):
     return False
 
 
+def _has_decimal_snan_weight(G, weight):
+    """Return True if any edge in `G` has a signaling NaN Decimal weight."""
+    if G.is_multigraph():
+        for _, nbrs in G._adj.items():
+            for keys in nbrs.values():
+                for attr in keys.values():
+                    w = attr.get(weight, 1)
+                    if isinstance(w, Decimal) and w.is_snan():
+                        return True
+    else:
+        for _, nbrs in G._adj.items():
+            for attr in nbrs.values():
+                w = attr.get(weight, 1)
+                if isinstance(w, Decimal) and w.is_snan():
+                    return True
+    return False
+
+
 def _edge_w_weight(u, v, w):
     """Weight adapter reading pre-evaluated edge weights from ``edge_w``."""
     return w
@@ -570,6 +588,10 @@ def _init_pred_dist(G, weight):
         for v, e_attr in unbr.items():
             cost = weight(u, v, e_attr)
             if cost is not None:  # for hidden edge, weight() returns None
+                if type(cost) not in (int, float):
+                    item = getattr(cost, "item", None)
+                    if callable(item):
+                        cost = item()
                 du[v] = cost
                 pred[u][v] = u
                 tc = type(cost)
@@ -649,7 +671,7 @@ def _init_pred_dist(G, weight):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     edge_w = (
         {u: dict(d) for u, d in dist.items()}
-        if (has_inexact and has_neg) or has_decimal or has_huge_exact
+        if (has_inexact and has_neg) or has_decimal or has_huge_exact or has_huge_float
         else None
     )
     for u in G:
@@ -739,7 +761,9 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             weight=weight,
             nonedge=np.inf,
         )
-    except OverflowError:
+    except (OverflowError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not _has_decimal_snan_weight(G, weight):
+            raise
         weight_fn = _floyd_numpy_weight(G, weight)
         _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
         nodes = list(G) if nodelist is None else nodelist
@@ -793,9 +817,10 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                 cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
                 A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
     else:
-        for i in range(n):
-            # The second term has the same shape as A due to broadcasting
-            A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
+        with np.errstate(over="ignore"):
+            for i in range(n):
+                # The second term has the same shape as A due to broadcasting
+                A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
             weight_fn = _floyd_numpy_weight(G, weight)

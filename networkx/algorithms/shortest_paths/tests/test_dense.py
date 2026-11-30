@@ -2017,3 +2017,219 @@ def test_floyd_warshall_numpy_weight_none_overflowing_finite_weight():
     fw = nx.floyd_warshall(G, weight=None)
     assert A[0, 3] == 1e308
     assert A[0, 3] == fw[0][3]
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_numpy_narrow_scalar_weights(floyd_fn):
+    np = pytest.importorskip("numpy")
+
+    # uint8 wraparound: 200 + 200 must equal 400 (not 144)
+    G_u8 = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.uint8(200)}),
+            (1, 2, {"weight": np.uint8(200)}),
+            (0, 2, {"weight": np.uint8(250)}),
+        ]
+    )
+    res_u8 = floyd_fn(G_u8)
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert res_u8[0, 2] == 250.0
+    elif floyd_fn is nx.floyd_warshall:
+        assert res_u8[0][2] == 250
+    else:
+        pred_u8, dist_u8 = res_u8
+        assert dist_u8[0][2] == 250
+        assert nx.reconstruct_path(0, 2, pred_u8) == [0, 2]
+
+    G_u8_chain = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.uint8(200)}),
+            (1, 2, {"weight": np.uint8(200)}),
+        ]
+    )
+    res_u8c = floyd_fn(G_u8_chain)
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert res_u8c[0, 2] == 400.0
+    elif floyd_fn is nx.floyd_warshall:
+        assert res_u8c[0][2] == 400
+    else:
+        pred_u8c, dist_u8c = res_u8c
+        assert dist_u8c[0][2] == 400
+        assert nx.reconstruct_path(0, 2, pred_u8c) == [0, 1, 2]
+
+    # int8 wraparound on all-positive cycle must not raise NetworkXUnbounded
+    G_i8_cyc = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.int8(100)}),
+            (1, 2, {"weight": np.int8(100)}),
+            (2, 0, {"weight": np.int8(1)}),
+        ]
+    )
+    res_i8 = floyd_fn(G_i8_cyc)
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert np.all(np.diag(res_i8) == 0.0)
+        assert res_i8[0, 2] == 200.0
+    elif floyd_fn is nx.floyd_warshall:
+        assert all(res_i8[u][u] == 0 for u in G_i8_cyc)
+        assert res_i8[0][2] == 200
+    else:
+        pred_i8, dist_i8 = res_i8
+        assert all(dist_i8[u][u] == 0 for u in G_i8_cyc)
+        assert dist_i8[0][2] == 200
+        assert nx.reconstruct_path(0, 2, pred_i8) == [0, 1, 2]
+
+    # float16 overflow: 40000 + 40000 must equal 80000.0 (not inf)
+    G_f16 = nx.DiGraph(
+        [
+            (0, 1, {"weight": np.float16(40000)}),
+            (1, 2, {"weight": np.float16(40000)}),
+        ]
+    )
+    res_f16 = floyd_fn(G_f16)
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert res_f16[0, 2] == 80000.0
+    elif floyd_fn is nx.floyd_warshall:
+        assert res_f16[0][2] == 80000.0
+    else:
+        pred_f16, dist_f16 = res_f16
+        assert dist_f16[0][2] == 80000.0
+        assert nx.reconstruct_path(0, 2, pred_f16) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_positive_float64_overflow_reconstruct_path(floyd_fn):
+    if floyd_fn is nx.floyd_warshall_numpy:
+        np = pytest.importorskip("numpy")
+
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (1, 2, {"weight": 1e308}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = floyd_fn(G)
+    if floyd_fn is nx.floyd_warshall_numpy:
+        assert res[0, 2] == np.inf
+        assert res[0, 1] == 1e308
+    elif floyd_fn is nx.floyd_warshall:
+        assert res[0][2] == math.inf
+        assert res[0][1] == 1e308
+    else:
+        pred, dist = res
+        assert dist[0][2] == math.inf
+        assert dist[0][1] == 1e308
+        assert nx.reconstruct_path(0, 2, pred) == [0, 1, 2]
+
+    # Competing overflowing paths: 1.2e308 + 0.8e308 < 1.1e308 + 1.1e308
+    G_cmp = nx.DiGraph(
+        [
+            (0, 3, {"weight": 1.1e308}),
+            (3, 2, {"weight": 1.1e308}),
+            (0, 1, {"weight": 1.2e308}),
+            (1, 2, {"weight": 0.8e308}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res_cmp = floyd_fn(G_cmp)
+    if floyd_fn in floyd_fns:
+        pred_cmp, dist_cmp = res_cmp
+        assert dist_cmp[0][2] == math.inf
+        assert nx.reconstruct_path(0, 2, pred_cmp) == [0, 1, 2]
+
+
+def test_floyd_warshall_numpy_decimal_snan_simple_graphs():
+    np = pytest.importorskip("numpy")
+
+    # Simple DiGraph with single sNaN edge
+    G_only = nx.DiGraph([(0, 1, {"weight": Decimal("sNaN")})])
+    A_only = nx.floyd_warshall_numpy(G_only, nodelist=[0, 1])
+    assert np.isnan(A_only[0, 1])
+    assert A_only[1, 0] == np.inf
+    assert A_only[0, 0] == 0.0
+
+    # Simple DiGraph with detour beating sNaN edge
+    G_dir = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("sNaN")}),
+            (0, 2, {"weight": Decimal("1")}),
+            (2, 1, {"weight": Decimal("2")}),
+        ]
+    )
+    A_dir = nx.floyd_warshall_numpy(G_dir, nodelist=[2, 0, 1])
+    fw_dir = nx.floyd_warshall(G_dir)
+    assert A_dir[1, 2] == 3.0
+    assert A_dir[1, 2] == float(fw_dir[0][1])
+
+    # Simple undirected Graph with sNaN edge and detour
+    G_undir = nx.Graph(
+        [
+            (0, 1, {"weight": Decimal("sNaN")}),
+            (0, 2, {"weight": Decimal("1")}),
+            (2, 1, {"weight": Decimal("2")}),
+        ]
+    )
+    A_undir = nx.floyd_warshall_numpy(G_undir, nodelist=[0, 1, 2])
+    assert A_undir[0, 1] == 3.0
+    assert A_undir[1, 0] == 3.0
+
+    # Self-loop sNaN on simple DiGraph
+    G_self = nx.DiGraph(
+        [
+            (0, 0, {"weight": Decimal("sNaN")}),
+            (0, 1, {"weight": 1}),
+        ]
+    )
+    A_self = nx.floyd_warshall_numpy(G_self, nodelist=[0, 1])
+    assert A_self[0, 0] == 0.0
+    assert A_self[0, 1] == 1.0
+
+    # weight=None attribute parity with Decimal("sNaN")
+    G_none = nx.DiGraph([(0, 1), (0, 2), (2, 1)])
+    G_none[0][1][None] = Decimal("sNaN")
+    G_none[0][2][None] = Decimal("1")
+    G_none[2][1][None] = Decimal("2")
+    A_none = nx.floyd_warshall_numpy(G_none, nodelist=[0, 1, 2], weight=None)
+    fw_none = nx.floyd_warshall(G_none, weight=None)
+    assert A_none[0, 1] == 3.0
+    assert A_none[0, 1] == float(fw_none[0][1])
+
+    # Negative cycle alongside sNaN still raises NetworkXUnbounded
+    G_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("sNaN")}),
+            (0, 2, {"weight": Decimal("-1")}),
+            (2, 0, {"weight": Decimal("-1")}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G_neg)
+
+    # Genuinely non-numeric string weights still raise ValueError
+    G_bad = nx.DiGraph([(0, 1, {"weight": "abc"})])
+    with pytest.raises(ValueError):
+        nx.floyd_warshall_numpy(G_bad)
+
+    G_bad_with_dec = nx.DiGraph(
+        [(0, 1, {"weight": Decimal("1")}), (1, 2, {"weight": "abc"})]
+    )
+    with pytest.raises(ValueError):
+        nx.floyd_warshall_numpy(G_bad_with_dec)

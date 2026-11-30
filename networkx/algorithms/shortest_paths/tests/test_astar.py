@@ -1,4 +1,6 @@
+import math
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -385,3 +387,173 @@ class TestAStar:
 
             with pytest.raises(ValueError, match="Heuristic value cannot be NaN"):
                 nx.astar_path(G, 0, 2, heuristic=heuristic)
+
+    def test_astar_numpy_narrow_scalar_weights_and_heuristics(self):
+        np = pytest.importorskip("numpy")
+
+        # uint8 wraparound: 200 + 200 wraps to 144 < 300 if not unwrapped
+        G1 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (1, 2, {"weight": np.uint8(200)}),
+                (0, 2, {"weight": 300}),
+            ]
+        )
+        assert nx.astar_path(G1, 0, 2) == [0, 2]
+        assert nx.astar_path_length(G1, 0, 2) == 300
+
+        G1_chain = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (1, 2, {"weight": np.uint8(200)}),
+            ]
+        )
+        assert nx.astar_path(G1_chain, 0, 2) == [0, 1, 2]
+        len_u8 = nx.astar_path_length(G1_chain, 0, 2)
+        assert len_u8 == 400
+        assert type(len_u8) is int
+
+        # int8 wraparound: 100 + 100 wraps to -56 < 120 if not unwrapped
+        G2 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(100)}),
+                (0, 2, {"weight": np.int8(120)}),
+            ]
+        )
+        assert nx.astar_path(G2, 0, 2) == [0, 2]
+        len_i8 = nx.astar_path_length(G2, 0, 2)
+        assert len_i8 == 120
+        assert type(len_i8) is int
+
+        G2_chain = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.int8(100)}),
+                (1, 2, {"weight": np.int8(100)}),
+            ]
+        )
+        assert nx.astar_path_length(G2_chain, 0, 2) == 200
+
+        # float16 overflow: 40000 + 40000 overflows float16 to inf if not unwrapped
+        G_f16 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.float16(40000)}),
+                (1, 2, {"weight": np.float16(40000)}),
+                (0, 2, {"weight": np.float32(90000)}),
+            ]
+        )
+        assert nx.astar_path(G_f16, 0, 2) == [0, 1, 2]
+        len_f16 = nx.astar_path_length(G_f16, 0, 2)
+        assert len_f16 == 80000.0
+        assert type(len_f16) is float
+
+        # uint8 heuristic wraparound: g(1) + h(1) = 200 + 100 = 300 > 205
+        G3 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (1, 2, {"weight": np.uint8(2)}),
+            ]
+        )
+
+        def h_u8(u, v):
+            return np.uint8(100) if u == 1 else np.uint8(0)
+
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G3, 0, 2, heuristic=h_u8, cutoff=205)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path_length(G3, 0, 2, heuristic=h_u8, cutoff=205)
+
+        # numpy scalar cutoff on source == target and NaN cutoff
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(
+                G3, 0, 0, heuristic=lambda u, v: np.uint8(10), cutoff=np.uint8(5)
+            )
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G3, 0, 1, cutoff=np.float64("nan"))
+
+    def test_astar_float64_overflow_exact_path(self):
+        # 1.1e308 + 1.1e308 == 2.2e308 > 1.2e308 + 0.8e308 == 2.0e308,
+        # but both overflow float64 to inf.
+        G4 = nx.DiGraph(
+            [
+                (0, 3, {"weight": 1.1e308}),
+                (3, 2, {"weight": 1.1e308}),
+                (0, 1, {"weight": 1.2e308}),
+                (1, 2, {"weight": 0.8e308}),
+            ]
+        )
+        assert nx.astar_path(G4, 0, 2) == [0, 1, 2]
+        assert nx.astar_path_length(G4, 0, 2) == math.inf
+
+        # Finite overflowing path beats explicit +inf edge
+        G4_inf = G4.copy()
+        G4_inf.add_edge(0, 2, weight=math.inf)
+        assert nx.astar_path(G4_inf, 0, 2) == [0, 1, 2]
+
+        # Heuristic causing ncost + h overflow and cutoff comparisons
+        def h(u, v):
+            return {3: 1.1e308, 1: 0.8e308}.get(u, 0.0)
+
+        assert nx.astar_path(G4, 0, 2, heuristic=h) == [0, 1, 2]
+        assert nx.astar_path(G4, 0, 2, heuristic=h, cutoff=math.inf) == [0, 1, 2]
+        assert nx.astar_path(G4, 0, 2, heuristic=h, cutoff=21 * 10**307) == [0, 1, 2]
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G4, 0, 2, heuristic=h, cutoff=1.7e308)
+
+        # Exact Decimal and Fraction weights stay intact
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": Decimal("2.5")}),
+            ]
+        )
+        dec_len = nx.astar_path_length(G_dec, 0, 2)
+        assert isinstance(dec_len, Decimal) and dec_len == Decimal("4.0")
+
+        G_frac = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(1, 3)}),
+                (1, 2, {"weight": Fraction(2, 3)}),
+            ]
+        )
+        frac_len = nx.astar_path_length(G_frac, 0, 2)
+        assert isinstance(frac_len, Fraction) and frac_len == Fraction(1, 1)
+
+    def test_astar_huge_int_and_fraction_mixed_float_overflow(self):
+        huge_int = 10**400
+        huge_frac = Fraction(10**400, 1)
+
+        for w1, w2 in (
+            (huge_int, 1.0),
+            (1.0, huge_int),
+            (huge_frac, 1.0),
+            (1.0, huge_frac),
+        ):
+            G = nx.DiGraph([(0, 1, {"weight": w1}), (1, 2, {"weight": w2})])
+            assert nx.astar_path(G, 0, 2) == [0, 1, 2]
+            length = nx.astar_path_length(G, 0, 2)
+            assert length == math.inf
+            assert type(length) is float
+
+        # Exact comparison between two overflowing mixed int/float paths
+        G_cmp = nx.DiGraph(
+            [
+                (0, 1, {"weight": huge_int}),
+                (1, 2, {"weight": 2.0}),
+                (0, 3, {"weight": huge_int}),
+                (3, 2, {"weight": 1.0}),
+            ]
+        )
+        assert nx.astar_path(G_cmp, 0, 2) == [0, 3, 2]
+        assert nx.astar_path_length(G_cmp, 0, 2) == math.inf
+
+        # Pure huge int and pure huge Fraction preserve exact types without OverflowError
+        G_int = nx.DiGraph([(0, 1, {"weight": huge_int}), (1, 2, {"weight": 1})])
+        int_len = nx.astar_path_length(G_int, 0, 2)
+        assert type(int_len) is int and int_len == huge_int + 1
+
+        G_frac = nx.DiGraph(
+            [(0, 1, {"weight": huge_frac}), (1, 2, {"weight": Fraction(1, 2)})]
+        )
+        frac_len = nx.astar_path_length(G_frac, 0, 2)
+        assert isinstance(frac_len, Fraction) and frac_len == huge_frac + Fraction(1, 2)

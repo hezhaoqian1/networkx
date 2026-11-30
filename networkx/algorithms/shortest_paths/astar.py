@@ -1,13 +1,137 @@
 """Shortest paths and path lengths using the A* ("A star") algorithm."""
 
-from decimal import InvalidOperation
+import math
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import count
+from numbers import Integral
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _is_nan, _weight_function
+from networkx.algorithms.shortest_paths.weighted import (
+    _FRAC_ZERO,
+    _fraction_to_float,
+    _is_nan,
+    _to_fraction,
+    _weight_function,
+)
 
 __all__ = ["astar_path", "astar_path_length"]
+
+
+def _unwrap_scalar(val):
+    """Unwrap non-builtin numeric scalars (e.g. NumPy scalars) to Python built-ins."""
+    if val is None or type(val) in (int, float):
+        return val
+    item = getattr(val, "item", None)
+    if callable(item):
+        return item()
+    return val
+
+
+def _is_finite_number(val):
+    tv = type(val)
+    if tv is int:
+        return True
+    if tv is float:
+        return math.isfinite(val)
+    if isinstance(val, Decimal):
+        return val.is_finite()
+    if isinstance(val, (Integral, Fraction)):
+        return True
+    return math.isfinite(val)
+
+
+def _to_exact_value(val):
+    tv = type(val)
+    if tv is float:
+        return val if math.isinf(val) else Fraction(val)
+    if isinstance(val, Decimal):
+        if val.is_infinite():
+            return -math.inf if val < 0 else math.inf
+        return Fraction(val)
+    if isinstance(val, (int, Fraction)):
+        return Fraction(val)
+    if isinstance(val, Integral):
+        return Fraction(int(val))
+    if math.isinf(val):
+        return -math.inf if val < 0 else math.inf
+    return _to_fraction(val)
+
+
+def _exact_add(a, b):
+    if isinstance(a, Fraction) and isinstance(b, Fraction):
+        return a + b
+    if a == math.inf:
+        return math.nan if b == -math.inf else math.inf
+    if a == -math.inf:
+        return math.nan if b == math.inf else -math.inf
+    return b
+
+
+def _astar_path_exact(G, source, target, heuristic, weight, cutoff):
+    """Exact Fraction A* fallback used when float64 accumulation overflows."""
+    exact_cutoff = None if cutoff is None else _to_exact_value(cutoff)
+    G_succ = G._adj
+    c = count()
+    queue = [(_FRAC_ZERO, next(c), source, _FRAC_ZERO, None)]
+    enqueued = {}
+    explored = {}
+
+    while queue:
+        _, __, curnode, dist, parent = heappop(queue)
+
+        if curnode == target:
+            path = [curnode]
+            node = parent
+            while node is not None:
+                path.append(node)
+                node = explored[node]
+            path.reverse()
+            return path
+
+        if curnode in explored:
+            if explored[curnode] is None:
+                continue
+            qcost, h = enqueued[curnode]
+            if qcost < dist:
+                continue
+
+        explored[curnode] = parent
+
+        for neighbor, w in G_succ[curnode].items():
+            cost = _unwrap_scalar(weight(curnode, neighbor, w))
+            if cost is None or _is_nan(cost):
+                continue
+            if cost < 0:
+                raise ValueError(
+                    f"Negative edge weight {cost} found; "
+                    "A* does not support negative edge weights."
+                )
+            ncost = _exact_add(dist, _to_exact_value(cost))
+            if neighbor in enqueued:
+                qcost, h = enqueued[neighbor]
+                if qcost <= ncost:
+                    continue
+            else:
+                h_raw = _unwrap_scalar(heuristic(neighbor, target))
+                if _is_nan(h_raw):
+                    raise ValueError("Heuristic value cannot be NaN")
+                h = _to_exact_value(h_raw)
+
+            fcost = _exact_add(ncost, h)
+            if _is_nan(fcost):
+                raise ValueError("Heuristic value cannot be NaN")
+
+            if exact_cutoff is not None and (
+                ncost > exact_cutoff or fcost > exact_cutoff
+            ):
+                continue
+
+            enqueued[neighbor] = ncost, h
+            heappush(queue, (fcost, next(c), neighbor, ncost, curnode))
+
+    raise nx.NetworkXNoPath(f"Node {target} not reachable from {source}")
 
 
 @nx._dispatchable(edge_attrs="weight", preserve_node_attrs="heuristic")
@@ -104,10 +228,11 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
             return 0
 
     if cutoff is not None:
+        cutoff = _unwrap_scalar(cutoff)
         if _is_nan(cutoff) or cutoff < 0:
             raise nx.NetworkXNoPath(f"Node {target} not reachable from {source}")
         if source == target:
-            h0 = heuristic(source, target)
+            h0 = _unwrap_scalar(heuristic(source, target))
             if _is_nan(h0):
                 raise ValueError("Heuristic value cannot be NaN")
             if h0 > cutoff:
@@ -158,7 +283,7 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
         explored[curnode] = parent
 
         for neighbor, w in G_succ[curnode].items():
-            cost = weight(curnode, neighbor, w)
+            cost = _unwrap_scalar(weight(curnode, neighbor, w))
             if cost is None or _is_nan(cost):
                 continue
             if cost < 0:
@@ -166,7 +291,17 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
                     f"Negative edge weight {cost} found; "
                     "A* does not support negative edge weights."
                 )
-            ncost = dist + cost
+            try:
+                ncost = dist + cost
+            except OverflowError:
+                return _astar_path_exact(G, source, target, heuristic, weight, cutoff)
+            if (
+                isinstance(ncost, float)
+                and math.isinf(ncost)
+                and _is_finite_number(dist)
+                and _is_finite_number(cost)
+            ):
+                return _astar_path_exact(G, source, target, heuristic, weight, cutoff)
             if neighbor in enqueued:
                 qcost, h = enqueued[neighbor]
                 # if qcost <= ncost, a less costly path from the
@@ -176,7 +311,7 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
                 if qcost <= ncost:
                     continue
             else:
-                h = heuristic(neighbor, target)
+                h = _unwrap_scalar(heuristic(neighbor, target))
                 if _is_nan(h):
                     raise ValueError("Heuristic value cannot be NaN")
 
@@ -184,8 +319,17 @@ def astar_path(G, source, target, heuristic=None, weight="weight", *, cutoff=Non
                 fcost = ncost + h
             except InvalidOperation:
                 raise ValueError("Heuristic value cannot be NaN") from None
+            except OverflowError:
+                return _astar_path_exact(G, source, target, heuristic, weight, cutoff)
             if _is_nan(fcost):
                 raise ValueError("Heuristic value cannot be NaN")
+            if (
+                isinstance(fcost, float)
+                and math.isinf(fcost)
+                and _is_finite_number(ncost)
+                and _is_finite_number(h)
+            ):
+                return _astar_path_exact(G, source, target, heuristic, weight, cutoff)
 
             if cutoff is not None and (ncost > cutoff or fcost > cutoff):
                 continue
@@ -261,4 +405,13 @@ def astar_path_length(
 
     weight = _weight_function(G, weight)
     path = astar_path(G, source, target, heuristic, weight, cutoff=cutoff)
-    return sum(weight(u, v, G[u][v]) for u, v in zip(path[:-1], path[1:]))
+    weights = [
+        _unwrap_scalar(weight(u, v, G[u][v])) for u, v in zip(path[:-1], path[1:])
+    ]
+    try:
+        return sum(weights)
+    except OverflowError:
+        total = _FRAC_ZERO
+        for w in weights:
+            total = _exact_add(total, _to_exact_value(w))
+        return _fraction_to_float(total)
