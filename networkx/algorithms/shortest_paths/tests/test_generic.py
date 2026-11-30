@@ -1,4 +1,6 @@
+import math
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -392,13 +394,25 @@ class TestGenericPath:
             list(nx.all_shortest_paths(G, 0, 1, weight="weight", method="SPAM"))
 
     def test_single_source_all_shortest_paths_bad_method(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="method not supported"):
             G = nx.path_graph(2)
             dict(
                 nx.single_source_all_shortest_paths(
                     G, 0, weight="weight", method="SPAM"
                 )
             )
+        with pytest.raises(ValueError, match="method not supported"):
+            nx.single_source_all_shortest_paths(nx.path_graph(2), 0, method="SPAM")
+
+    def test_all_pairs_all_shortest_paths_bad_method(self):
+        with pytest.raises(ValueError, match="method not supported"):
+            list(nx.all_pairs_all_shortest_paths(nx.Graph(), method="bogus"))
+        with pytest.raises(ValueError, match="method not supported"):
+            nx.all_pairs_all_shortest_paths(nx.Graph(), method="bogus")
+        with pytest.raises(ValueError, match="method not supported"):
+            nx.all_pairs_all_shortest_paths(nx.Graph(), weight="weight", method="bogus")
+        with pytest.raises(ValueError, match="method not supported"):
+            nx.all_shortest_paths(nx.path_graph(2), 0, 1, method="bogus")
 
     def test_all_shortest_paths_zero_weight_edge(self):
         g = nx.Graph()
@@ -761,6 +775,33 @@ class TestAverageShortestPathLength:
                     graph, weight=neg_weight, method="bellman-ford"
                 )
 
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_large_finite_float_weights_no_overflow(self, method):
+        G = nx.path_graph(3)
+        for u, v in G.edges():
+            G[u][v]["weight"] = 5e307
+        ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+        assert math.isfinite(ans)
+        assert ans == pytest.approx((4 / 3) * 5e307)
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_exact_decimal_and_fraction_weights(self, method):
+        G_dec = nx.path_graph(4)
+        for u, v in G_dec.edges():
+            G_dec[u][v]["weight"] = Decimal("1.5")
+        ans_dec = nx.average_shortest_path_length(G_dec, weight="weight", method=method)
+        assert isinstance(ans_dec, Decimal)
+        assert ans_dec == Decimal("2.5")
+
+        G_frac = nx.path_graph(4)
+        for u, v in G_frac.edges():
+            G_frac[u][v]["weight"] = Fraction(1, 3)
+        ans_frac = nx.average_shortest_path_length(
+            G_frac, weight="weight", method=method
+        )
+        assert isinstance(ans_frac, Fraction)
+        assert ans_frac == Fraction(5, 9)
+
 
 class TestAverageShortestPathLengthNumpy:
     @classmethod
@@ -829,6 +870,97 @@ class TestAverageShortestPathLengthNumpy:
                 weight=lambda u, v, d: 1 if u < v else None,
                 method="floyd-warshall-numpy",
             )
+
+    @pytest.mark.parametrize(
+        "method", ["dijkstra", "bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+    )
+    @pytest.mark.parametrize(
+        ("weight_val", "expected"),
+        [
+            ("uint8_50", 250 / 3),
+            ("uint8_200", 1000 / 3),
+            ("int8_30", 50.0),
+            ("float16_15000", 25000.0),
+        ],
+    )
+    def test_narrow_numpy_scalar_weights_no_overflow(
+        self, method, weight_val, expected
+    ):
+        val_map = {
+            "uint8_50": np.uint8(50),
+            "uint8_200": np.uint8(200),
+            "int8_30": np.int8(30),
+            "float16_15000": np.float16(15000),
+        }
+        G = nx.path_graph(4)
+        for u, v in G.edges():
+            G[u][v]["weight"] = val_map[weight_val]
+        ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+        assert ans == pytest.approx(expected)
+
+    def test_large_finite_float_weights_floyd_warshall_numpy(self):
+        G = nx.path_graph(3)
+        for u, v in G.edges():
+            G[u][v]["weight"] = 5e307
+        ans = nx.average_shortest_path_length(
+            G, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isfinite(ans)
+        assert ans == pytest.approx((4 / 3) * 5e307)
+
+        # Callable returning narrow NumPy scalar
+        P4 = nx.path_graph(4)
+        ans_call = nx.average_shortest_path_length(
+            P4, weight=lambda u, v, d: np.uint8(50), method="dijkstra"
+        )
+        assert ans_call == pytest.approx(250 / 3)
+
+    @pytest.mark.parametrize(
+        ("graph_fn", "n"),
+        [(nx.path_graph, 3), (nx.complete_graph, 5)],
+    )
+    def test_subnormal_float_weights_floyd_warshall_numpy(self, graph_fn, n):
+        G = graph_fn(n)
+        for u, v in G.edges():
+            G[u][v]["weight"] = 5e-324
+        ans = nx.average_shortest_path_length(
+            G, weight="weight", method="floyd-warshall-numpy"
+        )
+        expected = nx.average_shortest_path_length(
+            G, weight="weight", method="dijkstra"
+        )
+        assert expected == 5e-324
+        assert ans == 5e-324
+
+    def test_tiny_normal_float_precision_floyd_warshall_numpy(self):
+        G = nx.complete_graph(100)
+        for u, v in G.edges():
+            G[u][v]["weight"] = 1e-308
+        ans = nx.average_shortest_path_length(
+            G, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert ans == pytest.approx(1e-308, rel=1e-14, abs=0.0)
+
+    @pytest.mark.parametrize("tiny", [1e-300, 1e-307])
+    def test_mixed_extreme_float_weights_floyd_warshall_numpy(self, tiny):
+        G = nx.path_graph(3)
+        G[0][1]["weight"] = 5e307
+        G[1][2]["weight"] = tiny
+        ans = nx.average_shortest_path_length(
+            G, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isfinite(ans)
+        assert ans == pytest.approx((2 / 3) * 5e307, rel=1e-14)
+
+        K5 = nx.complete_graph(5)
+        for u, v in K5.edges():
+            K5[u][v]["weight"] = 8e307
+        K5[0][1]["weight"] = tiny
+        ans_k5 = nx.average_shortest_path_length(
+            K5, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isfinite(ans_k5)
+        assert ans_k5 == pytest.approx((18 / 20) * 8e307, rel=1e-14)
 
 
 @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])

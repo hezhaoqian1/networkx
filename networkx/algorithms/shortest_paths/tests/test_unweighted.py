@@ -186,3 +186,58 @@ class TestUnweightedPath:
         assert res == ([], -1)
         res = nx.predecessor(G, 0, target=1, cutoff=cutoff, return_seen=True)
         assert res == ([], -1)
+
+    @pytest.mark.parametrize("cutoff", [0.5, Decimal("0.5")])
+    def test_unweighted_cutoff_fractional_below_one(self, cutoff):
+        G = nx.path_graph(5)
+        D = nx.path_graph(5, create_using=nx.DiGraph())
+        assert nx.single_source_shortest_path_length(G, 0, cutoff=cutoff) == {0: 0}
+        assert nx.single_source_shortest_path(G, 0, cutoff=cutoff) == {0: [0]}
+        assert nx.single_target_shortest_path_length(D, 4, cutoff=cutoff) == {4: 0}
+        assert nx.single_target_shortest_path(D, 4, cutoff=cutoff) == {4: [4]}
+        assert dict(nx.all_pairs_shortest_path_length(G, cutoff=cutoff)) == {
+            u: {u: 0} for u in G
+        }
+        assert dict(nx.all_pairs_shortest_path(G, cutoff=cutoff)) == {
+            u: {u: [u]} for u in G
+        }
+
+    @pytest.mark.parametrize("cutoff", [1.5, Decimal("1.5")])
+    def test_unweighted_cutoff_fractional_above_one(self, cutoff):
+        G = nx.path_graph(5)
+        D = nx.path_graph(5, create_using=nx.DiGraph())
+        assert nx.single_source_shortest_path_length(G, 0, cutoff=cutoff) == {
+            0: 0,
+            1: 1,
+        }
+        assert nx.single_source_shortest_path(G, 0, cutoff=cutoff) == {
+            0: [0],
+            1: [0, 1],
+        }
+        assert nx.single_target_shortest_path_length(D, 4, cutoff=cutoff) == {
+            4: 0,
+            3: 1,
+        }
+        assert nx.single_target_shortest_path(D, 4, cutoff=cutoff) == {
+            4: [4],
+            3: [3, 4],
+        }
+        all_len = dict(nx.all_pairs_shortest_path_length(G, cutoff=cutoff))
+        assert all_len[0] == {0: 0, 1: 1}
+        all_paths = dict(nx.all_pairs_shortest_path(G, cutoff=cutoff))
+        assert all_paths[0] == {0: [0], 1: [0, 1]}
+
+    @pytest.mark.parametrize(
+        "cutoff", [-1, -0.5, float("nan"), Decimal("NaN"), Decimal("sNaN")]
+    )
+    def test_unweighted_cutoff_negative_and_nan(self, cutoff):
+        G = nx.path_graph(5)
+        D = nx.path_graph(5, create_using=nx.DiGraph())
+        assert nx.single_source_shortest_path_length(G, 0, cutoff=cutoff) == {}
+        assert nx.single_source_shortest_path(G, 0, cutoff=cutoff) == {}
+        assert nx.single_target_shortest_path_length(D, 4, cutoff=cutoff) == {}
+        assert nx.single_target_shortest_path(D, 4, cutoff=cutoff) == {}
+        assert dict(nx.all_pairs_shortest_path_length(G, cutoff=cutoff)) == {
+            u: {} for u in G
+        }
+        assert dict(nx.all_pairs_shortest_path(G, cutoff=cutoff)) == {u: {} for u in G}

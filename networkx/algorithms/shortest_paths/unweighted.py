@@ -94,13 +94,15 @@ def _single_shortest_path_length(adj, firstlevel, cutoff):
         cutoff : int or float
             level at which we stop the process
     """
+    if (isinstance(cutoff, Decimal) and cutoff.is_nan()) or not (0 <= cutoff):
+        return
     seen = set(firstlevel)
     nextlevel = firstlevel
     level = 0
     n = len(adj)
     for v in nextlevel:
         yield (v, level)
-    while nextlevel and cutoff > level:
+    while nextlevel and level + 1 <= cutoff:
         level += 1
         thislevel = nextlevel
         nextlevel = []
@@ -415,10 +417,12 @@ def _single_shortest_path(adj, firstlevel, paths, cutoff, join):
             list inputs `p1` and `p2`, and returns a list. Usually returns
             `p1 + p2` (forward from source) or `p2 + p1` (backward from target)
     """
+    if (isinstance(cutoff, Decimal) and cutoff.is_nan()) or not (0 <= cutoff):
+        return {}
     level = 0
     nextlevel = firstlevel
     n = len(adj)
-    while nextlevel and cutoff > level:
+    while nextlevel and level + 1 <= cutoff:
         thislevel = nextlevel
         nextlevel = []
         for v in thislevel:

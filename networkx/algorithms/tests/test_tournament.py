@@ -75,7 +75,10 @@ def test_graph_is_tournament_seed():
 
 
 def test_graph_is_tournament_one_node():
-    G = random_tournament(1)
+    G = random_tournament(1, seed=42)
+    assert len(G) == 1
+    assert list(G.nodes) == [0]
+    assert G.number_of_edges() == 0
     assert is_tournament(G)
 
 
@@ -128,6 +131,22 @@ def test_tournament_matrix():
     G = DiGraph([(0, 1)])
     m = tournament_matrix(G)
     npt.assert_array_equal(m.todense(), np.array([[0, 1], [-1, 0]]))
+
+
+def test_tournament_matrix_ignores_edge_weights():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    npt = np.testing
+    G = DiGraph(
+        [
+            (0, 1, {"weight": 5, None: 99}),
+            (1, 2, {"weight": 0}),
+            (2, 0, {"weight": -3}),
+        ]
+    )
+    m = tournament_matrix(G)
+    expected = np.array([[0, 1, -1], [-1, 0, 1], [1, -1, 0]])
+    npt.assert_array_equal(m.todense(), expected)
 
 
 def test_reachable_pair():

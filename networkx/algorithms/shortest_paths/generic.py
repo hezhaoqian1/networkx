@@ -5,6 +5,8 @@ These algorithms work with undirected and directed graphs.
 
 """
 
+import math
+import sys
 from decimal import Decimal
 
 import networkx as nx
@@ -35,30 +37,68 @@ def _reversed_weight(weight):
     return _weight
 
 
+def _unwrap_scalar(x):
+    if type(x) is int or type(x) is float:
+        return x
+    if getattr(x, "ndim", None) == 0 and callable(getattr(x, "item", None)):
+        return x.item()
+    return x
+
+
+def _average_values(values, denom):
+    """Return ``sum(values) / denom`` without float sum overflow."""
+    threshold = sys.float_info.max / (2 * denom)
+    shift = denom.bit_length() + 2
+    total = 0
+    scaled = False
+    for v in values:
+        v = _unwrap_scalar(v)
+        if scaled:
+            fv = float(v)
+            total += math.ldexp(fv, -shift) if math.isfinite(fv) else fv
+        elif type(v) is float and math.isfinite(v) and abs(v) > threshold:
+            scaled = True
+            total = math.ldexp(float(total), -shift) + math.ldexp(v, -shift)
+        else:
+            total += v
+    avg = total / denom
+    if scaled:
+        try:
+            return math.ldexp(avg, shift)
+        except OverflowError:
+            return math.copysign(math.inf, avg)
+    return avg
+
+
 def _effective_edge_weight(G, u, v, data, weight):
     """Return effective finite weight for edge (u, v), or None if blocked."""
     if callable(weight):
-        w = weight(u, v, data)
+        w = _unwrap_scalar(weight(u, v, data))
         if w is None or _is_nan(w) or w == float("inf"):
             return None
         return w
     if G.is_multigraph():
         best = None
         for attr in data.values():
-            w = attr.get(weight, 1)
+            w = _unwrap_scalar(attr.get(weight, 1))
             if w is None or _is_nan(w) or w == float("inf"):
                 continue
             if best is None or w < best:
                 best = w
         return best
-    w = data.get(weight, 1)
+    w = _unwrap_scalar(data.get(weight, 1))
     if w is None or _is_nan(w) or w == float("inf"):
         return None
     return w
 
 
 def _has_special_weight(G, weight):
-    """Return True if any edge in G has weight None, NaN, or +inf."""
+    """Return True if any edge in G has weight None, NaN, +inf, a 0-d scalar,
+    or a finite float large enough to overflow path/all-pairs sums."""
+    n = len(G)
+    max_safe_float = (
+        sys.float_info.max / (2 * n * n * n) if n > 0 else sys.float_info.max
+    )
     if G.is_multigraph():
         for nbrs in G._adj.values():
             for keydict in nbrs.values():
@@ -66,7 +106,19 @@ def _has_special_weight(G, weight):
                     w = attr.get(weight, 1)
                     if type(w) is int:
                         continue
-                    if w is None or _is_nan(w) or w == float("inf"):
+                    if type(w) is float:
+                        if w != w or w == float("inf") or abs(w) > max_safe_float:
+                            return True
+                        continue
+                    if (
+                        w is None
+                        or (
+                            getattr(w, "ndim", None) == 0
+                            and callable(getattr(w, "item", None))
+                        )
+                        or _is_nan(w)
+                        or w == float("inf")
+                    ):
                         return True
         return False
     for nbrs in G._adj.values():
@@ -74,7 +126,18 @@ def _has_special_weight(G, weight):
             w = attr.get(weight, 1)
             if type(w) is int:
                 continue
-            if w is None or _is_nan(w) or w == float("inf"):
+            if type(w) is float:
+                if w != w or w == float("inf") or abs(w) > max_safe_float:
+                    return True
+                continue
+            if (
+                w is None
+                or (
+                    getattr(w, "ndim", None) == 0 and callable(getattr(w, "item", None))
+                )
+                or _is_nan(w)
+                or w == float("inf")
+            ):
                 return True
     return False
 
@@ -495,7 +558,15 @@ def average_shortest_path_length(G, weight=None, method=None):
     if not G.is_directed() and not nx.is_connected(G):
         raise nx.NetworkXError("Graph is not connected.")
 
-    if method != "unweighted" and (callable(weight) or _has_special_weight(G, weight)):
+    denom = n * (n - 1)
+    if method == "unweighted":
+        return (
+            sum(sum(nx.single_source_shortest_path_length(G, u).values()) for u in G)
+            / denom
+        )
+
+    scale_shift = 0
+    if callable(weight) or _has_special_weight(G, weight):
         if G.is_directed() or callable(weight):
             H = nx.DiGraph()
             H.add_nodes_from(G)
@@ -526,26 +597,68 @@ def average_shortest_path_length(G, weight=None, method=None):
                 raise nx.NetworkXError("Graph is not connected.")
         G = H
         weight = "weight"
+        # Scale extreme finite float weights by an exact power of 2 so neither
+        # intermediate path relaxations nor all-pairs summation overflow float64.
+        max_safe_float = sys.float_info.max / (2 * n * n * n)
+        max_abs = 0.0
+        all_real_scalars = True
+        for _, _, w in G.edges(data="weight"):
+            tw = type(w)
+            if tw is float:
+                if not math.isfinite(w):
+                    all_real_scalars = False
+                    break
+                aw = abs(w)
+                if aw > max_abs:
+                    max_abs = aw
+            elif tw is int:
+                if abs(w) > (1 << 53):
+                    all_real_scalars = False
+                    break
+            else:
+                all_real_scalars = False
+                break
+        if all_real_scalars and max_abs > max_safe_float:
+            _, max_exp = math.frexp(max_abs)
+            shift = max(0, max_exp - (1022 - (2 * n * n * n).bit_length()))
+            if shift > 0 and all(
+                w == 0 or abs(math.ldexp(float(w), -shift)) >= sys.float_info.min
+                for _, _, w in G.edges(data="weight")
+            ):
+                for _, _, data in G.edges(data=True):
+                    data["weight"] = math.ldexp(float(data["weight"]), -shift)
+                scale_shift = shift
 
     # Compute all-pairs shortest paths.
     def path_length(v):
-        if method == "unweighted":
-            return nx.single_source_shortest_path_length(G, v)
-        elif method == "dijkstra":
+        if method == "dijkstra":
             return nx.single_source_dijkstra_path_length(G, v, weight=weight)
-        elif method == "bellman-ford":
-            return nx.single_source_bellman_ford_path_length(G, v, weight=weight)
+        return nx.single_source_bellman_ford_path_length(G, v, weight=weight)
 
     if method in single_source_methods:
         # Sum the distances for each (ordered) pair of source and target node.
-        s = sum(l for u in G for l in path_length(u).values())
-    else:
-        if method == "floyd-warshall":
-            all_pairs = nx.floyd_warshall(G, weight=weight)
-            s = sum(sum(t.values()) for t in all_pairs.values())
-        elif method == "floyd-warshall-numpy":
-            s = float(nx.floyd_warshall_numpy(G, weight=weight).sum())
-    return s / (n * (n - 1))
+        avg = _average_values((l for u in G for l in path_length(u).values()), denom)
+    elif method == "floyd-warshall":
+        all_pairs = nx.floyd_warshall(G, weight=weight)
+        avg = _average_values(
+            (l for t in all_pairs.values() for l in t.values()), denom
+        )
+    else:  # method == "floyd-warshall-numpy"
+        A = nx.floyd_warshall_numpy(G, weight=weight)
+        if max(abs(float(A.min())), abs(float(A.max()))) > sys.float_info.max / (
+            2 * denom
+        ):
+            shift = denom.bit_length() + 2
+            avg = float((A * math.ldexp(1.0, -shift)).sum()) / denom
+            scale_shift += shift
+        else:
+            avg = float(A.sum()) / denom
+    if scale_shift:
+        try:
+            return math.ldexp(avg, scale_shift)
+        except OverflowError:
+            return math.copysign(math.inf, avg)
+    return avg
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -616,15 +729,15 @@ def all_shortest_paths(G, source, target, weight=None, method="dijkstra"):
     single_source_shortest_path
     all_pairs_shortest_path
     """
+    if method not in ("dijkstra", "bellman-ford", "unweighted"):
+        raise ValueError(f"method not supported: {method}")
     method = "unweighted" if weight is None else method
     if method == "unweighted":
         pred = nx.predecessor(G, source)
     elif method == "dijkstra":
         pred, dist = nx.dijkstra_predecessor_and_distance(G, source, weight=weight)
-    elif method == "bellman-ford":
+    else:  # method == "bellman-ford"
         pred, dist = nx.bellman_ford_predecessor_and_distance(G, source, weight=weight)
-    else:
-        raise ValueError(f"method not supported: {method}")
 
     return _build_paths_from_predecessors({source}, target, pred)
 
@@ -692,17 +805,21 @@ def single_source_all_shortest_paths(G, source, weight=None, method="dijkstra"):
     all_pairs_shortest_path
     all_pairs_all_shortest_paths
     """
-    method = "unweighted" if weight is None else method
-    if method == "unweighted":
-        pred = nx.predecessor(G, source)
-    elif method == "dijkstra":
-        pred, dist = nx.dijkstra_predecessor_and_distance(G, source, weight=weight)
-    elif method == "bellman-ford":
-        pred, dist = nx.bellman_ford_predecessor_and_distance(G, source, weight=weight)
-    else:
+    if method not in ("dijkstra", "bellman-ford", "unweighted"):
         raise ValueError(f"method not supported: {method}")
-    for n in pred:
-        yield n, list(_build_paths_from_predecessors({source}, n, pred))
+    method = "unweighted" if weight is None else method
+
+    def _generate():
+        if method == "unweighted":
+            pred = nx.predecessor(G, source)
+        elif method == "dijkstra":
+            pred, _ = nx.dijkstra_predecessor_and_distance(G, source, weight=weight)
+        else:  # method == "bellman-ford"
+            pred, _ = nx.bellman_ford_predecessor_and_distance(G, source, weight=weight)
+        for n in pred:
+            yield n, list(_build_paths_from_predecessors({source}, n, pred))
+
+    return _generate()
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -761,11 +878,15 @@ def all_pairs_all_shortest_paths(G, weight=None, method="dijkstra"):
     all_pairs_shortest_path
     single_source_all_shortest_paths
     """
-    for n in G:
-        yield (
+    if method not in ("dijkstra", "bellman-ford", "unweighted"):
+        raise ValueError(f"method not supported: {method}")
+    return (
+        (
             n,
             dict(single_source_all_shortest_paths(G, n, weight=weight, method=method)),
         )
+        for n in G
+    )
 
 
 def _build_paths_from_predecessors(sources, target, pred):

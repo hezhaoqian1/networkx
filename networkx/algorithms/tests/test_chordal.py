@@ -11,6 +11,33 @@ def test_chordal_graph_clique_ignores_selfloops(n):
     assert list(nx.chordal_graph_cliques(G)) == [frozenset(G)]
     G.add_edge(0, 0)
     assert list(nx.chordal_graph_cliques(G)) == [frozenset(G)]
+    for u in G:
+        G.add_edge(u, u)
+    assert list(nx.chordal_graph_cliques(G)) == [frozenset(G)]
+
+
+@pytest.mark.parametrize("n", [4, 5, 6])
+def test_chordal_graph_cliques_rejects_chordless_cycles(n):
+    G = nx.cycle_graph(n)
+    with pytest.raises(nx.NetworkXError, match="Input graph is not chordal"):
+        list(nx.chordal_graph_cliques(G))
+    G.add_edge(n - 1, n - 1)
+    with pytest.raises(nx.NetworkXError, match="Input graph is not chordal"):
+        list(nx.chordal_graph_cliques(G))
+
+
+@pytest.mark.parametrize("G", (nx.DiGraph(), nx.MultiGraph(), nx.MultiDiGraph()))
+def test_chordal_graph_cliques_not_implemented(G):
+    G.add_edges_from([(0, 1), (1, 2), (2, 0)])
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.chordal_graph_cliques(G)
+
+
+def test_chordal_graph_treewidth_empty_and_singleton():
+    assert nx.chordal_graph_treewidth(nx.Graph()) == 0
+    assert nx.chordal_graph_treewidth(nx.empty_graph(1)) == 0
+    assert nx.chordal_graph_treewidth(nx.empty_graph(3)) == 0
+    assert list(nx.chordal_graph_cliques(nx.Graph())) == []
 
 
 @pytest.mark.parametrize(

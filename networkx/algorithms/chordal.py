@@ -172,6 +172,8 @@ def find_induced_nodes(G, s, t, treewidth_bound=sys.maxsize):
     return induced_nodes
 
 
+@not_implemented_for("directed")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def chordal_graph_cliques(G):
     """Returns all maximal cliques of a chordal graph.
@@ -193,9 +195,10 @@ def chordal_graph_cliques(G):
     Raises
     ------
     NetworkXError
-        The algorithm does not support DiGraph, MultiGraph and MultiDiGraph.
         The algorithm can only be applied to chordal graphs. If the input
         graph is found to be non-chordal, a :exc:`NetworkXError` is raised.
+    NetworkXNotImplemented
+        The algorithm does not support DiGraph, MultiGraph and MultiDiGraph.
 
     Examples
     --------
@@ -234,8 +237,8 @@ def chordal_graph_cliques(G):
             v = max(unnumbered, key=lambda n: len(G._adj[n].keys() & numbered))
             unnumbered.remove(v)
             numbered.add(v)
-            new_clique_wanna_be = set(C.neighbors(v)) & numbered
-            sg = C.subgraph(clique_wanna_be)
+            new_clique_wanna_be = (set(C.neighbors(v)) - {v}) & numbered
+            sg = C.subgraph(new_clique_wanna_be)
             if _is_complete_graph(sg):
                 new_clique_wanna_be.add(v)
                 if not new_clique_wanna_be >= clique_wanna_be:
@@ -287,7 +290,7 @@ def chordal_graph_treewidth(G):
     if not is_chordal(G):
         raise nx.NetworkXError("Input graph is not chordal.")
 
-    return len(max(nx.chordal_graph_cliques(G), key=len)) - 1
+    return max((len(x) for x in nx.chordal_graph_cliques(G)), default=1) - 1
 
 
 def _is_complete_graph(G):

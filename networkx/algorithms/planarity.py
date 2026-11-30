@@ -908,6 +908,7 @@ class PlanarEmbedding(nx.DiGraph):
 
         """
         for v in data:
+            self.add_node(v)
             ref = None
             for w in reversed(data[v]):
                 self.add_half_edge(v, w, cw=ref)
@@ -936,7 +937,9 @@ class PlanarEmbedding(nx.DiGraph):
 
         """
         try:
-            for u in self._pred[n]:
+            for u in list(self._pred[n]):
+                if u == n:
+                    continue
                 succs_u = self._succ[u]
                 un_cw = succs_u[n]["cw"]
                 un_ccw = succs_u[n]["ccw"]
@@ -1034,6 +1037,7 @@ class PlanarEmbedding(nx.DiGraph):
             If the `cw` or `ccw` node is not a successor of `start_node`.
             If `start_node` has successors, but neither `cw` or `ccw` is provided.
             If both `cw` and `ccw` are specified.
+            If the half-edge already exists.
 
         See Also
         --------
@@ -1042,6 +1046,10 @@ class PlanarEmbedding(nx.DiGraph):
 
         succs = self._succ.get(start_node)
         if succs:
+            if end_node in succs:
+                raise nx.NetworkXError(
+                    f"Half-edge ({start_node}, {end_node}) already exists."
+                )
             # there is already some edge out of start_node
             leftmost_nbr = next(reversed(self._succ[start_node]))
             if cw is not None:
@@ -1216,21 +1224,28 @@ class PlanarEmbedding(nx.DiGraph):
         """
         try:
             succs_u = self._succ[u]
-            succs_v = self._succ[v]
             uv_cw = succs_u[v]["cw"]
             uv_ccw = succs_u[v]["ccw"]
-            vu_cw = succs_v[u]["cw"]
-            vu_ccw = succs_v[u]["ccw"]
-            del succs_u[v]
-            del self._pred[v][u]
-            del succs_v[u]
-            del self._pred[u][v]
-            if v != uv_cw:
-                succs_u[uv_cw]["ccw"] = uv_ccw
-                succs_u[uv_ccw]["cw"] = uv_cw
-            if u != vu_cw:
-                succs_v[vu_cw]["ccw"] = vu_ccw
-                succs_v[vu_ccw]["cw"] = vu_cw
+            if u == v:
+                del succs_u[v]
+                del self._pred[v][u]
+                if v != uv_cw:
+                    succs_u[uv_cw]["ccw"] = uv_ccw
+                    succs_u[uv_ccw]["cw"] = uv_cw
+            else:
+                succs_v = self._succ[v]
+                vu_cw = succs_v[u]["cw"]
+                vu_ccw = succs_v[u]["ccw"]
+                del succs_u[v]
+                del self._pred[v][u]
+                del succs_v[u]
+                del self._pred[u][v]
+                if v != uv_cw:
+                    succs_u[uv_cw]["ccw"] = uv_ccw
+                    succs_u[uv_ccw]["cw"] = uv_cw
+                if u != vu_cw:
+                    succs_v[vu_cw]["ccw"] = vu_ccw
+                    succs_v[vu_ccw]["cw"] = vu_cw
         except KeyError as err:
             raise nx.NetworkXError(
                 f"The edge {u}-{v} is not in the planar embedding."

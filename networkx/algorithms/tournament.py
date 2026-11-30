@@ -182,7 +182,10 @@ def random_tournament(n, seed=None):
     coins = (seed.random() for i in range((n * (n - 1)) // 2))
     pairs = combinations(range(n), 2)
     edges = ((u, v) if r < 0.5 else (v, u) for (u, v), r in zip(pairs, coins))
-    return nx.DiGraph(edges)
+    G = nx.DiGraph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(edges)
+    return G
 
 
 @not_implemented_for("undirected")
@@ -218,7 +221,7 @@ def score_sequence(G):
 
 @not_implemented_for("undirected")
 @not_implemented_for("multigraph")
-@nx._dispatchable(preserve_edge_attrs={"G": {"weight": 1}})
+@nx._dispatchable
 def tournament_matrix(G):
     r"""Returns the tournament matrix for the given tournament graph.
 
@@ -255,7 +258,7 @@ def tournament_matrix(G):
         If SciPy is not available.
 
     """
-    A = nx.adjacency_matrix(G)
+    A = nx.adjacency_matrix(G, weight=None)
     return A - A.T
 
 

@@ -607,6 +607,88 @@ class TestPlanarEmbeddingClass:
         with pytest.raises(NotImplementedError):
             embedding.add_weighted_edges_from([(0, 2, 350), (1, 4, 125)])
 
+    def test_add_half_edge_duplicate_raises_and_preserves_structure(self):
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 1)
+        embedding.add_half_edge(1, 0)
+        embedding.add_half_edge(0, 2, cw=1)
+        embedding.add_half_edge(2, 0)
+        with pytest.raises(nx.NetworkXError, match="already exists"):
+            embedding.add_half_edge(0, 1, cw=2)
+        with pytest.raises(nx.NetworkXError, match="already exists"):
+            embedding.add_half_edge(0, 1, ccw=2)
+        with pytest.raises(nx.NetworkXError, match="already exists"):
+            embedding.add_half_edge(0, 1)
+        # Cyclic ordering must remain intact (no self-loop lasso / infinite loop)
+        embedding.check_structure()
+        assert embedding.get_data() == {0: [2, 1], 1: [0], 2: [0]}
+        assert len(list(embedding.faces())) == 1
+
+    def test_set_data_preserves_isolated_nodes(self):
+        data = {0: [], 1: [2], 2: [1]}
+        embedding = nx.PlanarEmbedding()
+        embedding.set_data(data)
+        embedding.check_structure()
+        assert embedding.get_data() == data
+
+        isolated = {0: [], 1: []}
+        embedding_iso = nx.PlanarEmbedding()
+        embedding_iso.set_data(isolated)
+        embedding_iso.check_structure()
+        assert embedding_iso.get_data() == isolated
+
+    def test_remove_node_with_self_loop(self):
+        # Single node with self-loop
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 0)
+        embedding.remove_node(0)
+        assert len(embedding) == 0
+        embedding.check_structure()
+
+        # Node with self-loop and other neighbors
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 0)
+        embedding.add_half_edge(0, 1, cw=0)
+        embedding.add_half_edge(0, 2, cw=1)
+        embedding.add_half_edge(1, 0)
+        embedding.add_half_edge(1, 2, cw=0)
+        embedding.add_half_edge(2, 0)
+        embedding.add_half_edge(2, 1, cw=0)
+        embedding.remove_node(0)
+        assert set(embedding.nodes) == {1, 2}
+        embedding.check_structure()
+        assert embedding.get_data() == {1: [2], 2: [1]}
+
+    def test_remove_edge_self_loop(self):
+        # Standalone self-loop
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 0)
+        embedding.remove_edge(0, 0)
+        assert list(embedding.nodes) == [0]
+        assert list(embedding.edges) == []
+        embedding.check_structure()
+        with pytest.raises(nx.NetworkXError):
+            embedding.remove_edge(0, 0)
+
+        # Self-loop alongside normal edges
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 0)
+        embedding.add_half_edge(0, 1, cw=0)
+        embedding.add_half_edge(0, 2, cw=1)
+        embedding.add_half_edge(1, 0)
+        embedding.add_half_edge(2, 0)
+        embedding.remove_edge(0, 0)
+        assert not embedding.has_edge(0, 0)
+        embedding.check_structure()
+        assert embedding.get_data() == {0: [2, 1], 1: [0], 2: [0]}
+
+        # remove_edges_from with self-loop
+        embedding.add_half_edge(0, 0, cw=1)
+        embedding.remove_edges_from([(0, 0)])
+        assert not embedding.has_edge(0, 0)
+        embedding.check_structure()
+        assert embedding.get_data() == {0: [2, 1], 1: [0], 2: [0]}
+
     @staticmethod
     def get_star_embedding(n):
         embedding = nx.PlanarEmbedding()
