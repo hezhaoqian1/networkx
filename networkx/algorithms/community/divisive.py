@@ -1,6 +1,11 @@
 import functools
 
 import networkx as nx
+from networkx.algorithms.centrality.flow_matrix import (
+    _check_weighted_connected,
+    _validated_edge_weight_frexp,
+)
+from networkx.utils import not_implemented_for
 
 __all__ = [
     "edge_betweenness_partition",
@@ -87,23 +92,27 @@ def edge_betweenness_partition(G, number_of_sets, *, weight=None):
     """
     if number_of_sets <= 0:
         raise nx.NetworkXError("number_of_sets must be >0")
+    if number_of_sets > len(G):
+        raise nx.NetworkXError("number_of_sets must be <= len(G)")
     if number_of_sets == 1:
         return [set(G)]
     if number_of_sets == len(G):
         return [{n} for n in G]
-    if number_of_sets > len(G):
-        raise nx.NetworkXError("number_of_sets must be <= len(G)")
 
     H = G.copy()
-    partition = list(nx.connected_components(H))
+    cc_func = (
+        nx.weakly_connected_components if H.is_directed() else nx.connected_components
+    )
+    partition = list(cc_func(H))
     while len(partition) < number_of_sets:
         ranking = nx.edge_betweenness_centrality(H, weight=weight)
         edge = max(ranking, key=ranking.get)
         H.remove_edge(*edge)
-        partition = list(nx.connected_components(H))
+        partition = list(cc_func(H))
     return partition
 
 
+@not_implemented_for("directed")
 @nx._dispatchable(edge_attrs="weight")
 def edge_current_flow_betweenness_partition(G, number_of_sets, *, weight=None):
     """Partition created by removing the highest edge current flow betweenness edge.
@@ -116,7 +125,7 @@ def edge_current_flow_betweenness_partition(G, number_of_sets, *, weight=None):
 
     Parameters
     ----------
-    G : NetworkX Graph, DiGraph or MultiGraph
+    G : NetworkX Graph or MultiGraph
       Graph to be partitioned
 
     number_of_sets : int
@@ -163,12 +172,12 @@ def edge_current_flow_betweenness_partition(G, number_of_sets, *, weight=None):
     """
     if number_of_sets <= 0:
         raise nx.NetworkXError("number_of_sets must be >0")
-    elif number_of_sets == 1:
-        return [set(G)]
-    elif number_of_sets == len(G):
-        return [{n} for n in G]
-    elif number_of_sets > len(G):
+    if number_of_sets > len(G):
         raise nx.NetworkXError("number_of_sets must be <= len(G)")
+    if number_of_sets == 1:
+        return [set(G)]
+    if number_of_sets == len(G):
+        return [{n} for n in G]
 
     rank = functools.partial(
         nx.edge_current_flow_betweenness_centrality, normalized=False, weight=weight
@@ -176,6 +185,28 @@ def edge_current_flow_betweenness_partition(G, number_of_sets, *, weight=None):
 
     # current flow requires a connected network so we track the components explicitly
     H = G.copy()
+    is_multigraph = H.is_multigraph()
+    if weight is not None:
+        # Validate edge weights and weighted connectivity of initial components
+        # before stripping zero-conductance edges from the working copy.
+        for cc in nx.connected_components(H):
+            if len(cc) > 1:
+                _check_weighted_connected(H.subgraph(cc), weight)
+        zero_pairs = []
+        seen = set()
+        for u, nbrs in H._adj.items():
+            seen.add(u)
+            for v, ed in nbrs.items():
+                if v in seen:
+                    continue
+                if _validated_edge_weight_frexp(ed, weight, is_multigraph)[0] == 0.0:
+                    zero_pairs.append((u, v))
+        if is_multigraph:
+            for u, v in zero_pairs:
+                H.remove_edges_from([(u, v, k) for k in list(H[u][v])])
+        else:
+            H.remove_edges_from(zero_pairs)
+
     partition = list(nx.connected_components(H))
     if len(partition) > 1:
         Hcc_subgraphs = [H.subgraph(cc).copy() for cc in partition]
@@ -190,7 +221,11 @@ def edge_current_flow_betweenness_partition(G, number_of_sets, *, weight=None):
         edge = max(ranking, key=ranking.get)
         for cc, Hcc in zip(partition, Hcc_subgraphs):
             if edge[0] in cc:
-                Hcc.remove_edge(*edge)
+                if is_multigraph:
+                    u, v = edge
+                    Hcc.remove_edges_from([(u, v, k) for k in list(Hcc[u][v])])
+                else:
+                    Hcc.remove_edge(*edge)
                 del ranking[edge]
                 splitcc_list = list(nx.connected_components(Hcc))
                 if len(splitcc_list) > 1:

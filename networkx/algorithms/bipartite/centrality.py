@@ -1,4 +1,5 @@
 import networkx as nx
+from networkx.utils import not_implemented_for
 
 __all__ = ["degree_centrality", "betweenness_centrality", "closeness_centrality"]
 
@@ -78,6 +79,7 @@ def degree_centrality(G, nodes):
     return centrality
 
 
+@not_implemented_for("directed")
 @nx._dispatchable(name="bipartite_betweenness_centrality")
 def betweenness_centrality(G, nodes):
     r"""Compute betweenness centrality for nodes in a bipartite network.

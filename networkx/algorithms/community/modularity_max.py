@@ -17,6 +17,8 @@ __all__ = [
 
 
 def _is_finite(val):
+    if type(val) is float:
+        return math.isfinite(val)
     if isinstance(val, Decimal):
         return val.is_finite()
     if isinstance(val, (Integral, Fraction)):
@@ -280,7 +282,43 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
             negdq, u, v = H.pop()
         except IndexError:
             break
-        dq = -negdq
+
+        # Get neighbor communities connected to the merged communities
+        u_nbrs = set(dq_dict[u])
+        v_nbrs = set(dq_dict[v])
+        all_nbrs = (u_nbrs | v_nbrs) - {u, v}
+        both_nbrs = u_nbrs & v_nbrs
+
+        # Precompute and validate the next merge step arithmetic before
+        # yielding dq or mutating state so overflow stops cleanly without
+        # breaking the alternating (partition, dq, partition, ...) protocol.
+        try:
+            dq = -negdq
+            if not _is_finite(dq):
+                return
+            new_dq = {}
+            for w in all_nbrs:
+                if w in both_nbrs:
+                    dq_vw = dq_dict[v][w] + dq_dict[u][w]
+                elif w in v_nbrs:
+                    dq_vw = dq_dict[v][w] - resolution * (a[u] * b[w] + a[w] * b[u])
+                else:  # w in u_nbrs
+                    dq_vw = dq_dict[u][w] - resolution * (a[v] * b[w] + a[w] * b[v])
+                if not _is_finite(dq_vw):
+                    return
+                neg_dq_vw = -dq_vw
+                if not _is_finite(neg_dq_vw):
+                    return
+                new_dq[w] = (dq_vw, neg_dq_vw)
+            new_av = a[v] + a[u]
+            if not _is_finite(new_av):
+                return
+            new_bv = b[v] + b[u] if directed else 0
+            if directed and not _is_finite(new_bv):
+                return
+        except (InvalidOperation, Overflow, OverflowError):
+            return
+
         yield dq
         # Remove best merge from row u heap
         dq_heap[u].pop()
@@ -304,20 +342,8 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
         communities[v] = frozenset(communities[u] | communities[v])
         del communities[u]
 
-        # Get neighbor communities connected to the merged communities
-        u_nbrs = set(dq_dict[u])
-        v_nbrs = set(dq_dict[v])
-        all_nbrs = (u_nbrs | v_nbrs) - {u, v}
-        both_nbrs = u_nbrs & v_nbrs
         # Update dq for merge of u into v
-        for w in all_nbrs:
-            # Calculate new dq value
-            if w in both_nbrs:
-                dq_vw = dq_dict[v][w] + dq_dict[u][w]
-            elif w in v_nbrs:
-                dq_vw = dq_dict[v][w] - resolution * (a[u] * b[w] + a[w] * b[u])
-            else:  # w in u_nbrs
-                dq_vw = dq_dict[u][w] - resolution * (a[v] * b[w] + a[w] * b[v])
+        for w, (dq_vw, d_negdq) in new_dq.items():
             # Update rows v and w
             for row, col in [(v, w), (w, v)]:
                 dq_heap_row = dq_heap[row]
@@ -330,7 +356,6 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
                     d_oldmax = None
                 # Add/update heaps
                 d = (row, col)
-                d_negdq = -dq_vw
                 # Save old value for finding heap index
                 if w in v_nbrs:
                     # Update existing element in per-row heap
@@ -375,10 +400,10 @@ def _greedy_modularity_communities_generator(G, weight=None, resolution=1):
         # Mark row u as deleted, but keep placeholder
         dq_heap[u] = MappedQueue()
         # Merge u into v and update a
-        a[v] += a[u]
+        a[v] = new_av
         a[u] = 0
         if directed:
-            b[v] += b[u]
+            b[v] = new_bv
             b[u] = 0
 
         yield communities.values()

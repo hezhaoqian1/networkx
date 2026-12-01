@@ -296,7 +296,8 @@ def collaboration_weighted_projected_graph(B, nodes):
         Shortest paths, weighted networks, and centrality,
         M. E. J. Newman, Phys. Rev. E 64, 016132 (2001).
     """
-    if B.is_directed():
+    directed = B.is_directed()
+    if directed:
         pred = B.pred
         G = nx.DiGraph()
     else:
@@ -310,7 +311,12 @@ def collaboration_weighted_projected_graph(B, nodes):
         nbrs2 = {n for nbr in unbrs for n in B[nbr] if n != u}
         for v in nbrs2:
             vnbrs = set(pred[v])
-            common_degree = (len(B[n]) for n in unbrs & vnbrs)
+            if directed:
+                common_degree = (
+                    len(B.adj[n].keys() | pred[n].keys()) for n in unbrs & vnbrs
+                )
+            else:
+                common_degree = (len(B[n]) for n in unbrs & vnbrs)
             weight = sum(1.0 / (deg - 1) for deg in common_degree if deg > 1)
             G.add_edge(u, v, weight=weight)
     return G

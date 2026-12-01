@@ -154,3 +154,88 @@ class TestButterflies:
     def test_directed_raises(self):
         with pytest.raises(nx.NetworkXNotImplemented):
             bipartite.butterflies(nx.DiGraph([(0, 1), (1, 2)]))
+
+    def test_selfloops_ignored(self):
+        # Triangle + leaves + self-loop on a lower-priority node has no 4-cycles.
+        G_no_c4 = nx.Graph([(0, 1), (0, 2), (1, 2), (0, 3), (0, 4), (0, 5), (1, 1)])
+        assert bipartite.butterflies(G_no_c4) == dict.fromkeys(G_no_c4, 0)
+
+        # K_{2,2} with self-loops on one or all vertices matches loop-free K_{2,2}.
+        C4 = nx.cycle_graph(4)
+        C4_loops = C4.copy()
+        C4_loops.add_edges_from([(n, n) for n in C4_loops])
+        assert bipartite.butterflies(C4_loops) == {0: 1, 1: 1, 2: 1, 3: 1}
+        assert bipartite.butterflies(C4_loops.subgraph(C4_loops)) == {
+            0: 1,
+            1: 1,
+            2: 1,
+            3: 1,
+        }
+
+        # MultiGraph with parallel edges and self-loops.
+        MG = nx.MultiGraph(C4.edges())
+        MG.add_edges_from([(0, 1), (0, 0), (1, 1)])
+        assert bipartite.butterflies(MG) == {0: 1, 1: 1, 2: 1, 3: 1}
+
+        # Larger real bipartite graph with self-loops added matches loop-free counts.
+        davis = nx.davis_southern_women_graph()
+        davis_loops = davis.copy()
+        davis_loops.add_edges_from([(n, n) for n in list(davis)[:5]])
+        assert bipartite.butterflies(davis_loops) == bipartite.butterflies(davis)
+
+
+@pytest.mark.parametrize(
+    "G",
+    [
+        nx.DiGraph(),
+        nx.DiGraph([(0, 1), (1, 2)]),
+        nx.DiGraph([(0, 1), (0, 2), (0, 3)]),
+        nx.cycle_graph(4, create_using=nx.DiGraph),
+        nx.MultiDiGraph([(0, 1), (1, 2), (2, 3), (3, 0)]),
+    ],
+)
+def test_ra_clustering_directed_raises(G):
+    with pytest.raises(nx.NetworkXNotImplemented):
+        bipartite.robins_alexander_clustering(G)
+
+
+def test_ra_clustering_and_threepaths_selfloops():
+    from networkx.algorithms.bipartite.cluster import _threepaths
+
+    # C4 with self-loops preserves exact clustering 1.0 and 4 three-paths.
+    C4 = nx.cycle_graph(4)
+    C4_one = C4.copy()
+    C4_one.add_edge(0, 0)
+    assert _threepaths(C4_one) == 4.0
+    assert bipartite.robins_alexander_clustering(C4_one) == 1.0
+
+    C4_all = C4.copy()
+    C4_all.add_edges_from([(n, n) for n in C4_all])
+    assert _threepaths(C4_all) == 4.0
+    assert bipartite.robins_alexander_clustering(C4_all) == 1.0
+    assert bipartite.robins_alexander_clustering(C4_all.subgraph(C4_all)) == 1.0
+
+    # 3-node path with self-loops on every node has zero 3-paths.
+    P3 = nx.path_graph(3)
+    P3.add_edges_from([(n, n) for n in P3])
+    assert _threepaths(P3) == 0.0
+    assert bipartite.robins_alexander_clustering(P3) == 0
+
+    # 4-node path with self-loops on every node still has exactly 1 three-path.
+    P4 = nx.path_graph(4)
+    P4.add_edges_from([(n, n) for n in P4])
+    assert _threepaths(P4) == 1.0
+    assert bipartite.robins_alexander_clustering(P4) == 0.0
+
+    # MultiGraph C4 with parallel edges and self-loops.
+    MG = nx.MultiGraph(C4.edges())
+    MG.add_edges_from([(0, 1), (0, 0), (2, 2)])
+    assert bipartite.robins_alexander_clustering(MG) == 1.0
+
+    # Davis Southern Women graph with self-loops matches loop-free clustering.
+    davis = nx.davis_southern_women_graph()
+    davis_loops = davis.copy()
+    davis_loops.add_edges_from([(n, n) for n in list(davis)[:5]])
+    assert bipartite.robins_alexander_clustering(davis_loops) == pytest.approx(
+        bipartite.robins_alexander_clustering(davis)
+    )

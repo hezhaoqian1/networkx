@@ -108,7 +108,8 @@ def _node_redundancy(G, v):
 
     """
     n = len(G[v])
+    pred = G.pred if G.is_directed() else G.adj
     overlap = sum(
-        1 for (u, w) in combinations(G[v], 2) if (set(G[u]) & set(G[w])) - {v}
+        1 for (u, w) in combinations(G[v], 2) if (set(pred[u]) & set(pred[w])) - {v}
     )
     return (2 * overlap) / (n * (n - 1))

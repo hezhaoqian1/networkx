@@ -36,23 +36,23 @@ class TestBipartiteProject:
         P = bipartite.collaboration_weighted_projected_graph(G, [1, 3])
         assert nodes_equal(list(P), [1, 3])
         assert edges_equal(list(P.edges()), [(1, 3)])
-        P[1][3]["weight"] = 1
+        assert P[1][3]["weight"] == 1
         P = bipartite.collaboration_weighted_projected_graph(G, [0, 2])
         assert nodes_equal(list(P), [0, 2])
         assert edges_equal(list(P.edges()), [(0, 2)])
-        P[0][2]["weight"] = 1
+        assert P[0][2]["weight"] == 1
 
     def test_directed_path_collaboration_projected_graph(self):
         G = nx.DiGraph()
         nx.add_path(G, range(4))
         P = bipartite.collaboration_weighted_projected_graph(G, [1, 3])
         assert nodes_equal(list(P), [1, 3])
-        assert edges_equal(list(P.edges()), [(1, 3)])
-        P[1][3]["weight"] = 1
+        assert edges_equal(list(P.edges()), [(1, 3)], directed=True)
+        assert P[1][3]["weight"] == 1
         P = bipartite.collaboration_weighted_projected_graph(G, [0, 2])
         assert nodes_equal(list(P), [0, 2])
-        assert edges_equal(list(P.edges()), [(0, 2)])
-        P[0][2]["weight"] = 1
+        assert edges_equal(list(P.edges()), [(0, 2)], directed=True)
+        assert P[0][2]["weight"] == 1
 
     def test_path_weighted_projected_graph(self):
         G = nx.path_graph(4)
@@ -63,11 +63,11 @@ class TestBipartiteProject:
         P = bipartite.weighted_projected_graph(G, [1, 3])
         assert nodes_equal(list(P), [1, 3])
         assert edges_equal(list(P.edges()), [(1, 3)])
-        P[1][3]["weight"] = 1
+        assert P[1][3]["weight"] == 1
         P = bipartite.weighted_projected_graph(G, [0, 2])
         assert nodes_equal(list(P), [0, 2])
         assert edges_equal(list(P.edges()), [(0, 2)])
-        P[0][2]["weight"] = 1
+        assert P[0][2]["weight"] == 1
 
     def test_digraph_weighted_projection(self):
         G = nx.DiGraph([(0, 1), (1, 2), (2, 3), (3, 4)])
@@ -81,11 +81,11 @@ class TestBipartiteProject:
         P = bipartite.weighted_projected_graph(G, [1, 3])
         assert nodes_equal(list(P), [1, 3])
         assert edges_equal(list(P.edges()), [(1, 3)], directed=True)
-        P[1][3]["weight"] = 1
+        assert P[1][3]["weight"] == 1
         P = bipartite.weighted_projected_graph(G, [0, 2])
         assert nodes_equal(list(P), [0, 2])
         assert edges_equal(list(P.edges()), [(0, 2)], directed=True)
-        P[0][2]["weight"] = 1
+        assert P[0][2]["weight"] == 1
 
     def test_star_projected_graph(self):
         G = nx.star_graph(3)
@@ -457,3 +457,36 @@ class TestBipartiteWeightedProjection:
         assert edges_equal(
             list(PG.edges(data=True)), [(0, 2, {"weight": 1}), (2, 4, {"weight": 1})]
         )
+
+    def test_directed_collaboration_weighted_projected_graph(self):
+        # One-way directed graph with top node k having 3 distinct incident neighbors:
+        # 0 -> k -> 2 and 0 -> k -> 3 (plus incoming 4 -> k gives 4 distinct neighbors).
+        DG = nx.DiGraph([(0, "k"), ("k", 2), ("k", 3)])
+        P = bipartite.collaboration_weighted_projected_graph(DG, [0, 2, 3])
+        assert edges_equal(list(P.edges()), [(0, 2), (0, 3)], directed=True)
+        assert P[0][2]["weight"] == pytest.approx(0.5)
+        assert P[0][3]["weight"] == pytest.approx(0.5)
+
+        DG.add_edge(4, "k")
+        P4 = bipartite.collaboration_weighted_projected_graph(DG, [0, 2, 3, 4])
+        assert P4[0][2]["weight"] == pytest.approx(1 / 3)
+        assert P4[4][2]["weight"] == pytest.approx(1 / 3)
+        # Subgraph view preserves exact weights
+        P4_view = bipartite.collaboration_weighted_projected_graph(
+            DG.subgraph(DG), [0, 2, 3, 4]
+        )
+        assert P4_view[0][2]["weight"] == pytest.approx(1 / 3)
+
+        # Bidirectional DiGraph matches undirected collaboration weights exactly.
+        P_undir = bipartite.collaboration_weighted_projected_graph(self.G, "ABCDEF")
+        P_bidir = bipartite.collaboration_weighted_projected_graph(
+            self.G.to_directed(), "ABCDEF"
+        )
+        for u, v, d in P_undir.edges(data=True):
+            assert P_bidir[u][v]["weight"] == pytest.approx(d["weight"])
+            assert P_bidir[v][u]["weight"] == pytest.approx(d["weight"])
+
+        # MultiGraph and MultiDiGraph raise NetworkXNotImplemented.
+        for mg in (nx.MultiGraph([(0, 1), (1, 2)]), nx.MultiDiGraph([(0, 1), (1, 2)])):
+            with pytest.raises(nx.NetworkXNotImplemented):
+                bipartite.collaboration_weighted_projected_graph(mg, [0, 2])

@@ -235,3 +235,31 @@ class TestBipartiteCentrality:
             3: 1.0,
             4: 1.0,
         }
+
+    def test_betweenness_centrality_directed_raises_and_multigraph(self):
+        # Borgatti-Halgin bipartite normalization is only defined for undirected graphs.
+        S4 = nx.star_graph(4)
+        DG_counterexample = nx.DiGraph(
+            [(1, 4), (2, 4), (3, 4), (4, 0), (0, 5), (5, 1), (5, 2), (5, 3)]
+        )
+        MDG = nx.MultiDiGraph(S4.to_directed().edges())
+        MDG.add_edge(0, 1)
+        for G, top in (
+            (nx.DiGraph(), set()),
+            (nx.path_graph(4, create_using=nx.DiGraph), {1, 3}),
+            (S4.to_directed(), {0}),
+            (DG_counterexample, {0, 1, 2, 3}),
+            (DG_counterexample.subgraph(DG_counterexample), {0, 1, 2, 3}),
+            (MDG, {0}),
+            (MDG.subgraph(MDG), {0}),
+        ):
+            with pytest.raises(nx.NetworkXNotImplemented):
+                bipartite.betweenness_centrality(G, top)
+
+        # Undirected Graph, MultiGraph, and subgraph views remain supported.
+        expected_star = {0: 1.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        assert bipartite.betweenness_centrality(S4, {0}) == expected_star
+        MG = nx.MultiGraph(S4.edges())
+        MG.add_edge(0, 1)
+        assert bipartite.betweenness_centrality(MG, {0}) == expected_star
+        assert bipartite.betweenness_centrality(MG.subgraph(MG), {0}) == expected_star

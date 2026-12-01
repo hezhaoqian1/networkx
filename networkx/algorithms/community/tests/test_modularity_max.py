@@ -819,3 +819,115 @@ def test_greedy_modularity_communities_invalid_nonfinite_cutoff_and_best_n(bad_v
         greedy_modularity_communities(G, cutoff=bad_val)
     with pytest.raises(ValueError, match="best_n must be between"):
         greedy_modularity_communities(G, best_n=bad_val)
+
+
+def _assert_valid_mid_merge(G, *, best_n=None, min_steps=1):
+    from networkx.algorithms.community.modularity_max import (
+        _greedy_modularity_communities_generator,
+        _is_finite,
+    )
+
+    steps = list(_greedy_modularity_communities_generator(G, weight="weight"))
+    assert len(steps) >= min_steps
+    assert len(steps) % 2 == 1
+    assert all(_is_finite(dq) for dq in steps[1::2])
+    res = greedy_modularity_communities(G, weight="weight", best_n=best_n)
+    assert all(isinstance(c, frozenset) for c in res)
+    assert nx.community.is_partition(G, res)
+    if best_n is not None:
+        assert len(res) <= best_n
+    return res
+
+
+def test_greedy_modularity_communities_mid_merge_decimal_overflow():
+    # 4-node default-context Decimal("1e500005") mid-merge overflow reproducer
+    dec_edges = [
+        (0, 1, {"weight": Decimal("1e500005")}),
+        (1, 2, {"weight": Decimal("-1e500005")}),
+        (2, 3, {"weight": Decimal("1")}),
+    ]
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_dec = graph_cls(dec_edges)
+        _assert_valid_mid_merge(G_dec, best_n=None)
+        _assert_valid_mid_merge(G_dec, best_n=2)
+        _assert_valid_mid_merge(G_dec.subgraph(G_dec), best_n=None)
+        with localcontext() as ctx:
+            ctx.traps[Overflow] = False
+            _assert_valid_mid_merge(G_dec, best_n=None)
+            _assert_valid_mid_merge(G_dec, best_n=2)
+
+
+def test_greedy_modularity_communities_mid_merge_float_mapped_queue():
+    # 10-node float 1e160 mid-merge overflow reproducer that previously
+    # injected inf/NaN into MappedQueue and crashed with KeyError (best_n=None).
+    G_flt = nx.Graph()
+    G_flt.add_nodes_from(range(10))
+    G_flt.add_weighted_edges_from(
+        [
+            (0, 1, 1e160),
+            (0, 2, -1e160),
+            (0, 3, -1.0),
+            (0, 7, 2.0),
+            (0, 6, 2.0),
+            (1, 3, 2.0),
+            (2, 3, 1.0),
+            (3, 4, 1e160),
+            (3, 5, -1e160),
+            (3, 7, 2.0),
+            (5, 6, 2.0),
+            (6, 7, 1e160),
+            (6, 8, -1e160),
+            (7, 9, -1.0),
+            (8, 9, -1.0),
+        ]
+    )
+    res_none = greedy_modularity_communities(G_flt, weight="weight")
+    assert all(isinstance(c, frozenset) for c in res_none)
+    assert nx.community.is_partition(G_flt, res_none)
+    _assert_valid_mid_merge(G_flt, best_n=None)
+    _assert_valid_mid_merge(G_flt, best_n=2)
+
+
+def test_greedy_modularity_communities_mid_merge_directed_degree_overflow():
+    # DiGraph mid-merge overflow in dq_vw and in a[v] + a[u] / b[v] + b[u].
+    # Node order ensures (+w_big, -w_big) cancel before w_one is summed so m != 0
+    # and the generator genuinely enters the merge loop (len(steps) >= 3).
+    for w_big, w_one in ((1e308, 1.0), (Decimal("6e999999"), Decimal("1"))):
+        DG_a = nx.DiGraph()
+        DG_a.add_nodes_from([0, 4, 1, 5, 2, 3])
+        DG_a.add_weighted_edges_from(
+            [
+                (0, 2, w_big),
+                (4, 2, -w_big),
+                (1, 3, w_big),
+                (5, 3, -w_big),
+                (2, 3, w_one),
+                (0, 1, w_one),
+            ]
+        )
+        _assert_valid_mid_merge(DG_a, best_n=None, min_steps=3)
+        _assert_valid_mid_merge(DG_a, best_n=2, min_steps=3)
+        _assert_valid_mid_merge(DG_a.reverse(copy=True), best_n=None, min_steps=3)
+        _assert_valid_mid_merge(DG_a.reverse(copy=True), best_n=2, min_steps=3)
+
+        # Direct a[v] + a[u] overflow on forward graph and b[v] + b[u] overflow
+        # on reversed graph after a finite first merge step.
+        zero = w_one - w_one
+        DG_deg = nx.DiGraph()
+        DG_deg.add_nodes_from([0, 4, 1, 5, 6, 8, 2, 3, 7])
+        DG_deg.add_weighted_edges_from(
+            [
+                (0, 2, w_big),
+                (4, 2, -w_big),
+                (1, 2, w_big),
+                (5, 2, -w_big),
+                (6, 7, w_one),
+                (8, 7, -w_one),
+                (3, 2, w_one),
+                (0, 1, zero),
+            ]
+        )
+        _assert_valid_mid_merge(DG_deg, best_n=None, min_steps=3)
+        _assert_valid_mid_merge(DG_deg, best_n=2, min_steps=3)
+        _assert_valid_mid_merge(DG_deg.reverse(copy=True), best_n=None, min_steps=3)
+        _assert_valid_mid_merge(DG_deg.reverse(copy=True), best_n=2, min_steps=3)

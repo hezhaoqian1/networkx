@@ -216,6 +216,7 @@ def average_clustering(G, nodes=None, mode="dot"):
     return sum(ccs[v] for v in nodes) / len(nodes)
 
 
+@not_implemented_for("directed")
 @nx._dispatchable
 def robins_alexander_clustering(G):
     r"""Compute the bipartite clustering of G.
@@ -399,7 +400,10 @@ def butterflies(G, nodes=None):
 
     priority = {n: (deg, i) for i, (n, deg) in enumerate(G.degree())}
 
-    sorted_nbrs = {v: sorted(G.neighbors(v), key=priority.__getitem__) for v in G}
+    sorted_nbrs = {
+        v: sorted((nbr for nbr in G.neighbors(v) if nbr != v), key=priority.__getitem__)
+        for v in G
+    }
 
     _bt = dict.fromkeys(G, 0)
 
@@ -436,8 +440,10 @@ def _threepaths(G):
     paths = 0
     for v in G:
         for u in G[v]:
-            for w in set(G[u]) - {v}:
-                paths += len(set(G[w]) - {v, u})
+            if u == v:
+                continue
+            for w in set(G[u]) - {v, u}:
+                paths += len(set(G[w]) - {v, u, w})
     # Divide by two because we count each three path twice
     # one for each possible starting point
     return paths / 2
