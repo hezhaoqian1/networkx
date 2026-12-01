@@ -67,6 +67,22 @@ def _is_nan(x):
     return bool(x != x)
 
 
+def _unwrap_weight(w):
+    t = type(w)
+    if t is int or t is float:
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    dtype = getattr(w, "dtype", None)
+    if dtype is not None and getattr(w, "ndim", 0) == 0:
+        kind = getattr(dtype, "kind", None)
+        if kind in ("b", "i", "u"):
+            return int(w)
+        if kind == "f" and getattr(dtype, "itemsize", 8) <= 8:
+            return float(w)
+    return w
+
+
 @py_random_state(1)
 def random_string(L=15, seed=None):
     return "".join([seed.choice(string.ascii_letters) for n in range(L)])
@@ -103,7 +119,11 @@ def branching_weight(G, attr="weight", default=1):
     11
 
     """
-    return sum(edge[2].get(attr, default) for edge in G.edges(data=True))
+    if attr is None:
+        return G.number_of_edges()
+    return sum(
+        _unwrap_weight(edge[2].get(attr, default)) for edge in G.edges(data=True)
+    )
 
 
 @py_random_state(4)
@@ -150,10 +170,9 @@ def greedy_branching(G, attr="weight", default=1, kind="max", seed=None):
         reverse = True
 
     if attr is None:
-        # Generate a random string the graph probably won't have.
-        attr = random_string(seed=seed)
-
-    edges = [(u, v, data.get(attr, default)) for (u, v, data) in G.edges(data=True)]
+        edges = [(u, v, 1) for u, v in G.edges()]
+    else:
+        edges = [(u, v, data.get(attr, default)) for (u, v, data) in G.edges(data=True)]
 
     # We sort by weight, but also by nodes to normalize behavior across runs.
     try:
@@ -288,9 +307,14 @@ def _edmonds_branching(
         else:
             u, v, data = edge
 
-        is_included = (
-            partition is not None and data.get(partition) == nx.EdgePartition.INCLUDED
-        )
+        if partition is not None:
+            part_status = data.get(partition)
+            if part_status == nx.EdgePartition.EXCLUDED:
+                continue
+            is_included = part_status == nx.EdgePartition.INCLUDED
+        else:
+            part_status = None
+            is_included = False
         if u == v and not is_included:
             continue
 
@@ -313,22 +337,14 @@ def _edmonds_branching(
         if is_multigraph:
             orig_keys[key] = orig_key
 
-        t = type(orig_w)
-        if t is int or t is float:
-            work_w = orig_w
-        elif isinstance(orig_w, Integral) or (
-            getattr(getattr(orig_w, "dtype", None), "kind", None) == "b"
-        ):
-            work_w = int(orig_w)
-        else:
-            work_w = orig_w
+        work_w = _unwrap_weight(orig_w)
         if kind == "min":
             work_w = -work_w
 
         d = {attr: work_w}
 
-        if partition is not None and data.get(partition) is not None:
-            d[partition] = data.get(partition)
+        if partition is not None and part_status is not None:
+            d[partition] = part_status
 
         if preserve_attrs:
             for d_k, d_v in data.items():
@@ -336,6 +352,17 @@ def _edmonds_branching(
                     d[d_k] = d_v
 
         edmonds_add_edge(G, G_edge_index, u, v, key, **d)
+
+    if included_targets:
+        for v in included_targets:
+            to_remove = [
+                (u, key)
+                for u, _, key, d in G.in_edges(v, keys=True, data=True)
+                if d.get(partition) != nx.EdgePartition.INCLUDED
+            ]
+            for u, key in to_remove:
+                G.remove_edge(u, v, key)
+                del G_edge_index[key]
 
     level = 0  # Stores the number of contracted nodes
 
@@ -509,6 +536,8 @@ def _edmonds_branching(
                         pass
                     elif w == q_in:
                         w = minweight
+                    elif w >= minweight:
+                        w = (w - q_in) + minweight
                     else:
                         w = w + (minweight - q_in)
                     dd = data.copy()
@@ -590,7 +619,12 @@ def _edmonds_branching(
         # There might be no desired edge if all edges are excluded or
         # v is the last node to be added to B, the ultimate root of the branching
         if desired_edge is not None and (
-            not require_positive or desired_edge_weight > 0
+            not require_positive
+            or desired_edge_weight > 0
+            or (
+                partition is not None
+                and desired_edge[4].get(partition) == nx.EdgePartition.INCLUDED
+            )
         ):
             u = desired_edge[0]
             # Flag adding the edge will create a circuit before merging the two
@@ -986,12 +1020,13 @@ class ArborescenceIterator:
         if self.init_partition is not None:
             self._write_partition(self.init_partition)
 
-        mst_weight = self.method(
+        mst = self.method(
             self.G,
             self.weight,
             partition=self.partition_key,
             preserve_attrs=True,
-        ).size(weight=self.weight)
+        )
+        mst_weight = branching_weight(mst, attr=self.weight)
 
         self.partition_queue.put(
             self.Partition(
@@ -1068,7 +1103,7 @@ class ArborescenceIterator:
                         preserve_attrs=True,
                     )
 
-                    p1_mst_weight = p1_mst.size(weight=self.weight)
+                    p1_mst_weight = branching_weight(p1_mst, attr=self.weight)
                     p1.mst_weight = p1_mst_weight if self.minimum else -p1_mst_weight
                     self.partition_queue.put(p1.__copy__())
                 except nx.NetworkXException:

@@ -1,7 +1,10 @@
+import decimal
 import itertools
 import math
+import random
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from operator import itemgetter
 
 import pytest
@@ -1150,3 +1153,578 @@ def test_nan_edge_weights():
             branchings.maximum_branching(G_inc_nan, partition="p")
         with pytest.raises(ValueError, match="NaN"):
             branchings.minimum_branching(G_inc_nan, partition="p")
+
+
+def test_partition_included_preserved_across_cycle_contraction():
+    # DiGraph: cycle {0, 1, 2} with INCLUDED (1, 2) and competing external OPEN (3, 2).
+    # For min: (3, 2) has much lower weight than (3, 0), so without excluding competing
+    # edges into included targets, contraction picks (3, 2) and drops INCLUDED (1, 2).
+    G_min = nx.DiGraph(
+        [
+            (0, 1, {"weight": 100}),
+            (1, 2, {"weight": 100, "p": nx.EdgePartition.INCLUDED}),
+            (2, 0, {"weight": 1}),
+            (3, 2, {"weight": 1}),
+            (3, 0, {"weight": 50}),
+        ]
+    )
+    for fn in (
+        branchings.minimal_branching,
+        branchings.minimum_spanning_arborescence,
+    ):
+        B = fn(G_min, partition="p")
+        assert (1, 2) in B.edges()
+        assert set(B.edges()) == {(3, 0), (0, 1), (1, 2)}
+        assert branchings.branching_weight(B) == 250
+
+    # Same for max: cycle {0, 1, 2} with INCLUDED (1, 2) and high-weight competing (3, 2).
+    G_max = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1, "p": nx.EdgePartition.INCLUDED}),
+            (2, 0, {"weight": 100}),
+            (3, 2, {"weight": 100}),
+            (3, 0, {"weight": 50}),
+        ]
+    )
+    B_max_arb = branchings.maximum_spanning_arborescence(G_max, partition="p")
+    assert (1, 2) in B_max_arb.edges()
+    assert set(B_max_arb.edges()) == {(3, 0), (0, 1), (1, 2)}
+    assert branchings.branching_weight(B_max_arb) == 52
+
+    B_max_br = branchings.maximum_branching(G_max, partition="p")
+    assert (1, 2) in B_max_br.edges()
+    assert set(B_max_br.edges()) == {(1, 2), (2, 0)}
+    assert branchings.branching_weight(B_max_br) == 101
+
+    # Max where entering contracted cycle via (3, 0) beats staying root in maximum_branching
+    G_max2 = nx.DiGraph(
+        [
+            (0, 1, {"weight": 10}),
+            (1, 2, {"weight": 10, "p": nx.EdgePartition.INCLUDED}),
+            (2, 0, {"weight": 100}),
+            (3, 2, {"weight": 200}),
+            (3, 0, {"weight": 150}),
+        ]
+    )
+    for fn in (
+        branchings.maximum_branching,
+        branchings.maximum_spanning_arborescence,
+    ):
+        B = fn(G_max2, partition="p")
+        assert (1, 2) in B.edges()
+        assert set(B.edges()) == {(3, 0), (0, 1), (1, 2)}
+        assert branchings.branching_weight(B) == 170
+
+    # MultiDiGraph with competing parallel OPEN edge on same target as INCLUDED edge
+    M = nx.MultiDiGraph()
+    M.add_edge(0, 1, key="c01", weight=100)
+    M.add_edge(1, 2, key="inc", weight=100, p=nx.EdgePartition.INCLUDED)
+    M.add_edge(1, 2, key="open_par", weight=1)
+    M.add_edge(2, 0, key="c20", weight=1)
+    M.add_edge(3, 2, key="ext2", weight=1)
+    M.add_edge(3, 0, key="ext0", weight=50)
+    B_m = branchings.minimum_spanning_arborescence(M, partition="p")
+    assert set(B_m.edges(keys=True)) == {(3, 0, "ext0"), (0, 1, "c01"), (1, 2, "inc")}
+
+
+def test_partition_included_nonpositive_weights_require_positive():
+    # Negative and zero INCLUDED edges must be kept in maximum_branching
+    G_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": -10, "p": nx.EdgePartition.INCLUDED}),
+            (1, 2, {"weight": 0, "p": nx.EdgePartition.INCLUDED}),
+            (2, 3, {"weight": 5}),
+            (3, 4, {"weight": -3}),
+        ]
+    )
+    B_max = branchings.maximum_branching(G_neg, partition="p")
+    assert set(B_max.edges()) == {(0, 1), (1, 2), (2, 3)}
+    assert branchings.branching_weight(B_max) == -5
+
+    # Positive and zero INCLUDED edges must be kept in minimum_branching
+    G_pos = nx.DiGraph(
+        [
+            (0, 1, {"weight": 10, "p": nx.EdgePartition.INCLUDED}),
+            (1, 2, {"weight": 0, "p": nx.EdgePartition.INCLUDED}),
+            (2, 3, {"weight": -5}),
+            (3, 4, {"weight": 3}),
+        ]
+    )
+    B_min = branchings.minimum_branching(G_pos, partition="p")
+    assert set(B_min.edges()) == {(0, 1), (1, 2), (2, 3)}
+    assert branchings.branching_weight(B_min) == 5
+
+    # Negative INCLUDED edge in cycle with positive OPEN edge in maximum_branching
+    G_cyc = nx.DiGraph(
+        [
+            (0, 1, {"weight": -100, "p": nx.EdgePartition.INCLUDED}),
+            (1, 0, {"weight": 10}),
+            (2, 0, {"weight": 5}),
+        ]
+    )
+    B_cyc = branchings.maximum_branching(G_cyc, partition="p")
+    assert set(B_cyc.edges()) == {(2, 0), (0, 1)}
+    assert branchings.branching_weight(B_cyc) == -95
+
+    # All-INCLUDED cycle with non-positive weights must raise NetworkXException
+    G_inc_neg_cycle = nx.DiGraph(
+        [
+            (0, 1, {"weight": -5, "p": nx.EdgePartition.INCLUDED}),
+            (1, 0, {"weight": -3, "p": nx.EdgePartition.INCLUDED}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXException):
+        branchings.maximum_branching(G_inc_neg_cycle, partition="p")
+
+    G_inc_pos_cycle = nx.DiGraph(
+        [
+            (0, 1, {"weight": 5, "p": nx.EdgePartition.INCLUDED}),
+            (1, 0, {"weight": 3, "p": nx.EdgePartition.INCLUDED}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXException):
+        branchings.minimum_branching(G_inc_pos_cycle, partition="p")
+
+    # Non-positive INCLUDED self-loop must raise NetworkXException
+    G_neg_loop = nx.DiGraph([(0, 0, {"weight": -5, "p": nx.EdgePartition.INCLUDED})])
+    with pytest.raises(nx.NetworkXException):
+        branchings.maximum_branching(G_neg_loop, partition="p")
+
+    G_pos_loop = nx.DiGraph([(0, 0, {"weight": 5, "p": nx.EdgePartition.INCLUDED})])
+    with pytest.raises(nx.NetworkXException):
+        branchings.minimum_branching(G_pos_loop, partition="p")
+
+
+def test_partition_bruteforce_oracle_fuzz():
+    rng = random.Random(202601)
+    statuses = (
+        nx.EdgePartition.OPEN,
+        nx.EdgePartition.OPEN,
+        nx.EdgePartition.OPEN,
+        nx.EdgePartition.INCLUDED,
+        nx.EdgePartition.EXCLUDED,
+    )
+
+    def enumerate_valid_branchings(G, is_multi):
+        nodes = list(G.nodes())
+        all_edges = (
+            list(G.edges(keys=True, data=True))
+            if is_multi
+            else [(u, v, None, d) for u, v, d in G.edges(data=True)]
+        )
+        included = [e for e in all_edges if e[3].get("p") == nx.EdgePartition.INCLUDED]
+        open_edges = [e for e in all_edges if e[3].get("p") == nx.EdgePartition.OPEN]
+
+        # Check quick infeasibility: included self-loop or >1 included per target
+        seen_t = set()
+        for u, v, _, _ in included:
+            if u == v or v in seen_t:
+                return [], []
+            seen_t.add(v)
+
+        valid_branchings = []
+        valid_arbs = []
+        for mask in range(1 << len(open_edges)):
+            chosen = list(included)
+            for idx, e in enumerate(open_edges):
+                if (mask >> idx) & 1:
+                    chosen.append(e)
+            # Check in-degree <= 1 and acyclicity
+            H = nx.MultiDiGraph() if is_multi else nx.DiGraph()
+            H.add_nodes_from(nodes)
+            ok = True
+            targets = set()
+            total_w = 0
+            for u, v, k, d in chosen:
+                if u == v or v in targets:
+                    ok = False
+                    break
+                targets.add(v)
+                total_w += d["weight"]
+                if is_multi:
+                    H.add_edge(u, v, key=k, weight=d["weight"])
+                else:
+                    H.add_edge(u, v, weight=d["weight"])
+            if not ok or not recognition.is_branching(H):
+                continue
+            valid_branchings.append((len(chosen), total_w))
+            if recognition.is_arborescence(H):
+                valid_arbs.append((len(chosen), total_w))
+        return valid_branchings, valid_arbs
+
+    for trial in range(100):
+        is_multi = trial >= 60
+        n = rng.choice([3, 4])
+        G = nx.MultiDiGraph() if is_multi else nx.DiGraph()
+        G.add_nodes_from(range(n))
+        m_target = rng.randint(2, 8 if is_multi else 7)
+        for idx in range(m_target):
+            u = rng.randrange(n)
+            v = rng.randrange(n)
+            w = rng.randint(-6, 6)
+            p = rng.choice(statuses)
+            if is_multi:
+                G.add_edge(u, v, key=f"k{idx}", weight=w, p=p)
+            else:
+                if not G.has_edge(u, v):
+                    G.add_edge(u, v, weight=w, p=p)
+
+        valid_br, valid_arb = enumerate_valid_branchings(G, is_multi)
+        included_set = (
+            {
+                (u, v, k)
+                for u, v, k, d in G.edges(keys=True, data=True)
+                if d.get("p") == nx.EdgePartition.INCLUDED
+            }
+            if is_multi
+            else {
+                (u, v)
+                for u, v, d in G.edges(data=True)
+                if d.get("p") == nx.EdgePartition.INCLUDED
+            }
+        )
+        excluded_set = (
+            {
+                (u, v, k)
+                for u, v, k, d in G.edges(keys=True, data=True)
+                if d.get("p") == nx.EdgePartition.EXCLUDED
+            }
+            if is_multi
+            else {
+                (u, v)
+                for u, v, d in G.edges(data=True)
+                if d.get("p") == nx.EdgePartition.EXCLUDED
+            }
+        )
+
+        def check_result(B, expected_weight, *, require_arb=False, expected_edges=None):
+            assert recognition.is_branching(B)
+            if require_arb:
+                assert recognition.is_arborescence(B)
+            b_edges = set(B.edges(keys=True)) if is_multi else set(B.edges())
+            assert included_set <= b_edges
+            assert b_edges.isdisjoint(excluded_set)
+            assert branchings.branching_weight(B) == expected_weight
+            if expected_edges is not None:
+                assert B.number_of_edges() == expected_edges
+
+        # 1. maximum_branching
+        if not valid_br:
+            with pytest.raises(nx.NetworkXException):
+                branchings.maximum_branching(G, partition="p")
+        else:
+            opt = max(w for _, w in valid_br)
+            check_result(branchings.maximum_branching(G, partition="p"), opt)
+
+        # 2. minimum_branching
+        if not valid_br:
+            with pytest.raises(nx.NetworkXException):
+                branchings.minimum_branching(G, partition="p")
+        else:
+            opt = min(w for _, w in valid_br)
+            check_result(branchings.minimum_branching(G, partition="p"), opt)
+
+        # 3. minimal_branching (max edge count, then min weight)
+        if not valid_br:
+            with pytest.raises(nx.NetworkXException):
+                branchings.minimal_branching(G, partition="p")
+        else:
+            max_m = max(m for m, _ in valid_br)
+            opt = min(w for m, w in valid_br if m == max_m)
+            check_result(
+                branchings.minimal_branching(G, partition="p"),
+                opt,
+                expected_edges=max_m,
+            )
+
+        # 4. maximum_spanning_arborescence
+        if not valid_arb:
+            with pytest.raises(nx.NetworkXException):
+                branchings.maximum_spanning_arborescence(G, partition="p")
+        else:
+            opt = max(w for _, w in valid_arb)
+            check_result(
+                branchings.maximum_spanning_arborescence(G, partition="p"),
+                opt,
+                require_arb=True,
+            )
+
+        # 5. minimum_spanning_arborescence
+        if not valid_arb:
+            with pytest.raises(nx.NetworkXException):
+                branchings.minimum_spanning_arborescence(G, partition="p")
+        else:
+            opt = min(w for _, w in valid_arb)
+            check_result(
+                branchings.minimum_spanning_arborescence(G, partition="p"),
+                opt,
+                require_arb=True,
+            )
+
+
+def test_narrow_numpy_float_contraction():
+    # Narrow NumPy floating dtypes (float16, float32) must not overflow in cycle
+    # contraction and must preserve original scalar dtype on returned edges.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for dtype, big, med, low in [
+            (np.float16, 40000.0, 30000.0, -55000.0),
+            (np.float32, 2e38, 1.5e38, -3e38),
+        ]:
+            G = nx.DiGraph(
+                [
+                    (1, 2, {"weight": dtype(big)}),
+                    (2, 1, {"weight": dtype(-big)}),
+                    (0, 2, {"weight": dtype(med)}),
+                    (0, 1, {"weight": dtype(low)}),
+                ]
+            )
+            B_max = branchings.maximum_spanning_arborescence(G)
+            assert set(B_max.edges()) == {(0, 2), (2, 1)}
+            for _, _, d in B_max.edges(data=True):
+                assert type(d["weight"]) is dtype
+
+            # Negated weights for minimum_spanning_arborescence
+            G_neg = nx.DiGraph(
+                [
+                    (1, 2, {"weight": dtype(-big)}),
+                    (2, 1, {"weight": dtype(big)}),
+                    (0, 2, {"weight": dtype(-med)}),
+                    (0, 1, {"weight": dtype(-low)}),
+                ]
+            )
+            B_min = branchings.minimum_spanning_arborescence(G_neg)
+            assert set(B_min.edges()) == {(0, 2), (2, 1)}
+            for _, _, d in B_min.edges(data=True):
+                assert type(d["weight"]) is dtype
+
+
+def test_extreme_float64_and_exact_decimal_fraction_contraction():
+    # 1. Extreme float64: case w >= minweight where w + (minweight - q_in) overflows
+    G_f64_a = nx.DiGraph(
+        [
+            (1, 2, {"weight": 1e308}),
+            (2, 1, {"weight": -1e308}),
+            (0, 2, {"weight": 0.9e308}),
+            (0, 1, {"weight": -1.5e308}),
+        ]
+    )
+    B_a = branchings.maximum_spanning_arborescence(G_f64_a)
+    assert set(B_a.edges()) == {(0, 2), (2, 1)}
+
+    G_f64_a_min = nx.DiGraph(
+        [
+            (1, 2, {"weight": -1e308}),
+            (2, 1, {"weight": 1e308}),
+            (0, 2, {"weight": -0.9e308}),
+            (0, 1, {"weight": 1.5e308}),
+        ]
+    )
+    B_a_min = branchings.minimum_spanning_arborescence(G_f64_a_min)
+    assert set(B_a_min.edges()) == {(0, 2), (2, 1)}
+
+    # 2. Extreme float64: symmetric case w < minweight where (w - q_in) + minweight overflows
+    G_f64_b = nx.DiGraph(
+        [
+            (1, 2, {"weight": 1e308}),
+            (2, 1, {"weight": 0.5e308}),
+            (0, 2, {"weight": -1e308}),
+            (0, 1, {"weight": -1.7e308}),
+        ]
+    )
+    B_b = branchings.maximum_spanning_arborescence(G_f64_b)
+    assert set(B_b.edges()) == {(0, 2), (2, 1)}
+
+    # 3. Exact Decimal under FloatOperation trap & exact Fraction with cycle contraction
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        G_dec = nx.DiGraph(
+            [
+                (1, 2, {"weight": Decimal("10.5")}),
+                (2, 1, {"weight": Decimal("2.25")}),
+                (0, 2, {"weight": Decimal("9.5")}),
+                (0, 1, {"weight": Decimal("1.0")}),
+            ]
+        )
+        B_dec_max = branchings.maximum_spanning_arborescence(G_dec)
+        assert set(B_dec_max.edges()) == {(0, 2), (2, 1)}
+        assert branchings.branching_weight(B_dec_max) == Decimal("11.75")
+        assert isinstance(branchings.branching_weight(B_dec_max), Decimal)
+
+        B_dec_min = branchings.minimum_spanning_arborescence(G_dec)
+        assert set(B_dec_min.edges()) == {(0, 1), (0, 2)}
+        assert branchings.branching_weight(B_dec_min) == Decimal("10.5")
+
+        arbs_dec = list(branchings.ArborescenceIterator(G_dec, minimum=True))
+        assert [branchings.branching_weight(t) for t in arbs_dec] == [
+            Decimal("10.5"),
+            Decimal("11.5"),
+            Decimal("11.75"),
+        ]
+
+    G_frac = nx.DiGraph(
+        [
+            (1, 2, {"weight": Fraction(10, 3)}),
+            (2, 1, {"weight": Fraction(1, 3)}),
+            (0, 2, {"weight": Fraction(9, 3)}),
+            (0, 1, {"weight": Fraction(1, 6)}),
+        ]
+    )
+    B_frac = branchings.maximum_spanning_arborescence(G_frac)
+    assert set(B_frac.edges()) == {(0, 1), (1, 2)}
+    assert branchings.branching_weight(B_frac) == Fraction(7, 2)
+    assert isinstance(branchings.branching_weight(B_frac), Fraction)
+
+    B_frac_min = branchings.minimum_spanning_arborescence(G_frac)
+    assert set(B_frac_min.edges()) == {(0, 1), (0, 2)}
+    assert branchings.branching_weight(B_frac_min) == Fraction(19, 6)
+    assert isinstance(branchings.branching_weight(B_frac_min), Fraction)
+
+
+def test_branching_weight_numpy_dtypes():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # uint8 sum overflow (200 + 200 == 400, not 144)
+        G_u8 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (1, 2, {"weight": np.uint8(200)}),
+            ]
+        )
+        w_u8 = branchings.branching_weight(G_u8)
+        assert w_u8 == 400
+        assert type(w_u8) is int
+
+        # int8 sum overflow (-128 + -128 == -256)
+        G_i8 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.int8(-128)}),
+                (1, 2, {"weight": np.int8(-128)}),
+            ]
+        )
+        w_i8 = branchings.branching_weight(G_i8)
+        assert w_i8 == -256
+        assert type(w_i8) is int
+
+        # float16 sum overflow (49152 + 49152 == 98304.0, not inf)
+        G_f16 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.float16(49152)}),
+                (1, 2, {"weight": np.float16(49152)}),
+            ]
+        )
+        w_f16 = branchings.branching_weight(G_f16)
+        assert w_f16 == 98304.0
+        assert type(w_f16) is float
+
+        # bool_ sum returns Python int 2
+        G_b = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.bool_(True)}),
+                (1, 2, {"weight": np.bool_(True)}),
+            ]
+        )
+        w_b = branchings.branching_weight(G_b)
+        assert w_b == 2
+        assert type(w_b) is int
+
+        # default scalar of narrow NumPy dtype
+        G_def = nx.DiGraph([(0, 1), (1, 2)])
+        assert branchings.branching_weight(G_def, default=np.uint8(200)) == 400
+
+
+def test_arborescence_iterator_numpy_dtypes():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # ArborescenceIterator on uint8 graph with arborescence weights 200, 250, 400
+        # Spanning arborescences from root 0:
+        #   {(0, 1), (0, 2)}: 200 + 0 = 200
+        #   {(0, 2), (2, 1)}: 0 + 250 = 250
+        #   {(0, 1), (1, 2)}: 200 + 200 = 400 (wraps to 144 in uint8!)
+        G_iter_u8 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.uint8(200)}),
+                (0, 2, {"weight": np.uint8(0)}),
+                (1, 2, {"weight": np.uint8(200)}),
+                (2, 1, {"weight": np.uint8(250)}),
+            ]
+        )
+        min_arbs = list(branchings.ArborescenceIterator(G_iter_u8, minimum=True))
+        assert [branchings.branching_weight(t) for t in min_arbs] == [200, 250, 400]
+
+        max_arbs = list(branchings.ArborescenceIterator(G_iter_u8, minimum=False))
+        assert [branchings.branching_weight(t) for t in max_arbs] == [400, 250, 200]
+
+        # ArborescenceIterator on int8(-128) (negation in minimum=False must not overflow)
+        G_iter_i8 = nx.DiGraph([(0, 1, {"weight": np.int8(-128)})])
+        assert [
+            branchings.branching_weight(t)
+            for t in branchings.ArborescenceIterator(G_iter_i8, minimum=True)
+        ] == [-128]
+        assert [
+            branchings.branching_weight(t)
+            for t in branchings.ArborescenceIterator(G_iter_i8, minimum=False)
+        ] == [-128]
+
+        # ArborescenceIterator on float16(49152) + float16(49152)
+        G_iter_f16 = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.float16(49152)}),
+                (0, 2, {"weight": np.float16(16384)}),
+                (1, 2, {"weight": np.float16(49152)}),
+            ]
+        )
+        assert [
+            branchings.branching_weight(t)
+            for t in branchings.ArborescenceIterator(G_iter_f16, minimum=True)
+        ] == [65536.0, 98304.0]
+        assert [
+            branchings.branching_weight(t)
+            for t in branchings.ArborescenceIterator(G_iter_f16, minimum=False)
+        ] == [98304.0, 65536.0]
+
+
+def test_branching_weight_attr_none():
+    # branching_weight with attr=None ignores {None: 99} and default=5
+    G = nx.DiGraph()
+    G.add_edge(0, 1, weight=10)
+    G[0][1][None] = 99
+    G.add_edge(1, 2, weight=20)
+    assert branchings.branching_weight(G, attr=None) == 2
+    assert branchings.branching_weight(G, attr=None, default=5) == 2
+
+    M = nx.MultiDiGraph()
+    M.add_edge(0, 1, key="a")
+    M[0][1]["a"][None] = 99
+    M.add_edge(0, 1, key="b", weight=10)
+    M.add_edge(1, 2, key="c")
+    assert branchings.branching_weight(M, attr=None) == 3
+    assert branchings.branching_weight(M, attr=None, default=7) == 3
+
+
+def test_greedy_branching_attr_none():
+    G = nx.DiGraph()
+    G.add_edge(0, 1, weight=10)
+    G[0][1][None] = 99
+    G.add_edge(1, 2, weight=20)
+
+    M = nx.MultiDiGraph()
+    M.add_edge(0, 1, key="a")
+    M[0][1]["a"][None] = 99
+    M.add_edge(0, 1, key="b", weight=10)
+    M.add_edge(1, 2, key="c")
+
+    # greedy_branching with attr=None must not inject random edge attribute keys
+    for graph in (G, M):
+        for kind in ("max", "min"):
+            B = branchings.greedy_branching(
+                graph, attr=None, default=5, kind=kind, seed=42
+            )
+            assert recognition.is_branching(B)
+            assert B.number_of_edges() == 2
+            assert all(d == {} for _, _, d in B.edges(data=True))
+            assert branchings.branching_weight(B, attr=None) == 2
