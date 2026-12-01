@@ -521,3 +521,120 @@ class TestKatzEigenvectorVKatz:
         k = nx.katz_centrality_numpy(G, 1.0 / l)
         for n in G:
             assert e[n] == pytest.approx(k[n], abs=1e-7)
+
+
+def test_katz_centrality_extreme_beta_and_alpha_scaling():
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+
+    G = nx.path_graph(3)
+    alpha = 0.1
+    expected_p3 = nx.katz_centrality(G, alpha=alpha, beta=1.0, tol=1e-12)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Extreme small/subnormal and huge beta with normalized=True must match
+        # the unit-beta solution instead of prematurely stopping or overflowing.
+        for beta in (
+            5e-324,
+            1e-300,
+            1e-10,
+            1e-6,
+            1e-4,
+            1e200,
+            1e308,
+            Decimal("1e-10"),
+            Fraction(1, 10**10),
+        ):
+            got = nx.katz_centrality(G, alpha=alpha, beta=beta, normalized=True)
+            assert got == pytest.approx(expected_p3, abs=1e-5)
+
+        # Dict beta (including negative / mixed-sign and subnormal with zero entries)
+        beta_mix_ref = {0: 1.0, 1: -2.0, 2: 0.5}
+        expected_mix = nx.katz_centrality(G, alpha=alpha, beta=beta_mix_ref, tol=1e-12)
+        for scale in (1e-10, 1e-300, 1e200):
+            beta_mix = {k: v * scale for k, v in beta_mix_ref.items()}
+            got = nx.katz_centrality(G, alpha=alpha, beta=beta_mix, normalized=True)
+            assert got == pytest.approx(expected_mix, abs=1e-5)
+
+        # Explicit nstart with subnormal beta must normalize without 1/subnormal inf/nan.
+        beta_sub_zero = {0: 5e-324, 1: 0.0, 2: 5e-324}
+        got_sub = nx.katz_centrality(
+            G,
+            alpha=0.0,
+            beta=beta_sub_zero,
+            nstart=beta_sub_zero,
+            normalized=True,
+        )
+        assert got_sub == pytest.approx(
+            {0: math.sqrt(0.5), 1: 0.0, 2: math.sqrt(0.5)}, abs=1e-7
+        )
+
+        # Deferred alpha folding: tiny alpha * huge weight and huge alpha * tiny weight.
+        G_huge = nx.Graph([(0, 1, {"weight": 1e308}), (1, 2, {"weight": 1e308})])
+        got_fold_huge = nx.katz_centrality(G_huge, alpha=1e-309, weight="weight")
+        assert got_fold_huge == pytest.approx(expected_p3, abs=1e-5)
+
+        G_tiny = nx.Graph([(0, 1, {"weight": 1e-308}), (1, 2, {"weight": 1e-308})])
+        got_fold_tiny = nx.katz_centrality(G_tiny, alpha=1e307, weight="weight")
+        assert got_fold_tiny == pytest.approx(expected_p3, abs=1e-5)
+
+        # alpha == 0.0 short-circuit avoids 0.0 * inf with huge weights or nstart,
+        # while still validating non-finite weights.
+        got_a0 = nx.katz_centrality(
+            G_huge,
+            alpha=0.0,
+            beta={0: 1.0, 1: 2.0, 2: 2.0},
+            nstart={0: 1e308, 1: 1e308, 2: 1e308},
+            weight="weight",
+        )
+        assert got_a0 == pytest.approx({0: 1 / 3, 1: 2 / 3, 2: 2 / 3}, abs=1e-7)
+
+        G_bad = nx.Graph([(0, 1, {"weight": float("nan")}), (1, 2, {"weight": 1.0})])
+        with pytest.raises(nx.NetworkXError):
+            nx.katz_centrality(G_bad, alpha=0.0, weight="weight")
+
+
+def test_katz_centrality_numpy_extreme_beta_and_alpha_overflow():
+    import warnings
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    G = nx.path_graph(3)
+    alpha = 0.1
+    expected_p3 = nx.katz_centrality_numpy(G, alpha=alpha, beta=1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Extreme small/subnormal and huge beta must normalize accurately with no warnings.
+        for beta in (5e-324, 1e-200, 1e200, 1e308):
+            got = nx.katz_centrality_numpy(G, alpha=alpha, beta=beta, normalized=True)
+            assert got == pytest.approx(expected_p3, abs=1e-7)
+
+        # Negative and mixed-sign extreme beta must preserve exact signs.
+        beta_mix_ref = {0: 1.0, 1: -2.0, 2: 0.5}
+        expected_mix = nx.katz_centrality_numpy(G, alpha=alpha, beta=beta_mix_ref)
+        for scale in (1e-200, 1e200, -1e-200, -1e200):
+            beta_mix = {k: v * scale for k, v in beta_mix_ref.items()}
+            got = nx.katz_centrality_numpy(
+                G, alpha=alpha, beta=beta_mix, normalized=True
+            )
+            sign = -1.0 if scale < 0 else 1.0
+            assert got == pytest.approx(
+                {k: sign * v for k, v in expected_mix.items()}, abs=1e-7
+            )
+
+        # alpha=1e-309 * weight=1e308 works cleanly without overflow.
+        G_huge = nx.Graph([(0, 1, {"weight": 1e308}), (1, 2, {"weight": 1e308})])
+        got_fold = nx.katz_centrality_numpy(G_huge, alpha=1e-309, weight="weight")
+        assert got_fold == pytest.approx(expected_p3, abs=1e-7)
+
+        # alpha * A overflow raises NetworkXError without RuntimeWarning.
+        G_over = nx.Graph([(0, 1, {"weight": 1e200}), (1, 2, {"weight": 1e200})])
+        for bad_alpha in (1e200, complex(1e200, 1e200)):
+            with pytest.raises(nx.NetworkXError):
+                nx.katz_centrality_numpy(G_over, alpha=bad_alpha, weight="weight")

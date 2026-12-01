@@ -959,3 +959,122 @@ def test_pagerank_scipy_divergent_alpha_no_warning():
                 for alg in iter_algs:
                     with pytest.raises(nx.PowerIterationFailedConvergence):
                         alg(G, alpha=alpha)
+
+
+def test_pagerank_alpha_numeric_types_and_validation():
+    from fractions import Fraction
+
+    pr_algs = (nx.pagerank, _pagerank_scipy, _pagerank_python, _pagerank_numpy)
+    all_algs = (*pr_algs, nx.google_matrix)
+
+    graphs = [
+        nx.DiGraph([(0, 1), (1, 2), (2, 0), (1, 3)]),
+        nx.Graph([(0, 1), (1, 2), (2, 3)]),
+        nx.MultiDiGraph([(0, 1), (0, 1), (1, 2), (2, 0)]),
+        nx.MultiGraph([(0, 1), (0, 1), (1, 2)]),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for G in graphs:
+            for alpha in (
+                Decimal("0.85"),
+                Fraction(17, 20),
+                np.float16(0.85),
+                np.float32(0.85),
+                np.float64(0.85),
+                np.int8(0),
+            ):
+                alpha_f = float(alpha)
+                M_ref = nx.google_matrix(G, alpha=alpha_f)
+                M_got = nx.google_matrix(G, alpha=alpha)
+                assert M_got.dtype == np.float64
+                np.testing.assert_allclose(M_got, M_ref, atol=1e-12)
+
+                pr_ref = _pagerank_numpy(G, alpha=alpha_f)
+                for alg in pr_algs:
+                    got = (
+                        alg(G, alpha=alpha)
+                        if alg is _pagerank_numpy
+                        else alg(G, alpha=alpha, tol=1e-10, max_iter=500)
+                    )
+                    for n in G:
+                        assert type(got[n]) is float
+                        assert got[n] == pytest.approx(pr_ref[n], abs=1e-6)
+
+        G_ok = nx.DiGraph([(0, 1), (1, 0)])
+        G_empty = nx.DiGraph()
+        for G in (G_ok, G_empty):
+            for bad_alpha in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                Decimal("NaN"),
+                Decimal("sNaN"),
+                Decimal("Infinity"),
+                Decimal("-Infinity"),
+                Decimal("1e400"),
+                np.float16("nan"),
+                np.float16("inf"),
+                np.float64("nan"),
+                np.float64("inf"),
+                np.float64("-inf"),
+                10**400,
+                Fraction(10**400, 1),
+            ):
+                for alg in all_algs:
+                    with pytest.raises(ValueError):
+                        alg(G, alpha=bad_alpha)
+
+            for bad_type in (None, "bad"):
+                for alg in all_algs:
+                    with pytest.raises(TypeError):
+                        alg(G, alpha=bad_type)
+
+        # NumPy float64 scalar alpha must be coerced to Python float so
+        # divergent extreme values raise cleanly with zero RuntimeWarnings.
+        for alpha in (np.float64(1e308), np.float64(-1e308)):
+            for alg in (nx.pagerank, _pagerank_scipy, _pagerank_python):
+                with pytest.raises(nx.PowerIterationFailedConvergence):
+                    alg(G_ok, alpha=alpha)
+
+
+def test_pagerank_numpy_signed_weights_stationary_eigenvalue(monkeypatch):
+    G_signed = nx.DiGraph(
+        [
+            (0, 1, {"weight": 3.0}),
+            (0, 2, {"weight": -2.0}),
+            (1, 0, {"weight": 3.0}),
+            (1, 2, {"weight": -2.0}),
+            (2, 0, {"weight": -2.0}),
+            (2, 1, {"weight": 3.0}),
+        ]
+    )
+    MG_signed = nx.MultiDiGraph(G_signed.edges(data=True))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for G in (G_signed, MG_signed):
+            M = nx.google_matrix(G, alpha=0.85)
+            eigvals = np.linalg.eigvals(M.T)
+            # Confirm another real eigenvalue exceeds 1.0 (triggers argmax bug).
+            assert np.max(eigvals.real) > 1.5
+
+            pr = _pagerank_numpy(G, alpha=0.85)
+            x = np.array([pr[n] for n in G], dtype=float)
+            assert np.all(np.isfinite(x))
+            assert x.sum() == pytest.approx(1.0, abs=1e-12)
+            assert np.linalg.norm(x @ M - x) < 1e-12
+
+        # Zero-sum stationary eigenvector must raise ValueError cleanly without warnings.
+        def fake_eig(mat):
+            return (
+                np.array([1.0, 0.5]),
+                np.array([[1.0, 0.0], [-1.0, 1.0]]),
+            )
+
+        monkeypatch.setattr(np.linalg, "eig", fake_eig)
+        with pytest.raises(ValueError):
+            _pagerank_numpy(nx.DiGraph([(0, 1), (1, 0)]), alpha=0.85)

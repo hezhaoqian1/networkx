@@ -600,3 +600,42 @@ def test_hits_numpy_negative_weights_eigenvector_and_singular_pair():
         Aa_d = A_deg @ av_d
         s_d = (hv_d @ Aa_d) / (hv_d @ hv_d)
         assert np.linalg.norm(Aa_d - s_d * hv_d) / np.linalg.norm(hv_d) < 1e-12
+
+
+def test_hits_svd_extreme_weights():
+    base_edges = [(0, 1), (0, 2), (1, 2), (2, 0), (2, 2)]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+            G_ref = cls()
+            for u, v in base_edges:
+                G_ref.add_edge(u, v, weight=1.0)
+            if G_ref.is_multigraph():
+                G_ref.add_edge(0, 1, weight=1.0)
+            h_ref, a_ref = _hits_svd(G_ref, normalized=True)
+
+            for w in (1e154, 1e200, 1e-200, 5e-324, -1e154, -1e-200, -5e-324):
+                G = cls()
+                for u, v in base_edges:
+                    G.add_edge(u, v, weight=w)
+                if G.is_multigraph():
+                    G.add_edge(0, 1, weight=w)
+                for alg in (_hits_svd, partial(nx.hits, method="svd")):
+                    h, a = alg(G, normalized=True)
+                    for n in G:
+                        assert h[n] == pytest.approx(h_ref[n], abs=1e-5)
+                        assert a[n] == pytest.approx(a_ref[n], abs=1e-5)
+
+        # Unnormalized extreme scales keep exact singular-pair relation h == A @ a.
+        for w in (1e154, 1e200, 1e-200):
+            G = nx.DiGraph([(u, v, {"weight": w}) for u, v in base_edges])
+            A = nx.adjacency_matrix(G, nodelist=list(G), dtype=float)
+            h_u, a_u = _hits_svd(G, normalized=False)
+            hv = np.array([h_u[n] for n in G], dtype=float)
+            av = np.array([a_u[n] for n in G], dtype=float)
+            assert np.all(np.isfinite(hv))
+            assert np.all(np.isfinite(av))
+            assert np.linalg.norm(av) == pytest.approx(1.0, abs=1e-6)
+            np.testing.assert_allclose(hv, A @ av, rtol=1e-6)

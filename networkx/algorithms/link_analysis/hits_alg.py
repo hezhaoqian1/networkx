@@ -241,14 +241,22 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
             return {n: 1.0}, {n: 1.0}
         w = float(A[0, 0])
         return {n: 1.0}, {n: -1.0 if w < 0 else 1.0}
+    max_abs = float(np.max(np.abs(A.data)))
+    if max_abs > 1e150 or max_abs < 1e-150:
+        A_svds = A.copy()
+        A_svds.data = np.ldexp(A_svds.data, -math.frexp(max_abs)[1])
+    else:
+        A_svds = A
     try:
-        _, _, vt = sp.sparse.linalg.svds(A, k=1, v0=nstart, maxiter=max_iter, tol=tol)
+        _, _, vt = sp.sparse.linalg.svds(
+            A_svds, k=1, v0=nstart, maxiter=max_iter, tol=tol
+        )
     except sp.sparse.linalg.ArpackNoConvergence as exc:
         raise nx.PowerIterationFailedConvergence(max_iter) from exc
 
     a = vt.flatten().real
     with np.errstate(over="ignore", invalid="ignore"):
-        h = A @ a
+        h = (A_svds if normalized and max_abs < 1e-150 else A) @ a
     if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
         raise ValueError("HITS values must be finite numbers")
     if normalized:

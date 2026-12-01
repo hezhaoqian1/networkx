@@ -182,46 +182,62 @@ def katz_centrality(
             ) from err
         b = {n: _to_finite_float(beta[n], "beta must be a finite number") for n in G}
 
+    if normalized and nstart is None:
+        max_b = max(abs(v) for v in b.values())
+        if max_b > 0.0 and (max_b < 1e-3 or max_b > 1e150):
+            scale_exp = -math.frexp(max_b)[1]
+            b = {n: math.ldexp(v, scale_exp) for n, v in b.items()}
+
     if weight is not None:
-        adj = {
-            n: [
-                (nbr, _to_finite_float(data.get(weight, 1)))
-                for nbr, data in G[n].items()
-            ]
-            for n in G
-        }
+        if alpha == 0.0:
+            for n in G:
+                for data in G[n].values():
+                    _to_finite_float(data.get(weight, 1))
+            adj = {}
+        else:
+            adj = {
+                n: [
+                    (nbr, alpha * _to_finite_float(data.get(weight, 1)))
+                    for nbr, data in G[n].items()
+                ]
+                for n in G
+            }
 
     # make up to max_iter iterations
     for _ in range(max_iter):
         xlast = x
-        x = dict.fromkeys(xlast, 0.0)
         # do the multiplication y^T = Alpha * x^T A + Beta
-        if weight is None:
+        if alpha == 0.0:
+            x = b.copy()
+        elif weight is None:
+            x = dict.fromkeys(xlast, 0.0)
             for n in x:
                 xn = xlast[n]
-                for nbr in G[n]:
-                    x[nbr] += xn
+                if xn != 0.0:
+                    axn = alpha * xn
+                    for nbr in G[n]:
+                        x[nbr] += axn
+            for n in x:
+                x[n] += b[n]
         else:
+            x = dict.fromkeys(xlast, 0.0)
             for n in x:
                 xn = xlast[n]
-                for nbr, w in adj[n]:
-                    x[nbr] += xn * w
-        for n in x:
-            x[n] = alpha * x[n] + b[n]
+                if xn != 0.0:
+                    for nbr, aw in adj[n]:
+                        x[nbr] += xn * aw
+            for n in x:
+                x[n] += b[n]
 
         # check convergence
         error = sum(abs(x[n] - xlast[n]) for n in x)
         if error < nnodes * tol:
             if normalized:
-                # normalize vector
-                try:
-                    s = 1.0 / math.hypot(*x.values())
-                except ZeroDivisionError:
-                    s = 1.0
-            else:
-                s = 1.0
-            for n in x:
-                x[n] *= s
+                scale = max(abs(v) for v in x.values())
+                if scale > 0.0:
+                    norm = math.hypot(*(v / scale for v in x.values()))
+                    for n in x:
+                        x[n] = (x[n] / scale) / norm
             return x
     raise nx.PowerIterationFailedConvergence(max_iter)
 
@@ -379,17 +395,30 @@ def katz_centrality_numpy(G, alpha=0.1, beta=1.0, normalized=True, weight=None):
         raise nx.NetworkXError("Edge weights must be finite numbers.")
     A = A_sparse.todense().T
     n = A.shape[0]
-    centrality = np.linalg.solve(np.eye(n, n) - (alpha * A), b)
+    with np.errstate(over="ignore", invalid="ignore"):
+        M = np.eye(n, n) - (alpha * A)
+    if not np.all(np.isfinite(M)):
+        raise nx.NetworkXError(
+            "alpha * A contains non-finite values; reduce alpha or edge weights."
+        )
+    b_solve = b
+    if normalized:
+        max_b = float(np.max(np.abs(b)))
+        if max_b > 0.0 and (max_b < 1e-150 or max_b > 1e150):
+            b_solve = np.ldexp(b, -math.frexp(max_b)[1])
+    centrality = np.linalg.solve(M, b_solve)
 
     if normalized:
-        norm = np.linalg.norm(centrality)
-        if norm > 0:
+        max_abs = float(np.max(np.abs(centrality)))
+        if max_abs > 0.0 and math.isfinite(max_abs):
+            scaled = centrality / max_abs
+            norm = np.linalg.norm(scaled)
             if (
                 np.real(alpha) >= 0
                 and np.all(b >= 0)
                 and np.all(A >= 0)
-                and np.sum(centrality).real < 0
+                and np.sum(scaled).real < 0
             ):
                 norm = -norm
-            centrality = centrality / norm
+            centrality = scaled / norm
     return dict(zip(nodelist, centrality.tolist()))

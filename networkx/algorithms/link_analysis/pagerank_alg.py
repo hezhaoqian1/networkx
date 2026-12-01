@@ -11,6 +11,25 @@ def _sum_multigraph_weights(weights):
     return sum(map(float, weights))
 
 
+def _validate_alpha(alpha):
+    if type(alpha) is float:
+        if not math.isfinite(alpha):
+            raise ValueError("alpha must be a finite number")
+        return alpha
+    if alpha is None:
+        raise TypeError("alpha must be a real number, not None")
+    if hasattr(alpha, "is_nan") and hasattr(alpha, "is_infinite"):
+        if alpha.is_nan() or alpha.is_infinite():
+            raise ValueError("alpha must be a finite number")
+    try:
+        is_finite = math.isfinite(alpha)
+    except OverflowError as err:
+        raise ValueError("alpha must be a finite number") from err
+    if not is_finite:
+        raise ValueError("alpha must be a finite number")
+    return float(alpha)
+
+
 def _raise_nonfinite_weight_error(G, weight):
     if weight is not None:
         for _, _, wt in G.edges(data=weight, default=1):
@@ -175,6 +194,7 @@ def pagerank(
        http://dbpubs.stanford.edu:8090/pub/showDoc.Fulltext?lang=en&doc=1999-66&format=pdf
 
     """
+    alpha = _validate_alpha(alpha)
     return _pagerank_scipy(
         G, alpha, personalization, max_iter, tol, nstart, weight, dangling
     )
@@ -190,8 +210,7 @@ def _pagerank_python(
     weight="weight",
     dangling=None,
 ):
-    if not math.isfinite(alpha):
-        raise ValueError("alpha must be a finite number")
+    alpha = _validate_alpha(alpha)
 
     N = len(G)
     if N == 0:
@@ -391,8 +410,7 @@ def google_matrix(
     """
     import numpy as np
 
-    if not math.isfinite(alpha):
-        raise ValueError("alpha must be a finite number")
+    alpha = _validate_alpha(alpha)
 
     if nodelist is None:
         nodelist = list(G)
@@ -533,8 +551,7 @@ def _pagerank_numpy(
     """
     import numpy as np
 
-    if not math.isfinite(alpha):
-        raise ValueError("alpha must be a finite number")
+    alpha = _validate_alpha(alpha)
 
     if len(G) == 0:
         return {}
@@ -543,11 +560,18 @@ def _pagerank_numpy(
     )
     # use numpy LAPACK solver
     eigenvalues, eigenvectors = np.linalg.eig(M.T)
-    ind = np.argmax(eigenvalues)
-    # eigenvector of largest eigenvalue is at ind, normalized
+    ind = int(np.argmin(np.abs(eigenvalues - 1.0)))
+    # eigenvector of eigenvalue closest to 1 is at ind, normalized
     largest = np.array(eigenvectors[:, ind]).flatten().real
-    norm = largest.sum()
-    return dict(zip(G, map(float, largest / norm)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        norm = largest.sum()
+    if norm == 0 or not np.isfinite(norm):
+        raise ValueError("PageRank eigenvector cannot be normalized")
+    with np.errstate(over="ignore", invalid="ignore"):
+        res = largest / norm
+    if not np.all(np.isfinite(res)):
+        raise ValueError("PageRank eigenvector cannot be normalized")
+    return dict(zip(G, map(float, res)))
 
 
 def _pagerank_scipy(
@@ -646,8 +670,7 @@ def _pagerank_scipy(
     """
     import numpy as np
 
-    if not math.isfinite(alpha):
-        raise ValueError("alpha must be a finite number")
+    alpha = _validate_alpha(alpha)
 
     N = len(G)
     if N == 0:

@@ -353,3 +353,315 @@ def test_decimal_and_multigraph_nonfinite_weights():
             warnings.simplefilter("error", RuntimeWarning)
             with pytest.raises(nx.NetworkXError):
                 nx.eigenvector_centrality_numpy(MG, weight="weight")
+
+
+def test_eigenvector_centrality_weight_scaling_and_zero_collapse():
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+
+    G_ref = nx.path_graph(3)
+    expected_p3 = {0: 0.5, 1: math.sqrt(0.5), 2: 0.5}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Extreme positive weight scales must converge to the dominant eigenvector
+        # at default max_iter without uniform premature stopping or zero collapse.
+        for w in (
+            5e-324,
+            1e-200,
+            1e-6,
+            1e200,
+            1e308,
+            Decimal("1e-6"),
+            Fraction(1, 10**6),
+        ):
+            G = nx.path_graph(3)
+            for u, v in G.edges():
+                G[u][v]["weight"] = w
+            got = nx.eigenvector_centrality(G, weight="weight")
+            assert got == pytest.approx(expected_p3, abs=1e-4)
+
+        # Normal-range weights on bipartite P_3 are not rescaled and converge
+        # accurately with sufficient iterations.
+        for w, max_iter in ((0.01, 1000), (100.0, 2000)):
+            G = nx.path_graph(3)
+            for u, v in G.edges():
+                G[u][v]["weight"] = w
+            got = nx.eigenvector_centrality(G, weight="weight", max_iter=max_iter)
+            assert got == pytest.approx(expected_p3, abs=1e-4)
+
+        # Parity between weight=None and unit weight="weight" on path graphs.
+        for n in (15, 16):
+            P = nx.path_graph(n)
+            for u, v in P.edges():
+                P[u][v]["weight"] = 1.0
+            got_none = nx.eigenvector_centrality(P, weight=None)
+            got_unit = nx.eigenvector_centrality(P, weight="weight")
+            expected_p = nx.eigenvector_centrality_numpy(P)
+            assert got_unit == got_none
+            assert got_unit == pytest.approx(expected_p, abs=1e-4)
+
+        # Ordinary positive-weight graphs must not have their spectral gap
+        # degraded by unnecessary rescaling.
+        for w in (2.0, 10.0, 100.0):
+            P_chord = nx.path_graph(15)
+            P_chord.add_edge(0, 2)
+            for u, v in P_chord.edges():
+                P_chord[u][v]["weight"] = w
+            expected_pc = nx.eigenvector_centrality_numpy(P_chord, weight="weight")
+            got_pc = nx.eigenvector_centrality(P_chord, weight="weight")
+            assert got_pc == pytest.approx(expected_pc, abs=1e-4)
+
+        D_skew = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1000}),
+                (1, 2, {"weight": 1}),
+                (2, 3, {"weight": 1}),
+                (3, 0, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+            ]
+        )
+        expected_skew = nx.eigenvector_centrality_numpy(D_skew, weight="weight")
+        got_skew = nx.eigenvector_centrality(D_skew, weight="weight")
+        assert got_skew == pytest.approx(expected_skew, abs=1e-4)
+
+        # Strongly connected weighted DiGraph with wide dynamic range (1e6 vs 1e-8)
+        # must converge accurately without premature stopping.
+        D_wide = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 0, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 1, {"weight": 1.0}),
+                (3, 0, {"weight": 1e6}),
+                (0, 3, {"weight": 1e-8}),
+            ]
+        )
+        expected_wide = nx.eigenvector_centrality_numpy(D_wide, weight="weight")
+        got_wide = nx.eigenvector_centrality(D_wide, max_iter=1000, weight="weight")
+        assert got_wide == pytest.approx(expected_wide, abs=1e-5)
+
+        # Complete graph with 1e308 weights must not collapse to all zeros.
+        K5 = nx.complete_graph(5)
+        for u, v in K5.edges():
+            K5[u][v]["weight"] = 1e308
+        got_k5 = nx.eigenvector_centrality(K5, weight="weight")
+        assert got_k5 == pytest.approx(dict.fromkeys(K5, math.sqrt(0.2)), abs=1e-6)
+
+        # Weighted strongly connected DiGraph across extreme weight scales.
+        D_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 3.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        expected_d = nx.eigenvector_centrality_numpy(D_ref, weight="weight")
+        for scale in (1e-6, 1e307, 1e-300):
+            D = nx.DiGraph(
+                [
+                    (u, v, {"weight": d["weight"] * scale})
+                    for u, v, d in D_ref.edges(data=True)
+                ]
+            )
+            got_d = nx.eigenvector_centrality(
+                D, weight="weight", tol=1e-9, max_iter=500
+            )
+            assert got_d == pytest.approx(expected_d, abs=1e-6)
+
+        # Negative-weight cancellation where (A' + I)x == 0 must raise
+        # PowerIterationFailedConvergence instead of silently returning all zeros.
+        for w in (-0.5, -1.0, -2.0):
+            K3_neg = nx.Graph(
+                [
+                    (0, 1, {"weight": w}),
+                    (1, 2, {"weight": w}),
+                    (2, 0, {"weight": w}),
+                ]
+            )
+            with pytest.raises(nx.PowerIterationFailedConvergence):
+                nx.eigenvector_centrality(K3_neg, weight="weight")
+
+        # K2 with weight=-1.0 cancels (A + I)x == 0 and must raise
+        # PowerIterationFailedConvergence (consistent with K3_neg).
+        K2_neg = nx.Graph([(0, 1, {"weight": -1.0})])
+        with pytest.raises(nx.PowerIterationFailedConvergence):
+            nx.eigenvector_centrality(K2_neg, weight="weight")
+
+        # Finite iterate whose Euclidean norm overflows hypot must rescale cleanly.
+        S3 = nx.star_graph(3)
+        expected_s3 = nx.eigenvector_centrality_numpy(S3)
+        got_s3 = nx.eigenvector_centrality(
+            S3,
+            nstart={0: 1.5e308, 1: -1.5e308, 2: 1.0, 3: 0.0},
+            weight=None,
+            max_iter=200,
+        )
+        assert got_s3 == pytest.approx(expected_s3, abs=1e-4)
+
+        # max_iter=0 contract preserved for both weighted and unweighted paths.
+        for w_arg in (None, "weight"):
+            with pytest.raises(nx.PowerIterationFailedConvergence):
+                nx.eigenvector_centrality(G_ref, max_iter=0, weight=w_arg)
+
+        # All-zero weights remain finite and L2-normalized.
+        G_zero = nx.Graph([(0, 1, {"weight": 0.0}), (1, 2, {"weight": 0.0})])
+        got_zero = nx.eigenvector_centrality(G_zero, weight="weight")
+        assert got_zero == pytest.approx(
+            dict.fromkeys(G_zero, 1.0 / math.sqrt(3.0)), abs=1e-6
+        )
+
+
+def test_eigenvector_centrality_numpy_zero_support_and_extreme_weights():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Graphs whose nonzero adjacency support is disconnected / not strongly
+        # connected must raise AmbiguousSolution (never ArpackError or garbage).
+        disconnected_support = [
+            nx.Graph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 0.0}),
+                    (2, 3, {"weight": 1.0}),
+                ]
+            ),
+            nx.Graph([(0, 1, {"weight": 0.0}), (1, 2, {"weight": 0.0})]),
+            nx.Graph([(0, 1, {"weight": 0.0})]),
+            nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 0.0}),
+                    (2, 0, {"weight": 1.0}),
+                ]
+            ),
+            nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 0, {"weight": 0.0})]),
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": -1.0}),
+                    (2, 3, {"weight": 1.0}),
+                ]
+            ),
+            nx.MultiGraph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (0, 1, {"weight": -1.0}),
+                    (1, 2, {"weight": 0.0}),
+                ]
+            ),
+            nx.MultiDiGraph(
+                [
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 1.0}),
+                    (1, 2, {"weight": -1.0}),
+                    (2, 0, {"weight": 1.0}),
+                ]
+            ),
+        ]
+        for G in disconnected_support:
+            with pytest.raises(
+                nx.AmbiguousSolution,
+                match="does not give consistent results for disconnected",
+            ):
+                nx.eigenvector_centrality_numpy(G, weight="weight")
+
+        # 1-node graphs (including zero-weight self-loop) keep returning {0: 1.0}.
+        assert nx.eigenvector_centrality_numpy(
+            nx.Graph([(0, 0, {"weight": 0.0})]), weight="weight"
+        ) == {0: pytest.approx(1.0)}
+        assert nx.eigenvector_centrality_numpy(
+            nx.Graph([(0, 0, {"weight": 1e308})]), weight="weight"
+        ) == {0: pytest.approx(1.0)}
+
+        # Extreme positive weights on undirected, directed, and multigraphs.
+        expected_p3 = {0: 0.5, 1: math.sqrt(0.5), 2: 0.5}
+        for w in (5e-324, 1e-200, 1e200, 1e308):
+            G = nx.path_graph(3)
+            for u, v in G.edges():
+                G[u][v]["weight"] = w
+            assert nx.eigenvector_centrality_numpy(G, weight="weight") == pytest.approx(
+                expected_p3, abs=1e-7
+            )
+
+        D_ref = nx.DiGraph(
+            [
+                (0, 1, {"weight": 4.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 2.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        expected_d = nx.eigenvector_centrality_numpy(D_ref, weight="weight")
+        for scale in (1e307, 1e-300, 1e-320):
+            D = nx.DiGraph(
+                [
+                    (u, v, {"weight": d["weight"] * scale})
+                    for u, v, d in D_ref.edges(data=True)
+                ]
+            )
+            assert nx.eigenvector_centrality_numpy(D, weight="weight") == pytest.approx(
+                expected_d, abs=1e-7
+            )
+
+        # 2-node directed weighted 2-cycle at extreme scales.
+        expected_d2 = {0: 1.0 / math.sqrt(5.0), 1: 2.0 / math.sqrt(5.0)}
+        for scale in (1e307, 1e-320):
+            D2 = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 4.0 * scale}),
+                    (1, 0, {"weight": 1.0 * scale}),
+                ]
+            )
+            assert nx.eigenvector_centrality_numpy(
+                D2, weight="weight"
+            ) == pytest.approx(expected_d2, abs=1e-7)
+
+        # MultiGraph and MultiDiGraph at extreme non-overflowing scales.
+        MG_ref = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        expected_mg = nx.eigenvector_centrality_numpy(MG_ref, weight="weight")
+        for w in (5e307, 1e-320):
+            MG = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": w}),
+                    (0, 1, {"weight": w}),
+                    (1, 2, {"weight": w}),
+                ]
+            )
+            assert nx.eigenvector_centrality_numpy(
+                MG, weight="weight"
+            ) == pytest.approx(expected_mg, abs=1e-7)
+
+        MDG_ref = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 1.0}),
+            ]
+        )
+        expected_mdg = nx.eigenvector_centrality_numpy(MDG_ref, weight="weight")
+        for w in (5e307, 1e-320):
+            MDG = nx.MultiDiGraph(
+                [
+                    (0, 1, {"weight": w}),
+                    (0, 1, {"weight": w}),
+                    (1, 2, {"weight": w}),
+                    (2, 0, {"weight": w}),
+                ]
+            )
+            assert nx.eigenvector_centrality_numpy(
+                MDG, weight="weight"
+            ) == pytest.approx(expected_mdg, abs=1e-7)

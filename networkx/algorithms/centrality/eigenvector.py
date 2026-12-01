@@ -198,6 +198,16 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
             ]
             for n in G
         }
+        max_abs = max(
+            (abs(w) for nbrs in adj.values() for _, w in nbrs),
+            default=0.0,
+        )
+        if max_abs > 0.0 and (max_abs < 1e-3 or max_abs > 1e150):
+            scale_exp = 1 - math.frexp(max_abs)[1]
+            adj = {
+                n: [(nbr, math.ldexp(w, scale_exp)) for nbr, w in nbrs]
+                for n, nbrs in adj.items()
+            }
     nnodes = G.number_of_nodes()
     # make up to max_iter iterations
     for _ in range(max_iter):
@@ -214,11 +224,21 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
                 xn = xlast[n]
                 for nbr, w in adj[n]:
                     x[nbr] += xn * w
-        # Normalize the vector. The normalization denominator `norm`
-        # should never be zero by the Perron--Frobenius
-        # theorem. However, in case it is due to numerical error, we
-        # assume the norm to be one instead.
-        norm = math.hypot(*x.values()) or 1.0
+        # Normalize the vector. If all entries collapsed to zero or became
+        # non-finite, power iteration cannot converge to a valid eigenvector.
+        norm = math.hypot(*x.values())
+        if not math.isfinite(norm):
+            if not all(math.isfinite(v) for v in x.values()):
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            max_x = max(abs(v) for v in x.values())
+            if max_x == 0.0:
+                raise nx.PowerIterationFailedConvergence(max_iter)
+            x = {k: v / max_x for k, v in x.items()}
+            norm = math.hypot(*x.values())
+            if not math.isfinite(norm) or norm == 0.0:
+                raise nx.PowerIterationFailedConvergence(max_iter)
+        elif norm == 0.0:
+            raise nx.PowerIterationFailedConvergence(max_iter)
         x = {k: v / norm for k, v in x.items()}
         # Check for convergence (in the L_1 norm).
         if sum(abs(x[n] - xlast[n]) for n in x) < nnodes * tol:
@@ -389,6 +409,19 @@ def eigenvector_centrality_numpy(G, weight=None, max_iter=50, tol=0):
         raise nx.NetworkXError("Edge weights must be finite numbers.") from err
     if not np.all(np.isfinite(M.data)):
         raise nx.NetworkXError("Edge weights must be finite numbers.")
+    M.eliminate_zeros()
+    if len(G) > 1:
+        n_components = sp.sparse.csgraph.connected_components(
+            M, directed=G.is_directed(), connection="strong", return_labels=False
+        )
+        if n_components != 1:  # See gh-6888.
+            raise nx.AmbiguousSolution(
+                "`eigenvector_centrality_numpy` does not give consistent results for disconnected graphs"
+            )
+    if M.nnz > 0:
+        max_abs = float(np.max(np.abs(M.data)))
+        if max_abs > 1e150 or max_abs < 1e-150:
+            M.data = np.ldexp(M.data, -math.frexp(max_abs)[1])
     if len(G) <= 2:
         eigenvalues, eigenvectors = sp.linalg.eig(M.T.toarray())
         largest = eigenvectors[:, np.argmax(eigenvalues.real)].real
