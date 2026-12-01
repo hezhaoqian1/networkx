@@ -1238,6 +1238,222 @@ def test_dag_longest_path_huge_int_and_fraction_mixed_float_overflow():
     assert isinstance(dec_len, Decimal) and dec_len == Decimal("4.0")
 
 
+def test_dag_longest_path_absorption_cancellation_and_decimal_overflow():
+    import decimal
+    import math
+    from decimal import Decimal
+    from time import perf_counter
+
+    big_f = float(2**53)
+
+    # 1. Float64 chain truncation: 2**53 + 1.0 * 4 absorbs each +1.0 in float64
+    G_chain = nx.DiGraph(
+        [
+            (0, 1, {"weight": big_f}),
+            (1, 2, {"weight": 1.0}),
+            (2, 3, {"weight": 1.0}),
+            (3, 4, {"weight": 1.0}),
+            (4, 5, {"weight": 1.0}),
+        ]
+    )
+    assert nx.dag_longest_path(G_chain) == [0, 1, 2, 3, 4, 5]
+    assert nx.dag_longest_path(G_chain, topo_order=(n for n in range(6))) == [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+    chain_len = nx.dag_longest_path_length(G_chain)
+    assert type(chain_len) is float
+    assert chain_len == big_f + 4.0
+
+    # 2. Float64 branch reversal: 2**53 + 5 * 0.5 > 2**53 + 1.5
+    for graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+        G_branch = graph_cls()
+        G_branch.add_edge(0, 1, weight=big_f)
+        G_branch.add_edge(1, 2, weight=0.5)
+        G_branch.add_edge(2, 3, weight=0.5)
+        G_branch.add_edge(3, 4, weight=0.5)
+        G_branch.add_edge(4, 5, weight=0.5)
+        G_branch.add_edge(5, 6, weight=0.5)
+        G_branch.add_edge(0, 7, weight=big_f)
+        G_branch.add_edge(7, 6, weight=1.5)
+        if G_branch.is_multigraph():
+            G_branch.add_edge(7, 6, weight=0.25)
+        assert nx.dag_longest_path(G_branch) == [0, 1, 2, 3, 4, 5, 6]
+        assert nx.dag_longest_path_length(G_branch) == math.fsum(
+            [big_f, 0.5, 0.5, 0.5, 0.5, 0.5]
+        )
+
+    # 3. Negative-sum prefix included via float64 absorption/cancellation
+    G_neg_prefix = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e20}),
+            (1, 2, {"weight": -1.0}),
+            (2, 3, {"weight": -1e20}),
+            (3, 4, {"weight": 2e20}),
+        ]
+    )
+    assert nx.dag_longest_path(G_neg_prefix) == [3, 4]
+    assert nx.dag_longest_path_length(G_neg_prefix) == 2e20
+
+    # Positive-sum prefix via cancellation must still be retained
+    G_pos_prefix = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e20}),
+            (1, 2, {"weight": 1.0}),
+            (2, 3, {"weight": -1e20}),
+            (3, 4, {"weight": 2e20}),
+        ]
+    )
+    assert nx.dag_longest_path(G_pos_prefix) == [0, 1, 2, 3, 4]
+
+    # 4. Decimal branch reversal & negative prefix under FloatOperation trap
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1e27")}),
+                (1, 2, {"weight": Decimal("0.4")}),
+                (2, 3, {"weight": Decimal("0.4")}),
+                (3, 4, {"weight": Decimal("0.4")}),
+                (0, 5, {"weight": Decimal("1e27")}),
+                (5, 4, {"weight": Decimal("0.6")}),
+            ]
+        )
+        assert nx.dag_longest_path(G_dec) == [0, 1, 2, 3, 4]
+        dec_len = nx.dag_longest_path_length(G_dec)
+        assert isinstance(dec_len, Decimal)
+        assert dec_len == Decimal("1000000000000000000000000001.2")
+
+        G_dec_neg = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1e30")}),
+                (1, 2, {"weight": Decimal("-1")}),
+                (2, 3, {"weight": Decimal("-1e30")}),
+                (3, 4, {"weight": Decimal("2e30")}),
+            ]
+        )
+        assert nx.dag_longest_path(G_dec_neg) == [3, 4]
+        assert nx.dag_longest_path_length(G_dec_neg) == Decimal("2e30")
+
+        # 5. decimal.Overflow on huge Decimal exponents (trapped and untrapped)
+        for trap_ovf in (True, False):
+            with decimal.localcontext() as ovf_ctx:
+                ovf_ctx.traps[decimal.FloatOperation] = True
+                ovf_ctx.traps[decimal.Overflow] = trap_ovf
+
+                for graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+                    G_ovf = graph_cls()
+                    G_ovf.add_edge(0, 1, weight=Decimal("6e999999"))
+                    G_ovf.add_edge(1, 2, weight=Decimal("6e999999"))
+                    G_ovf.add_edge(0, 3, weight=Decimal("7e999999"))
+                    G_ovf.add_edge(3, 2, weight=Decimal("6e999999"))
+                    G_ovf.add_node(99)  # disconnected node
+                    if G_ovf.is_multigraph():
+                        G_ovf.add_edge(0, 3, weight=Decimal("5e999999"))
+
+                    t0 = perf_counter()
+                    assert nx.dag_longest_path(G_ovf) == [0, 3, 2]
+                    assert nx.dag_longest_path(
+                        G_ovf, topo_order=(n for n in [0, 1, 3, 2, 99])
+                    ) == [0, 3, 2]
+                    ovf_len = nx.dag_longest_path_length(G_ovf)
+                    assert perf_counter() - t0 < 1.0
+                    assert isinstance(ovf_len, Decimal)
+                    assert ovf_len == Decimal("1.3E+1000000")
+
+
+def test_dag_longest_path_ordinary_floats_avoid_exact_fallback(monkeypatch):
+    import random
+    from decimal import Decimal
+
+    import networkx.algorithms.dag as dag_mod
+
+    fallback_calls = 0
+    orig_exact = dag_mod._dag_longest_path_exact_dist
+    orig_dec = dag_mod._dag_longest_path_decimal_dist
+
+    def spy_exact(*args, **kwargs):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    def spy_dec(*args, **kwargs):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return orig_dec(*args, **kwargs)
+
+    monkeypatch.setattr(dag_mod, "_dag_longest_path_exact_dist", spy_exact)
+    monkeypatch.setattr(dag_mod, "_dag_longest_path_decimal_dist", spy_dec)
+
+    # 100 random ordinary float64 DAGs (0% fallback rate)
+    rng = random.Random(42)
+    for _ in range(100):
+        G = nx.DiGraph()
+        for i in range(20):
+            for j in range(i + 1, 20):
+                if rng.random() < 0.25:
+                    G.add_edge(i, j, weight=rng.uniform(0.1, 10.0))
+        nx.dag_longest_path(G)
+
+    # Ordinary signed float DAG, 0.3 + 0.6 float DAG, and ordinary Decimal DAG
+    G_signed = nx.DiGraph(
+        [
+            (0, 1, {"weight": 0.5}),
+            (1, 2, {"weight": -0.5}),
+            (2, 3, {"weight": 0.3}),
+            (3, 4, {"weight": 0.6}),
+        ]
+    )
+    assert nx.dag_longest_path(G_signed) == [0, 1, 2, 3, 4]
+
+    G_signed_reset = nx.DiGraph(
+        [
+            (0, 1, {"weight": 0.5}),
+            (1, 2, {"weight": -0.6}),
+            (2, 3, {"weight": 0.3}),
+            (3, 4, {"weight": 0.6}),
+        ]
+    )
+    assert nx.dag_longest_path(G_signed_reset) == [2, 3, 4]
+
+    G_dec = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("0.3")}),
+            (1, 2, {"weight": Decimal("0.6")}),
+        ]
+    )
+    assert nx.dag_longest_path(G_dec) == [0, 1, 2]
+    assert fallback_calls == 0
+
+    # Mixed large int (> 2**53) + float and mild severe-cancellation still trigger exact
+    G_mixed = nx.DiGraph(
+        [
+            (0, 1, {"weight": (1 << 53) + 1}),
+            (1, 2, {"weight": 0.0}),
+            (2, 4, {"weight": 1.0}),
+            (0, 3, {"weight": 1 << 53}),
+            (3, 4, {"weight": 1.5}),
+        ]
+    )
+    assert nx.dag_longest_path(G_mixed) == [0, 1, 2, 4]
+
+    G_mild_cancel = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1e14}),
+            (1, 2, {"weight": -0.3}),
+            (2, 3, {"weight": -1e14}),
+            (3, 4, {"weight": 2e14}),
+        ]
+    )
+    assert nx.dag_longest_path(G_mild_cancel) == [3, 4]
+    assert fallback_calls >= 2
+
+
 def test_transitive_reduction_multidigraph_and_edge_cases():
     import tracemalloc
 

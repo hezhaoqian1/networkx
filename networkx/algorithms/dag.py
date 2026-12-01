@@ -5,10 +5,12 @@ In general, these functions do not check for acyclic-ness, so it is up
 to the user to check for that.
 """
 
+import decimal
 import heapq
 import math
 from collections import deque
 from decimal import Decimal, InvalidOperation
+from decimal import Overflow as DecimalOverflow
 from fractions import Fraction
 from itertools import combinations, product
 from math import gcd
@@ -1110,6 +1112,10 @@ def _promote_weight(w):
 
 
 _FRAC_ZERO = Fraction(0)
+_MAX_EXACT_FLOAT_INT = 1 << 53
+_FLOAT_SCALE_THRESHOLD = float(1 << 40)
+_MAX_EXACT_DEC_EXP = 1000
+_MAX_DEC_PREC = 10000
 
 
 def _is_finite_number(val):
@@ -1125,6 +1131,65 @@ def _is_finite_number(val):
     return math.isfinite(val)
 
 
+def _is_huge_decimal(val):
+    return (
+        isinstance(val, Decimal)
+        and val.is_finite()
+        and val != 0
+        and abs(val.adjusted()) > _MAX_EXACT_DEC_EXP
+    )
+
+
+def _float_add_lost_precision(a, b, s):
+    """Return True if finite float addition ``s = a + b`` suffered absorption or severe loss."""
+    if a == 0.0 or b == 0.0:
+        return False
+    if s in (a, b):
+        return True
+    aa = abs(a)
+    ab = abs(b)
+    if aa > ab:
+        if aa > ab * _FLOAT_SCALE_THRESHOLD:
+            return True
+        if s != 0.0 and abs(s) * _FLOAT_SCALE_THRESHOLD < aa:
+            return True
+    else:
+        if ab > aa * _FLOAT_SCALE_THRESHOLD:
+            return True
+        if s != 0.0 and abs(s) * _FLOAT_SCALE_THRESHOLD < ab:
+            return True
+    return False
+
+
+def _add_lost_precision(a, b, s):
+    """Return True if finite addition ``s = a + b`` overflowed or suffered severe loss."""
+    ts = type(s)
+    if ts is int:
+        return False
+    if ts is float:
+        if not math.isfinite(s):
+            return _is_finite_number(a) and _is_finite_number(b)
+        if not (_is_finite_number(a) and _is_finite_number(b)):
+            return False
+        if type(a) is not float and abs(a) > _MAX_EXACT_FLOAT_INT:
+            return True
+        if type(b) is not float and abs(b) > _MAX_EXACT_FLOAT_INT:
+            return True
+        return _float_add_lost_precision(float(a), float(b), s)
+    if isinstance(s, Decimal):
+        if s.is_nan():
+            return False
+        if s.is_infinite():
+            return _is_finite_number(a) and _is_finite_number(b)
+        if not (_is_finite_number(a) and _is_finite_number(b)):
+            return False
+        try:
+            return (s - a) != b or (s - b) != a
+        except (OverflowError, DecimalOverflow):
+            return True
+    return False
+
+
 def _to_exact_value(val):
     tv = type(val)
     if tv is float:
@@ -1132,6 +1197,8 @@ def _to_exact_value(val):
     if isinstance(val, Decimal):
         if val.is_infinite():
             return -math.inf if val < 0 else math.inf
+        if val == 0:
+            return _FRAC_ZERO
         return Fraction(val)
     if isinstance(val, (int, Fraction)):
         return Fraction(val)
@@ -1140,6 +1207,15 @@ def _to_exact_value(val):
     if math.isinf(val):
         return -math.inf if val < 0 else math.inf
     return Fraction(float(val))
+
+
+def _fraction_to_float(q):
+    if isinstance(q, float):
+        return q
+    try:
+        return float(q)
+    except OverflowError:
+        return -math.inf if q < 0 else math.inf
 
 
 def _exact_add(a, b):
@@ -1152,8 +1228,109 @@ def _exact_add(a, b):
     return b
 
 
+def _decimal_context_for_values(values):
+    """Build a widened Decimal context bounded in precision for exact/overflowing sums."""
+    ctx = decimal.getcontext().copy()
+    ctx.Emax = decimal.MAX_EMAX
+    ctx.Emin = decimal.MIN_EMIN
+    ctx.traps[DecimalOverflow] = False
+    max_adj = None
+    min_exp = None
+    max_sig = 0
+    count = 0
+    for val in values:
+        if isinstance(val, Decimal):
+            if val.is_finite() and val != 0:
+                count += 1
+                adj = val.adjusted()
+                tup = val.as_tuple()
+                exp = tup.exponent
+                if isinstance(exp, int):
+                    if max_adj is None or adj > max_adj:
+                        max_adj = adj
+                    if min_exp is None or exp < min_exp:
+                        min_exp = exp
+                sig = len(tup.digits)
+                if sig > max_sig:
+                    max_sig = sig
+        elif isinstance(val, Integral) and val != 0:
+            count += 1
+            iv = abs(int(val))
+            int_adj = (iv.bit_length() * 30103) // 100000 + 1
+            if max_adj is None or int_adj > max_adj:
+                max_adj = int_adj
+            if min_exp is None or 0 < min_exp:
+                min_exp = 0
+            if int_adj > max_sig:
+                max_sig = int_adj
+    extra = len(str(max(count, 1))) + 10
+    needed = max_sig + extra
+    if max_adj is not None and min_exp is not None:
+        span_needed = (max_adj - min_exp) + extra
+        if span_needed > needed:
+            needed = span_needed
+    ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, min(needed, _MAX_DEC_PREC)))
+    return ctx
+
+
+def _to_decimal_value(val):
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, Integral):
+        return Decimal(int(val))
+    if type(val) is float:
+        if math.isinf(val):
+            return Decimal("-Infinity") if val < 0 else Decimal("Infinity")
+        return Decimal.from_float(val)
+    if isinstance(val, Fraction):
+        return Decimal(val.numerator) / Decimal(val.denominator)
+    fv = float(val)
+    if math.isinf(fv):
+        return Decimal("-Infinity") if fv < 0 else Decimal("Infinity")
+    return Decimal.from_float(fv)
+
+
+def _dag_longest_path_decimal_dist(
+    G, topo_order, weight, default_weight, is_multigraph
+):
+    """Widened-context Decimal DP fallback when huge Decimal exponents appear."""
+
+    def _iter_weights():
+        for v in topo_order:
+            for _, data in G.pred[v].items():
+                w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
+                if w is not None:
+                    yield w
+
+    zero = Decimal(0)
+    with decimal.localcontext(_decimal_context_for_values(_iter_weights())):
+        dist_dec = {}
+        for v in topo_order:
+            has_best = False
+            best_len = zero
+            best_pred = v
+            for u, data in G.pred[v].items():
+                w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
+                if w is None:
+                    continue
+                try:
+                    cand = dist_dec[u][0] + _to_decimal_value(w)
+                except InvalidOperation:
+                    continue
+                if cand.is_nan():
+                    continue
+                if not has_best or cand > best_len:
+                    has_best = True
+                    best_len = cand
+                    best_pred = u
+            dist_dec[v] = (
+                (best_len, best_pred) if has_best and best_len >= 0 else (zero, v)
+            )
+    return dist_dec
+
+
 def _dag_longest_path_exact_dist(G, topo_order, weight, default_weight, is_multigraph):
-    """Exact Fraction DP fallback used when float64 accumulation overflows."""
+    """Exact Fraction (or widened Decimal) DP fallback on overflow or precision loss."""
     dist = {}  # stores {v : (length, u)}
     for v in topo_order:
         has_best = False
@@ -1163,6 +1340,10 @@ def _dag_longest_path_exact_dist(G, topo_order, weight, default_weight, is_multi
             w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
             if w is None:
                 continue
+            if _is_huge_decimal(w):
+                return _dag_longest_path_decimal_dist(
+                    G, topo_order, weight, default_weight, is_multigraph
+                )
             cand = _exact_add(dist[u][0], _to_exact_value(w))
             if _is_nan(cand):
                 continue
@@ -1175,6 +1356,76 @@ def _dag_longest_path_exact_dist(G, topo_order, weight, default_weight, is_multi
             (best_len, best_pred) if has_best and best_len >= 0 else (_FRAC_ZERO, v)
         )
     return dist
+
+
+def _sum_path_weights(weights):
+    """Sum unwrapped path edge weights accurately while preserving return types."""
+    if not weights:
+        return 0
+
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    all_float_or_int = True
+    for w in weights:
+        tw = type(w)
+        if tw is float:
+            has_float = True
+        elif tw is int:
+            if abs(w) > _MAX_EXACT_FLOAT_INT:
+                has_large_int = True
+        elif isinstance(w, Decimal):
+            has_decimal = True
+            all_float_or_int = False
+        elif isinstance(w, Fraction):
+            has_fraction = True
+            all_float_or_int = False
+        elif isinstance(w, Integral):
+            if abs(int(w)) > _MAX_EXACT_FLOAT_INT:
+                has_large_int = True
+        else:
+            all_float_or_int = False
+
+    if has_decimal and not has_float and not has_fraction:
+        acc = weights[0]
+        needs_widened = False
+        for w in weights[1:]:
+            try:
+                nxt = acc + w
+            except (OverflowError, DecimalOverflow):
+                needs_widened = True
+                break
+            if _add_lost_precision(acc, w, nxt):
+                needs_widened = True
+                break
+            acc = nxt
+        if not needs_widened:
+            return acc
+        with decimal.localcontext(_decimal_context_for_values(weights)):
+            dec_total = Decimal(0)
+            for w in weights:
+                dec_total += _to_decimal_value(w)
+            return dec_total
+
+    if has_float and not has_decimal:
+        if all_float_or_int and not has_large_int:
+            try:
+                return math.fsum(weights)
+            except (OverflowError, ValueError):
+                pass
+        exact_length = _FRAC_ZERO
+        for w in weights:
+            exact_length = _exact_add(exact_length, _to_exact_value(w))
+        return _fraction_to_float(exact_length)
+
+    try:
+        return sum(weights)
+    except OverflowError:
+        exact_length = _FRAC_ZERO
+        for w in weights:
+            exact_length = _exact_add(exact_length, _to_exact_value(w))
+        return _fraction_to_float(exact_length)
 
 
 def _dag_edge_weight(data, weight, default_weight, is_multigraph):
@@ -1257,45 +1508,96 @@ def dag_longest_path(G, weight="weight", default_weight=1, topo_order=None):
         topo_order = nx.topological_sort(G)
 
     is_multigraph = G.is_multigraph()
+    simple_weighted = not is_multigraph and weight is not None
+    G_pred = G._pred
     topo_iter = iter(topo_order)
     dist = {}  # stores {v : (length, u)}
-    overflowed = False
+    needs_exact = False
+    use_decimal_fallback = False
+    _inf = math.inf
+    _ninf = -math.inf
+    _scale = _FLOAT_SCALE_THRESHOLD
+    _type = type
+    _float = float
+    _int = int
     for v in topo_iter:
         has_best = False
         best_len = 0
         best_pred = v
-        for u, data in G.pred[v].items():
-            w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
-            if w is None:
-                continue
+        for u, data in G_pred[v].items():
+            if simple_weighted:
+                w = data.get(weight, default_weight)
+                tw = _type(w)
+                if tw is _float:
+                    if w != w:
+                        continue
+                elif tw is not _int:
+                    w = _promote_weight(w)
+                    if w is None:
+                        continue
+                    tw = _type(w)
+            else:
+                w = _dag_edge_weight(data, weight, default_weight, is_multigraph)
+                if w is None:
+                    continue
+                tw = _type(w)
             u_len = dist[u][0]
             try:
                 cand = u_len + w
             except InvalidOperation:
                 continue
-            except OverflowError:
-                overflowed = True
+            except (OverflowError, DecimalOverflow):
+                needs_exact = True
+                use_decimal_fallback = _is_huge_decimal(u_len) or _is_huge_decimal(w)
                 break
-            if (
-                isinstance(cand, float)
-                and math.isinf(cand)
-                and _is_finite_number(u_len)
-                and _is_finite_number(w)
-            ):
-                overflowed = True
-                break
-            if _is_nan(cand):
-                continue
+            tc = _type(cand)
+            if tc is _float:
+                if _type(u_len) is _float and tw is _float:
+                    if _ninf < cand < _inf:
+                        if u_len > 0.0 and w > 0.0:
+                            if u_len > w * _scale or w > u_len * _scale:
+                                needs_exact = True
+                                break
+                        elif u_len != 0.0 and w != 0.0:
+                            if _float_add_lost_precision(u_len, w, cand):
+                                needs_exact = True
+                                break
+                    else:
+                        if _add_lost_precision(u_len, w, cand):
+                            needs_exact = True
+                            break
+                        if cand != cand:
+                            continue
+                elif not (u_len == 0 and _type(u_len) is _int and tw is _float):
+                    if _add_lost_precision(u_len, w, cand):
+                        needs_exact = True
+                        break
+                    if cand != cand:
+                        continue
+            elif tc is not _int:
+                if _add_lost_precision(u_len, w, cand):
+                    needs_exact = True
+                    use_decimal_fallback = _is_huge_decimal(u_len) or _is_huge_decimal(
+                        w
+                    )
+                    break
+                if _is_nan(cand):
+                    continue
             if not has_best or cand > best_len:
                 has_best = True
                 best_len = cand
                 best_pred = u
 
-        if overflowed:
+        if needs_exact:
             full_order = [*dist, v, *topo_iter]
-            dist = _dag_longest_path_exact_dist(
-                G, full_order, weight, default_weight, is_multigraph
-            )
+            if use_decimal_fallback:
+                dist = _dag_longest_path_decimal_dist(
+                    G, full_order, weight, default_weight, is_multigraph
+                )
+            else:
+                dist = _dag_longest_path_exact_dist(
+                    G, full_order, weight, default_weight, is_multigraph
+                )
             break
 
         # Use the best predecessor if there is one and its distance is
@@ -1358,23 +1660,11 @@ def dag_longest_path_length(G, weight="weight", default_weight=1):
     """
     path = nx.dag_longest_path(G, weight, default_weight)
     is_multigraph = G.is_multigraph()
-    path_length = 0
-    try:
-        for u, v in pairwise(path):
-            path_length += _dag_edge_weight(
-                G[u][v], weight, default_weight, is_multigraph
-            )
-    except OverflowError:
-        exact_length = _FRAC_ZERO
-        for u, v in pairwise(path):
-            w = _dag_edge_weight(G[u][v], weight, default_weight, is_multigraph)
-            exact_length = _exact_add(exact_length, _to_exact_value(w))
-        try:
-            return float(exact_length)
-        except OverflowError:
-            return -math.inf if exact_length < 0 else math.inf
-
-    return path_length
+    weights = [
+        _dag_edge_weight(G[u][v], weight, default_weight, is_multigraph)
+        for u, v in pairwise(path)
+    ]
+    return _sum_path_weights(weights)
 
 
 @nx._dispatchable

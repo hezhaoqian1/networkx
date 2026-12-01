@@ -642,3 +642,315 @@ class TestAStar:
             G_frac.add_edge(0, 1, weight=Fraction(1, 3))
             d_frac = nx.astar_path_length(G_frac, 0, 1)
             assert isinstance(d_frac, Fraction) and d_frac == Fraction(1, 3)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_astar_absorption_cutoff_bypass_and_decimal_overflow(
+        self, graph_cls, weight_mode
+    ):
+        import decimal
+        from time import perf_counter
+
+        def _w(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        big_f = float(2**53)
+
+        # 1. Float64 suboptimal path reversal: 2**53 + 4*0.5 vs 2**53 + 1.5
+        G_flt = graph_cls()
+        G_flt.add_edge(0, 1, weight=big_f)
+        G_flt.add_edge(1, 2, weight=0.5)
+        G_flt.add_edge(2, 3, weight=0.5)
+        G_flt.add_edge(3, 4, weight=0.5)
+        G_flt.add_edge(4, 5, weight=0.5)
+        G_flt.add_edge(0, 6, weight=big_f)
+        G_flt.add_edge(6, 5, weight=1.5)
+        if G_flt.is_multigraph():
+            G_flt.add_edge(6, 5, weight=3.0)
+        assert nx.astar_path(G_flt, 0, 5, weight=_w(G_flt)) == [0, 6, 5]
+
+        # Float64 path length must not lose absorbed edge weights
+        G_chain = graph_cls()
+        G_chain.add_edge(0, 1, weight=big_f)
+        G_chain.add_edge(1, 2, weight=1.0)
+        G_chain.add_edge(2, 3, weight=1.0)
+        G_chain.add_edge(3, 4, weight=1.0)
+        G_chain.add_edge(4, 5, weight=1.0)
+        chain_len = nx.astar_path_length(G_chain, 0, 5, weight=_w(G_chain))
+        assert type(chain_len) is float and chain_len == big_f + 4.0
+
+        # 2. Float64 cutoff bypass: 1e20 + 1.0 > cutoff=1e20
+        G_cut = graph_cls()
+        G_cut.add_edge(0, 1, weight=1e20)
+        G_cut.add_edge(1, 2, weight=1.0)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G_cut, 0, 2, weight=_w(G_cut), cutoff=1e20)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path_length(G_cut, 0, 2, weight=_w(G_cut), cutoff=1e20)
+
+        # Heuristic fcost absorption cutoff bypass: ncost=1e20, h(1)=1.0, cutoff=1e20
+        G_hcut = graph_cls()
+        G_hcut.add_edge(0, 1, weight=1e20)
+        G_hcut.add_edge(1, 2, weight=0.0)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(
+                G_hcut,
+                0,
+                2,
+                heuristic=lambda u, v: 1.0 if u == 1 else 0.0,
+                weight=_w(G_hcut),
+                cutoff=1e20,
+            )
+
+        # 3. Decimal suboptimal path reversal, length loss, and cutoff bypass
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            G_dec = graph_cls()
+            G_dec.add_edge(0, 1, weight=Decimal("1e27"))
+            G_dec.add_edge(1, 2, weight=Decimal("0.4"))
+            G_dec.add_edge(2, 3, weight=Decimal("0.4"))
+            G_dec.add_edge(3, 4, weight=Decimal("0.4"))
+            G_dec.add_edge(0, 5, weight=Decimal("1e27"))
+            G_dec.add_edge(5, 4, weight=Decimal("0.6"))
+            assert nx.astar_path(G_dec, 0, 4, weight=_w(G_dec)) == [0, 5, 4]
+            d_len = nx.astar_path_length(G_dec, 0, 4, weight=_w(G_dec))
+            assert isinstance(d_len, Decimal)
+            assert d_len == Decimal("1000000000000000000000000000.6")
+
+            G_dec_chain = graph_cls()
+            G_dec_chain.add_edge(0, 1, weight=Decimal("1e27"))
+            G_dec_chain.add_edge(1, 2, weight=Decimal("0.4"))
+            G_dec_chain.add_edge(2, 3, weight=Decimal("0.4"))
+            G_dec_chain.add_edge(3, 4, weight=Decimal("0.4"))
+            chain_d_len = nx.astar_path_length(
+                G_dec_chain, 0, 4, weight=_w(G_dec_chain)
+            )
+            assert isinstance(chain_d_len, Decimal)
+            assert chain_d_len == Decimal("1000000000000000000000000001.2")
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(
+                    G_dec_chain, 0, 4, weight=_w(G_dec_chain), cutoff=Decimal("1e27")
+                )
+
+            # 4. decimal.Overflow on huge Decimal exponents (trapped and untrapped)
+            for trap_ovf in (True, False):
+                with decimal.localcontext() as ovf_ctx:
+                    ovf_ctx.traps[decimal.FloatOperation] = True
+                    ovf_ctx.traps[decimal.Overflow] = trap_ovf
+
+                    G_ovf = graph_cls()
+                    G_ovf.add_edge(0, 1, weight=Decimal("6e999999"))
+                    G_ovf.add_edge(1, 2, weight=Decimal("6e999999"))
+                    G_ovf.add_edge(0, 3, weight=Decimal("7e999999"))
+                    G_ovf.add_edge(3, 2, weight=Decimal("6e999999"))
+                    G_ovf.add_node(99)  # disconnected
+
+                    t0 = perf_counter()
+                    assert nx.astar_path(G_ovf, 0, 2, weight=_w(G_ovf)) == [0, 1, 2]
+                    ovf_len = nx.astar_path_length(G_ovf, 0, 2, weight=_w(G_ovf))
+                    assert perf_counter() - t0 < 1.0
+                    assert isinstance(ovf_len, Decimal)
+                    assert ovf_len == Decimal("1.2E+1000000")
+                    assert nx.astar_path(
+                        G_ovf, 0, 2, weight=_w(G_ovf), cutoff=Decimal("1.25e1000000")
+                    ) == [0, 1, 2]
+                    with pytest.raises(nx.NetworkXNoPath):
+                        nx.astar_path(
+                            G_ovf, 0, 2, weight=_w(G_ovf), cutoff=Decimal("1.1e1000000")
+                        )
+                    with pytest.raises(nx.NetworkXNoPath):
+                        nx.astar_path(G_ovf, 0, 99, weight=_w(G_ovf))
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_astar_decimal_float_operation_trap_with_float_cutoff(self, graph_cls):
+        import decimal
+
+        G_dec = graph_cls()
+        G_dec.add_edge(0, 1, weight=Decimal("1.5"))
+        G_dec.add_edge(1, 2, weight=Decimal("2.5"))
+        G_dec.add_edge(0, 0, weight=Decimal("0.5"))  # self-loop
+
+        G_flt = graph_cls()
+        G_flt.add_edge(0, 1, weight=1.5)
+        G_flt.add_edge(1, 2, weight=2.5)
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            # Decimal weights + float("inf") and finite float cutoffs
+            assert nx.astar_path(G_dec, 0, 2, cutoff=float("inf")) == [0, 1, 2]
+            assert nx.astar_path_length(G_dec, 0, 2, cutoff=float("inf")) == Decimal(
+                "4.0"
+            )
+            assert nx.astar_path(G_dec, 0, 2, cutoff=4.0) == [0, 1, 2]
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(G_dec, 0, 2, cutoff=3.5)
+
+            # source == target with Decimal heuristic and float cutoff
+            assert nx.astar_path(
+                G_dec, 0, 0, heuristic=lambda u, v: Decimal("0"), cutoff=float("inf")
+            ) == [0]
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(
+                    G_dec, 0, 0, heuristic=lambda u, v: Decimal("5"), cutoff=2.0
+                )
+
+            # float weights / heuristic + Decimal cutoff
+            assert nx.astar_path(G_flt, 0, 2, cutoff=Decimal("4.0")) == [0, 1, 2]
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(G_flt, 0, 2, cutoff=Decimal("3.5"))
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(
+                    G_flt, 0, 0, heuristic=lambda u, v: 5.0, cutoff=Decimal("2")
+                )
+
+            # Huge Decimal weights + float("inf") and finite float cutoff
+            G_huge = graph_cls()
+            G_huge.add_edge(0, 1, weight=Decimal("6e999999"))
+            G_huge.add_edge(1, 2, weight=Decimal("6e999999"))
+            assert nx.astar_path(G_huge, 0, 2, cutoff=float("inf")) == [0, 1, 2]
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.astar_path(G_huge, 0, 2, cutoff=1e308)
+
+    def test_astar_ordinary_floats_avoid_fallback_and_cutoff_parity(self, monkeypatch):
+        import random
+
+        import networkx.algorithms.shortest_paths.astar as astar_mod
+
+        fallback_calls = 0
+        orig_exact = astar_mod._astar_path_exact
+        orig_dec = astar_mod._astar_path_decimal
+
+        def spy_exact(*args, **kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return orig_exact(*args, **kwargs)
+
+        def spy_dec(*args, **kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return orig_dec(*args, **kwargs)
+
+        monkeypatch.setattr(astar_mod, "_astar_path_exact", spy_exact)
+        monkeypatch.setattr(astar_mod, "_astar_path_decimal", spy_dec)
+
+        # Ordinary 10x10 Euclidean float grid must never trigger exact fallback
+        rng = random.Random(42)
+        GG = nx.grid_graph([10, 10])
+        for u, v in GG.edges():
+            GG[u][v]["weight"] = rng.uniform(1.0, 10.0)
+
+        def h(a, b):
+            return math.hypot(a[0] - b[0], a[1] - b[1])
+
+        p_h = nx.astar_path(GG, (0, 0), (9, 9), heuristic=h)
+        p_0 = nx.astar_path(GG, (0, 0), (9, 9), heuristic=None)
+        assert p_h[0] == (0, 0) and p_h[-1] == (9, 9)
+        assert p_0[0] == (0, 0) and p_0[-1] == (9, 9)
+
+        # astar_path(..., cutoff=astar_path_length(...)) must succeed on 0.3 + 0.6
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            G03 = graph_cls([(0, 1, {"weight": 0.3}), (1, 2, {"weight": 0.6})])
+            L = nx.astar_path_length(G03, 0, 2)
+            assert L == 0.3 + 0.6
+            assert nx.astar_path(G03, 0, 2, cutoff=L) == [0, 1, 2]
+            assert nx.astar_path_length(G03, 0, 2, cutoff=L) == L
+
+        assert fallback_calls == 0
+
+    def test_astar_callable_weight_and_heuristic_single_evaluation_contract(self):
+        from collections import Counter
+
+        # 1. Docstring grid_graph([3, 3]) example: baseline call counts (9 h, 17 w)
+        G3 = nx.grid_graph(dim=[3, 3])
+        nx.set_edge_attributes(G3, {e: e[1][0] * 2 for e in G3.edges()}, "cost")
+        h_counts = Counter()
+        w_counts = Counter()
+
+        def dist(a, b):
+            h_counts[a] += 1
+            return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+        def cost_fn(u, v, d):
+            w_counts[(u, v)] += 1
+            return d["cost"]
+
+        path3 = nx.astar_path(G3, (0, 0), (2, 2), heuristic=dist, weight=cost_fn)
+        assert path3 == [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2)]
+        assert sum(h_counts.values()) == 9
+        assert sum(w_counts.values()) == 17
+        assert max(h_counts.values()) == 1
+        assert max(w_counts.values()) == 1
+
+        # 2. Exact Fraction fallback mid-search must not re-invoke heuristic or weight
+        big_f = float(2**53)
+        G_mid = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": big_f}),
+                (2, 3, {"weight": 0.5}),
+                (3, 4, {"weight": 0.5}),
+                (0, 5, {"weight": 1.0}),
+                (5, 6, {"weight": big_f}),
+                (6, 4, {"weight": 0.75}),
+                (0, 7, {"weight": 2.0}),  # pruned by cutoff before fallback
+            ]
+        )
+        h_mid = Counter()
+        w_mid = Counter()
+
+        def h_mid_fn(u, v):
+            h_mid[u] += 1
+            return 1e30 if u == 7 else 0.0
+
+        def w_mid_fn(u, v, d):
+            w_mid[(u, v)] += 1
+            return d["weight"]
+
+        p_mid = nx.astar_path(
+            G_mid, 0, 4, heuristic=h_mid_fn, weight=w_mid_fn, cutoff=1e20
+        )
+        assert p_mid == [0, 5, 6, 4]
+        assert max(h_mid.values()) == 1
+        assert max(w_mid.values()) == 1
+
+        # 3. Huge Decimal precision-doubling restarts must not re-invoke weight/heuristic
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("6e999999")}),
+                (1, 2, {"weight": Decimal("6e999999")}),
+                (2, 3, {"weight": Decimal("1e999900")}),
+                (3, 4, {"weight": Decimal("1e999700")}),
+                (4, 5, {"weight": Decimal("1e999400")}),
+            ]
+        )
+        h_dec = Counter()
+        w_dec = Counter()
+
+        def h_dec_fn(u, v):
+            h_dec[u] += 1
+            return Decimal("0")
+
+        def w_dec_fn(u, v, d):
+            w_dec[(u, v)] += 1
+            return d["weight"]
+
+        assert nx.astar_path(G_dec, 0, 5, heuristic=h_dec_fn, weight=w_dec_fn) == [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+        ]
+        assert sum(w_dec.values()) == 5 and max(w_dec.values()) == 1
+        assert sum(h_dec.values()) == 5 and max(h_dec.values()) == 1

@@ -762,3 +762,374 @@ def test_overflow_constraint_add_and_square_no_warnings_parity(graph_cls, tiny_w
             2: pytest.approx(1.0),
             3: pytest.approx(1.0),
         }
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_catastrophic_cancellation_and_extreme_cancel_parity(graph_cls):
+    pytest.importorskip("scipy")
+
+    # 1. Catastrophic cancellation: 1.0 + 1e-20 - 1.0 == 1e-20
+    G = graph_cls(
+        [
+            (0, 1, {"w": 1.0}),
+            (0, 2, {"w": 1e-20}),
+            (0, 3, {"w": -1.0}),
+            (1, 2, {"w": 1.0}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert normalized_mutual_weight(G, 0, 2, weight="w") == pytest.approx(1.0)
+        assert normalized_mutual_weight(G, 0, 1, weight="w") == pytest.approx(1e20)
+
+        es_sp = nx.effective_size(G, weight="w")
+        es_py = nx.effective_size(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert es_sp[0] == pytest.approx(-1e20)
+
+        c_sp = nx.constraint(G, weight="w")
+        c_py = nx.constraint(G, nodes=list(G), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert c_sp[0] == pytest.approx(2.25e40)
+
+    # 2. Cancelling +/-1e308 + 1e-20 (ldexp pre-scaling must not flush 1e-20 to 0)
+    G_ext = graph_cls(
+        [
+            (0, 1, {"w": 1e308}),
+            (0, 2, {"w": -1e308}),
+            (0, 3, {"w": 1e-20}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert normalized_mutual_weight(G_ext, 0, 3, weight="w") == pytest.approx(1.0)
+        assert normalized_mutual_weight(G_ext, 0, 1, weight="w") == float("inf")
+        assert normalized_mutual_weight(G_ext, 0, 2, weight="w") == float("-inf")
+
+        es_sp = nx.effective_size(G_ext, weight="w")
+        es_py = nx.effective_size(G_ext, nodes=list(G_ext), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert es_sp == {
+            0: pytest.approx(3.0),
+            1: pytest.approx(1.0),
+            2: pytest.approx(1.0),
+            3: pytest.approx(1.0),
+        }
+
+        c_sp = nx.constraint(G_ext, weight="w")
+        c_py = nx.constraint(G_ext, nodes=list(G_ext), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert c_sp[0] == float("inf")
+        assert c_sp[1] == pytest.approx(1.0)
+        assert c_sp[2] == pytest.approx(1.0)
+        assert c_sp[3] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_multigraph_parallel_edge_cancellation_parity(graph_cls):
+    pytest.importorskip("scipy")
+
+    MG = graph_cls(
+        [
+            (0, 1, {"w": 1.0}),
+            (0, 1, {"w": 1e-20}),
+            (0, 1, {"w": -1.0}),
+            (0, 2, {"w": 1e-20}),
+            (1, 2, {"w": 1e-20}),
+        ]
+    )
+    expected_mw = 1e-20 if MG.is_directed() else 2e-20
+    assert mutual_weight(MG, 0, 1, weight="w") == pytest.approx(expected_mw)
+    expected_es = {0: pytest.approx(1.0), 1: pytest.approx(1.0), 2: pytest.approx(1.0)}
+    expected_c = {
+        0: pytest.approx(1.125),
+        1: pytest.approx(1.125),
+        2: pytest.approx(1.125),
+    }
+    assert nx.effective_size(MG, weight="w") == expected_es
+    assert nx.effective_size(MG, nodes=[0, 1, 2], weight="w") == expected_es
+    assert nx.constraint(MG, weight="w") == expected_c
+    assert nx.constraint(MG, nodes=[0, 1, 2], weight="w") == expected_c
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize(
+    "w",
+    (
+        10**400,
+        Fraction(10**400, 1),
+        Fraction(1, 10**400),
+        Decimal("1e400"),
+        Decimal("1e-400"),
+        Decimal("1e50000"),
+    ),
+)
+def test_large_exact_types_no_overflow_or_scale_loss(graph_cls, w):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    G = graph_cls([(0, 1, {"w": w}), (1, 2, {"w": w}), (0, 2, {"w": w})])
+    G.add_node(99)  # disconnected node
+
+    G_loop = graph_cls([(0, 0, {"w": w})])
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            mw = mutual_weight(G, 0, 1, weight="w")
+            assert mw != 0
+            assert normalized_mutual_weight(G, 0, 1, weight="w") == pytest.approx(0.5)
+            assert normalized_mutual_weight(
+                G, 0, 1, norm=max, weight="w"
+            ) == pytest.approx(1.0)
+            assert nx.local_constraint(G, 0, 1, weight="w") == pytest.approx(0.5625)
+
+            es_sp = nx.effective_size(G, weight="w")
+            es_py = nx.effective_size(G, nodes=list(G), weight="w")
+            _assert_structuralholes_parity(es_sp, es_py)
+            assert es_sp[0] == pytest.approx(1.0)
+            assert es_sp[1] == pytest.approx(1.0)
+            assert es_sp[2] == pytest.approx(1.0)
+            assert math.isnan(es_sp[99])
+
+            c_sp = nx.constraint(G, weight="w")
+            c_py = nx.constraint(G, nodes=list(G), weight="w")
+            _assert_structuralholes_parity(c_sp, c_py)
+            assert c_sp[0] == pytest.approx(1.125)
+            assert c_sp[1] == pytest.approx(1.125)
+            assert c_sp[2] == pytest.approx(1.125)
+            assert math.isnan(c_sp[99])
+
+            # Preserve gh-6916 single-node self-loop contract
+            assert math.isnan(nx.effective_size(G_loop, weight="w")[0])
+            assert math.isnan(nx.effective_size(G_loop, nodes=[0], weight="w")[0])
+            assert math.isnan(nx.constraint(G_loop, weight="w")[0])
+            assert nx.constraint(G_loop, nodes=[0], weight="w")[0] == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_decimal_snan_weights_propagate_no_valueerror(graph_cls):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    G = graph_cls(
+        [
+            (0, 1, {"w": Decimal("1.0")}),
+            (0, 2, {"w": Decimal("sNaN")}),
+            (1, 2, {"w": Decimal("1.0")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            assert math.isnan(mutual_weight(G, 0, 2, weight="w"))
+            assert math.isnan(normalized_mutual_weight(G, 0, 1, weight="w"))
+            assert math.isnan(normalized_mutual_weight(G, 0, 1, norm=max, weight="w"))
+            assert math.isnan(nx.local_constraint(G, 0, 1, weight="w"))
+
+            es_sp = nx.effective_size(G, weight="w")
+            es_py = nx.effective_size(G, nodes=list(G), weight="w")
+            _assert_structuralholes_parity(es_sp, es_py)
+            assert all(math.isnan(v) for v in es_sp.values())
+
+            c_sp = nx.constraint(G, weight="w")
+            c_py = nx.constraint(G, nodes=list(G), weight="w")
+            _assert_structuralholes_parity(c_sp, c_py)
+            assert all(math.isnan(v) for v in c_sp.values())
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_zero_times_nan_triangle_propagation_parity(graph_cls):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # 1. Dropped 0.0 edge multiplying NaN in +inf triangle
+        G_pos = graph_cls(
+            [
+                (0, 3, {"w": 1.0}),
+                (0, 1, {"w": 0.0}),
+                (0, 2, {"w": 0.0}),
+                (1, 2, {"w": float("inf")}),
+            ]
+        )
+        es_sp = nx.effective_size(G_pos, weight="w")
+        es_py = nx.effective_size(G_pos, nodes=list(G_pos), weight="w")
+        _assert_structuralholes_parity(es_sp, es_py)
+        assert math.isnan(es_sp[0])
+
+        c_sp = nx.constraint(G_pos, weight="w")
+        c_py = nx.constraint(G_pos, nodes=list(G_pos), weight="w")
+        _assert_structuralholes_parity(c_sp, c_py)
+        assert math.isnan(c_sp[0])
+
+        # 2. Dropped 0.0 edge in -inf triangle with finite neighbor on node 1
+        G_neg = graph_cls(
+            [
+                (0, 3, {"w": 1.0}),
+                (0, 1, {"w": 0.0}),
+                (0, 2, {"w": 0.0}),
+                (1, 2, {"w": float("-inf")}),
+                (1, 4, {"w": 1.0}),
+            ]
+        )
+        es_sp_n = nx.effective_size(G_neg, weight="w")
+        es_py_n = nx.effective_size(G_neg, nodes=list(G_neg), weight="w")
+        _assert_structuralholes_parity(es_sp_n, es_py_n)
+        assert es_sp_n[0] == pytest.approx(3.0)
+
+        c_sp_n = nx.constraint(G_neg, weight="w")
+        c_py_n = nx.constraint(G_neg, nodes=list(G_neg), weight="w")
+        _assert_structuralholes_parity(c_sp_n, c_py_n)
+        assert math.isnan(c_sp_n[0])
+
+        # 3. Decimal("Infinity") / Decimal("-Infinity") under FloatOperation trap
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            for inf_val in (Decimal("Infinity"), Decimal("-Infinity")):
+                G_dec = graph_cls(
+                    [
+                        (0, 3, {"w": Decimal("1")}),
+                        (0, 1, {"w": Decimal("0")}),
+                        (0, 2, {"w": Decimal("0")}),
+                        (1, 2, {"w": inf_val}),
+                        (1, 4, {"w": Decimal("1")}),
+                    ]
+                )
+                _assert_structuralholes_parity(
+                    nx.effective_size(G_dec, weight="w"),
+                    nx.effective_size(G_dec, nodes=list(G_dec), weight="w"),
+                )
+                _assert_structuralholes_parity(
+                    nx.constraint(G_dec, weight="w"),
+                    nx.constraint(G_dec, nodes=list(G_dec), weight="w"),
+                )
+
+        # 4. Self-loop +inf coupled with 0.0 edge to neighbor
+        G_loop = graph_cls(
+            [
+                (0, 0, {"w": float("inf")}),
+                (0, 1, {"w": 0.0}),
+                (1, 2, {"w": 1.0}),
+            ]
+        )
+        es_sp_l = nx.effective_size(G_loop, weight="w")
+        es_py_l = nx.effective_size(G_loop, nodes=list(G_loop), weight="w")
+        _assert_structuralholes_parity(es_sp_l, es_py_l)
+        assert math.isnan(es_sp_l[1])
+
+        c_sp_l = nx.constraint(G_loop, weight="w")
+        c_py_l = nx.constraint(G_loop, nodes=list(G_loop), weight="w")
+        _assert_structuralholes_parity(c_sp_l, c_py_l)
+        assert math.isnan(c_sp_l[1])
+
+        # 5. Cancelling multigraph edges creating 0.0 + +inf triangle
+        if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            MG = graph_cls(
+                [
+                    (0, 1, {"w": 1.0}),
+                    (0, 1, {"w": -1.0}),
+                    (0, 2, {"w": 0.0}),
+                    (0, 3, {"w": 1.0}),
+                    (1, 2, {"w": float("inf")}),
+                ]
+            )
+            es_sp_m = nx.effective_size(MG, weight="w")
+            es_py_m = nx.effective_size(MG, nodes=list(MG), weight="w")
+            _assert_structuralholes_parity(es_sp_m, es_py_m)
+            assert math.isnan(es_sp_m[0])
+
+            c_sp_m = nx.constraint(MG, weight="w")
+            c_py_m = nx.constraint(MG, nodes=list(MG), weight="w")
+            _assert_structuralholes_parity(c_sp_m, c_py_m)
+            assert math.isnan(c_sp_m[0])
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_numpy_scalar_weights_hit_fast_scipy_path(graph_cls, monkeypatch):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    import networkx.algorithms.structuralholes as sh_mod
+
+    slow_calls = 0
+    orig_row_norm = sh_mod._row_normalized_weights
+
+    def spy_row_norm(*args, **kwargs):
+        nonlocal slow_calls
+        slow_calls += 1
+        return orig_row_norm(*args, **kwargs)
+
+    monkeypatch.setattr(sh_mod, "_row_normalized_weights", spy_row_norm)
+
+    safe_weights = (
+        np.float64(1.5),
+        np.float32(1.5),
+        np.float16(60000),
+        np.int64(3),
+        np.int32(3),
+        np.int8(100),
+        np.uint8(200),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for w in safe_weights:
+            assert sh_mod._is_fast_float_weight(w)
+            G = graph_cls([(0, 1, {"w": w}), (1, 2, {"w": w}), (0, 2, {"w": w})])
+            if G.is_multigraph():
+                # Parallel narrow NumPy scalars must not overflow/wrap in fast path
+                G.add_edge(0, 1, w=w)
+
+            slow_calls = 0
+            es_sp = nx.effective_size(G, weight="w")
+            c_sp = nx.constraint(G, weight="w")
+            assert slow_calls == 0
+
+            es_py = nx.effective_size(G, nodes=list(G), weight="w")
+            c_py = nx.constraint(G, nodes=list(G), weight="w")
+            _assert_structuralholes_parity(es_sp, es_py)
+            _assert_structuralholes_parity(c_sp, c_py)
+
+        # Unsafe NumPy scalars must still reject fast path and retain full parity
+        for bad_w in (
+            np.float64(-1.0),
+            np.float64("nan"),
+            np.float64("inf"),
+            np.int8(-5),
+            np.uint64(2**60),
+        ):
+            assert not sh_mod._is_fast_float_weight(bad_w)
+            G_bad = graph_cls(
+                [
+                    (0, 1, {"w": bad_w}),
+                    (1, 2, {"w": np.float64(1.0)}),
+                    (0, 2, {"w": np.float64(2.0)}),
+                ]
+            )
+            _assert_structuralholes_parity(
+                nx.effective_size(G_bad, weight="w"),
+                nx.effective_size(G_bad, nodes=list(G_bad), weight="w"),
+            )
+            _assert_structuralholes_parity(
+                nx.constraint(G_bad, weight="w"),
+                nx.constraint(G_bad, nodes=list(G_bad), weight="w"),
+            )

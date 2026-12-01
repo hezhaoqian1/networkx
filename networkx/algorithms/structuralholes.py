@@ -1,105 +1,505 @@
 """Functions for computing measures of structural holes."""
 
+import decimal
 import math
+from decimal import Decimal
+from decimal import Overflow as DecimalOverflow
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 
 __all__ = ["constraint", "local_constraint", "effective_size"]
 
+_MAX_EXACT_FLOAT_INT = 1 << 53
+_MAX_EXACT_DEC_EXP = 10000
+_MAX_DEC_PREC = 10000
 
-def _edge_weights(G, u, v, weight):
+
+def _is_nan(x):
+    if type(x) is float:
+        return math.isnan(x)
+    if type(x) is int:
+        return False
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    try:
+        return math.isnan(x)
+    except (TypeError, OverflowError, ValueError):
+        return bool(x != x)
+
+
+def _unwrap_weight(val):
+    tv = type(val)
+    if tv is int or tv is float:
+        return val
+    if isinstance(val, Decimal):
+        if val.is_nan():
+            return float("nan")
+        if val.is_infinite():
+            return float("-inf") if val.is_signed() else float("inf")
+        return val
+    if isinstance(val, Fraction):
+        return val
+    if isinstance(val, Integral):
+        return int(val)
+    item = getattr(val, "item", None)
+    if callable(item):
+        unwrapped = item()
+        tu = type(unwrapped)
+        if tu is int or tu is float:
+            return unwrapped
+        if isinstance(unwrapped, Integral):
+            return int(unwrapped)
+        val = unwrapped
+    return float(val)
+
+
+def _raw_edge_weights(G, u, v, weight):
     if v not in G[u]:
         return ()
     if G.is_multigraph():
-        return tuple(float(d.get(weight, 1)) for d in G[u][v].values())
-    return (float(G[u][v].get(weight, 1)),)
+        return tuple(_unwrap_weight(d.get(weight, 1)) for d in G[u][v].values())
+    return (_unwrap_weight(G[u][v].get(weight, 1)),)
 
 
-def _scaled_mutual_weights(G, weight):
-    import numpy as np
+def _fraction_to_float(q):
+    try:
+        return float(q)
+    except OverflowError:
+        return float("-inf") if q < 0 else float("inf")
 
-    P = nx.adjacency_matrix(G, weight=weight, dtype=float)
-    if weight is None or P.nnz == 0:
-        return (P + P.T).tocsr()
 
-    if G.is_multigraph() and not np.all(np.isfinite(P.data)):
-        import scipy.sparse as sp
+def _decimal_to_float(d):
+    if d.is_nan():
+        return float("nan")
+    if d.is_infinite():
+        return float("-inf") if d.is_signed() else float("inf")
+    return float(d)
 
-        idx = {node: i for i, node in enumerate(G)}
-        n = len(G)
-        raw_row_max = [0.0] * n
-        for u, v, w in G.edges(data=weight, default=1):
-            aw = abs(float(w))
-            iu, iv = idx[u], idx[v]
-            if math.isnan(aw) or aw > raw_row_max[iu]:
-                raw_row_max[iu] = aw
-            if math.isnan(aw) or aw > raw_row_max[iv]:
-                raw_row_max[iv] = aw
 
-        row_shift = [
-            -math.frexp(m)[1]
-            if (math.isfinite(m) and (m > 1e150 or 0.0 < m < 1e-150))
-            else 0
-            for m in raw_row_max
-        ]
-        rows = []
-        cols = []
-        data = []
-        is_directed = G.is_directed()
-        for u, v, w in G.edges(data=weight, default=1):
-            iu, iv = idx[u], idx[v]
-            wf = float(w)
-            su = row_shift[iu]
-            sw_u = math.ldexp(wf, su) if su else wf
-            if is_directed:
-                sv = row_shift[iv]
-                sw_v = math.ldexp(wf, sv) if sv else wf
-                rows.append(iu)
-                cols.append(iv)
-                data.append(sw_u)
-                rows.append(iv)
-                cols.append(iu)
-                data.append(sw_v)
+def _decimal_context_for_values(values):
+    ctx = decimal.getcontext().copy()
+    ctx.Emax = decimal.MAX_EMAX
+    ctx.Emin = decimal.MIN_EMIN
+    ctx.traps[DecimalOverflow] = False
+    max_adj = None
+    min_exp = None
+    max_sig = 0
+    count_vals = 0
+    for val in values:
+        if isinstance(val, Decimal):
+            if val.is_finite() and val != 0:
+                count_vals += 1
+                adj = val.adjusted()
+                tup = val.as_tuple()
+                exp = tup.exponent
+                if isinstance(exp, int):
+                    if max_adj is None or adj > max_adj:
+                        max_adj = adj
+                    if min_exp is None or exp < min_exp:
+                        min_exp = exp
+                sig = len(tup.digits)
+                if sig > max_sig:
+                    max_sig = sig
+        elif isinstance(val, Integral) and val != 0:
+            count_vals += 1
+            iv = abs(int(val))
+            int_adj = (iv.bit_length() * 30103) // 100000 + 1
+            if max_adj is None or int_adj > max_adj:
+                max_adj = int_adj
+            if min_exp is None or 0 < min_exp:
+                min_exp = 0
+            if int_adj > max_sig:
+                max_sig = int_adj
+    extra = len(str(max(count_vals, 1))) + 20
+    needed = max(64, max_sig + extra)
+    if max_adj is not None and min_exp is not None:
+        span_needed = (max_adj - min_exp) + extra
+        if span_needed > needed:
+            needed = span_needed
+    ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, min(needed, _MAX_DEC_PREC)))
+    return ctx
+
+
+def _to_decimal_value(val):
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, Integral):
+        return Decimal(int(val))
+    if type(val) is float:
+        if math.isinf(val):
+            return Decimal("-Infinity") if val < 0 else Decimal("Infinity")
+        return Decimal.from_float(val)
+    if isinstance(val, Fraction):
+        return Decimal(val.numerator) / Decimal(val.denominator)
+    fv = float(val)
+    if math.isinf(fv):
+        return Decimal("-Infinity") if fv < 0 else Decimal("Infinity")
+    return Decimal.from_float(fv)
+
+
+def _fsum_or_inf(vals):
+    """Exact float64 sum of float-like values, handling NaN and +/-inf cleanly."""
+    vals = list(vals)
+    if not vals:
+        return 0.0
+    has_pos_inf = False
+    has_neg_inf = False
+    for x in vals:
+        if math.isnan(x):
+            return float("nan")
+        if math.isinf(x):
+            if x > 0:
+                has_pos_inf = True
             else:
-                rows.append(iu)
-                cols.append(iv)
-                data.append(2.0 * sw_u)
-                if iu != iv:
-                    sv = row_shift[iv]
-                    sw_v = math.ldexp(wf, sv) if sv else wf
-                    rows.append(iv)
-                    cols.append(iu)
-                    data.append(2.0 * sw_v)
-        return sp.csr_array((data, (rows, cols)), shape=(n, n), dtype=float)
+                has_neg_inf = True
+    if has_pos_inf or has_neg_inf:
+        if has_pos_inf and has_neg_inf:
+            return float("nan")
+        return float("inf") if has_pos_inf else float("-inf")
+    try:
+        return math.fsum(vals)
+    except OverflowError:
+        exact = sum((Fraction(x) for x in vals), Fraction(0))
+        return _fraction_to_float(exact)
 
-    P = P.tocsr()
-    PT = P.T.tocsr()
-    n = P.shape[0]
-    p_rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(P.indptr))
-    pt_rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(PT.indptr))
-    row_max_abs = np.zeros(n, dtype=float)
-    row_nonfinite = np.zeros(n, dtype=bool)
-    p_abs = np.abs(P.data)
-    p_fin = np.isfinite(p_abs)
-    np.maximum.at(row_max_abs, p_rows[p_fin], p_abs[p_fin])
-    row_nonfinite[p_rows[~p_fin]] = True
 
-    pt_abs = np.abs(PT.data)
-    pt_fin = np.isfinite(pt_abs)
-    np.maximum.at(row_max_abs, pt_rows[pt_fin], pt_abs[pt_fin])
-    row_nonfinite[pt_rows[~pt_fin]] = True
+def _safe_mul(a, b):
+    if (a == 0 and not _is_nan(b)) or (b == 0 and not _is_nan(a)):
+        return 0.0
+    return a * b
 
-    need_shift = (~row_nonfinite) & (
-        (row_max_abs > 1e150) | ((row_max_abs > 0.0) & (row_max_abs < 1e-150))
-    )
-    if np.any(need_shift):
-        _, exps = np.frexp(row_max_abs[need_shift])
-        row_shift = np.zeros(n, dtype=exps.dtype)
-        row_shift[need_shift] = -exps
-        P.data = np.ldexp(P.data, row_shift[p_rows])
-        PT.data = np.ldexp(PT.data, row_shift[pt_rows])
 
-    return (P + PT).tocsr()
+def _is_fast_float_weight(w):
+    tw = type(w)
+    if tw is int:
+        return w >= 0 and w.bit_length() <= 53
+    if tw is float:
+        return math.isfinite(w) and (w == 0.0 or 1e-150 <= w <= 1e150)
+    if isinstance(w, float):
+        fw = float(w)
+        return math.isfinite(fw) and (fw == 0.0 or 1e-150 <= fw <= 1e150)
+    if isinstance(w, bool):
+        return False
+    dtype = getattr(w, "dtype", None)
+    if dtype is not None and getattr(w, "ndim", None) == 0:
+        kind = getattr(dtype, "kind", None)
+        if kind == "f":
+            if dtype.itemsize > 8:
+                return False
+            fw = float(w)
+            return math.isfinite(fw) and (fw == 0.0 or 1e-150 <= fw <= 1e150)
+        if kind in ("i", "u"):
+            iw = int(w)
+            return iw >= 0 and iw.bit_length() <= 53
+    return False
+
+
+def _sum_raw_weights_exact(ws):
+    """Sum unwrapped edge weights without premature float overflow or scale loss."""
+    if not ws:
+        return 0
+    has_pos_inf = False
+    has_neg_inf = False
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    has_huge_dec = False
+    for x in ws:
+        tx = type(x)
+        if tx is float:
+            if math.isnan(x):
+                return float("nan")
+            if math.isinf(x):
+                if x > 0:
+                    has_pos_inf = True
+                else:
+                    has_neg_inf = True
+            has_float = True
+        elif tx is int:
+            if abs(x) > _MAX_EXACT_FLOAT_INT:
+                has_large_int = True
+        elif isinstance(x, Decimal):
+            has_decimal = True
+            if x != 0 and abs(x.adjusted()) > _MAX_EXACT_DEC_EXP:
+                has_huge_dec = True
+        elif isinstance(x, Fraction):
+            has_fraction = True
+        else:
+            has_float = True
+
+    if has_pos_inf or has_neg_inf:
+        if has_pos_inf and has_neg_inf:
+            return float("nan")
+        return float("inf") if has_pos_inf else float("-inf")
+
+    if not has_decimal and not has_fraction and not has_large_int:
+        try:
+            return math.fsum(ws)
+        except OverflowError:
+            exact = sum((Fraction(x) for x in ws), Fraction(0))
+            return _fraction_to_float(exact)
+
+    if has_decimal and not has_float and not has_fraction:
+        with decimal.localcontext(_decimal_context_for_values(ws)):
+            acc = Decimal(0)
+            for x in ws:
+                acc += _to_decimal_value(x)
+            return acc
+
+    if not has_float and not has_decimal:
+        if has_fraction:
+            return sum(ws, Fraction(0))
+        return sum(ws)
+
+    if has_huge_dec:
+        with decimal.localcontext(_decimal_context_for_values(ws)):
+            acc = Decimal(0)
+            for x in ws:
+                acc += _to_decimal_value(x)
+            return _decimal_to_float(acc) if has_float else acc
+
+    exact = sum((Fraction(x) for x in ws), Fraction(0))
+    return _fraction_to_float(exact) if has_float else exact
+
+
+def _row_normalized_weights(G, u, nbrs, weight, *, need_sum=True, need_max=False):
+    """Compute exact per-row normalized mutual weights ``(p_map, m_map, nan_sum, nan_max)``."""
+    edge_lists = {}
+    has_inf = False
+    all_float_or_small_int = True
+    has_huge_dec = False
+    for w in nbrs:
+        ws = _raw_edge_weights(G, u, w, weight) + _raw_edge_weights(G, w, u, weight)
+        edge_lists[w] = ws
+        for x in ws:
+            tx = type(x)
+            if tx is float:
+                if math.isnan(x):
+                    nan_map = dict.fromkeys(nbrs, float("nan"))
+                    return (
+                        nan_map if need_sum else None,
+                        dict(nan_map) if need_max else None,
+                        True,
+                        True,
+                    )
+                if math.isinf(x):
+                    has_inf = True
+            elif tx is int:
+                if abs(x) > _MAX_EXACT_FLOAT_INT:
+                    all_float_or_small_int = False
+            elif isinstance(x, Decimal):
+                all_float_or_small_int = False
+                if x != 0 and abs(x.adjusted()) > _MAX_EXACT_DEC_EXP:
+                    has_huge_dec = True
+            else:
+                all_float_or_small_int = False
+
+    if has_inf:
+        pos_inf_nbrs = set()
+        neg_inf_nbrs = set()
+        fin_lists = {}
+        for w, ws in edge_lists.items():
+            w_pos = any(type(x) is float and x == math.inf for x in ws)
+            w_neg = any(type(x) is float and x == -math.inf for x in ws)
+            if w_pos and w_neg:
+                nan_map = dict.fromkeys(nbrs, float("nan"))
+                return (
+                    nan_map if need_sum else None,
+                    dict(nan_map) if need_max else None,
+                    True,
+                    True,
+                )
+            if w_pos:
+                pos_inf_nbrs.add(w)
+            elif w_neg:
+                neg_inf_nbrs.add(w)
+            else:
+                fin_lists[w] = ws
+
+        inf_nbrs = pos_inf_nbrs | neg_inf_nbrs
+        p_map = None
+        nan_sum = False
+        if need_sum:
+            if pos_inf_nbrs and neg_inf_nbrs:
+                nan_sum = True
+                p_map = dict.fromkeys(nbrs, float("nan"))
+            else:
+                p_map = {w: (float("nan") if w in inf_nbrs else 0.0) for w in nbrs}
+
+        m_map = None
+        if need_max:
+            if pos_inf_nbrs:
+                m_map = {w: (float("nan") if w in inf_nbrs else 0.0) for w in nbrs}
+            elif not fin_lists:
+                m_map = dict.fromkeys(nbrs, float("nan"))
+            else:
+                _, fin_m, _, _ = _row_normalized_weights(
+                    G, u, list(fin_lists), weight, need_sum=False, need_max=True
+                )
+                # Compute sign of finite max without overflow
+                if has_huge_dec:
+                    all_fin_vals = [x for ws in fin_lists.values() for x in ws]
+                    with decimal.localcontext(
+                        _decimal_context_for_values(all_fin_vals)
+                    ):
+                        fin_max = max(
+                            sum((_to_decimal_value(x) for x in ws), Decimal(0))
+                            for ws in fin_lists.values()
+                        )
+                else:
+                    fin_max = max(
+                        sum((Fraction(x) for x in ws), Fraction(0))
+                        for ws in fin_lists.values()
+                    )
+                if fin_max == 0:
+                    m_map = dict.fromkeys(nbrs, 0.0)
+                else:
+                    neg_inf_ratio = float("-inf") if fin_max > 0 else float("inf")
+                    m_map = {
+                        w: (neg_inf_ratio if w in neg_inf_nbrs else fin_m[w])
+                        for w in nbrs
+                    }
+
+        return p_map, m_map, nan_sum, False
+
+    if all_float_or_small_int:
+        try:
+            mw_f = {w: math.fsum(ws) for w, ws in edge_lists.items()}
+            row_sum_f = (
+                math.fsum(x for ws in edge_lists.values() for x in ws)
+                if need_sum
+                else 0.0
+            )
+            row_max_f = max(mw_f.values()) if need_max else 0.0
+        except OverflowError:
+            pass
+        else:
+            p_map = None
+            if need_sum:
+                if row_sum_f == 0.0:
+                    p_map = dict.fromkeys(nbrs, 0.0)
+                else:
+                    p_map = {w: mw_f[w] / row_sum_f for w in nbrs}
+            m_map = None
+            if need_max:
+                if row_max_f == 0.0:
+                    m_map = dict.fromkeys(nbrs, 0.0)
+                else:
+                    m_map = {w: mw_f[w] / row_max_f for w in nbrs}
+            return p_map, m_map, False, False
+
+    if has_huge_dec:
+        all_vals = [x for ws in edge_lists.values() for x in ws]
+        with decimal.localcontext(_decimal_context_for_values(all_vals)):
+            dec_zero = Decimal(0)
+            mw_d = {
+                w: sum((_to_decimal_value(x) for x in ws), dec_zero)
+                for w, ws in edge_lists.items()
+            }
+            p_map = None
+            if need_sum:
+                row_sum_d = sum(mw_d.values(), dec_zero)
+                if row_sum_d == 0:
+                    p_map = dict.fromkeys(nbrs, 0.0)
+                else:
+                    p_map = {w: _decimal_to_float(mw_d[w] / row_sum_d) for w in nbrs}
+            m_map = None
+            if need_max:
+                row_max_d = max(mw_d.values())
+                if row_max_d == 0:
+                    m_map = dict.fromkeys(nbrs, 0.0)
+                else:
+                    m_map = {w: _decimal_to_float(mw_d[w] / row_max_d) for w in nbrs}
+            return p_map, m_map, False, False
+
+    frac_zero = Fraction(0)
+    mw_q = {
+        w: sum((Fraction(x) for x in ws), frac_zero) for w, ws in edge_lists.items()
+    }
+    p_map = None
+    if need_sum:
+        row_sum_q = sum(mw_q.values(), frac_zero)
+        if row_sum_q == 0:
+            p_map = dict.fromkeys(nbrs, 0.0)
+        else:
+            p_map = {w: _fraction_to_float(mw_q[w] / row_sum_q) for w in nbrs}
+    m_map = None
+    if need_max:
+        row_max_q = max(mw_q.values())
+        if row_max_q == 0:
+            m_map = dict.fromkeys(nbrs, 0.0)
+        else:
+            m_map = {w: _fraction_to_float(mw_q[w] / row_max_q) for w in nbrs}
+    return p_map, m_map, False, False
+
+
+def _normalized_mutual_weight_matrices(G, weight, A, *, need_max=False):
+    """Build row-normalized mutual weight CSR matrices aligned to adjacency ``A``."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    n = A.shape[0]
+    indptr = A.indptr
+    indices = A.indices
+    rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(indptr))
+
+    use_fast_scipy = weight is None
+    if not use_fast_scipy:
+        use_fast_scipy = all(
+            _is_fast_float_weight(w) for _, _, w in G.edges(data=weight, default=1)
+        )
+
+    if use_fast_scipy:
+        P = nx.adjacency_matrix(G, weight=weight, dtype=float)
+        M = (P + P.T).tocsr()
+        mutual_weights, rows = _align_to_adjacency(M, A)
+        with np.errstate(invalid="ignore", over="ignore"):
+            row_sums = np.asarray(mutual_weights.sum(axis=1), dtype=float).ravel()
+        M1 = _normalize_csr_rows(mutual_weights, row_sums)
+        nan_sum = np.isnan(row_sums)
+        M2 = None
+        nan_max = None
+        if need_max:
+            row_max = _structural_row_max(mutual_weights, rows, indptr)
+            M2 = _normalize_csr_rows(mutual_weights, row_max)
+            nan_max = np.isnan(row_max)
+            M2.eliminate_zeros()
+        M1.eliminate_zeros()
+        return M1, M2, nan_sum, nan_max, rows
+
+    nodes_list = list(G)
+    data1 = np.empty(A.nnz, dtype=float)
+    data2 = np.empty(A.nnz, dtype=float) if need_max else None
+    nan_sum = np.zeros(n, dtype=bool)
+    nan_max = np.zeros(n, dtype=bool) if need_max else None
+
+    for iu, u in enumerate(nodes_list):
+        start = int(indptr[iu])
+        stop = int(indptr[iu + 1])
+        if start == stop:
+            continue
+        nbr_nodes = [nodes_list[int(j)] for j in indices[start:stop]]
+        p_map, m_map, u_nan_sum, u_nan_max = _row_normalized_weights(
+            G, u, nbr_nodes, weight, need_sum=True, need_max=need_max
+        )
+        nan_sum[iu] = u_nan_sum
+        for offset, w in enumerate(nbr_nodes):
+            data1[start + offset] = p_map[w]
+        if need_max:
+            nan_max[iu] = u_nan_max
+            for offset, w in enumerate(nbr_nodes):
+                data2[start + offset] = m_map[w]
+
+    M1 = sp.csr_array((data1, indices.copy(), indptr.copy()), shape=A.shape)
+    M1.eliminate_zeros()
+    M2 = None
+    if need_max:
+        M2 = sp.csr_array((data2, indices.copy(), indptr.copy()), shape=A.shape)
+        M2.eliminate_zeros()
+    return M1, M2, nan_sum, nan_max, rows
 
 
 def _structural_adjacency(G):
@@ -160,6 +560,26 @@ def _isolated_mask(M):
     return ~has_off_diag
 
 
+def _triangle_nan_mask(A, M, *, transpose=False):
+    """Return a boolean node mask where a structural triangle touches a NaN entry in ``M``."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    n = A.shape[0]
+    is_nan = np.isnan(M.data)
+    m_rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(M.indptr))
+    nan_mat = sp.csr_array(
+        (
+            np.ones(int(np.count_nonzero(is_nan)), dtype=np.intp),
+            (m_rows[is_nan], M.indices[is_nan]),
+        ),
+        shape=A.shape,
+    )
+    A_int = A.astype(np.intp)
+    right = nan_mat.T if transpose else nan_mat
+    return np.asarray(((A_int @ right).multiply(A_int)).sum(axis=1)).ravel() > 0
+
+
 @nx._dispatchable(edge_attrs="weight")
 def mutual_weight(G, u, v, weight=None):
     """Returns the sum of the weights of the edge from `u` to `v` and
@@ -172,29 +592,16 @@ def mutual_weight(G, u, v, weight=None):
     Pre-conditions: `u` and `v` must both be in `G`.
 
     """
-    if G.is_multigraph():
-        if weight is None:
+    if weight is None:
+        if G.is_multigraph():
             a_uv = len(G[u][v]) if v in G[u] else 0
             a_vu = len(G[v][u]) if u in G[v] else 0
         else:
-            a_uv = (
-                sum(float(d.get(weight, 1)) for d in G[u][v].values())
-                if v in G[u]
-                else 0.0
-            )
-            a_vu = (
-                sum(float(d.get(weight, 1)) for d in G[v][u].values())
-                if u in G[v]
-                else 0.0
-            )
-    else:
-        if weight is None:
             a_uv = 1 if v in G[u] else 0
             a_vu = 1 if u in G[v] else 0
-        else:
-            a_uv = float(G[u][v].get(weight, 1)) if v in G[u] else 0.0
-            a_vu = float(G[v][u].get(weight, 1)) if u in G[v] else 0.0
-    return a_uv + a_vu
+        return a_uv + a_vu
+    ws = _raw_edge_weights(G, u, v, weight) + _raw_edge_weights(G, v, u, weight)
+    return _sum_raw_weights_exact(ws)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -219,34 +626,24 @@ def normalized_mutual_weight(G, u, v, norm=sum, weight=None):
         return 0
     if weight is None or norm not in (sum, max):
         scale = norm(mutual_weight(G, u, w, weight) for w in nbrs)
+        if _is_nan(scale):
+            return float("nan")
         return 0 if scale == 0 else mutual_weight(G, u, v, weight) / scale
 
-    max_abs = 0.0
-    edge_lists = {}
-    for w in nbrs:
-        ws = _edge_weights(G, u, w, weight) + _edge_weights(G, w, u, weight)
-        edge_lists[w] = ws
-        for val in ws:
-            av = abs(val)
-            if math.isnan(av) or av > max_abs:
-                max_abs = av
+    if norm is sum:
+        p_map, _, nan_sum, _ = _row_normalized_weights(
+            G, u, nbrs, weight, need_sum=True, need_max=False
+        )
+        if nan_sum:
+            return float("nan")
+        return p_map.get(v, 0.0)
 
-    if max_abs == 0.0:
-        return 0
-    if math.isfinite(max_abs) and (max_abs > 1e150 or max_abs < 1e-150):
-        shift = -math.frexp(max_abs)[1]
-        mw = {
-            w: sum(math.ldexp(val, shift) for val in ws) for w, ws in edge_lists.items()
-        }
-    else:
-        mw = {w: sum(ws) for w, ws in edge_lists.items()}
-
-    if any(math.isnan(x) for x in mw.values()):
+    _, m_map, _, nan_max = _row_normalized_weights(
+        G, u, nbrs, weight, need_sum=False, need_max=True
+    )
+    if nan_max:
         return float("nan")
-    scale = norm(mw.values())
-    if scale == 0:
-        return 0
-    return mw.get(v, 0.0) / scale
+    return m_map.get(v, 0.0)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -340,8 +737,11 @@ def effective_size(G, nodes=None, weight=None):
 
     def redundancy(G, u, v, weight=None):
         nmw = normalized_mutual_weight
-        r = sum(
-            nmw(G, u, w, weight=weight) * nmw(G, v, w, norm=max, weight=weight)
+        r = _fsum_or_inf(
+            _safe_mul(
+                nmw(G, u, w, weight=weight),
+                nmw(G, v, w, norm=max, weight=weight),
+            )
             for w in set(nx.all_neighbors(G, u))
         )
         return 1 - r
@@ -366,30 +766,32 @@ def effective_size(G, nodes=None, weight=None):
         # algorithms based on sparse matrices can be much faster
         A = _structural_adjacency(G)
 
-        # Calculate per-row scaled mutual weights aligned to structural neighbors
-        mutual_weights, rows = _align_to_adjacency(_scaled_mutual_weights(G, weight), A)
-
-        # Mutual_weights1 = Normalize mutual weights by row sums
-        with np.errstate(invalid="ignore", over="ignore"):
-            row_sums = np.asarray(mutual_weights.sum(axis=1), dtype=float).ravel()
-        mutual_weights1 = _normalize_csr_rows(mutual_weights, row_sums)
-
-        # Mutual_weights2 = Normalize mutual weights by structural row max
-        row_max = _structural_row_max(mutual_weights, rows, A.indptr)
-        mutual_weights2 = _normalize_csr_rows(mutual_weights, row_max)
+        mutual_weights1, mutual_weights2, nan_sum, nan_max, rows = (
+            _normalized_mutual_weight_matrices(G, weight, A, need_max=True)
+        )
 
         # Calculate effective sizes strictly over structural neighbors
         n = A.shape[0]
         effective_size = np.zeros(n, dtype=float)
         if A.nnz:
-            prod = (mutual_weights1 @ mutual_weights2.T).tocsr()
-            r = 1.0 - np.asarray(prod[rows, A.indices], dtype=float).ravel()
             with np.errstate(invalid="ignore", over="ignore"):
+                prod = (mutual_weights1 @ mutual_weights2.T).tocsr()
+                r = 1.0 - np.asarray(prod[rows, A.indices], dtype=float).ravel()
                 np.add.at(effective_size, rows, r)
 
-            m1_has_nan = np.zeros(n, dtype=bool)
-            m1_has_nan[rows[np.isnan(mutual_weights1.data)]] = True
-            nbr_has_nan_max = (A @ np.isnan(row_max).astype(np.intp)) > 0
+            m1_has_nan = nan_sum.copy()
+            if mutual_weights1.nnz:
+                m1_nan = np.isnan(mutual_weights1.data)
+                if np.any(m1_nan):
+                    m1_rows = np.repeat(
+                        np.arange(n, dtype=np.intp), np.diff(mutual_weights1.indptr)
+                    )
+                    m1_has_nan[m1_rows[m1_nan]] = True
+            nbr_has_nan_max = (A @ nan_max.astype(np.intp)) > 0
+            if mutual_weights2.nnz and np.any(np.isnan(mutual_weights2.data)):
+                nbr_has_nan_max |= _triangle_nan_mask(
+                    A, mutual_weights2, transpose=True
+                )
             effective_size[m1_has_nan | nbr_has_nan_max] = float("nan")
 
         # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
@@ -412,7 +814,9 @@ def effective_size(G, nodes=None, weight=None):
                 if len(nbrs) == 1 and v in nbrs:
                     effective_size[v] = float("nan")
                 else:
-                    effective_size[v] = sum(redundancy(G, v, u, weight) for u in nbrs)
+                    effective_size[v] = _fsum_or_inf(
+                        redundancy(G, v, u, weight) for u in nbrs
+                    )
                 continue
             E = nx.ego_graph(G, v, center=False, undirected=True)
             effective_size[v] = len(E) - (2 * E.size()) / len(E)
@@ -424,7 +828,7 @@ def effective_size(G, nodes=None, weight=None):
             if all(u == v for u in nbrs):
                 effective_size[v] = float("nan")
                 continue
-            effective_size[v] = sum(redundancy(G, v, u, weight) for u in nbrs)
+            effective_size[v] = _fsum_or_inf(redundancy(G, v, u, weight) for u in nbrs)
     return effective_size
 
 
@@ -496,24 +900,30 @@ def constraint(G, nodes=None, weight=None):
         # algorithms based on sparse matrices can be much faster
         A = _structural_adjacency(G)
 
-        # Calculate per-row scaled mutual weights and normalize by row sums
-        mutual_weights, rows = _align_to_adjacency(_scaled_mutual_weights(G, weight), A)
-        with np.errstate(invalid="ignore", over="ignore"):
-            row_sums = np.asarray(mutual_weights.sum(axis=1), dtype=float).ravel()
-        mutual_weights = _normalize_csr_rows(mutual_weights, row_sums)
+        mutual_weights, _, nan_sum, _, rows = _normalized_mutual_weight_matrices(
+            G, weight, A, need_max=False
+        )
 
         # Calculate local constraints and constraints strictly over structural neighbors
         n = A.shape[0]
         constraints = np.zeros(n, dtype=float)
         if A.nnz:
-            total = (mutual_weights + mutual_weights @ mutual_weights).tocsr()
             with np.errstate(invalid="ignore", over="ignore"):
+                total = (mutual_weights + mutual_weights @ mutual_weights).tocsr()
                 lc = np.asarray(total[rows, A.indices], dtype=float).ravel() ** 2
                 np.add.at(constraints, rows, lc)
 
-            nan_sum = np.isnan(row_sums)
+            m1_has_nan = nan_sum.copy()
+            if mutual_weights.nnz:
+                m1_nan = np.isnan(mutual_weights.data)
+                if np.any(m1_nan):
+                    m1_rows = np.repeat(
+                        np.arange(n, dtype=np.intp), np.diff(mutual_weights.indptr)
+                    )
+                    m1_has_nan[m1_rows[m1_nan]] = True
+                    m1_has_nan |= _triangle_nan_mask(A, mutual_weights, transpose=False)
             nbr_has_nan_sum = (A @ nan_sum.astype(np.intp)) > 0
-            constraints[nan_sum | nbr_has_nan_sum] = float("nan")
+            constraints[m1_has_nan | nbr_has_nan_sum] = float("nan")
 
         # Special treatment: isolated nodes (ignoring selfloops) marked with "nan"
         constraints[_isolated_mask(A)] = float("nan")
@@ -530,7 +940,7 @@ def constraint(G, nodes=None, weight=None):
         if not nbrs:
             constraint[v] = float("nan")
             continue
-        constraint[v] = sum(local_constraint(G, v, n, weight) for n in nbrs)
+        constraint[v] = _fsum_or_inf(local_constraint(G, v, n, weight) for n in nbrs)
     return constraint
 
 
@@ -587,8 +997,8 @@ def local_constraint(G, u, v, weight=None):
     """
     nmw = normalized_mutual_weight
     direct = nmw(G, u, v, weight=weight)
-    indirect = sum(
-        nmw(G, u, w, weight=weight) * nmw(G, w, v, weight=weight)
+    indirect = _fsum_or_inf(
+        _safe_mul(nmw(G, u, w, weight=weight), nmw(G, w, v, weight=weight))
         for w in set(nx.all_neighbors(G, u))
     )
     total = direct + indirect
