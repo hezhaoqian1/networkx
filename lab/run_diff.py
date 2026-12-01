@@ -41,6 +41,10 @@ from lab.suite_hardened_algo_combo import (
     check_hardened_algo_combo,
     generate_hardened_algo_combo_cases,
 )
+from lab.suite_hardened_flow_match_cycles import (
+    check_hardened_flow_match_cycles,
+    generate_hardened_flow_match_cycles_cases,
+)
 from lab.suite_hardened_matrix_iso import (
     check_hardened_matrix_iso,
     generate_hardened_matrix_iso_cases,
@@ -69,6 +73,10 @@ SUITES: dict[str, tuple[CaseGenerator, CaseChecker]] = {
     "hardened_algo_combo": (
         generate_hardened_algo_combo_cases,
         check_hardened_algo_combo,
+    ),
+    "hardened_flow_match_cycles": (
+        generate_hardened_flow_match_cycles_cases,
+        check_hardened_flow_match_cycles,
     ),
 }
 
