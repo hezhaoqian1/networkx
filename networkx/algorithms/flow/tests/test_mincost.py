@@ -1,4 +1,5 @@
 import bz2
+import decimal
 import importlib.resources
 import pickle
 from decimal import Decimal
@@ -810,6 +811,75 @@ class TestMinCostFlow:
         for solver in (nx.network_simplex, nx.capacity_scaling):
             with pytest.raises(nx.NetworkXError):
                 solver(G)
+
+    def test_network_simplex_large_capacity_precision_and_overflow(self):
+        # Large integer capacities must not inflate dummy arc weights/potentials
+        # and cause float64 or Decimal precision loss in reduced_cost().
+        G_flt = nx.DiGraph()
+        G_flt.add_node("s", demand=-2)
+        G_flt.add_node("t", demand=2)
+        G_flt.add_edge("s", "a", capacity=1 << 62, weight=0.25)
+        G_flt.add_edge("a", "t", capacity=1 << 62, weight=0.0)
+        G_flt.add_edge("s", "t", capacity=1 << 62, weight=0.5)
+        cost_flt, flow_flt = nx.network_simplex(G_flt)
+        assert cost_flt == 0.5
+        assert flow_flt == {"s": {"a": 2, "t": 0}, "a": {"t": 2}, "t": {}}
+
+        G_dec = nx.DiGraph()
+        G_dec.add_node("s", demand=-2)
+        G_dec.add_node("t", demand=2)
+        G_dec.add_edge("s", "a", capacity=10**30, weight=Decimal("0.25"))
+        G_dec.add_edge("a", "t", capacity=10**30, weight=Decimal("0"))
+        G_dec.add_edge("s", "t", capacity=10**30, weight=Decimal("0.5"))
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            cost_dec, flow_dec = nx.network_simplex(G_dec)
+        assert cost_dec == Decimal("0.50")
+        assert flow_dec == {"s": {"a": 2, "t": 0}, "a": {"t": 2}, "t": {}}
+
+        # Huge integer capacity with float weight and small demand must not
+        # raise OverflowError when converting faux_inf to float in potentials.
+        G_huge = nx.DiGraph()
+        G_huge.add_node("s", demand=-1)
+        G_huge.add_node("t", demand=1)
+        G_huge.add_edge("s", "a", capacity=10**400, weight=0.25)
+        G_huge.add_edge("a", "t", capacity=10**400, weight=0.25)
+        G_huge.add_edge("s", "t", capacity=10**400, weight=1.0)
+        cost_huge, flow_huge = nx.network_simplex(G_huge)
+        assert cost_huge == 0.5
+        assert flow_huge == {"s": {"a": 1, "t": 0}, "a": {"t": 1}, "t": {}}
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("solver", [nx.network_simplex, nx.capacity_scaling])
+    def test_mincost_decimal_under_float_operation_trap(self, graph_cls, solver):
+        G = graph_cls()
+        G.add_node("s", demand=Decimal(-2))
+        G.add_node("t", demand=Decimal(2))
+        G.add_edge("s", "a", capacity=Decimal(5), weight=Decimal("0.25"))
+        G.add_edge("a", "t", weight=Decimal("0.25"))
+        G.add_edge("s", "t", capacity=Decimal(5), weight=Decimal("1.0"))
+        G.add_edge("s", "s", capacity=Decimal(2), weight=Decimal("-0.5"))
+
+        G_zero = graph_cls()
+        G_zero.add_node("s", demand=Decimal(0))
+        G_zero.add_node("t", demand=Decimal(0))
+        G_zero.add_edge("s", "t", capacity=Decimal(0), weight=Decimal("0.25"))
+
+        G_unbounded = graph_cls()
+        G_unbounded.add_edge("a", "b", weight=Decimal("-1"))
+        G_unbounded.add_edge("b", "a", weight=Decimal("-1"))
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            cost, flow = solver(G)
+            assert cost == Decimal("0.00")
+            assert nx.cost_of_flow(G, flow) == cost
+
+            cost_z, _ = solver(G_zero)
+            assert cost_z == 0
+
+            with pytest.raises(nx.NetworkXUnbounded):
+                solver(G_unbounded)
 
 
 class TestCapacityScalingHardening:

@@ -1082,6 +1082,9 @@ def _exact_fraction(val):
         return Fraction(int(val))
     if isinstance(val, (Fraction, Decimal, float)):
         return Fraction(val)
+    as_ratio = getattr(val, "as_integer_ratio", None)
+    if callable(as_ratio):
+        return Fraction(*as_ratio())
     return Fraction(float(val))
 
 
@@ -3470,3 +3473,1496 @@ def test_augmenting_flow_huge_fraction_subclass_and_decimal_cutoff(flow_func, kw
             ]
             == 0
         )
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_numpy_longdouble_huge_capacity_no_warning(flow_func, kwargs, graph_cls):
+    np = pytest.importorskip("numpy")
+
+    cap = np.longdouble(1e308)
+    G_one = graph_cls([("s", "t", {"capacity": cap})])
+    G_two = graph_cls([("s", "a", {"capacity": cap}), ("a", "t", {"capacity": cap})])
+    G_par = graph_cls(
+        [
+            ("s", "a", {"capacity": cap}),
+            ("a", "t", {"capacity": cap}),
+            ("s", "b", {"capacity": cap}),
+            ("b", "t", {"capacity": cap}),
+        ]
+    )
+    G_inf = graph_cls(
+        [
+            ("s", "a", {"capacity": np.longdouble(5e307)}),
+            ("s", "b", {"capacity": float("inf")}),
+            ("b", "a", {"capacity": float("inf")}),
+            ("a", "t", {"capacity": np.longdouble(1.0)}),
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R_one = flow_func(G_one, "s", "t", **kwargs)
+        R_two = flow_func(G_two, "s", "t", **kwargs)
+        R_par = flow_func(G_par, "s", "t", **kwargs)
+        R_inf = flow_func(G_inf, "s", "t", **kwargs)
+
+    assert _exact_fraction(R_one.graph["flow_value"]) == Fraction(1e308)
+    assert isinstance(R_one.graph["inf"], (Integral, Fraction)) or math.isfinite(
+        R_one.graph["inf"]
+    )
+    assert _exact_fraction(R_two.graph["flow_value"]) == Fraction(1e308)
+    assert _exact_fraction(R_par.graph["flow_value"]) == Fraction(1e308) * 2
+    assert _exact_fraction(R_inf.graph["flow_value"]) == Fraction(1)
+    for R in (R_one, R_two, R_par, R_inf):
+        for u, v, d in R.edges(data=True):
+            assert d["flow"] <= d["capacity"]
+            assert R[v][u]["flow"] == -d["flow"]
+
+
+def test_preflow_push_global_relabel_freq_numpy_narrow_and_decimal():
+    from networkx.algorithms.flow.utils import GlobalRelabelThreshold
+
+    np = pytest.importorskip("numpy")
+
+    G = nx.complete_graph(40, create_using=nx.DiGraph)
+    nx.set_edge_attributes(G, 1, "capacity")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for freq in (
+            np.float16(0.01),
+            np.array(0.01, dtype=np.float16),
+            np.array([0.01], dtype=np.float16),
+            np.uint8(1),
+        ):
+            grt = GlobalRelabelThreshold(len(G), G.size(), freq)
+            assert math.isfinite(grt._threshold)
+            expected = (len(G) + G.size()) / float(np.asarray(freq).item())
+            assert grt._threshold == pytest.approx(expected, rel=1e-12, abs=0)
+            R = preflow_push(G, 0, 39, global_relabel_freq=freq)
+            assert R.graph["flow_value"] == 39
+
+        for bad_freq in (
+            np.float16("nan"),
+            np.array([float("nan")], dtype=np.float16),
+            np.float16(-1.0),
+            np.array([-1.0], dtype=np.float16),
+        ):
+            with pytest.raises(nx.NetworkXError, match="nonnegative"):
+                preflow_push(G, 0, 39, global_relabel_freq=bad_freq)
+
+    G_dec = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Decimal("2.5")}),
+            ("a", "t", {"capacity": Decimal("2.5")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        grt_dec = GlobalRelabelThreshold(10, 20, Decimal("0.01"))
+        assert grt_dec._threshold == Decimal("3000")
+        R_dec = preflow_push(G_dec, "s", "t", global_relabel_freq=Decimal("0.01"))
+        assert R_dec.graph["flow_value"] == Decimal("2.5")
+        R_dec_zero = preflow_push(G_dec, "s", "t", global_relabel_freq=Decimal("0"))
+        assert R_dec_zero.graph["flow_value"] == Decimal("2.5")
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_augmenting_flow_numpy_1elem_float16_array_cutoff(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G_large = nx.DiGraph(
+        [("s", "a", {"capacity": 70000}), ("a", "t", {"capacity": 70000})]
+    )
+    G_staged = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": 1}),
+            ("s", "a", {"capacity": 1}),
+            ("a", "t", {"capacity": 1}),
+            ("s", "b", {"capacity": 1}),
+            ("b", "c", {"capacity": 1}),
+            ("c", "t", {"capacity": 1}),
+            ("s", "d", {"capacity": 1}),
+            ("d", "e", {"capacity": 1}),
+            ("e", "f", {"capacity": 1}),
+            ("f", "t", {"capacity": 1}),
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for cutoff in (
+            np.array([1.5], dtype=np.float16),
+            np.array([[1.5]], dtype=np.float16),
+            np.array([float("inf")], dtype=np.float16),
+        ):
+            R = flow_func(G_large, "s", "t", cutoff=cutoff, **kwargs)
+            assert R.graph["flow_value"] == 70000
+
+        for cutoff in (
+            np.array([1.5], dtype=np.float16),
+            np.array([[1.5]], dtype=np.float16),
+        ):
+            R_staged = flow_func(G_staged, "s", "t", cutoff=cutoff, **kwargs)
+            assert R_staged.graph["flow_value"] == 2
+
+        for zero_cutoff in (
+            np.array([0.0], dtype=np.float16),
+            np.array([-1.5], dtype=np.float16),
+            np.array([float("nan")], dtype=np.float16),
+            np.array([float("-inf")], dtype=np.float16),
+        ):
+            R_zero = flow_func(G_large, "s", "t", cutoff=zero_cutoff, **kwargs)
+            assert R_zero.graph["flow_value"] == 0
+            if flow_func is boykov_kolmogorov:
+                assert R_zero.graph["trees"] == ({"s": None}, {"t": None})
+            for _, _, d in R_zero.edges(data=True):
+                assert d["flow"] == 0
+
+
+def test_edge_connectivity_numpy_1elem_float16_array_cutoff():
+    np = pytest.importorskip("numpy")
+
+    G = nx.MultiGraph()
+    G.add_edges_from([(0, 1)] * 70000)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert (
+            nx.edge_connectivity(G, 0, 1, cutoff=np.array([1.5], dtype=np.float16))
+            == 70000
+        )
+        assert nx.edge_connectivity(G, cutoff=np.array([1.5], dtype=np.float16)) == 2
+        assert (
+            nx.edge_connectivity(
+                G, 0, 1, cutoff=np.array([float("nan")], dtype=np.float16)
+            )
+            == 0
+        )
+
+
+class _WideFloat16Dtype:
+    kind = "f"
+    itemsize = 16
+
+
+class _WideFloat16Base:
+    """Realistic 16-byte extended-precision float stub mimicking Linux np.longdouble."""
+
+    dtype = _WideFloat16Dtype()
+    ndim = 0
+    _maxexp = 16384
+    _max_finite_dec = +Decimal(((1 << 64) - 1) << (16384 - 64))
+    _max_finite: "_WideFloat16Base"
+
+    def __init__(self, value):
+        if isinstance(value, _WideFloat16Base):
+            self._val = value._val
+        elif isinstance(value, Decimal):
+            self._val = value
+        elif isinstance(value, float):
+            self._val = Decimal.from_float(value)
+        elif isinstance(value, int):
+            if abs(value) > self._max_finite_dec:
+                warnings.warn(
+                    "overflow encountered in conversion from python long",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._val = Decimal("Infinity") if value > 0 else Decimal("-Infinity")
+            else:
+                self._val = Decimal(value)
+        elif isinstance(value, str):
+            val = Decimal(value)
+            if val.is_finite() and val.copy_abs() > self._max_finite_dec:
+                warnings.warn(
+                    "overflow encountered in scalar conversion",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._val = Decimal("Infinity") if val > 0 else Decimal("-Infinity")
+            else:
+                self._val = val
+        else:
+            raise TypeError(f"unsupported initializer type: {type(value).__name__}")
+
+    @classmethod
+    def _wrap(cls, val, op_name):
+        if val.is_finite() and val.copy_abs() > cls._max_finite_dec:
+            warnings.warn(
+                f"overflow encountered in {op_name}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return cls(Decimal("Infinity") if val > 0 else Decimal("-Infinity"))
+        return cls(val)
+
+    @classmethod
+    def _coerce(cls, other):
+        if isinstance(other, _WideFloat16Base):
+            return other._val
+        if type(other) is int:
+            if abs(other) > cls._max_finite_dec:
+                warnings.warn(
+                    "overflow encountered in conversion from python long",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                return Decimal("Infinity") if other > 0 else Decimal("-Infinity")
+            return Decimal(other)
+        if type(other) is float:
+            return Decimal.from_float(other)
+        return None
+
+    def __float__(self):
+        return float(self._val)
+
+    def __int__(self):
+        return int(self._val)
+
+    def __bool__(self):
+        return bool(self._val)
+
+    def __repr__(self):
+        return f"{type(self).__name__}({str(self._val)!r})"
+
+    def __neg__(self):
+        return type(self)(self._val.copy_negate())
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        return type(self)(self._val.copy_abs())
+
+    def __add__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented if ov is None else self._wrap(self._val + ov, "scalar add")
+        )
+
+    def __radd__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented if ov is None else self._wrap(ov + self._val, "scalar add")
+        )
+
+    def __sub__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(self._val - ov, "scalar subtract")
+        )
+
+    def __rsub__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(ov - self._val, "scalar subtract")
+        )
+
+    def __mul__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(self._val * ov, "scalar multiply")
+        )
+
+    def __rmul__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(ov * self._val, "scalar multiply")
+        )
+
+    def __truediv__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(self._val / ov, "scalar divide")
+        )
+
+    def __rtruediv__(self, other):
+        ov = self._coerce(other)
+        return (
+            NotImplemented
+            if ov is None
+            else self._wrap(ov / self._val, "scalar divide")
+        )
+
+    def __pow__(self, other):
+        if type(other) is int:
+            try:
+                val = self._val**other
+            except decimal.Overflow:
+                warnings.warn(
+                    "overflow encountered in scalar power",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return type(self)(Decimal("Infinity"))
+            return self._wrap(val, "scalar power")
+        return NotImplemented
+
+    def __eq__(self, other):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        if self._val.is_nan() or ov.is_nan():
+            return False
+        return bool(self._val == ov)
+
+    def __lt__(self, other):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        if self._val.is_nan() or ov.is_nan():
+            return False
+        return bool(self._val < ov)
+
+    def __le__(self, other):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        if self._val.is_nan() or ov.is_nan():
+            return False
+        return bool(self._val <= ov)
+
+    def __gt__(self, other):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        if self._val.is_nan() or ov.is_nan():
+            return False
+        return bool(self._val > ov)
+
+    def __ge__(self, other):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        if self._val.is_nan() or ov.is_nan():
+            return False
+        return bool(self._val >= ov)
+
+
+class _WideFloat16(_WideFloat16Base):
+    """Wide float stub with as_integer_ratio()."""
+
+    def as_integer_ratio(self):
+        return self._val.as_integer_ratio()
+
+
+_WideFloat16._max_finite = _WideFloat16(_WideFloat16._max_finite_dec)
+
+
+class _WideFloat16NoRatio(_WideFloat16Base):
+    """Wide float stub without as_integer_ratio()."""
+
+
+_WideFloat16NoRatio._max_finite = _WideFloat16NoRatio(_WideFloat16._max_finite_dec)
+
+
+class _LinuxLongDouble80Base:
+    """Bit-accurate 64-bit binary extended-precision simulator of Linux x86-64 np.longdouble."""
+
+    dtype = _WideFloat16Dtype()
+    ndim = 0
+    _maxexp = 16384
+    _max_finite_int = ((1 << 64) - 1) << (16384 - 64)
+    _max_finite: "_LinuxLongDouble80Base"
+
+    @classmethod
+    def _round_fraction(cls, frac, op_name="scalar op"):
+        p = frac.numerator
+        if p == 0:
+            return Fraction(0)
+        sign = -1 if p < 0 else 1
+        p = abs(p)
+        q = frac.denominator
+        bit_diff = p.bit_length() - q.bit_length()
+        e = bit_diff - 64
+        if e >= 0:
+            den = q << e
+            m, rem = divmod(p, den)
+        else:
+            m, rem = divmod(p << (-e), q)
+            den = q
+        if m >= (1 << 64):
+            e += 1
+            if e >= 0:
+                den = q << e
+                m, rem = divmod(p, den)
+            else:
+                m, rem = divmod(p << (-e), q)
+                den = q
+        elif m < (1 << 63):
+            e -= 1
+            if e >= 0:
+                den = q << e
+                m, rem = divmod(p, den)
+            else:
+                m, rem = divmod(p << (-e), q)
+                den = q
+        twice_rem = rem << 1
+        if twice_rem > den or (twice_rem == den and (m & 1)):
+            m += 1
+            if m == (1 << 64):
+                m >>= 1
+                e += 1
+        if e + 64 > cls._maxexp:
+            warnings.warn(
+                f"overflow encountered in {op_name}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return float("inf") if sign > 0 else float("-inf")
+        if e < -16445:
+            return Fraction(0)
+        if e >= 0:
+            return Fraction(sign * (m << e))
+        return Fraction(sign * m, 1 << (-e))
+
+    def __init__(self, value, *, _raw=False):
+        if _raw:
+            self._val = value
+            return
+        if isinstance(value, _LinuxLongDouble80Base):
+            self._val = value._val
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                self._val = value
+            else:
+                self._val = Fraction(value)
+        elif isinstance(value, int):
+            if abs(value) > self._max_finite_int:
+                warnings.warn(
+                    "overflow encountered in conversion from python long",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._val = float("inf") if value > 0 else float("-inf")
+            else:
+                self._val = self._round_fraction(
+                    Fraction(value), "conversion from python long"
+                )
+        elif isinstance(value, str):
+            d = Decimal(value)
+            if not d.is_finite():
+                self._val = float(d)
+            else:
+                self._val = self._round_fraction(Fraction(d), "scalar conversion")
+        else:
+            raise TypeError(f"unsupported initializer type: {type(value).__name__}")
+
+    @classmethod
+    def _coerce(cls, other):
+        if isinstance(other, _LinuxLongDouble80Base):
+            return other._val
+        if type(other) is int:
+            if abs(other) > cls._max_finite_int:
+                warnings.warn(
+                    "overflow encountered in conversion from python long",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                return float("inf") if other > 0 else float("-inf")
+            return cls._round_fraction(Fraction(other), "conversion from python long")
+        if type(other) is float:
+            return other if not math.isfinite(other) else Fraction(other)
+        return None
+
+    def _is_special(self):
+        return isinstance(self._val, float)
+
+    def __float__(self):
+        if self._is_special():
+            return self._val
+        try:
+            return float(self._val)
+        except OverflowError:
+            return float("inf") if self._val > 0 else float("-inf")
+
+    def __int__(self):
+        return int(self._val)
+
+    def __bool__(self):
+        return bool(self._val)
+
+    def __repr__(self):
+        return f"{type(self).__name__}({self._val!r})"
+
+    def __neg__(self):
+        return type(self)(-self._val, _raw=True)
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        return type(self)(abs(self._val), _raw=True)
+
+    def _binop(self, other, op, op_name, *, reverse=False):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        lhs, rhs = (ov, self._val) if reverse else (self._val, ov)
+        if isinstance(lhs, float) or isinstance(rhs, float):
+            fl = lhs if isinstance(lhs, float) else (1.0 if lhs >= 0 else -1.0)
+            fr = rhs if isinstance(rhs, float) else (1.0 if rhs >= 0 else -1.0)
+            return type(self)(op(fl, fr), _raw=True)
+        return type(self)(self._round_fraction(op(lhs, rhs), op_name), _raw=True)
+
+    def __add__(self, other):
+        return self._binop(other, lambda a, b: a + b, "scalar add")
+
+    def __radd__(self, other):
+        return self._binop(other, lambda a, b: a + b, "scalar add", reverse=True)
+
+    def __sub__(self, other):
+        return self._binop(other, lambda a, b: a - b, "scalar subtract")
+
+    def __rsub__(self, other):
+        return self._binop(other, lambda a, b: a - b, "scalar subtract", reverse=True)
+
+    def __mul__(self, other):
+        return self._binop(other, lambda a, b: a * b, "scalar multiply")
+
+    def __rmul__(self, other):
+        return self._binop(other, lambda a, b: a * b, "scalar multiply", reverse=True)
+
+    def __truediv__(self, other):
+        return self._binop(other, lambda a, b: a / b, "scalar divide")
+
+    def __rtruediv__(self, other):
+        return self._binop(other, lambda a, b: a / b, "scalar divide", reverse=True)
+
+    def __pow__(self, other):
+        if type(other) is int:
+            if self._is_special():
+                return type(self)(self._val**other, _raw=True)
+            if self._val == 2:
+                if other >= self._maxexp:
+                    warnings.warn(
+                        "overflow encountered in scalar power",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    return type(self)(float("inf"), _raw=True)
+                val = Fraction(1 << other) if other >= 0 else Fraction(1, 1 << (-other))
+                return type(self)(val, _raw=True)
+            return type(self)(
+                self._round_fraction(self._val**other, "scalar power"), _raw=True
+            )
+        return NotImplemented
+
+    def _cmp(self, other, op):
+        ov = self._coerce(other)
+        if ov is None:
+            return NotImplemented
+        return bool(op(self._val, ov))
+
+    def __eq__(self, other):
+        return self._cmp(other, lambda a, b: a == b)
+
+    def __lt__(self, other):
+        return self._cmp(other, lambda a, b: a < b)
+
+    def __le__(self, other):
+        return self._cmp(other, lambda a, b: a <= b)
+
+    def __gt__(self, other):
+        return self._cmp(other, lambda a, b: a > b)
+
+    def __ge__(self, other):
+        return self._cmp(other, lambda a, b: a >= b)
+
+
+class _LinuxLongDouble80(_LinuxLongDouble80Base):
+    """64-bit binary extended-precision simulator with as_integer_ratio()."""
+
+    def as_integer_ratio(self):
+        if self._is_special():
+            raise OverflowError("cannot convert non-finite float to integer ratio")
+        return self._val.as_integer_ratio()
+
+
+_LinuxLongDouble80._max_finite = _LinuxLongDouble80(
+    Fraction(_LinuxLongDouble80._max_finite_int), _raw=True
+)
+
+
+class _LinuxLongDouble80NoExact(_LinuxLongDouble80Base):
+    """64-bit binary wide float without as_integer_ratio() or __int__()."""
+
+    def __int__(self):
+        raise TypeError("int() disabled to exercise 159-bit fallback")
+
+
+_LinuxLongDouble80NoExact._max_finite = _LinuxLongDouble80NoExact(
+    Fraction(_LinuxLongDouble80._max_finite_int), _raw=True
+)
+
+
+def test_add_finite_cap_wide_float_fraction_combinations():
+    from networkx.algorithms.flow.utils import _add_finite_cap
+
+    class _SubFraction(Fraction):
+        pass
+
+    wide_1e400 = _WideFloat16("1e400")
+    assert not math.isfinite(float(wide_1e400))
+
+    big_frac = Fraction(2 * int(1e308))
+    sub_frac = _SubFraction(2 * int(1e308))
+    huge_frac = Fraction(10**400)
+    neg_huge = Fraction(-5 * 10**399)
+
+    for lhs, rhs in (
+        (big_frac, wide_1e400),
+        (wide_1e400, big_frac),
+        (sub_frac, wide_1e400),
+        (wide_1e400, sub_frac),
+        (Fraction(0), wide_1e400),
+        (wide_1e400, Fraction(0)),
+        (Fraction(1, 3), wide_1e400),
+        (wide_1e400, Fraction(1, 3)),
+        (-big_frac, wide_1e400),
+        (wide_1e400, -big_frac),
+        (Fraction(-1, 3), wide_1e400),
+        (wide_1e400, Fraction(-1, 3)),
+    ):
+        res = _add_finite_cap(lhs, rhs)
+        assert isinstance(res, _WideFloat16)
+        assert res != float("inf")
+        assert res > _WideFloat16("9e399")
+        assert res < _WideFloat16("1.1e400")
+
+    res_double = _add_finite_cap(huge_frac, wide_1e400)
+    assert isinstance(res_double, _WideFloat16)
+    assert _WideFloat16("1.99e400") < res_double < _WideFloat16("2.01e400")
+    assert _add_finite_cap(wide_1e400, huge_frac) == res_double
+
+    res_half = _add_finite_cap(neg_huge, wide_1e400)
+    assert isinstance(res_half, _WideFloat16)
+    assert _WideFloat16("4.99e399") < res_half < _WideFloat16("5.01e399")
+    assert _add_finite_cap(wide_1e400, neg_huge) == res_half
+
+    try:
+        import numpy as np
+    except ImportError:
+        return
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _add_finite_cap(Fraction(1, 3), np.longdouble(1.0)) == pytest.approx(
+            4 / 3
+        )
+        assert _add_finite_cap(np.longdouble(1.0), Fraction(1, 3)) == pytest.approx(
+            4 / 3
+        )
+        assert _add_finite_cap(big_frac, np.longdouble(1e308)) == Fraction(
+            3 * int(1e308)
+        )
+        if np.finfo(np.longdouble).maxexp > 1024:
+            ld_1e400 = np.longdouble("1e400")
+            for frac in (
+                big_frac,
+                sub_frac,
+                Fraction(0),
+                Fraction(1, 3),
+                -big_frac,
+                Fraction(-1, 3),
+            ):
+                r1 = _add_finite_cap(frac, ld_1e400)
+                r2 = _add_finite_cap(ld_1e400, frac)
+                assert isinstance(r1, np.longdouble)
+                assert isinstance(r2, np.longdouble)
+                assert np.isfinite(r1) and np.isfinite(r2)
+                assert r1 == r2
+            r_huge = _add_finite_cap(Fraction(10**10000), ld_1e400)
+            assert isinstance(r_huge, Fraction)
+            assert r_huge > Fraction(10**10000)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_wide_longdouble_mixed_and_order_independent(flow_func, kwargs, graph_cls):
+    from networkx.algorithms.flow.utils import _eq_residual
+
+    def _assert_residual_invariants(R):
+        assert R.graph["inf"] != float("inf")
+        for u, v, d in R.edges(data=True):
+            assert d["flow"] != float("inf")
+            assert d["flow"] != float("-inf")
+            assert _lt_residual(d["flow"], d["capacity"]) or _eq_residual(
+                d["flow"], d["capacity"]
+            )
+            assert _eq_residual(R[v][u]["flow"], -d["flow"])
+
+    w_1e308 = _WideFloat16(1e308)
+    w_1e400 = _WideFloat16("1e400")
+
+    G_order1 = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e308}),
+            ("a", "b", {"capacity": w_1e308}),
+            ("b", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_order2 = graph_cls(
+        [
+            ("b", "t", {"capacity": w_1e400}),
+            ("a", "b", {"capacity": w_1e308}),
+            ("s", "a", {"capacity": w_1e308}),
+        ]
+    )
+    G_float64_wide = graph_cls(
+        [
+            ("s", "a", {"capacity": 1e308}),
+            ("a", "b", {"capacity": 1e308}),
+            ("b", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_frac_wide = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(1, 3)}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_wide_frac = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e400}),
+            ("a", "t", {"capacity": Fraction(1, 3)}),
+        ]
+    )
+    G_parallel_frac_wide = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(1, 3)}),
+            ("s", "b", {"capacity": w_1e400}),
+            ("b", "a", {"capacity": w_1e400}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_huge_frac_wide = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(10**401)}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+
+    R_o1 = flow_func(G_order1, "s", "t", **kwargs)
+    R_o2 = flow_func(G_order2, "s", "t", **kwargs)
+    R_fw = flow_func(G_float64_wide, "s", "t", **kwargs)
+    R_qf = flow_func(G_frac_wide, "s", "t", **kwargs)
+    R_fq = flow_func(G_wide_frac, "s", "t", **kwargs)
+    R_par = flow_func(G_parallel_frac_wide, "s", "t", **kwargs)
+    R_hq = flow_func(G_huge_frac_wide, "s", "t", **kwargs)
+
+    assert _exact_fraction(R_o1.graph["flow_value"]) == Fraction(1e308)
+    assert _exact_fraction(R_o2.graph["flow_value"]) == Fraction(1e308)
+    assert _exact_fraction(R_fw.graph["flow_value"]) == Fraction(1e308)
+    assert _exact_fraction(R_qf.graph["flow_value"]) == Fraction(1, 3)
+    assert _exact_fraction(R_fq.graph["flow_value"]) == Fraction(1, 3)
+    assert _exact_fraction(R_par.graph["flow_value"]) == _exact_fraction(w_1e400)
+    assert _exact_fraction(R_hq.graph["flow_value"]) == _exact_fraction(w_1e400)
+
+    for R in (R_o1, R_o2, R_fw, R_qf, R_fq, R_par, R_hq):
+        _assert_residual_invariants(R)
+
+    try:
+        import numpy as np
+    except ImportError:
+        return
+
+    if np.finfo(np.longdouble).maxexp > 1024:
+        ld_1e308 = np.longdouble(1e308)
+        ld_1e400 = np.longdouble("1e400")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            R_ld1 = flow_func(
+                graph_cls(
+                    [
+                        ("s", "a", {"capacity": ld_1e308}),
+                        ("a", "b", {"capacity": ld_1e308}),
+                        ("b", "t", {"capacity": ld_1e400}),
+                    ]
+                ),
+                "s",
+                "t",
+                **kwargs,
+            )
+            R_ld2 = flow_func(
+                graph_cls(
+                    [
+                        ("b", "t", {"capacity": ld_1e400}),
+                        ("a", "b", {"capacity": ld_1e308}),
+                        ("s", "a", {"capacity": ld_1e308}),
+                    ]
+                ),
+                "s",
+                "t",
+                **kwargs,
+            )
+            R_ld_f = flow_func(
+                graph_cls(
+                    [
+                        ("s", "a", {"capacity": 1e308}),
+                        ("a", "b", {"capacity": 1e308}),
+                        ("b", "t", {"capacity": ld_1e400}),
+                    ]
+                ),
+                "s",
+                "t",
+                **kwargs,
+            )
+            R_ld_q = flow_func(
+                graph_cls(
+                    [
+                        ("s", "a", {"capacity": Fraction(1, 3)}),
+                        ("a", "t", {"capacity": ld_1e400}),
+                    ]
+                ),
+                "s",
+                "t",
+                **kwargs,
+            )
+            R_ld_qr = flow_func(
+                graph_cls(
+                    [
+                        ("s", "a", {"capacity": ld_1e400}),
+                        ("a", "t", {"capacity": Fraction(1, 3)}),
+                    ]
+                ),
+                "s",
+                "t",
+                **kwargs,
+            )
+        assert _exact_fraction(R_ld1.graph["flow_value"]) == Fraction(1e308)
+        assert _exact_fraction(R_ld2.graph["flow_value"]) == Fraction(1e308)
+        assert _exact_fraction(R_ld_f.graph["flow_value"]) == Fraction(1e308)
+        assert _exact_fraction(R_ld_q.graph["flow_value"]) == Fraction(1, 3)
+        assert _exact_fraction(R_ld_qr.graph["flow_value"]) == Fraction(1, 3)
+        for R in (R_ld1, R_ld2, R_ld_f, R_ld_q, R_ld_qr):
+            _assert_residual_invariants(R)
+
+
+def _wide_exact_fraction(val):
+    """Exact Fraction for test verification, supporting wide stubs without ratio/int."""
+    if isinstance(val, _WideFloat16Base):
+        return Fraction(val._val)
+    if isinstance(val, _LinuxLongDouble80Base):
+        return val._val
+    return _exact_fraction(val)
+
+
+def _assert_exact_flow_solution(
+    G, R, s, t, expected_flow, *, expected_cut=None, flow_func=None, kwargs=None
+):
+    from networkx.algorithms.flow.utils import _eq_residual
+
+    assert R.graph["inf"] != float("inf")
+    assert R.graph["inf"] != float("-inf")
+    assert _wide_exact_fraction(R.graph["flow_value"]) == expected_flow
+
+    for u, v, d in R.edges(data=True):
+        assert d["flow"] != float("inf")
+        assert d["flow"] != float("-inf")
+        assert _lt_residual(d["flow"], d["capacity"]) or _eq_residual(
+            d["flow"], d["capacity"]
+        )
+        assert _eq_residual(R[v][u]["flow"], -d["flow"])
+        assert _wide_exact_fraction(d["flow"]) <= _wide_exact_fraction(d["capacity"])
+        assert _wide_exact_fraction(R[v][u]["flow"]) == -_wide_exact_fraction(d["flow"])
+
+    # Exact flow conservation at every node (inflow == outflow for intermediate nodes,
+    # net outflow at s == net inflow at t == expected_flow) unless value_only=True.
+    if not (kwargs and kwargs.get("value_only")):
+        for node in R:
+            net_out = sum(
+                _wide_exact_fraction(d["flow"])
+                for _, _, d in R.out_edges(node, data=True)
+            )
+            if node == s:
+                assert net_out == expected_flow
+            elif node == t:
+                assert net_out == -expected_flow
+            else:
+                assert net_out == 0
+
+    if (
+        expected_cut is not None
+        and flow_func is not None
+        and not (kwargs and kwargs.get("value_only"))
+    ):
+        cut_val, partition = nx.minimum_cut(G, s, t, flow_func=flow_func)
+        assert _wide_exact_fraction(cut_val) == expected_flow
+        assert partition == expected_cut
+
+
+@pytest.mark.parametrize(
+    "wide_cls",
+    [
+        pytest.param(_WideFloat16, id="wide_decimal_ratio"),
+        pytest.param(_WideFloat16NoRatio, id="wide_decimal_noratio"),
+        pytest.param(_LinuxLongDouble80, id="linux_ld80"),
+    ],
+)
+def test_wide_float_precision_and_overflow_helpers(wide_cls):
+    from networkx.algorithms.flow.utils import (
+        _add_finite_cap,
+        _add_sub_residual,
+        _eq_residual,
+        _fraction_as_float_like,
+        _min_residual,
+    )
+
+    w_1e400 = wide_cls("1e400")
+    w_exact = _wide_exact_fraction(w_1e400)
+    fmax = wide_cls._max_finite
+    fmax_exact = _wide_exact_fraction(fmax)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Defect 1: no 53-bit truncation in comparisons and _fraction_as_float_like.
+        assert _eq_residual(w_exact, w_1e400)
+        assert _eq_residual(w_1e400, w_exact)
+        assert not _lt_residual(w_1e400, w_exact)
+        assert not _lt_residual(w_exact, w_1e400)
+
+        larger = Fraction(10**400 + 10**382)
+        assert _lt_residual(w_1e400, larger)
+        assert not _lt_residual(larger, w_1e400)
+        assert _wide_exact_fraction(_min_residual(larger, w_1e400)) == w_exact
+        assert _wide_exact_fraction(_min_residual(w_1e400, larger)) == w_exact
+
+        # Verify exact reproducer offset 10**400 + 10**380 (larger than _WideFloat16("1e400"),
+        # smaller than 64-bit binary ld80("1e400") which rounds up by ~2.82e380).
+        near = Fraction(10**400 + 10**380)
+        if w_exact < near:
+            assert _lt_residual(w_1e400, near)
+            assert _wide_exact_fraction(_min_residual(near, w_1e400)) == w_exact
+        else:
+            assert _lt_residual(near, w_1e400)
+            assert _wide_exact_fraction(_min_residual(near, w_1e400)) == near
+
+        # Consistency: a < b <=> (b - a) > 0 for 64-bit binary wide float vs exact 10**400.
+        frac_10_400 = Fraction(10**400)
+        if w_exact < frac_10_400:
+            assert _lt_residual(w_1e400, frac_10_400)
+            assert _add_sub_residual(frac_10_400, w_1e400, subtract=True) > 0
+        elif frac_10_400 < w_exact:
+            assert _lt_residual(frac_10_400, w_1e400)
+            assert _add_sub_residual(w_1e400, frac_10_400, subtract=True) > 0
+        else:
+            assert _eq_residual(frac_10_400, w_1e400)
+            assert _add_sub_residual(w_1e400, frac_10_400, subtract=True) == 0
+
+        # Exact 1-unit separation when as_integer_ratio() is available.
+        if callable(getattr(w_1e400, "as_integer_ratio", None)):
+            assert _lt_residual(w_1e400, w_exact + 1)
+            assert _add_sub_residual(w_exact + 1, w_1e400, subtract=True) == 1
+
+        # 3-chunk 159-bit _fraction_as_float_like accuracy & boundary overflow guard.
+        conv_exact = _fraction_as_float_like(w_exact, w_1e400)
+        if issubclass(wide_cls, _LinuxLongDouble80Base):
+            assert conv_exact == w_1e400
+        else:
+            # Decimal-backed wide float rounds 2**k in base 10 by at most 1 ULP (~1e-27),
+            # over 10 orders of magnitude more accurate than 53-bit float64 truncation.
+            assert abs(_wide_exact_fraction(conv_exact) - w_exact) <= w_exact // (
+                10**27
+            )
+        assert _fraction_as_float_like(fmax_exact, w_1e400) == fmax
+        assert _fraction_as_float_like(fmax_exact + 1, w_1e400) == float("inf")
+        assert _fraction_as_float_like(Fraction((1 << 16384) - 1), w_1e400) == float(
+            "inf"
+        )
+        assert _fraction_as_float_like(Fraction(-(1 << 16384)), w_1e400) == float(
+            "-inf"
+        )
+        conv_third = _fraction_as_float_like(Fraction(1, 3), w_1e400)
+        assert abs(_wide_exact_fraction(conv_third) - Fraction(1, 3)) < Fraction(
+            1, 1 << 62
+        )
+
+        # Defect 2: huge int / Fraction (> maxexp) with wide float without RuntimeWarning.
+        huge_int = 10**10000
+        huge_frac = Fraction(huge_int)
+        for huge in (huge_int, huge_frac):
+            assert _lt_residual(w_1e400, huge)
+            assert not _lt_residual(huge, w_1e400)
+            assert not _eq_residual(w_1e400, huge)
+            assert _min_residual(w_1e400, huge) == w_1e400
+            assert _min_residual(huge, w_1e400) == w_1e400
+            s1 = _add_finite_cap(huge, w_1e400)
+            s2 = _add_finite_cap(w_1e400, huge)
+            assert _wide_exact_fraction(s1) == Fraction(huge_int) + w_exact
+            assert _wide_exact_fraction(s2) == Fraction(huge_int) + w_exact
+            d1 = _add_sub_residual(huge, w_1e400, subtract=True)
+            assert _wide_exact_fraction(d1) == Fraction(huge_int) - w_exact
+
+        # Defect 3: near-max (~1e4932) scalar overflow guarded without RuntimeWarning.
+        w_huge = wide_cls("1e4932")
+        w_huge_exact = _wide_exact_fraction(w_huge)
+        s_ovf = _add_finite_cap(w_huge, w_huge)
+        assert _wide_exact_fraction(s_ovf) == 2 * w_huge_exact
+        r_ovf = _add_sub_residual(w_huge, w_huge)
+        assert _wide_exact_fraction(r_ovf) == 2 * w_huge_exact
+        r_sub_ovf = _add_sub_residual(w_huge, -w_huge, subtract=True)
+        assert _wide_exact_fraction(r_sub_ovf) == 2 * w_huge_exact
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+@pytest.mark.parametrize(
+    "wide_cls",
+    [
+        pytest.param(_WideFloat16, id="wide_decimal_ratio"),
+        pytest.param(_WideFloat16NoRatio, id="wide_decimal_noratio"),
+        pytest.param(_LinuxLongDouble80, id="linux_ld80"),
+    ],
+)
+def test_flow_wide_float_defects_all_solvers(flow_func, kwargs, graph_cls, wide_cls):
+    w_1e400 = wide_cls("1e400")
+    w_1e400_exact = _wide_exact_fraction(w_1e400)
+    w_1e4932 = wide_cls("1e4932")
+    w_1e4932_exact = _wide_exact_fraction(w_1e4932)
+    w_5e4931 = wide_cls("5e4931")
+    w_fmax = wide_cls._max_finite
+    w_fmax_exact = _wide_exact_fraction(w_fmax)
+
+    # Defect 1 reproducer 1: differs above 53-bit precision (10**380 and 10**382 << 3.084e383).
+    cap_d1_a_exact = Fraction(10**400 + 10**380)
+    G_d1_a = graph_cls(
+        [
+            ("s", "a", {"capacity": cap_d1_a_exact}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_d1_a_wide = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(10**400 + 10**382)}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    # Defect 1 reproducer 2: parallel supply into bottleneck wide edge.
+    G_d1_b = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(10**400)}),
+            ("s", "b", {"capacity": Fraction(10**400)}),
+            ("b", "a", {"capacity": Fraction(10**400)}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+
+    # Defect 2 reproducers: huge Fraction(10**10000) and int(10**10000) + wide float.
+    G_d2_frac = graph_cls(
+        [
+            ("s", "a", {"capacity": Fraction(10**10000)}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_d2_int = graph_cls(
+        [
+            ("s", "a", {"capacity": 10**10000}),
+            ("a", "t", {"capacity": w_1e400}),
+        ]
+    )
+    G_d2_int_rev = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e400}),
+            ("a", "t", {"capacity": 10**10000}),
+        ]
+    )
+
+    # Defect 3 reproducers: near-max (~1e4932) single, series, parallel, inf, reroute, fmax.
+    G_d3_one = graph_cls([("s", "t", {"capacity": w_1e4932})])
+    G_d3_two = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e4932}),
+            ("a", "t", {"capacity": w_1e4932}),
+        ]
+    )
+    G_d3_par = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e4932}),
+            ("a", "t", {"capacity": w_1e4932}),
+            ("s", "b", {"capacity": w_1e4932}),
+            ("b", "t", {"capacity": w_1e4932}),
+        ]
+    )
+    G_d3_inf = graph_cls(
+        [
+            ("s", "a", {"capacity": w_5e4931}),
+            ("s", "b", {"capacity": float("inf")}),
+            ("b", "a", {"capacity": float("inf")}),
+            ("a", "t", {"capacity": wide_cls(1.0)}),
+        ]
+    )
+    # Rerouting graph that pushes flow back across a saturated 1e4932 edge (cap - (-cap)).
+    G_d3_reroute = graph_cls(
+        [
+            ("s", "a", {"capacity": w_1e4932}),
+            ("a", "b", {"capacity": w_1e4932}),
+            ("b", "t", {"capacity": w_1e4932}),
+            ("s", "x", {"capacity": w_1e4932}),
+            ("x", "y", {"capacity": w_1e4932}),
+            ("y", "b", {"capacity": w_1e4932}),
+            ("a", "z", {"capacity": w_1e4932}),
+            ("z", "w", {"capacity": w_1e4932}),
+            ("w", "t", {"capacity": w_1e4932}),
+        ]
+    )
+    G_d3_fmax = graph_cls([("s", "t", {"capacity": w_fmax})])
+
+    d1_a_flow = min(cap_d1_a_exact, w_1e400_exact)
+    d1_a_cut = (
+        ({"s", "a"}, {"t"}) if w_1e400_exact < cap_d1_a_exact else ({"s"}, {"a", "t"})
+    )
+    cases = [
+        (G_d1_a, d1_a_flow, d1_a_cut),
+        (G_d1_a_wide, w_1e400_exact, ({"s", "a"}, {"t"})),
+        (G_d1_b, w_1e400_exact, ({"s", "a", "b"}, {"t"})),
+        (G_d2_frac, w_1e400_exact, ({"s", "a"}, {"t"})),
+        (G_d2_int, w_1e400_exact, ({"s", "a"}, {"t"})),
+        (G_d2_int_rev, w_1e400_exact, ({"s"}, {"a", "t"})),
+        (G_d3_one, w_1e4932_exact, ({"s"}, {"t"})),
+        (G_d3_two, w_1e4932_exact, None),
+        (G_d3_par, 2 * w_1e4932_exact, None),
+        (G_d3_inf, Fraction(1), ({"s", "a", "b"}, {"t"})),
+        (G_d3_reroute, 2 * w_1e4932_exact, None),
+        (G_d3_fmax, w_fmax_exact, ({"s"}, {"t"})),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for G, expected_flow, expected_cut in cases:
+            R = flow_func(G, "s", "t", **kwargs)
+            _assert_exact_flow_solution(
+                G,
+                R,
+                "s",
+                "t",
+                expected_flow,
+                expected_cut=expected_cut,
+                flow_func=flow_func,
+                kwargs=kwargs,
+            )
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_real_linux_longdouble_extended_range(flow_func, kwargs, graph_cls):
+    np = pytest.importorskip("numpy")
+    if np.finfo(np.longdouble).maxexp <= 1024:
+        pytest.skip("requires extended-range np.longdouble (maxexp > 1024)")
+
+    ld_1e400 = np.longdouble("1e400")
+    ld_1e400_exact = _exact_fraction(ld_1e400)
+    ld_1e4932 = np.longdouble("1e4932")
+    ld_1e4932_exact = _exact_fraction(ld_1e4932)
+    ld_5e4931 = np.longdouble("5e4931")
+
+    cap_d1_exact = Fraction(10**400 + 10**380)
+    d1_flow = min(cap_d1_exact, ld_1e400_exact)
+    d1_cut = (
+        ({"s", "a"}, {"t"}) if ld_1e400_exact < cap_d1_exact else ({"s"}, {"a", "t"})
+    )
+
+    cases = [
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": cap_d1_exact}),
+                    ("a", "t", {"capacity": ld_1e400}),
+                ]
+            ),
+            d1_flow,
+            d1_cut,
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": Fraction(10**400 + 10**382)}),
+                    ("a", "t", {"capacity": ld_1e400}),
+                ]
+            ),
+            ld_1e400_exact,
+            ({"s", "a"}, {"t"}),
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": Fraction(10**400)}),
+                    ("s", "b", {"capacity": Fraction(10**400)}),
+                    ("b", "a", {"capacity": Fraction(10**400)}),
+                    ("a", "t", {"capacity": ld_1e400}),
+                ]
+            ),
+            ld_1e400_exact,
+            ({"s", "a", "b"}, {"t"}),
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": Fraction(10**10000)}),
+                    ("a", "t", {"capacity": ld_1e400}),
+                ]
+            ),
+            ld_1e400_exact,
+            ({"s", "a"}, {"t"}),
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": 10**10000}),
+                    ("a", "t", {"capacity": ld_1e400}),
+                ]
+            ),
+            ld_1e400_exact,
+            ({"s", "a"}, {"t"}),
+        ),
+        (
+            graph_cls([("s", "t", {"capacity": ld_1e4932})]),
+            ld_1e4932_exact,
+            ({"s"}, {"t"}),
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": ld_1e4932}),
+                    ("a", "t", {"capacity": ld_1e4932}),
+                ]
+            ),
+            ld_1e4932_exact,
+            None,
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": ld_1e4932}),
+                    ("a", "t", {"capacity": ld_1e4932}),
+                    ("s", "b", {"capacity": ld_1e4932}),
+                    ("b", "t", {"capacity": ld_1e4932}),
+                ]
+            ),
+            2 * ld_1e4932_exact,
+            None,
+        ),
+        (
+            graph_cls(
+                [
+                    ("s", "a", {"capacity": ld_5e4931}),
+                    ("s", "b", {"capacity": float("inf")}),
+                    ("b", "a", {"capacity": float("inf")}),
+                    ("a", "t", {"capacity": np.longdouble(1.0)}),
+                ]
+            ),
+            Fraction(1),
+            ({"s", "a", "b"}, {"t"}),
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for G, expected_flow, expected_cut in cases:
+            R = flow_func(G, "s", "t", **kwargs)
+            _assert_exact_flow_solution(
+                G,
+                R,
+                "s",
+                "t",
+                expected_flow,
+                expected_cut=expected_cut,
+                flow_func=flow_func,
+                kwargs=kwargs,
+            )
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_wide_float_159bit_fallback_and_64bit_unit_precision(flow_func, kwargs):
+    # Exercises 3-chunk 159-bit _fraction_as_float_like fallback end-to-end when neither
+    # as_integer_ratio() nor __int__() is available on the wide binary float.
+    w_noexact = _LinuxLongDouble80NoExact("1e400")
+    w_noexact_val = _wide_exact_fraction(w_noexact)
+    G_fallback_a = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Fraction(10**400 + 10**382)}),
+            ("a", "t", {"capacity": w_noexact}),
+        ]
+    )
+    G_fallback_b = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": w_noexact_val}),
+            ("s", "b", {"capacity": w_noexact_val}),
+            ("b", "a", {"capacity": w_noexact_val}),
+            ("a", "t", {"capacity": w_noexact}),
+        ]
+    )
+    # Exercises 64-bit precision preservation inside float64 range (bits 54..64).
+    ld_unit = _LinuxLongDouble80(1.0) + _LinuxLongDouble80(2.0) ** (-63)
+    G_unit_64 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Fraction(1) + Fraction(1, 1 << 62)}),
+            ("a", "t", {"capacity": ld_unit}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for G, expected_flow, expected_cut in (
+            (G_fallback_a, w_noexact_val, ({"s", "a"}, {"t"})),
+            (G_fallback_b, w_noexact_val, ({"s", "a", "b"}, {"t"})),
+            (G_unit_64, _wide_exact_fraction(ld_unit), ({"s", "a"}, {"t"})),
+        ):
+            R = flow_func(G, "s", "t", **kwargs)
+            _assert_exact_flow_solution(
+                G,
+                R,
+                "s",
+                "t",
+                expected_flow,
+                expected_cut=expected_cut,
+                flow_func=flow_func,
+                kwargs=kwargs,
+            )
+
+
+def _floor_ld80(wide_cls, exact_frac):
+    """Return the largest 64-bit extended-precision value <= `exact_frac`."""
+    cand = wide_cls(wide_cls._round_fraction(exact_frac), _raw=True)
+    if cand._val > exact_frac:
+        p = cand._val.numerator
+        assert cand._val.denominator == 1
+        e = p.bit_length() - 64
+        ulp = 1 << (e - 1) if p == (1 << (p.bit_length() - 1)) else 1 << e
+        cand = wide_cls(Fraction(p - ulp), _raw=True)
+    assert cand._val <= exact_frac
+    return cand
+
+
+def _make_wide_inf_boundary_graph(graph_cls, cap, n_inf_edges):
+    G = graph_cls([("s", "t", {"capacity": cap})])
+    for i in range(n_inf_edges):
+        G.add_edge("s", f"b{i}", capacity=float("inf"))
+    return G
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize(
+    ("graph_cls", "n_inf_edges"),
+    [
+        pytest.param(nx.DiGraph, 3, id="digraph_ninf_3"),
+        pytest.param(nx.Graph, 24, id="graph_ninf_24"),
+    ],
+)
+def test_flow_wide_float_safe_bound_rounding_margin(
+    flow_func, kwargs, graph_cls, n_inf_edges
+):
+    # Regression test for 4-op upward-rounding overflow in build_residual_network's
+    # safe_bound = 2 * (finite_sum + edge_mult * n_inf_edges * (3 * finite_sum))
+    # when exact fs_q * mult <= fmax_exact.
+    fmax_int = _LinuxLongDouble80._max_finite_int
+    edge_mult = 1 if graph_cls is nx.DiGraph else 2
+    mult = 6 * edge_mult * n_inf_edges + 2
+    x = _floor_ld80(_LinuxLongDouble80, Fraction(fmax_int, mult))
+    assert x._val * mult <= fmax_int
+    assert x._val * (mult + 1) > fmax_int
+
+    G = _make_wide_inf_boundary_graph(graph_cls, x, n_inf_edges)
+    expected_cut = ({"s"} | {f"b{i}" for i in range(n_inf_edges)}, {"t"})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        R = flow_func(G, "s", "t", **kwargs)
+        assert type(R.graph["inf"]) is int
+        _assert_exact_flow_solution(
+            G,
+            R,
+            "s",
+            "t",
+            x._val,
+            expected_cut=expected_cut,
+            flow_func=flow_func,
+            kwargs=kwargs,
+        )
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_wide_float_safe_bound_elif_fallback_boundary(
+    monkeypatch, flow_func, kwargs
+):
+    # Exercises the `elif (fmax := _float_like_max(finite_sum)) is not None:` branch
+    # at upward-rounded `fmax / mult` (mult=14 -> fmax/14 rounds up, so `==` bypassed
+    # strict `>`), 4-op rounding boundaries (DiGraph n_inf=3, Graph n_inf=24), and
+    # the exact `>= fmax / (mult + 1)` promotion boundary.
+    fmax_ld = _LinuxLongDouble80._max_finite
+    fmax_int = _LinuxLongDouble80._max_finite_int
+    q_up_14 = fmax_ld / 14
+    assert q_up_14._val * 14 > fmax_int
+    q_eq_15 = fmax_ld / 15
+    x_dg3 = _floor_ld80(_LinuxLongDouble80, Fraction(fmax_int, 20))
+    x_g24 = _floor_ld80(_LinuxLongDouble80, Fraction(fmax_int, 290))
+
+    monkeypatch.setattr(
+        "networkx.algorithms.flow.utils._exact_wide_fraction", lambda _: None
+    )
+    cases = [
+        (nx.DiGraph, 2, q_up_14),
+        (nx.DiGraph, 2, q_eq_15),
+        (nx.DiGraph, 3, x_dg3),
+        (nx.Graph, 24, x_g24),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for graph_cls, n_inf_edges, cap in cases:
+            G = _make_wide_inf_boundary_graph(graph_cls, cap, n_inf_edges)
+            expected_cut = ({"s"} | {f"b{i}" for i in range(n_inf_edges)}, {"t"})
+            R = flow_func(G, "s", "t", **kwargs)
+            assert type(R.graph["inf"]) is int
+            _assert_exact_flow_solution(
+                G,
+                R,
+                "s",
+                "t",
+                cap._val,
+                expected_cut=expected_cut,
+                flow_func=flow_func,
+                kwargs=kwargs,
+            )
+
+
+def test_build_residual_network_noexact_elif_fallback_boundary():
+    # Directly exercises _LinuxLongDouble80NoExact (naturally _exact_wide_fraction -> None):
+    # - At upward-rounded fmax/14 (mult=14) and 4-op rounding boundaries (mult=20, 290),
+    #   must enter promotion path (TypeError from disabled __int__) with zero RuntimeWarning
+    #   overflow in safe_bound.
+    # - Safely below fmax / (mult + 1), must stay _LinuxLongDouble80NoExact with zero warnings.
+    fmax_noexact = _LinuxLongDouble80NoExact._max_finite
+    fmax_int = _LinuxLongDouble80NoExact._max_finite_int
+    q_up_14 = fmax_noexact / 14
+    assert q_up_14._val * 14 > fmax_int
+    x_dg3 = _floor_ld80(_LinuxLongDouble80NoExact, Fraction(fmax_int, 20))
+    x_g24 = _floor_ld80(_LinuxLongDouble80NoExact, Fraction(fmax_int, 290))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for graph_cls, n_inf_edges, cap in (
+            (nx.DiGraph, 2, q_up_14),
+            (nx.DiGraph, 3, x_dg3),
+            (nx.Graph, 24, x_g24),
+        ):
+            G = _make_wide_inf_boundary_graph(graph_cls, cap, n_inf_edges)
+            with pytest.raises(TypeError, match=r"int\(\) disabled"):
+                build_residual_network(G, "capacity")
+
+        safe_cap = fmax_noexact / 16
+        G_safe = _make_wide_inf_boundary_graph(nx.DiGraph, safe_cap, 2)
+        R_safe = build_residual_network(G_safe, "capacity")
+        assert isinstance(R_safe.graph["inf"], _LinuxLongDouble80NoExact)
+        assert R_safe.graph["inf"] == 3 * safe_cap

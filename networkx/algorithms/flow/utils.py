@@ -3,6 +3,7 @@ Utility classes and functions for network flow algorithms.
 """
 
 import math
+import sys
 from collections import deque
 from decimal import Decimal
 from fractions import Fraction
@@ -68,6 +69,7 @@ class GlobalRelabelThreshold:
     """
 
     def __init__(self, n, m, freq):
+        freq = _normalize_cutoff(freq)
         self._threshold = (n + m) / freq if freq else float("inf")
         self._work = 0
 
@@ -190,22 +192,28 @@ def build_residual_network(G, capacity):
                         single_narrow_type = t_cap
                     elif single_narrow_type is not t_cap:
                         single_narrow_type = None
-                    cap_f = float(cap)
-                    if cap_f >= _EXACT_FLOAT_INT_LIMIT:
+                    try:
+                        cap_f = float(cap)
+                    except OverflowError:
+                        cap_f = pos_inf
+                    if math.isfinite(cap_f):
+                        if cap_f >= _EXACT_FLOAT_INT_LIMIT:
+                            has_large_float = True
+                        narrow_sum = _add_finite_cap(narrow_sum, cap_f)
+                    else:
                         has_large_float = True
-                    narrow_sum += cap_f
+                        narrow_sum = _add_finite_cap(narrow_sum, cap)
                     if dtype.itemsize == 2:
-                        narrow_max_finite = (
-                            _FLOAT16_MAX
-                            if narrow_max_finite is None
-                            else min(narrow_max_finite, _FLOAT16_MAX)
-                        )
+                        max_finite = _FLOAT16_MAX
                     elif dtype.itemsize == 4:
-                        narrow_max_finite = (
-                            _FLOAT32_MAX
-                            if narrow_max_finite is None
-                            else min(narrow_max_finite, _FLOAT32_MAX)
-                        )
+                        max_finite = _FLOAT32_MAX
+                    else:
+                        max_finite = _FLOAT64_MAX
+                    narrow_max_finite = (
+                        max_finite
+                        if narrow_max_finite is None
+                        else min(narrow_max_finite, max_finite)
+                    )
                 else:
                     has_other_finite = True
                     if isinstance(cap, float):
@@ -236,14 +244,22 @@ def build_residual_network(G, capacity):
         not has_decimal
         and (max_int_cap > 0 or has_fraction)
         and (isinstance(finite_sum, float) or _is_non_builtin_float(finite_sum))
-        and _is_finite_number(finite_sum)
         and (
-            float(finite_sum) >= _EXACT_FLOAT_INT_LIMIT / 3
+            (
+                _is_finite_number(finite_sum)
+                and (
+                    float(finite_sum) >= _EXACT_FLOAT_INT_LIMIT / 3
+                    or (
+                        n_inf_edges
+                        and (3 * (1 if G.is_directed() else 2) * n_inf_edges + 1)
+                        * float(finite_sum)
+                        >= _EXACT_FLOAT_INT_LIMIT
+                    )
+                )
+            )
             or (
-                n_inf_edges
-                and (3 * (1 if G.is_directed() else 2) * n_inf_edges + 1)
-                * float(finite_sum)
-                >= _EXACT_FLOAT_INT_LIMIT
+                _is_wide_finite_float(finite_sum)
+                and _exact_wide_fraction(finite_sum) is not None
             )
         )
     ):
@@ -260,6 +276,17 @@ def build_residual_network(G, capacity):
     ):
         fs_q = _to_fraction(finite_sum)
         finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+    elif _is_non_builtin_float(finite_sum):
+        mult = 6 * (1 if G.is_directed() else 2) * n_inf_edges + 2 if n_inf_edges else 3
+        fmax_exact = _float_like_max_exact(finite_sum)
+        fs_q = _exact_wide_fraction(finite_sum)
+        if fs_q is not None and fmax_exact is not None:
+            if fs_q * (mult + 1) > fmax_exact:
+                finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+        elif (fmax := _float_like_max(finite_sum)) is not None:
+            if finite_sum >= fmax / (mult + 1):
+                fs_q = _to_fraction(finite_sum)
+                finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
     inf = 3 * finite_sum or 1
     promote_narrow_float = False
     safe_bound = inf
@@ -273,6 +300,7 @@ def build_residual_network(G, capacity):
                 max_int_cap > 0
                 or has_wide_float
                 or has_fraction
+                or not _is_finite_number(safe_bound)
                 or (narrow_max_finite is not None and safe_bound > narrow_max_finite)
             )
             if (
@@ -319,6 +347,12 @@ def build_residual_network(G, capacity):
                         cap_q = _to_fraction(cap)
                         cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
                         t_cap = type(cap)
+                elif (
+                    _is_wide_finite_float(cap)
+                    and (cap_q := _exact_wide_fraction(cap)) is not None
+                ):
+                    cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
+                    t_cap = type(cap)
             if unwrap_overflow_float and t_cap is not float and isinstance(cap, float):
                 cap = float(cap)
                 t_cap = float
@@ -335,9 +369,11 @@ def build_residual_network(G, capacity):
                         promote_narrow_float
                         and dtype.kind == "f"
                         and not isinstance(cap, float)
-                        and (has_fraction or getattr(dtype, "itemsize", 8) < 8)
+                        and getattr(dtype, "itemsize", 8) <= 8
                     ):
-                        cap = float(cap)
+                        cap_f = float(cap)
+                        if math.isfinite(cap_f):
+                            cap = cap_f
             normalized.append((u, v, cap))
         edge_list = normalized
     if G.is_directed():
@@ -474,35 +510,35 @@ def _is_narrow_float(val):
 
 def _exceeds_float_max(val, flt):
     """Return True if converting `val` to the float type of `flt` would overflow."""
-    dtype = getattr(flt, "dtype", None)
-    if dtype is not None and dtype.kind == "f":
-        if dtype.itemsize == 2:
-            max_val = _FLOAT16_MAX
-        elif dtype.itemsize == 4:
-            max_val = _FLOAT32_MAX
-        elif dtype.itemsize == 8:
-            max_val = _FLOAT64_MAX
-        else:
-            return False
-    elif type(flt) is float:
-        max_val = _FLOAT64_MAX
-    else:
+    max_val = _float_like_max_exact(flt)
+    if max_val is None:
         return False
+    dtype = getattr(flt, "dtype", None)
     t_val = type(val)
-    if t_val is int or t_val is Fraction:
+    if t_val is int or isinstance(val, Fraction):
         return abs(val) > max_val
     if isinstance(val, Integral):
         return abs(int(val)) > max_val
-    if t_val is float:
-        return abs(val) > float(max_val)
+    if t_val is float or isinstance(val, float):
+        val_f = float(val)
+        if not math.isfinite(val_f):
+            return True
+        if max_val >= _FLOAT64_MAX:
+            return False
+        return abs(val_f) > float(max_val)
     val_dtype = getattr(val, "dtype", None)
     if val_dtype is not None and val_dtype.kind == "f":
         if dtype is not None and val_dtype.itemsize <= dtype.itemsize:
             return False
-        if type(flt) is float and val_dtype.itemsize <= 8:
+        if isinstance(flt, float) and val_dtype.itemsize <= 8:
             return False
-        return abs(float(val)) > float(max_val)
-    return bool(abs(val) > max_val)
+        if max_val <= _FLOAT64_MAX:
+            try:
+                return abs(float(val)) > float(max_val)
+            except OverflowError:
+                return True
+        return _lt_residual(max_val, abs(val))
+    return _lt_residual(max_val, abs(val))
 
 
 def _is_finite_number(val):
@@ -522,6 +558,199 @@ def _is_finite_number(val):
         return False
 
 
+def _is_wide_finite_float(val):
+    """Return True if `val` is a finite non-builtin float outside float64 range."""
+    if not _is_non_builtin_float(val):
+        return False
+    if val in (_POS_INF, _NEG_INF) or val != val:
+        return False
+    try:
+        return not math.isfinite(float(val))
+    except OverflowError:
+        return True
+
+
+def _float_like_maxexp(template):
+    """Return the binary max exponent of non-builtin float `template`, or None."""
+    dtype = getattr(template, "dtype", None)
+    if dtype is None or getattr(dtype, "kind", None) != "f":
+        return None
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize == 2:
+        return 16
+    if itemsize == 4:
+        return 128
+    if itemsize == 8:
+        return 1024
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(template, np_mod.floating):
+        return int(np_mod.finfo(dtype).maxexp)
+    maxexp = getattr(type(template), "_maxexp", None)
+    return maxexp if isinstance(maxexp, int) else None
+
+
+def _float_like_max(template):
+    """Return the maximum finite scalar of non-builtin float `template`, or None."""
+    dtype = getattr(template, "dtype", None)
+    if dtype is None or getattr(dtype, "kind", None) != "f":
+        return None
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(template, np_mod.floating):
+        return np_mod.finfo(dtype).max
+    t = type(template)
+    max_finite = getattr(t, "_max_finite", None)
+    if max_finite is not None:
+        return max_finite if isinstance(max_finite, t) else t(max_finite)
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize == 2:
+        return t(_FLOAT16_MAX)
+    if itemsize == 4:
+        return t(_FLOAT32_MAX)
+    if itemsize == 8:
+        return t(_FLOAT64_MAX)
+    return None
+
+
+def _float_like_max_exact(template):
+    """Return the exact maximum finite value of float `template` as int/Fraction, or None."""
+    if isinstance(template, float):
+        return _FLOAT64_MAX
+    dtype = getattr(template, "dtype", None)
+    if dtype is None or getattr(dtype, "kind", None) != "f":
+        return None
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize == 2:
+        return _FLOAT16_MAX
+    if itemsize == 4:
+        return _FLOAT32_MAX
+    if itemsize == 8:
+        return _FLOAT64_MAX
+    fmax = _float_like_max(template)
+    if fmax is not None:
+        if isinstance(fmax, (int, Fraction)):
+            return fmax
+        try:
+            q = _to_fraction(fmax)
+        except (OverflowError, TypeError, ValueError):
+            q = None
+        if q is not None:
+            return q.numerator if q.denominator == 1 else q
+    maxexp = _float_like_maxexp(template)
+    if maxexp is not None:
+        return (1 << maxexp) - 1
+    return None
+
+
+def _exact_wide_fraction(val):
+    """Return exact `Fraction` for a finite non-builtin float `val`, or None."""
+    as_ratio = getattr(val, "as_integer_ratio", None)
+    if callable(as_ratio):
+        return Fraction(*as_ratio())
+    if _is_wide_finite_float(val):
+        try:
+            iv = int(val)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        if val == iv:
+            return Fraction(iv)
+    return None
+
+
+def _would_float_add_sub_overflow(a, b, subtract=False):
+    """Return True if `a - b` (if `subtract`) or `a + b` would overflow a non-builtin float."""
+    a_nb = _is_non_builtin_float(a)
+    b_nb = _is_non_builtin_float(b)
+    if not (a_nb or b_nb):
+        return False
+    if isinstance(a, (Decimal, Fraction, Integral)) or isinstance(
+        b, (Decimal, Fraction, Integral)
+    ):
+        return False
+    if a in (_POS_INF, _NEG_INF) or a != a or b in (_POS_INF, _NEG_INF) or b != b:
+        return False
+    if a_nb and b_nb:
+        tmpl = (
+            a
+            if getattr(a.dtype, "itemsize", 8) >= getattr(b.dtype, "itemsize", 8)
+            else b
+        )
+    else:
+        tmpl = a if a_nb else b
+    fmax = _float_like_max(tmpl)
+    if fmax is None:
+        return False
+    if _exceeds_float_max(a, tmpl) or _exceeds_float_max(b, tmpl):
+        return True
+    same_effective_sign = (
+        (a > 0 and b < 0) or (a < 0 and b > 0)
+        if subtract
+        else (a > 0 and b > 0) or (a < 0 and b < 0)
+    )
+    if not same_effective_sign:
+        return False
+    abs_a = abs(a)
+    abs_b = abs(b)
+    hi = abs_a if abs_a >= abs_b else abs_b
+    lo = abs_b if abs_a >= abs_b else abs_a
+    return bool(lo > fmax - hi)
+
+
+def _fraction_as_float_like(frac, template):
+    """Convert `Fraction` `frac` to `type(template)` without float64 OverflowError."""
+    p = frac.numerator
+    t = type(template)
+    if p == 0:
+        return t(0.0)
+    sign = -1 if p < 0 else 1
+    if sign < 0:
+        p = -p
+    q = frac.denominator
+    fmax_exact = _float_like_max_exact(template)
+    if fmax_exact is not None and abs(frac) > fmax_exact:
+        return t(_NEG_INF if sign < 0 else _POS_INF)
+    dtype = getattr(template, "dtype", None)
+    if dtype is not None and getattr(dtype, "itemsize", 16) <= 8:
+        return t(float(frac))
+    bit_diff = p.bit_length() - q.bit_length()
+    maxexp = _float_like_maxexp(template)
+    if maxexp is not None:
+        if bit_diff > maxexp:
+            return t(_NEG_INF if sign < 0 else _POS_INF)
+        if bit_diff < -maxexp - 200:
+            return t(0.0)
+    k = bit_diff - 158
+    if k >= 0:
+        den = q << k
+        m, rem = divmod(p, den)
+    else:
+        m, rem = divmod(p << (-k), q)
+        den = q
+    twice_rem = rem << 1
+    if twice_rem > den or (twice_rem == den and (m & 1)):
+        m += 1
+    if maxexp is not None and m.bit_length() + k > maxexp:
+        return t(_NEG_INF if sign < 0 else _POS_INF)
+    mask = (1 << 53) - 1
+    lo = m & mask
+    mid = (m >> 53) & mask
+    hi = m >> 106
+    pow53 = t(float(1 << 53))
+    low_part = t(float(mid)) * pow53 + t(float(lo))
+    mant = (t(float(hi)) * pow53) * pow53 + low_part
+    if maxexp is not None and k >= maxexp - 160 and mant >= t(2.0) ** (maxexp - k):
+        return t(_NEG_INF if sign < 0 else _POS_INF)
+    if k > 0:
+        res = mant * (t(2.0) ** k)
+    elif k == 0:
+        res = mant
+    elif -k <= 1022:
+        res = mant * t(math.ldexp(1.0, k))
+    else:
+        k1 = k // 2
+        res = (mant * (t(2.0) ** k1)) * (t(2.0) ** (k - k1))
+    return -res if sign < 0 else res
+
+
 def _to_fraction(val):
     """Convert a finite numeric value to an exact `Fraction`."""
     t_val = type(val)
@@ -531,11 +760,22 @@ def _to_fraction(val):
         return Fraction(val)
     if t_val is Fraction:
         return val
+    if isinstance(val, Fraction):
+        return Fraction(val.numerator, val.denominator)
     if isinstance(val, Integral):
         return Fraction(int(val))
     if isinstance(val, Decimal):
         return Fraction(val)
-    return Fraction(float(val))
+    as_ratio = getattr(val, "as_integer_ratio", None)
+    if callable(as_ratio):
+        return Fraction(*as_ratio())
+    try:
+        val_f = float(val)
+    except OverflowError:
+        return Fraction(int(val))
+    if math.isfinite(val_f):
+        return Fraction(val_f)
+    return Fraction(int(val))
 
 
 def _add_finite_cap(total, cap):
@@ -544,22 +784,62 @@ def _add_finite_cap(total, cap):
     t_cap = type(cap)
     if t_tot is int and t_cap is int:
         return total + cap
+    if isinstance(total, (Fraction, Integral)) and _is_non_builtin_float(cap):
+        if isinstance(total, Integral) and int(total) == 0:
+            return cap
+        if _is_wide_finite_float(cap):
+            if _exceeds_float_max(total, cap):
+                return _to_fraction(total) + _to_fraction(cap)
+            total_q = total if isinstance(total, Fraction) else Fraction(int(total))
+            conv = _fraction_as_float_like(total_q, cap)
+            if conv not in (_POS_INF, _NEG_INF) and not _would_float_add_sub_overflow(
+                conv, cap
+            ):
+                res = conv + cap
+                if res not in (_POS_INF, _NEG_INF):
+                    return res
+            return _to_fraction(total) + _to_fraction(cap)
+        if math.isfinite(float(cap)):
+            return _add_finite_cap(total, float(cap))
+    if isinstance(cap, (Fraction, Integral)) and _is_non_builtin_float(total):
+        if isinstance(cap, Integral) and int(cap) == 0:
+            return total
+        if _is_wide_finite_float(total):
+            if _exceeds_float_max(cap, total):
+                return _to_fraction(total) + _to_fraction(cap)
+            cap_q = cap if isinstance(cap, Fraction) else Fraction(int(cap))
+            conv = _fraction_as_float_like(cap_q, total)
+            if conv not in (_POS_INF, _NEG_INF) and not _would_float_add_sub_overflow(
+                total, conv
+            ):
+                res = total + conv
+                if res not in (_POS_INF, _NEG_INF):
+                    return res
+            return _to_fraction(total) + _to_fraction(cap)
+        if math.isfinite(float(total)):
+            return _add_finite_cap(float(total), cap)
+    if _would_float_add_sub_overflow(total, cap):
+        return _to_fraction(total) + _to_fraction(cap)
     try:
         res = total + cap
     except OverflowError:
         return _to_fraction(total) + _to_fraction(cap)
-    if isinstance(res, float) and not math.isfinite(res):
+    if (isinstance(res, float) and not math.isfinite(res)) or (
+        _is_non_builtin_float(res) and (res in (_POS_INF, _NEG_INF) or res != res)
+    ):
         return _to_fraction(total) + _to_fraction(cap)
     return res
 
 
 def _normalize_cutoff(cutoff):
-    """Unwrap 0-d scalar cutoffs (e.g. NumPy scalars) to native Python values."""
+    """Unwrap 0-d or 1-element scalar-like cutoffs to native Python values."""
     t = type(cutoff)
     if t is int or t is float:
         return cutoff
     item = getattr(cutoff, "item", None)
-    if callable(item) and getattr(cutoff, "ndim", None) == 0:
+    if callable(item) and (
+        getattr(cutoff, "ndim", None) == 0 or getattr(cutoff, "size", None) == 1
+    ):
         dtype = getattr(cutoff, "dtype", None)
         if (
             dtype is None
@@ -608,6 +888,10 @@ def _equals_exact_int(val, target):
         return val == target
     dtype = getattr(val, "dtype", None)
     if dtype is not None and dtype.kind == "f":
+        if _exceeds_float_max(target, val):
+            return False
+        if _is_wide_finite_float(val) or getattr(dtype, "itemsize", 8) > 8:
+            return _eq_residual(val, target)
         try:
             int_val = int(val)
         except (OverflowError, ValueError):
@@ -644,10 +928,8 @@ def _exact_int_pair_as_type(cap_int, template):
                 return target_type(cap_int), target_type(neg_cap)
             return cap_int, neg_cap
         if dtype.kind == "f":
-            # Guard narrow IEEE-754 NumPy floats against RuntimeWarning on overflow cast.
-            if dtype.itemsize == 2 and abs(cap_int) > _FLOAT16_MAX:
-                return cap_int, neg_cap
-            if dtype.itemsize == 4 and abs(cap_int) > _FLOAT32_MAX:
+            # Guard NumPy / wide floats against RuntimeWarning on overflow cast.
+            if _exceeds_float_max(cap_int, template):
                 return cap_int, neg_cap
     try:
         converted = target_type(cap_int)
@@ -1231,34 +1513,63 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         return False
 
     # General non-builtin path (Decimal, Fraction, np.float*, small NumPy int + float).
+    has_non_builtin_float = any(
+        _is_non_builtin_float(val) for val in (cap, old_flow, old_rev, flow)
+    )
+    has_wide_float = has_non_builtin_float and any(
+        _is_wide_finite_float(val) for val in (cap, old_flow, old_rev, flow)
+    )
     if (
-        isinstance(cap, Fraction)
-        or isinstance(old_flow, Fraction)
-        or isinstance(old_rev, Fraction)
-        or isinstance(flow, Fraction)
+        has_non_builtin_float
+        and not has_wide_float
+        and (
+            isinstance(cap, Fraction)
+            or isinstance(old_flow, Fraction)
+            or isinstance(old_rev, Fraction)
+            or isinstance(flow, Fraction)
+        )
     ):
-        if _is_non_builtin_float(cap):
+        if _is_non_builtin_float(cap) and getattr(cap.dtype, "itemsize", 8) <= 8:
             cap = float(cap)
             t_cap = float
-        if _is_non_builtin_float(old_flow):
+        if (
+            _is_non_builtin_float(old_flow)
+            and getattr(old_flow.dtype, "itemsize", 8) <= 8
+        ):
             old_flow = float(old_flow)
             t_old = float
-        if _is_non_builtin_float(old_rev):
+        if (
+            _is_non_builtin_float(old_rev)
+            and getattr(old_rev.dtype, "itemsize", 8) <= 8
+        ):
             old_rev = float(old_rev)
             t_rev = float
-        if _is_non_builtin_float(flow):
+        if _is_non_builtin_float(flow) and getattr(flow.dtype, "itemsize", 8) <= 8:
             flow = float(flow)
             t_flow = float
-    if cap_is_int and old_is_int:
-        saturated = bool(int(cap) - int(old_flow) <= flow)
+        has_non_builtin_float = any(
+            _is_non_builtin_float(val) for val in (cap, old_flow, old_rev, flow)
+        )
+    if has_non_builtin_float and not has_decimal:
+        rem = _add_sub_residual(cap, old_flow, subtract=True)
+        saturated = not _lt_residual(flow, rem)
+        new_flow = _add_sub_residual(old_flow, flow)
+        new_rev = _add_sub_residual(old_rev, flow, subtract=True)
+        if not saturated:
+            saturated = not _lt_residual(new_flow, cap)
     else:
-        saturated = bool(cap - old_flow <= flow)
-    new_flow = (
-        int(old_flow) + int(flow) if old_is_int and flow_is_int else old_flow + flow
-    )
-    new_rev = int(old_rev) - int(flow) if rev_is_int and flow_is_int else old_rev - flow
-    if not saturated:
-        saturated = bool(new_flow >= cap)
+        if cap_is_int and old_is_int:
+            saturated = bool(int(cap) - int(old_flow) <= flow)
+        else:
+            saturated = bool(cap - old_flow <= flow)
+        new_flow = (
+            int(old_flow) + int(flow) if old_is_int and flow_is_int else old_flow + flow
+        )
+        new_rev = (
+            int(old_rev) - int(flow) if rev_is_int and flow_is_int else old_rev - flow
+        )
+        if not saturated:
+            saturated = bool(new_flow >= cap)
     if saturated:
         if t_cap is int:
             t_new = type(new_flow)
@@ -1300,13 +1611,13 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
                 fwd_exact = (
                     cap == int(new_flow)
                     if isinstance(new_flow, Integral)
-                    else bool(new_flow == cap)
+                    else _eq_residual(new_flow, cap)
                 )
                 neg_cap = cap if cap == 0 else -cap
                 rev_exact = (
                     neg_cap == int(new_rev)
                     if isinstance(new_rev, Integral)
-                    else bool(new_rev == neg_cap)
+                    else _eq_residual(new_rev, neg_cap)
                 )
                 if not (fwd_exact and rev_exact):
                     attr_fwd["flow"] = cap
@@ -1326,13 +1637,13 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
             fwd_exact = (
                 _equals_exact_int(cap, int(new_flow))
                 if isinstance(new_flow, Integral)
-                else bool(new_flow == cap)
+                else _eq_residual(new_flow, cap)
             )
             neg_cap = cap if cap == 0 else -cap
             rev_exact = (
                 _equals_exact_int(neg_cap, int(new_rev))
                 if isinstance(new_rev, Integral)
-                else bool(new_rev == neg_cap)
+                else _eq_residual(new_rev, neg_cap)
             )
             if not (fwd_exact and rev_exact):
                 attr_fwd["flow"] = cap
@@ -1542,24 +1853,115 @@ def _add_sub_residual(a, b, subtract=False):
         return exact
 
     # General non-builtin path (Decimal, Fraction, np.float*, small NumPy int + float).
-    if isinstance(a, Fraction) or isinstance(b, Fraction):
-        if _is_non_builtin_float(a):
-            a = float(a)
-        if _is_non_builtin_float(b):
-            b = float(b)
+    if not has_decimal and (_is_non_builtin_float(a) or _is_non_builtin_float(b)):
+        if a_is_int and int(a) == 0:
+            return -b if subtract else b
+        if b_is_int and int(b) == 0:
+            return a
+        if (isinstance(a, Fraction) or a_is_int) and _is_non_builtin_float(b):
+            if b in (_POS_INF, _NEG_INF) or b != b:
+                b = float(b)
+            elif _is_wide_finite_float(b) or getattr(b.dtype, "itemsize", 8) > 8:
+                qb = _exact_wide_fraction(b)
+                if qb is not None:
+                    qa = _to_fraction(a)
+                    exact = qa - qb if subtract else qa + qb
+                    return exact.numerator if exact.denominator == 1 else exact
+                if _is_wide_finite_float(b):
+                    qa = a if isinstance(a, Fraction) else Fraction(int(a))
+                    conv = _fraction_as_float_like(qa, b)
+                    if conv not in (
+                        _POS_INF,
+                        _NEG_INF,
+                    ) and not _would_float_add_sub_overflow(conv, b, subtract=subtract):
+                        res = conv - b if subtract else conv + b
+                        if res not in (_POS_INF, _NEG_INF) and res == res:
+                            return res
+                    qb = _to_fraction(b)
+                    exact = qa - qb if subtract else qa + qb
+                    return exact.numerator if exact.denominator == 1 else exact
+        if (isinstance(b, Fraction) or b_is_int) and _is_non_builtin_float(a):
+            if a in (_POS_INF, _NEG_INF) or a != a:
+                a = float(a)
+            elif _is_wide_finite_float(a) or getattr(a.dtype, "itemsize", 8) > 8:
+                qa = _exact_wide_fraction(a)
+                if qa is not None:
+                    qb = _to_fraction(b)
+                    exact = qa - qb if subtract else qa + qb
+                    return exact.numerator if exact.denominator == 1 else exact
+                if _is_wide_finite_float(a):
+                    qb = b if isinstance(b, Fraction) else Fraction(int(b))
+                    conv = _fraction_as_float_like(qb, a)
+                    if conv not in (
+                        _POS_INF,
+                        _NEG_INF,
+                    ) and not _would_float_add_sub_overflow(a, conv, subtract=subtract):
+                        res = a - conv if subtract else a + conv
+                        if res not in (_POS_INF, _NEG_INF) and res == res:
+                            return res
+                    qa = _to_fraction(a)
+                    exact = qa - qb if subtract else qa + qb
+                    return exact.numerator if exact.denominator == 1 else exact
+        if isinstance(a, Fraction) or isinstance(b, Fraction):
+            if _is_non_builtin_float(a):
+                a = float(a)
+            if _is_non_builtin_float(b):
+                b = float(b)
+            if isinstance(a, float) and a == 0.0 and isinstance(b, Fraction):
+                return -b if subtract else b
+            if isinstance(b, float) and b == 0.0 and isinstance(a, Fraction):
+                return a
+        elif _would_float_add_sub_overflow(a, b, subtract=subtract):
+            qa = _to_fraction(a)
+            qb = _to_fraction(b)
+            exact = qa - qb if subtract else qa + qb
+            return exact.numerator if exact.denominator == 1 else exact
+    elif isinstance(a, Fraction) or isinstance(b, Fraction):
         if isinstance(a, float) and a == 0.0 and isinstance(b, Fraction):
             return -b if subtract else b
         if isinstance(b, float) and b == 0.0 and isinstance(a, Fraction):
             return a
-    return a - b if subtract else a + b
+    res = a - b if subtract else a + b
+    if (
+        not has_decimal
+        and (
+            (isinstance(res, float) and not math.isfinite(res))
+            or (
+                _is_non_builtin_float(res)
+                and (res in (_POS_INF, _NEG_INF) or res != res)
+            )
+        )
+        and (_is_finite_number(a) or _is_wide_finite_float(a))
+        and (_is_finite_number(b) or _is_wide_finite_float(b))
+    ):
+        qa = _to_fraction(a)
+        qb = _to_fraction(b)
+        exact = qa - qb if subtract else qa + qb
+        return exact.numerator if exact.denominator == 1 else exact
+    return res
 
 
 def _normalize_cmp_operand(val, other):
     t = type(val)
     if _is_non_builtin_float(val):
-        if getattr(val.dtype, "itemsize", 8) <= 8 or isinstance(other, Fraction):
+        if getattr(val.dtype, "itemsize", 8) <= 8:
             return float(val)
+        if isinstance(other, (Fraction, Integral)):
+            if val in (_POS_INF, _NEG_INF) or val != val:
+                return float(val)
+            q = _exact_wide_fraction(val)
+            if q is not None:
+                return q
+            if not _is_wide_finite_float(val):
+                return float(val)
         return val
+    if (
+        isinstance(val, (Fraction, Integral))
+        and _is_wide_finite_float(other)
+        and _exact_wide_fraction(other) is None
+    ):
+        frac = val if isinstance(val, Fraction) else Fraction(int(val))
+        return _fraction_as_float_like(frac, other)
     if t is not float and isinstance(val, float):
         return float(val)
     if t is not int and isinstance(val, Integral):

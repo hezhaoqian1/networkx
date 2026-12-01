@@ -17,6 +17,7 @@ from .utils import (
     _augment_residual_edge,
     _lt_residual,
     _min_residual,
+    _normalize_cutoff,
     build_residual_network,
     detect_unboundedness,
 )
@@ -35,6 +36,8 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
 
     if global_relabel_freq is None:
         global_relabel_freq = 0
+    else:
+        global_relabel_freq = _normalize_cutoff(global_relabel_freq)
     if (
         isinstance(global_relabel_freq, Decimal) and global_relabel_freq.is_nan()
     ) or not (global_relabel_freq >= 0):

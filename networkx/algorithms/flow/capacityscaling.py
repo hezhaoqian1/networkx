@@ -6,7 +6,6 @@ __all__ = ["capacity_scaling"]
 
 import math
 from decimal import Decimal
-from itertools import chain
 
 import networkx as nx
 
@@ -45,16 +44,15 @@ def _detect_unboundedness(R):
 
     # Value simulating infinity.
     inf = R.graph["inf"]
-    # True infinity.
-    f_inf = float("inf")
     for u in R:
         for v, e in R[u].items():
             # Compute the minimum weight of infinite-capacity (u, v) edges.
-            w = f_inf
+            w = None
             for k, e in e.items():
                 if e["capacity"] == inf:
-                    w = min(w, e["weight"])
-            if w != f_inf:
+                    if w is None or e["weight"] < w:
+                        w = e["weight"]
+            if w is not None:
                 G.add_edge(u, v, weight=w)
 
     if nx.negative_edge_cycle(G):
@@ -348,8 +346,8 @@ def capacity_scaling(
             flow_cost += cap * w
 
     # Determine the maximum edge capacity.
-    wmax = max(chain([-inf], (e["capacity"] for u, v, e in R.edges(data=True))))
-    if wmax == -inf:
+    wmax = max((e["capacity"] for u, v, e in R.edges(data=True)), default=None)
+    if wmax is None:
         # Residual network has no edges, so no more flow can be routed. The demands
         # are infeasible if any node has excess (same check as after the loop below).
         if any(R.nodes[u]["excess"] != 0 for u in R):
@@ -411,16 +409,16 @@ def capacity_scaling(
                 for v, es in R_succ[u].items():
                     if v in d:
                         continue
-                    wmin = inf
+                    wmin = None
                     # Find the minimum-weighted (u, v) Δ-residual edge.
                     for k, e in es.items():
                         if e["capacity"] - e["flow"] >= delta:
                             w = e["weight"]
-                            if w < wmin:
+                            if wmin is None or w < wmin:
                                 wmin = w
                                 kmin = k
                                 emin = e
-                    if wmin == inf:
+                    if wmin is None:
                         continue
                     # Update the distance label of v.
                     d_v = d_u + wmin - p_u + R_nodes[v]["potential"]

@@ -605,20 +605,21 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
         else:
             DEAF.edge_sources.append(i)
             DEAF.edge_targets.append(-1)
-    sum_cap = sum(c for c in DEAF.edge_capacities if c < inf)
+    sum_cap = sum(c for c in DEAF.edge_capacities if c != inf)
     sum_weight = sum(abs(w) for w in DEAF.edge_weights)
     sum_demand = sum(abs(d) for d in DEAF.node_demands)
-    faux_inf = 3 * max(sum_cap + sum_demand, sum_weight) or 1
-    if not (faux_inf * 6 < inf):
+    cap_inf = 3 * (sum_cap + sum_demand) or 1
+    weight_inf = 3 * sum_weight or 1
+    if cap_inf * 6 == inf or weight_inf * 6 == inf:
         raise nx.NetworkXError("values too large for floating-point arithmetic")
-    DEAF.edge_capacities = [faux_inf if c == inf else c for c in DEAF.edge_capacities]
+    DEAF.edge_capacities = [cap_inf if c == inf else c for c in DEAF.edge_capacities]
 
     n = len(DEAF.node_list)  # number of nodes
-    DEAF.edge_weights.extend(repeat(faux_inf, n))
-    DEAF.edge_capacities.extend(repeat(faux_inf, n))
+    DEAF.edge_weights.extend(repeat(weight_inf, n))
+    DEAF.edge_capacities.extend(repeat(cap_inf, n))
 
     # Construct the initial spanning tree.
-    DEAF.initialize_spanning_tree(n, faux_inf)
+    DEAF.initialize_spanning_tree(n, weight_inf)
 
     ###########################################################################
     # Pivot loop
@@ -648,7 +649,7 @@ def network_simplex(G, demand="demand", capacity="capacity", weight="weight"):
     if any(DEAF.edge_flow[i] != 0 for i in range(-n, 0)):
         raise nx.NetworkXUnfeasible("no flow satisfies all node demands")
 
-    if any(DEAF.edge_flow[i] * 2 >= faux_inf for i in range(DEAF.edge_count)) or any(
+    if any(DEAF.edge_flow[i] * 2 >= cap_inf for i in range(DEAF.edge_count)) or any(
         _normalize_number(e[-1].get(capacity, inf)) == inf
         and _normalize_number(e[-1].get(weight, 0)) < 0
         for e in nx.selfloop_edges(G, data=True)
