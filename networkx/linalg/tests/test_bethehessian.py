@@ -193,3 +193,94 @@ class TestBetheHessian:
             assert H_200[0, 0] == pytest.approx(2e200, rel=1e-12)
             assert H_200[1, 1] == np.inf
             assert H_200[0, 1] == -np.inf and H_200[1, 0] == -np.inf
+
+    def test_bethe_hessian_infinite_and_nan_selfloops(self):
+        import warnings
+
+        G_pos_inf = nx.Graph([(0, 0, {"weight": np.inf}), (0, 1, {"weight": 1.0})])
+        G_neg_inf = nx.Graph([(0, 0, {"weight": -np.inf}), (0, 1, {"weight": 1.0})])
+        G_nan = nx.Graph([(0, 0, {"weight": np.nan}), (0, 1, {"weight": 1.0})])
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            # r = -1.0: (1 - (-1)) * (+inf) = +inf, no inf - inf NaN
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_pos_inf, r=-1.0, nodelist=[0, 1]).toarray(),
+                np.array([[np.inf, 1.0], [1.0, 1.0]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_neg_inf, r=-1.0, nodelist=[0, 1]).toarray(),
+                np.array([[-np.inf, 1.0], [1.0, 1.0]]),
+            )
+
+            # r = 0.0
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_pos_inf, r=0.0, nodelist=[0, 1]).toarray(),
+                np.array([[np.inf, 0.0], [0.0, 0.0]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_neg_inf, r=0.0, nodelist=[0, 1]).toarray(),
+                np.array([[-np.inf, 0.0], [0.0, 0.0]]),
+            )
+
+            # r = 1.0: matches laplacian_matrix (self-loop cancels, NaN propagates)
+            for G_inf in (G_pos_inf, G_neg_inf):
+                np.testing.assert_array_equal(
+                    nx.bethe_hessian_matrix(G_inf, r=1.0, nodelist=[0, 1]).toarray(),
+                    np.array([[1.0, -1.0], [-1.0, 1.0]]),
+                )
+                H_c1 = nx.bethe_hessian_matrix(
+                    G_inf, r=1.0 + 0.0j, nodelist=[0, 1]
+                ).toarray()
+                assert np.iscomplexobj(H_c1)
+                np.testing.assert_array_equal(
+                    H_c1,
+                    np.array([[1.0 + 0.0j, -1.0 + 0.0j], [-1.0 + 0.0j, 1.0 + 0.0j]]),
+                )
+            H_nan_1 = nx.bethe_hessian_matrix(G_nan, r=1.0, nodelist=[0, 1]).toarray()
+            assert np.isnan(H_nan_1[0, 0])
+            assert H_nan_1[0, 1] == -1.0 and H_nan_1[1, 0] == -1.0
+            assert H_nan_1[1, 1] == 1.0
+            H_nan_c1 = nx.bethe_hessian_matrix(
+                G_nan, r=1.0 + 0.0j, nodelist=[0, 1]
+            ).toarray()
+            assert np.iscomplexobj(H_nan_c1)
+            assert np.isnan(H_nan_c1[0, 0])
+            assert H_nan_c1[0, 1] == -1.0 + 0.0j and H_nan_c1[1, 0] == -1.0 + 0.0j
+            assert H_nan_c1[1, 1] == 1.0 + 0.0j
+
+            # r = 2.0
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_pos_inf, r=2.0, nodelist=[0, 1]).toarray(),
+                np.array([[-np.inf, -2.0], [-2.0, 4.0]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_neg_inf, r=2.0, nodelist=[0, 1]).toarray(),
+                np.array([[np.inf, -2.0], [-2.0, 4.0]]),
+            )
+
+            # Overflowing r^2 with +-inf self-loops
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_pos_inf, r=1e200, nodelist=[0, 1]).toarray(),
+                np.array([[-np.inf, -1e200], [-1e200, np.inf]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_neg_inf, r=1e200, nodelist=[0, 1]).toarray(),
+                np.array([[np.inf, -1e200], [-1e200, np.inf]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_pos_inf, r=-1e200, nodelist=[0, 1]).toarray(),
+                np.array([[np.inf, 1e200], [1e200, np.inf]]),
+            )
+            np.testing.assert_array_equal(
+                nx.bethe_hessian_matrix(G_neg_inf, r=-1e200, nodelist=[0, 1]).toarray(),
+                np.array([[-np.inf, 1e200], [1e200, np.inf]]),
+            )
+
+            # NaN self-loop propagates cleanly without corrupting other entries
+            for r in (-1.0, 0.0, 2.0, 1e200):
+                H_nan = nx.bethe_hessian_matrix(G_nan, r=r, nodelist=[0, 1]).toarray()
+                assert np.isnan(H_nan[0, 0])
+                assert H_nan[0, 1] == -r and H_nan[1, 0] == -r
+                assert not np.isnan(H_nan[1, 1])

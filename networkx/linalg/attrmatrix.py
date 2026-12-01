@@ -333,7 +333,12 @@ def attr_matrix(
         out_dtype = M.dtype if np.issubdtype(M.dtype, np.inexact) else float
         M_work = M.astype(out_dtype, copy=False)
         if M_work.size:
-            row_max = np.max(np.abs(M_work), axis=1, keepdims=True)
+            abs_work = (
+                np.maximum(np.abs(M_work.real), np.abs(M_work.imag))
+                if np.iscomplexobj(M_work)
+                else np.abs(M_work)
+            )
+            row_max = np.max(abs_work, axis=1, keepdims=True)
             finfo = np.finfo(row_max.dtype)
             hi = np.sqrt(finfo.max) / 2
             lo = np.sqrt(finfo.tiny) * 2
@@ -521,7 +526,12 @@ def attr_sparse_matrix(
     if normalized:
         if M.nnz and inexact:
             M_csr = M.tocsr()
-            abs_data = np.abs(M_csr.data)
+            is_complex = M_csr.dtype.kind == "c"
+            abs_data = (
+                np.maximum(np.abs(M_csr.data.real), np.abs(M_csr.data.imag))
+                if is_complex
+                else np.abs(M_csr.data)
+            )
             finfo = np.finfo(M_csr.dtype)
             hi = float(np.sqrt(finfo.max) / 2)
             lo = float(np.sqrt(finfo.tiny) * 2)
@@ -529,7 +539,15 @@ def attr_sparse_matrix(
                 np.isfinite(abs_data)
                 & ((abs_data > hi) | ((abs_data > 0) & (abs_data < lo)))
             ):
-                row_max = np.abs(M_csr).max(axis=1).toarray().ravel()
+                row_max = (
+                    sp.sparse.csr_array(
+                        (abs_data, M_csr.indices.copy(), M_csr.indptr.copy()),
+                        shape=M_csr.shape,
+                    )
+                    .max(axis=1)
+                    .toarray()
+                    .ravel()
+                )
                 need_scale = np.isfinite(row_max) & (
                     (row_max > hi) | ((row_max > 0) & (row_max < lo))
                 )

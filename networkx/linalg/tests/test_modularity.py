@@ -204,3 +204,143 @@ class TestModularity:
         np.testing.assert_equal(
             nx.directed_modularity_matrix(DG_zero, weight="weight"), np.zeros((3, 3))
         )
+
+    def test_modularity_mixed_scale_and_overflow_cancellation(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            # Mixed scales: small edge A[2, 3] and cross-term X[0, 2] must not lose precision
+            for w_hi, w_lo in ((1e151, 1e-175), (1e308, 1e-10)):
+                edges = [(0, 1, {"weight": w_hi}), (2, 3, {"weight": w_lo})]
+                G = nx.Graph(edges)
+                B = nx.modularity_matrix(G, nodelist=[0, 1, 2, 3], weight="weight")
+                assert B[2, 3] == pytest.approx(w_lo, rel=1e-12, abs=0.0)
+                assert B[3, 2] == pytest.approx(w_lo, rel=1e-12, abs=0.0)
+                assert B[0, 2] == pytest.approx(-0.5 * w_lo, rel=1e-12, abs=0.0)
+                assert B[2, :].sum() == pytest.approx(0.0, abs=1e-12 * w_lo)
+                np.testing.assert_array_equal(B, B.T)
+
+                DG = nx.DiGraph(edges)
+                DB = nx.directed_modularity_matrix(
+                    DG, nodelist=[0, 1, 2, 3], weight="weight"
+                )
+                assert DB[2, 3] == pytest.approx(w_lo, rel=1e-12, abs=0.0)
+                assert DB[0, 3] == pytest.approx(-w_lo, rel=1e-12, abs=0.0)
+
+            # Overflow cancellation: X[0,0] = 1.8 * 1.5e308 overflows to inf,
+            # yet A[0,0] - X[0,0] = (1 - 1.8) * 1.5e308 = -1.2e308 is finite.
+            G_ovf = nx.Graph(
+                [
+                    (0, 0, {"weight": 1.5e308}),
+                    (0, 1, {"weight": 1.5e308}),
+                    (0, 2, {"weight": 1.5e308}),
+                ]
+            )
+            B_ovf = nx.modularity_matrix(G_ovf, nodelist=[0, 1, 2], weight="weight")
+            assert np.all(np.isfinite(B_ovf))
+            assert B_ovf[0, 0] == pytest.approx(-1.2e308, rel=1e-12)
+            np.testing.assert_array_equal(B_ovf, B_ovf.T)
+
+            DG_ovf = nx.DiGraph(
+                [
+                    (0, 0, {"weight": 1.5e308}),
+                    (0, 1, {"weight": 1.5e308}),
+                    (1, 0, {"weight": 1.5e308}),
+                    (0, 2, {"weight": 1.5e308}),
+                    (2, 0, {"weight": 1.5e308}),
+                ]
+            )
+            DB_ovf = nx.directed_modularity_matrix(
+                DG_ovf, nodelist=[0, 1, 2], weight="weight"
+            )
+            assert np.all(np.isfinite(DB_ovf))
+            assert DB_ovf[0, 0] == pytest.approx(-1.2e308, rel=1e-12)
+
+    @pytest.mark.parametrize(("w_hi", "w_lo"), [(1e-100, 1e-250), (1e-149, 1e-175)])
+    @pytest.mark.parametrize("directed", [False, True])
+    def test_modularity_subthreshold_mixed_scale(self, w_hi, w_lo, directed):
+        import warnings
+
+        edges = [(0, 1, {"weight": w_hi}), (2, 3, {"weight": w_lo})]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            if not directed:
+                G = nx.Graph(edges)
+                B = nx.modularity_matrix(G, nodelist=[0, 1, 2, 3], weight="weight")
+                assert B[0, 2] == pytest.approx(-0.5 * w_lo, rel=1e-12, abs=0.0)
+                assert B[2, :].sum() == pytest.approx(0.0, abs=1e-15 * w_lo)
+                np.testing.assert_array_equal(B, B.T)
+            else:
+                DG = nx.DiGraph(edges)
+                DB = nx.directed_modularity_matrix(
+                    DG, nodelist=[0, 1, 2, 3], weight="weight"
+                )
+                assert DB[0, 3] == pytest.approx(-w_lo, rel=1e-12, abs=0.0)
+
+    @pytest.mark.parametrize(
+        "variant", ["undirected", "directed_symmetric", "directed_asymmetric"]
+    )
+    def test_modularity_subthreshold_cancelling_weights(self, variant):
+        import warnings
+
+        edges = [
+            (0, 1, {"weight": 1.0}),
+            (2, 3, {"weight": -1.0}),
+            (4, 5, {"weight": 1e-200}),
+        ]
+        nodelist = [0, 1, 2, 3, 4, 5]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            if variant == "undirected":
+                Gc = nx.Graph(edges)
+                Bc = nx.modularity_matrix(Gc, nodelist=nodelist, weight="weight")
+                assert Bc[4, 4] == pytest.approx(-5e-201, rel=1e-12, abs=0.0)
+                np.testing.assert_array_equal(Bc, Bc.T)
+            elif variant == "directed_symmetric":
+                DGc = nx.Graph(edges).to_directed()
+                DBc = nx.directed_modularity_matrix(
+                    DGc, nodelist=nodelist, weight="weight"
+                )
+                assert DBc[4, 4] == pytest.approx(-5e-201, rel=1e-12, abs=0.0)
+            else:
+                DGc_asym = nx.DiGraph(edges)
+                DBc_asym = nx.directed_modularity_matrix(
+                    DGc_asym, nodelist=nodelist, weight="weight"
+                )
+                assert DBc_asym[4, 5] == pytest.approx(0.0, abs=1e-212)
+
+    @pytest.mark.parametrize(
+        ("edges", "perm"),
+        [
+            pytest.param(
+                [(0, 1, 3e-160), (1, 2, 1e-160), (2, 3, 2e-160), (3, 4, 5e-160)],
+                [2, 1, 0, 3, 4],
+                id="subthreshold",
+            ),
+            pytest.param(
+                [(0, 1, 5e155), (1, 2, 1e155), (2, 3, 4e155), (3, 4, 7e155)],
+                [4, 3, 2, 1, 0],
+                id="large",
+            ),
+            pytest.param(
+                [(0, 1, 3e151), (2, 3, 3.0), (3, 4, 1.0), (4, 5, 2.0)],
+                [5, 4, 3, 2, 1, 0],
+                id="mixed",
+            ),
+        ],
+    )
+    def test_modularity_matrix_exact_symmetry_equal_degree_ties(self, edges, perm):
+        import warnings
+
+        G = nx.Graph()
+        G.add_weighted_edges_from(edges)
+        nodelist = list(range(len(perm)))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            B = nx.modularity_matrix(G, nodelist=nodelist, weight="weight")
+            B_perm = nx.modularity_matrix(G, nodelist=perm, weight="weight")
+        np.testing.assert_array_equal(B, B.T)
+        np.testing.assert_array_equal(B_perm, B_perm.T)
+        np.testing.assert_array_equal(B_perm, B[np.ix_(perm, perm)])

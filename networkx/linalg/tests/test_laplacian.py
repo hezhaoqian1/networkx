@@ -933,3 +933,226 @@ def test_normalized_laplacian_complex_subnormal_weights():
         L_ref = nx.normalized_laplacian_matrix(G_ref, nodelist=[0, 1, 2])
         assert L.dtype == np.complex128
         np.testing.assert_allclose(L.toarray(), L_ref.toarray(), rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize(
+    ("w_hi", "w_lo"),
+    [(1e200, 1e-150), (1e151, 1e-175), (1e308, 1e-20)],
+)
+def test_normalized_laplacian_mixed_scale_components(graph_cls, w_hi, w_lo):
+    import warnings
+
+    edges = [(0, 1, {"weight": w_hi}), (2, 3, {"weight": w_lo})]
+    if issubclass(graph_cls, nx.DiGraph):
+        edges += [(1, 0, {"weight": w_hi}), (3, 2, {"weight": w_lo})]
+    G = graph_cls(edges)
+    expected = np.array(
+        [
+            [1.0, -1.0, 0.0, 0.0],
+            [-1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -1.0],
+            [0.0, 0.0, -1.0, 1.0],
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        L = nx.normalized_laplacian_matrix(G, nodelist=[0, 1, 2, 3]).toarray()
+        np.testing.assert_allclose(L, expected, rtol=1e-12, atol=1e-15)
+
+
+def test_normalized_laplacian_mixed_scale_connected_and_dtypes():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Connected mixed-scale undirected: A[1,2] / sqrt(d1 * d2) = 1e-150 / sqrt(1e200 * 1e-150) = 1e-175
+        G_conn = nx.Graph([(0, 1, {"weight": 1e200}), (1, 2, {"weight": 1e-150})])
+        L_conn = nx.normalized_laplacian_matrix(G_conn, nodelist=[0, 1, 2]).toarray()
+        assert L_conn[0, 1] == pytest.approx(-1.0, rel=1e-12)
+        assert L_conn[1, 2] == pytest.approx(-1e-175, rel=1e-12)
+        assert L_conn[2, 1] == pytest.approx(-1e-175, rel=1e-12)
+        assert L_conn[2, 2] == pytest.approx(1.0, rel=1e-12)
+
+        # Tiny cross-edge connecting a 1e308 node and a 1e-150 node must not underflow
+        G_cross = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e-200}),
+                (2, 3, {"weight": 1e-150}),
+            ]
+        )
+        L_cross = nx.normalized_laplacian_matrix(
+            G_cross, nodelist=[0, 1, 2, 3]
+        ).toarray()
+        assert L_cross[0, 2] == pytest.approx(-1e-279, rel=1e-12)
+        assert L_cross[2, 0] == pytest.approx(-1e-279, rel=1e-12)
+
+        # Asymmetric directed mixed-scale: A[0,1] / sqrt(d0 * d1) = 1e200 / sqrt(1e200 * 1e-150) = 1e175
+        DG_asym = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e200}),
+                (1, 2, {"weight": 1e-150}),
+                (2, 0, {"weight": 1e-150}),
+            ]
+        )
+        L_asym = nx.normalized_laplacian_matrix(DG_asym, nodelist=[0, 1, 2]).toarray()
+        assert L_asym[0, 1] == pytest.approx(-1e175, rel=1e-12)
+        assert L_asym[1, 2] == pytest.approx(-1.0, rel=1e-12)
+        assert L_asym[2, 0] == pytest.approx(-1e-175, rel=1e-12)
+        np.testing.assert_allclose(np.diag(L_asym), [1.0, 1.0, 1.0], rtol=1e-12)
+
+        # Mixed unit + complex subnormal: diagonal [2,2] must retain full precision (no 8-digit loss)
+        G_sub = nx.Graph([(0, 1, {"weight": 1.0}), (0, 2, {"weight": 1e-315j})])
+        L_sub = nx.normalized_laplacian_matrix(G_sub, nodelist=[0, 1, 2]).toarray()
+        assert L_sub.dtype == np.complex128
+        assert L_sub[2, 2] == pytest.approx(1.0 + 0.0j, rel=1e-12, abs=1e-12)
+        expected_02 = -np.sqrt(1e-315j)
+        assert L_sub[0, 2] == pytest.approx(expected_02, rel=1e-7)
+        assert L_sub[2, 0] == pytest.approx(expected_02, rel=1e-7)
+
+        # float32 overflow prevention + mixed-scale float32
+        G_f32 = nx.Graph(
+            [
+                (0, 1, {"weight": np.float32(3e38)}),
+                (0, 2, {"weight": np.float32(3e38)}),
+            ]
+        )
+        G_f32_ref = nx.Graph(
+            [
+                (0, 1, {"weight": np.float32(1.0)}),
+                (0, 2, {"weight": np.float32(1.0)}),
+            ]
+        )
+        L_f32 = nx.normalized_laplacian_matrix(G_f32, nodelist=[0, 1, 2])
+        L_f32_ref = nx.normalized_laplacian_matrix(G_f32_ref, nodelist=[0, 1, 2])
+        assert L_f32.dtype == np.float32
+        np.testing.assert_allclose(L_f32.toarray(), L_f32_ref.toarray(), rtol=1e-6)
+
+        # complex128 hypot overflow (1.5e308 + 1.5e308j)
+        G_c128 = nx.Graph(
+            [
+                (0, 1, {"weight": 1.5e308 + 1.5e308j}),
+                (0, 2, {"weight": 1.5e308 + 1.5e308j}),
+            ]
+        )
+        G_c128_ref = nx.Graph(
+            [(0, 1, {"weight": 1.0 + 1.0j}), (0, 2, {"weight": 1.0 + 1.0j})]
+        )
+        L_c128 = nx.normalized_laplacian_matrix(G_c128, nodelist=[0, 1, 2])
+        L_c128_ref = nx.normalized_laplacian_matrix(G_c128_ref, nodelist=[0, 1, 2])
+        assert L_c128.dtype == np.complex128
+        np.testing.assert_allclose(L_c128.toarray(), L_c128_ref.toarray(), rtol=1e-12)
+
+        # complex64 hypot overflow (3e38 + 3e38j) and mixed unit + subnormal
+        G_c64 = nx.Graph(
+            [
+                (0, 1, {"weight": np.complex64(3e38 + 3e38j)}),
+                (0, 2, {"weight": np.complex64(3e38 + 3e38j)}),
+            ]
+        )
+        G_c64_ref = nx.Graph(
+            [
+                (0, 1, {"weight": np.complex64(1.0 + 1.0j)}),
+                (0, 2, {"weight": np.complex64(1.0 + 1.0j)}),
+            ]
+        )
+        L_c64 = nx.normalized_laplacian_matrix(G_c64, nodelist=[0, 1, 2])
+        L_c64_ref = nx.normalized_laplacian_matrix(G_c64_ref, nodelist=[0, 1, 2])
+        assert L_c64.dtype == np.complex64
+        np.testing.assert_allclose(L_c64.toarray(), L_c64_ref.toarray(), rtol=1e-6)
+
+        G_c64_sub = nx.Graph(
+            [
+                (0, 1, {"weight": np.complex64(1.0)}),
+                (0, 2, {"weight": np.complex64(1e-40j)}),
+            ]
+        )
+        L_c64_sub = nx.normalized_laplacian_matrix(G_c64_sub, nodelist=[0, 1, 2])
+        assert L_c64_sub.dtype == np.complex64
+        assert L_c64_sub.toarray()[2, 2] == pytest.approx(
+            1.0 + 0.0j, rel=1e-6, abs=1e-6
+        )
+
+        # Extreme self-loop + isolated subnormal complex self-loop
+        G_sl_big = nx.Graph([(0, 0, {"weight": 1e308}), (0, 1, {"weight": 1e308})])
+        G_sl_unit = nx.Graph([(0, 0), (0, 1)])
+        np.testing.assert_allclose(
+            nx.normalized_laplacian_matrix(G_sl_big, nodelist=[0, 1]).toarray(),
+            nx.normalized_laplacian_matrix(G_sl_unit, nodelist=[0, 1]).toarray(),
+            rtol=1e-12,
+        )
+        G_sl_sub = nx.Graph([(0, 0, {"weight": 1e-315j})])
+        np.testing.assert_array_equal(
+            nx.normalized_laplacian_matrix(G_sl_sub, nodelist=[0]).toarray(),
+            np.array([[0.0 + 0.0j]]),
+        )
+
+
+def test_magnetic_laplacian_mixed_scale_weights():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Disconnected mixed-scale edges must match unit-weight normalized magnetic Laplacian
+        D_unit = nx.DiGraph([(0, 1), (2, 3)])
+        for q in (0.0, 0.25, 0.5):
+            expected = nx.magnetic_laplacian_matrix(
+                D_unit, nodelist=[0, 1, 2, 3], normalized=True, q=q
+            ).toarray()
+            for w_hi, w_lo in (
+                (1e200, 1e-150),
+                (1e151, 1e-175),
+                (1e308, 1e-20),
+                (1.0, 1e-315),
+                (np.float32(3e38), np.float32(1e-30)),
+            ):
+                D = nx.DiGraph([(0, 1, {"weight": w_hi}), (2, 3, {"weight": w_lo})])
+                M = nx.magnetic_laplacian_matrix(
+                    D, nodelist=[0, 1, 2, 3], normalized=True, q=q
+                ).toarray()
+                np.testing.assert_allclose(M, expected, rtol=1e-12, atol=1e-15)
+
+        # Connected mixed-scale edges: exact H[1,2] / sqrt(d1 * d2)
+        for w_hi, w_lo, expected_mag in (
+            (1e200, 1e-150, 1e-175),
+            (1e308, 1e-20, 1e-164),
+        ):
+            D_conn = nx.DiGraph([(0, 1, {"weight": w_hi}), (1, 2, {"weight": w_lo})])
+            M_conn = nx.magnetic_laplacian_matrix(
+                D_conn, nodelist=[0, 1, 2], normalized=True, q=0.25
+            ).toarray()
+            np.testing.assert_allclose(np.diag(M_conn), [1.0, 1.0, 1.0], rtol=1e-12)
+            assert M_conn[0, 1] == pytest.approx(-1j, rel=1e-12, abs=1e-12)
+            assert M_conn[1, 0] == pytest.approx(1j, rel=1e-12, abs=1e-12)
+            assert M_conn[1, 2] == pytest.approx(-expected_mag * 1j, rel=1e-12)
+            assert M_conn[2, 1] == pytest.approx(expected_mag * 1j, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_laplacian_infinite_and_nan_selfloops(graph_cls):
+    import warnings
+
+    G_ref = graph_cls([(0, 1, {"weight": 1.0})])
+    L_ref = nx.laplacian_matrix(G_ref, nodelist=[0, 1]).toarray()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for sl_w in (np.inf, -np.inf, complex(np.inf, 0.0), complex(1.0, np.inf)):
+            G = graph_cls([(0, 0, {"weight": sl_w}), (0, 1, {"weight": 1.0})])
+            L = nx.laplacian_matrix(G, nodelist=[0, 1]).toarray()
+            np.testing.assert_array_equal(L, L_ref.astype(L.dtype))
+
+        for sl_nan in (np.nan, np.nan + 1j):
+            G_nan = graph_cls([(0, 0, {"weight": sl_nan}), (0, 1, {"weight": 1.0})])
+            L_nan = nx.laplacian_matrix(G_nan, nodelist=[0, 1]).toarray()
+            assert np.isnan(L_nan[0, 0])
+            assert L_nan[0, 1] == -1.0
+            assert L_nan[1, 1] == L_ref[1, 1]

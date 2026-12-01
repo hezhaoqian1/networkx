@@ -132,9 +132,105 @@ def laplacian_matrix(G, nodelist=None, weight="weight"):
     with np.errstate(over="ignore", invalid="ignore"):
         diag = A.diagonal()
         if np.any(diag != 0):
-            A = A - sp.sparse.dia_array((diag, 0), shape=(m, n)).tocsr()
+            A_coo = A.tocoo()
+            off = A_coo.row != A_coo.col
+            if A.dtype.kind in ("f", "c"):
+                off |= np.isnan(A_coo.data)
+            A = sp.sparse.csr_array(
+                (A_coo.data[off], (A_coo.row[off], A_coo.col[off])),
+                shape=(n, m),
+                dtype=A.dtype,
+            )
         D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(m, n)).tocsr()
         return D - A
+
+
+def _rescale_normalized_csr(A, *, abs_degree=False):
+    """Per-row O(nnz + n) symmetric rescaling for normalized Laplacians.
+
+    Returns ``(A_rescaled, diags)`` where ``diags[i] = d_i / s_i`` and
+    ``A_rescaled[i, j] = A[i, j] / sqrt(s_i * s_j)`` (with diagonal entries
+    divided directly by ``s_i``). When any finite nonzero entry falls outside
+    safe ``finfo`` thresholds ``[lo, hi]``, all finite nonzero rows are scaled
+    by their ``s_i = row_max[i]``.
+    """
+    import numpy as np
+    import scipy as sp
+
+    n = A.shape[0]
+    if A.nnz and A.dtype.kind in ("f", "c"):
+        is_complex = A.dtype.kind == "c"
+        abs_data = (
+            np.maximum(np.abs(A.data.real), np.abs(A.data.imag))
+            if is_complex
+            else np.abs(A.data)
+        )
+        finfo = np.finfo(A.dtype)
+        hi = float(np.sqrt(finfo.max)) / 16.0
+        lo = float(np.sqrt(finfo.tiny)) * 16.0
+        if np.any(
+            np.isfinite(abs_data)
+            & ((abs_data > hi) | ((abs_data > 0) & (abs_data < lo)))
+        ):
+            row_max = (
+                sp.sparse.csr_array(
+                    (abs_data, A.indices.copy(), A.indptr.copy()), shape=A.shape
+                )
+                .max(axis=1)
+                .toarray()
+                .ravel()
+            )
+            valid_row = np.isfinite(row_max) & (row_max > 0)
+            if np.any(valid_row):
+                scale = np.where(valid_row, row_max, np.ones_like(row_max))
+                q_scale = np.sqrt(scale)
+                row_counts = np.diff(A.indptr)
+                s_rows = np.repeat(scale, row_counts)
+
+                row_data = A.data.copy()
+                if is_complex:
+                    row_data.real /= s_rows
+                    row_data.imag /= s_rows
+                else:
+                    row_data /= s_rows
+                A_row = sp.sparse.csr_array(
+                    (row_data, A.indices, A.indptr), shape=A.shape
+                )
+                with np.errstate(over="ignore", invalid="ignore"):
+                    diags = (
+                        np.abs(A_row).sum(axis=1).ravel()
+                        if abs_degree
+                        else A_row.sum(axis=1)
+                    )
+
+                rows = np.repeat(np.arange(n, dtype=A.indices.dtype), row_counts)
+                cols = A.indices
+                q_i = q_scale[rows]
+                q_j = q_scale[cols]
+                q_hi = np.maximum(q_i, q_j)
+                q_lo = np.minimum(q_i, q_j)
+
+                def _div_pair(x):
+                    ge1 = np.abs(x) >= 1.0
+                    d1 = np.where(ge1, q_hi, q_lo)
+                    d2 = np.where(ge1, q_lo, q_hi)
+                    return (x / d1) / d2
+
+                A_rescaled = A.copy()
+                with np.errstate(over="ignore", invalid="ignore"):
+                    if is_complex:
+                        A_rescaled.data.real = _div_pair(A_rescaled.data.real)
+                        A_rescaled.data.imag = _div_pair(A_rescaled.data.imag)
+                    else:
+                        A_rescaled.data = _div_pair(A_rescaled.data)
+                is_diag = rows == cols
+                if np.any(is_diag):
+                    A_rescaled.data[is_diag] = row_data[is_diag]
+                return A_rescaled, diags
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        diags = np.abs(A).sum(axis=1).ravel() if abs_degree else A.sum(axis=1)
+    return A, diags
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -242,25 +338,17 @@ def normalized_laplacian_matrix(G, nodelist=None, weight="weight"):
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
     if A.dtype.kind in ("u", "b"):
         A = A.astype(np.promote_types(A.dtype, np.int64))
-    if A.nnz:
-        max_a = float(np.max(np.abs(A.data)))
-        if np.isfinite(max_a) and (max_a > 1e150 or (0.0 < max_a < 1e-150)):
-            A = A.astype(np.promote_types(A.dtype, float), copy=True)
-            if np.iscomplexobj(A.data):
-                A.data.real /= max_a
-                A.data.imag /= max_a
-            else:
-                A.data /= max_a
     n, _ = A.shape
-    with np.errstate(over="ignore", invalid="ignore"):
-        diags = A.sum(axis=1)
+    A, diags = _rescale_normalized_csr(A)
     D = sp.sparse.dia_array((diags, 0), shape=(n, n)).tocsr()
-    L = D - A
-    with np.errstate(divide="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
+        L = D - A
+    with np.errstate(divide="ignore", invalid="ignore"):
         diags_sqrt = 1.0 / np.sqrt(diags)
     diags_sqrt[np.isinf(diags_sqrt)] = 0
     DH = sp.sparse.dia_array((diags_sqrt, 0), shape=(n, n)).tocsr()
-    return DH @ (L @ DH)
+    with np.errstate(over="ignore", invalid="ignore"):
+        return DH @ (L @ DH)
 
 
 @not_implemented_for("multigraph")
@@ -408,25 +496,21 @@ def magnetic_laplacian_matrix(
 
     H = sp.sparse.csr_array((data, (rows, cols)), shape=(n, n), dtype=complex)
 
-    if normalized and H.nnz:
-        max_h = float(np.max(np.abs(H.data)))
-        if np.isfinite(max_h) and (max_h > 1e150 or (0.0 < max_h < 1e-150)):
-            H.data.real /= max_h
-            H.data.imag /= max_h
-
-    # Build degree matrix D
-    with np.errstate(over="ignore", invalid="ignore"):
-        diags = np.abs(H).sum(axis=1).ravel()
-
     if normalized:
-        with np.errstate(divide="ignore"):
+        H, diags = _rescale_normalized_csr(H, abs_degree=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
             diags_sqrt = 1.0 / np.sqrt(diags)
         diags_sqrt[np.isinf(diags_sqrt)] = 0
         DH = sp.sparse.dia_array((diags_sqrt, 0), shape=(n, n)).tocsr()
-        H = DH @ (H @ DH)
+        with np.errstate(over="ignore", invalid="ignore"):
+            H = DH @ (H @ DH)
         diags = np.ones(
             n,
         )
+    else:
+        # Build degree matrix D
+        with np.errstate(over="ignore", invalid="ignore"):
+            diags = np.abs(H).sum(axis=1).ravel()
 
     D = sp.sparse.dia_array((diags, 0), shape=(n, n), dtype=complex).tocsr()
 

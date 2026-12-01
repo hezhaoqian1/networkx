@@ -68,10 +68,18 @@ def modularity_matrix(G, nodelist=None, weight=None):
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
     n = A.shape[0]
-    max_a = float(np.max(np.abs(A.data))) if A.nnz else 0.0
+    if not A.nnz:
+        return A.toarray().astype(float)
+    abs_data = np.abs(A.data)
+    max_a = float(np.max(abs_data))
     if max_a == 0.0:
         return A.toarray().astype(float)
-    if np.isfinite(max_a) and (max_a > 1e150 or max_a * n > 1e150 or max_a < 1e-150):
+    if np.isfinite(max_a) and (
+        max_a > 1e150
+        or max_a * n > 1e150
+        or max_a < 1e-150
+        or bool(np.any((abs_data > 0) & (abs_data < 1e-150)))
+    ):
         A_scaled = A.astype(float, copy=True)
         A_scaled.data /= max_a
         k_scaled = A_scaled.sum(axis=1, dtype=float)
@@ -80,8 +88,32 @@ def modularity_matrix(G, nodelist=None, weight=None):
             return A.toarray().astype(float)
         # Expected adjacency matrix (scaled to avoid float64 overflow/underflow)
         with np.errstate(over="ignore", invalid="ignore"):
+            k_raw = A.sum(axis=1, dtype=float)
+            p = k_scaled / total_scaled
             X_scaled = np.outer(k_scaled, k_scaled) / total_scaled
-            return (A_scaled.toarray() - X_scaled) * max_a
+            X = X_scaled * max_a
+            abs_k = np.abs(k_raw)
+            fin_k = np.isfinite(k_raw)
+            fin_p = np.isfinite(p)
+            eq_k = abs_k[:, None] == abs_k[None, :]
+            eq_p = p[:, None] == p[None, :]
+            gt = (abs_k[:, None] > abs_k[None, :]) | (
+                eq_k
+                & (
+                    (p[:, None] > p[None, :])
+                    | (eq_p & (k_raw[:, None] > k_raw[None, :]))
+                )
+            )
+            eq = eq_k & eq_p & (k_raw[:, None] == k_raw[None, :])
+            use_j_raw = (gt | eq) & fin_k[None, :] & fin_p[:, None]
+            use_i_raw = gt.T & fin_k[:, None] & fin_p[None, :]
+            X = np.where(use_j_raw, p[:, None] * k_raw[None, :], X)
+            X = np.where(use_i_raw, k_raw[:, None] * p[None, :], X)
+            B = A.toarray().astype(float, copy=False) - X
+            overflow_mask = np.isinf(X) & np.isfinite(X_scaled)
+            if np.any(overflow_mask):
+                B = np.where(overflow_mask, (A_scaled.toarray() - X_scaled) * max_a, B)
+            return B
 
     with np.errstate(over="ignore", invalid="ignore"):
         k = A.sum(axis=1, dtype=float)
@@ -177,10 +209,18 @@ def directed_modularity_matrix(G, nodelist=None, weight=None):
         nodelist = list(G)
     A = nx.to_scipy_sparse_array(G, nodelist=nodelist, weight=weight, format="csr")
     n = A.shape[0]
-    max_a = float(np.max(np.abs(A.data))) if A.nnz else 0.0
+    if not A.nnz:
+        return A.toarray().astype(float)
+    abs_data = np.abs(A.data)
+    max_a = float(np.max(abs_data))
     if max_a == 0.0:
         return A.toarray().astype(float)
-    if np.isfinite(max_a) and (max_a > 1e150 or max_a * n > 1e150 or max_a < 1e-150):
+    if np.isfinite(max_a) and (
+        max_a > 1e150
+        or max_a * n > 1e150
+        or max_a < 1e-150
+        or bool(np.any((abs_data > 0) & (abs_data < 1e-150)))
+    ):
         A_scaled = A.astype(float, copy=True)
         A_scaled.data /= max_a
         k_in_scaled = A_scaled.sum(axis=0, dtype=float)
@@ -190,8 +230,31 @@ def directed_modularity_matrix(G, nodelist=None, weight=None):
             return A.toarray().astype(float)
         # Expected adjacency matrix (scaled to avoid float64 overflow/underflow)
         with np.errstate(over="ignore", invalid="ignore"):
+            k_in_raw = A.sum(axis=0, dtype=float)
+            k_out_raw = A.sum(axis=1, dtype=float)
+            p_in = k_in_scaled / m_scaled
+            p_out = k_out_scaled / m_scaled
             X_scaled = np.outer(k_out_scaled, k_in_scaled) / m_scaled
-            return (A_scaled.toarray() - X_scaled) * max_a
+            X = X_scaled * max_a
+            abs_out = np.abs(k_out_raw)
+            abs_in = np.abs(k_in_raw)
+            use_in_raw = (
+                (abs_out[:, None] >= abs_in[None, :])
+                & np.isfinite(k_in_raw)[None, :]
+                & np.isfinite(p_out)[:, None]
+            )
+            use_out_raw = (
+                (abs_out[:, None] < abs_in[None, :])
+                & np.isfinite(k_out_raw)[:, None]
+                & np.isfinite(p_in)[None, :]
+            )
+            X = np.where(use_in_raw, p_out[:, None] * k_in_raw[None, :], X)
+            X = np.where(use_out_raw, k_out_raw[:, None] * p_in[None, :], X)
+            B = A.toarray().astype(float, copy=False) - X
+            overflow_mask = np.isinf(X) & np.isfinite(X_scaled)
+            if np.any(overflow_mask):
+                B = np.where(overflow_mask, (A_scaled.toarray() - X_scaled) * max_a, B)
+            return B
 
     with np.errstate(over="ignore", invalid="ignore"):
         k_in = A.sum(axis=0, dtype=float)

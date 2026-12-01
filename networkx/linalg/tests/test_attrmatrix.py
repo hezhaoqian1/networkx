@@ -390,3 +390,42 @@ def test_attr_matrix_normalized_complex_subnormal_parity():
         )
         np.testing.assert_allclose(M128_dense, expected128)
         np.testing.assert_allclose(M128_sparse.toarray(), M128_dense)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize(
+    ("dtype", "weight"),
+    [
+        (np.complex128, 1.5e308 + 1.5e308j),
+        (np.complex64, np.complex64(3e38 + 3e38j)),
+    ],
+)
+def test_attr_matrix_normalized_complex_hypot_overflow(graph_cls, dtype, weight):
+    import warnings
+
+    pytest.importorskip("scipy")
+    G = graph_cls([(0, 1, {"weight": weight}), (0, 2, {"weight": weight})])
+    if G.is_directed():
+        expected = np.array(
+            [[0.0, 0.5, 0.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=dtype
+        )
+    else:
+        expected = np.array(
+            [[0.0, 0.5, 0.5], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=dtype
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        M_dense = nx.attr_matrix(
+            G, edge_attr="weight", normalized=True, dtype=dtype, rc_order=[0, 1, 2]
+        )
+        M_sparse = nx.attr_sparse_matrix(
+            G, edge_attr="weight", normalized=True, dtype=dtype, rc_order=[0, 1, 2]
+        )
+        assert M_dense.dtype == dtype
+        assert M_sparse.dtype == dtype
+        np.testing.assert_allclose(M_dense, expected)
+        np.testing.assert_allclose(M_sparse.toarray(), expected)

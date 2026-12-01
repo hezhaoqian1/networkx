@@ -74,7 +74,13 @@ def bethe_hessian_matrix(G, r=None, nodelist=None):
     with np.errstate(over="ignore", invalid="ignore"):
         diag = A.diagonal()
         if np.any(diag != 0):
-            A_off = A - sp.sparse.dia_array((diag, 0), shape=(m, n)).tocsr()
+            A_coo = A.tocoo()
+            off = A_coo.row != A_coo.col
+            A_off = sp.sparse.csr_array(
+                (A_coo.data[off], (A_coo.row[off], A_coo.col[off])),
+                shape=(n, m),
+                dtype=A.dtype,
+            )
             d_off = A_off.sum(axis=1)
             d = None
         else:
@@ -108,10 +114,12 @@ def bethe_hessian_matrix(G, r=None, nodelist=None):
         if A_off is not None and d_off is not None:
             if not np.isfinite(r_arr):
                 A_off.eliminate_zeros()
-            if not np.iscomplexobj(r_arr) and r_val == 1.0:
-                diag_vals = d_off
+            if r_val == 1.0:
+                diag_vals = np.where(np.isnan(diag), np.nan, d_off).astype(
+                    r_arr.dtype, copy=False
+                )
             elif not np.isfinite(r_sq) and not np.iscomplexobj(r_arr):
-                diag_vals = r_arr * (r_arr - diag) + d_off + diag - 1
+                diag_vals = (r_arr - 1) * ((r_arr - diag) + 1.0) + d_off
             else:
                 diag_vals = (r_sq - 1) + (
                     d_off + np.where(diag != 0, (1 - r_arr) * diag, 0)
