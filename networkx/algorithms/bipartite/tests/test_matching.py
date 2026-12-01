@@ -614,3 +614,340 @@ class TestMinimumWeightFullMatching:
             G_neg_inf.add_edge(0, 2, weight=Decimal("-Infinity"))
             with pytest.raises(ValueError):
                 minimum_weight_full_matching(G_neg_inf, top_nodes=[0])
+
+    def test_minimum_weight_full_matching_extreme_float_magnitudes(self):
+        import decimal
+
+        import numpy as np
+
+        # Minimal reproducer: 1e308 + 1e308 overflows internal LSAP augmenting sum.
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 3, {"weight": 2.5e307}),
+                (2, 3, {"weight": 1e308}),
+            ]
+        )
+        assert minimum_weight_full_matching(G, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        # Mixed-sign and negative extreme weights.
+        G_mixed = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 3, {"weight": -1e308}),
+                (2, 3, {"weight": 1e308}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_mixed, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        G_neg = nx.Graph(
+            [
+                (0, 1, {"weight": -1e308}),
+                (0, 3, {"weight": -2.5e307}),
+                (2, 3, {"weight": -1e308}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_neg, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        # 3x3 extreme chain.
+        G_chain = nx.Graph(
+            [
+                (0, 3, {"weight": 1e308}),
+                (0, 4, {"weight": 1e307}),
+                (1, 4, {"weight": 1e308}),
+                (1, 5, {"weight": 1e307}),
+                (2, 5, {"weight": 1e308}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_chain, top_nodes=[0, 1, 2]) == {
+            0: 3,
+            1: 4,
+            2: 5,
+            3: 0,
+            4: 1,
+            5: 2,
+        }
+
+        # Subnormal float64 weights (5e-324) in both orientations.
+        G_sub = nx.Graph(
+            [
+                (0, 2, {"weight": 5e-324}),
+                (0, 3, {"weight": 1.5e-323}),
+                (1, 2, {"weight": 5e-324}),
+                (1, 3, {"weight": 1e-323}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_sub, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+        assert minimum_weight_full_matching(G_sub, top_nodes=[2, 3]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        # MultiGraph parallel 1e308 edges and DiGraph reverse extreme edges.
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, weight=1e308)
+        MG.add_edge(0, 1, weight=1.5e308)
+        MG.add_edge(0, 3, weight=2.5e307)
+        MG.add_edge(0, 3, weight=1e308)
+        MG.add_edge(2, 3, weight=1.5e308)
+        MG.add_edge(2, 3, weight=1e308)
+        assert minimum_weight_full_matching(MG, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        DG = nx.DiGraph()
+        DG.add_edge(1, 0, weight=1e308)
+        DG.add_edge(0, 3, weight=2.5e307)
+        DG.add_edge(3, 2, weight=1e308)
+        assert minimum_weight_full_matching(DG, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        # Disconnected components with extreme weights.
+        G_disc = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 3, {"weight": 2.5e307}),
+                (2, 3, {"weight": 1e308}),
+                (4, 5, {"weight": 1e308}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_disc, top_nodes=[0, 2, 4]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+            4: 5,
+            5: 4,
+        }
+        with pytest.raises(nx.AmbiguousSolution):
+            minimum_weight_full_matching(G_disc)
+
+        # Narrow NumPy float16/float32 extreme finite values must not overflow.
+        G_f16 = nx.Graph(
+            [
+                (0, 1, {"weight": np.float16(65504.0)}),
+                (0, 3, {"weight": np.float16(16384.0)}),
+                (2, 3, {"weight": np.float16(65504.0)}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_f16, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+        G_f32 = nx.Graph(
+            [
+                (0, 1, {"weight": np.float32(3.4e38)}),
+                (0, 3, {"weight": np.float32(1.0e38)}),
+                (2, 3, {"weight": np.float32(3.4e38)}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_f32, top_nodes=[0, 2]) == {
+            0: 1,
+            1: 0,
+            2: 3,
+            3: 2,
+        }
+
+        # Decimal extreme finite weights under FloatOperation trap.
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            G_dec = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("1e308")}),
+                    (0, 3, {"weight": Decimal("2.5e307")}),
+                    (2, 3, {"weight": Decimal("1e308")}),
+                ]
+            )
+            assert minimum_weight_full_matching(G_dec, top_nodes=[0, 2]) == {
+                0: 1,
+                1: 0,
+                2: 3,
+                3: 2,
+            }
+
+        # Self-loops must still be rejected as non-bipartite.
+        G_loop = G.copy()
+        G_loop.add_edge(0, 0, weight=1e308)
+        with pytest.raises(nx.NetworkXError):
+            minimum_weight_full_matching(G_loop, top_nodes=[0, 2])
+
+    def test_minimum_weight_full_matching_multiscale_absorption(self):
+        # Row-aligned and column-aligned multi-scale weights (both top_nodes sides).
+        G_row = nx.Graph(
+            [
+                (0, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 1e18}),
+                (1, 2, {"weight": 50.0}),
+                (1, 3, {"weight": 1.0}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_row, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+        # Swapping top_nodes transposes the matrix to [[1e18, 50.0], [1e18, 1.0]].
+        assert minimum_weight_full_matching(G_row, top_nodes=[2, 3]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        G_col = nx.Graph(
+            [
+                (0, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 50.0}),
+                (1, 2, {"weight": 1e18}),
+                (1, 3, {"weight": 1.0}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_col, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        # Catastrophic cancellation: exact optimal sum is 1.0 vs suboptimal 50.0.
+        G_cancel = nx.Graph(
+            [
+                (0, 3, {"weight": 1e18}),
+                (0, 4, {"weight": 1e18}),
+                (0, 5, {"weight": 50.0}),
+                (1, 3, {"weight": 1e18}),
+                (1, 4, {"weight": 1e18}),
+                (1, 5, {"weight": 1.0}),
+                (2, 3, {"weight": -1e18}),
+                (2, 4, {"weight": -1e18}),
+                (2, 5, {"weight": 1e18}),
+            ]
+        )
+        matching = minimum_weight_full_matching(G_cancel, top_nodes=[0, 1, 2])
+        assert matching[1] == 5
+        assert matching[5] == 1
+        assert {matching[0], matching[2]} == {3, 4}
+
+        # Rectangular 2x3 and 3x2 (including isolated node on the larger side).
+        G_rect = nx.Graph(
+            [
+                (0, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 50.0}),
+                (0, 4, {"weight": 1e18}),
+                (1, 2, {"weight": 1e18}),
+                (1, 3, {"weight": 1.0}),
+                (1, 4, {"weight": 1e18}),
+            ]
+        )
+        m_2x3 = minimum_weight_full_matching(G_rect, top_nodes=[0, 1])
+        assert m_2x3[1] == 3 and m_2x3[0] in {2, 4}
+        m_3x2 = minimum_weight_full_matching(G_rect, top_nodes=[2, 3, 4])
+        assert m_3x2[1] == 3 and m_3x2[0] in {2, 4}
+
+        G_iso = nx.Graph(
+            [
+                (0, 3, {"weight": 1e18}),
+                (0, 4, {"weight": 50.0}),
+                (1, 3, {"weight": 1e18}),
+                (1, 4, {"weight": 1.0}),
+            ]
+        )
+        G_iso.add_node(2)
+        assert minimum_weight_full_matching(G_iso, top_nodes=[0, 1, 2]) == {
+            0: 3,
+            1: 4,
+            3: 0,
+            4: 1,
+        }
+        assert minimum_weight_full_matching(G_iso, top_nodes=[3, 4]) == {
+            0: 3,
+            1: 4,
+            3: 0,
+            4: 1,
+        }
+
+        # Extreme combined dynamic range: 1e308 alongside 5e-324 subnormals.
+        G_extreme_mix = nx.Graph(
+            [
+                (0, 2, {"weight": 1e308}),
+                (0, 3, {"weight": 5e-324}),
+                (1, 2, {"weight": 1e308}),
+                (1, 3, {"weight": 1e-323}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_extreme_mix, top_nodes=[0, 1]) == {
+            0: 3,
+            1: 2,
+            2: 1,
+            3: 0,
+        }
+
+        # Multi-scale infeasible graph must still raise ValueError.
+        G_infeas = nx.Graph(
+            [
+                (0, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 1.0}),
+            ]
+        )
+        G_infeas.add_node(1)
+        with pytest.raises(ValueError):
+            minimum_weight_full_matching(G_infeas, top_nodes=[0, 1])
+
+        # MultiGraph and DiGraph with multi-scale weights.
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 2, weight=1e18)
+        MG.add_edge(0, 3, weight=50.0)
+        MG.add_edge(0, 3, weight=1e18)
+        MG.add_edge(1, 2, weight=1e18)
+        MG.add_edge(1, 3, weight=100.0)
+        MG.add_edge(1, 3, weight=1.0)
+        assert minimum_weight_full_matching(MG, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        DG = nx.DiGraph()
+        DG.add_edge(2, 0, weight=1e18)
+        DG.add_edge(0, 3, weight=50.0)
+        DG.add_edge(1, 2, weight=1e18)
+        DG.add_edge(3, 1, weight=1.0)
+        assert minimum_weight_full_matching(DG, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }

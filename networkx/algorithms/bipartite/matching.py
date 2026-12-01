@@ -422,6 +422,103 @@ def to_vertex_cover(G, matching, top_nodes=None):
 maximum_matching = hopcroft_karp_matching
 
 
+def _exact_linear_sum_assignment(weights, min_exp):
+    """Exact rectangular linear sum assignment via dyadic-scaled integers.
+
+    Every finite IEEE-754 float ``w`` equals ``iw * 2**(min_exp - 53)`` for an
+    exact Python ``int`` ``iw``.  Minimizing ``sum(iw)`` with exact integer
+    shortest augmenting paths eliminates floating-point absorption and
+    catastrophic cancellation on multi-scale weight matrices.
+    """
+    nr, nc = weights.shape
+    transposed = nr > nc
+    if transposed:
+        weights = weights.T
+        nr, nc = nc, nr
+
+    row_edges = []
+    for i in range(nr):
+        edges = []
+        for j, w in enumerate(weights[i].tolist()):
+            if math.isfinite(w):
+                if w == 0.0:
+                    iw = 0
+                else:
+                    mant, exp = math.frexp(w)
+                    iw = int(math.ldexp(mant, 53)) << (exp - min_exp)
+                edges.append((j, iw))
+        if not edges:
+            raise ValueError("cost matrix is infeasible")
+        row_edges.append(edges)
+
+    u = [0] * nr
+    v = [0] * nc
+    col4row = [-1] * nr
+    row4col = [-1] * nc
+
+    for cur_row in range(nr):
+        min_val = 0
+        d = [None] * nc
+        pred = [-1] * nc
+        in_sc = [False] * nc
+        sc_cols = []
+        remaining = list(range(nc))
+        i = cur_row
+        sink = -1
+
+        while sink == -1:
+            ui = u[i]
+            for j, c_ij in row_edges[i]:
+                if not in_sc[j]:
+                    r = min_val + c_ij - ui - v[j]
+                    dj = d[j]
+                    if dj is None or r < dj:
+                        d[j] = r
+                        pred[j] = i
+
+            best_idx = -1
+            lowest = None
+            for idx, j in enumerate(remaining):
+                dj = d[j]
+                if dj is not None and (
+                    lowest is None or dj < lowest or (dj == lowest and row4col[j] == -1)
+                ):
+                    lowest = dj
+                    best_idx = idx
+
+            if lowest is None:
+                raise ValueError("cost matrix is infeasible")
+
+            best_j = remaining[best_idx]
+            min_val = lowest
+            if row4col[best_j] == -1:
+                sink = best_j
+            else:
+                in_sc[best_j] = True
+                sc_cols.append(best_j)
+                remaining[best_idx] = remaining[-1]
+                remaining.pop()
+                i = row4col[best_j]
+
+        u[cur_row] = min_val
+        for j in sc_cols:
+            delta = min_val - d[j]
+            v[j] -= delta
+            u[row4col[j]] += delta
+
+        j = sink
+        while True:
+            i = pred[j]
+            row4col[j] = i
+            j, col4row[i] = col4row[i], j
+            if i == cur_row:
+                break
+
+    if transposed:
+        return col4row, list(range(nr))
+    return list(range(nr)), col4row
+
+
 @nx._dispatchable(edge_attrs="weight")
 def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
     r"""Returns a minimum weight full matching of the bipartite graph `G`.
@@ -511,12 +608,15 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
             raise ValueError("Edge weight overflows float.") from err
         if math.isnan(w):
             raise ValueError("Edge weight cannot be NaN.")
-        if math.isinf(w) and (
-            not val.is_infinite()
-            if isinstance(val, Decimal)
-            else val != INFINITY and val != -INFINITY
-        ):
-            raise ValueError("Edge weight overflows float.")
+        if math.isinf(w):
+            if (
+                not val.is_infinite()
+                if isinstance(val, Decimal)
+                else val != INFINITY and val != -INFINITY
+            ):
+                raise ValueError("Edge weight overflows float.")
+            if w < 0:
+                raise ValueError("Edge weight cannot be -inf.")
         return w
 
     is_multigraph = G.is_multigraph()
@@ -538,7 +638,26 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
                     if w < weights[i, j]:
                         weights[i, j] = w
 
-    left_matches = sp.optimize.linear_sum_assignment(weights)
+    finite_mask = np.isfinite(weights)
+    finite_weights = weights[finite_mask]
+    if finite_weights.size > 0:
+        abs_weights = np.abs(finite_weights)
+        max_abs = float(abs_weights.max())
+        if max_abs > 0.0:
+            min_pos = float(abs_weights[abs_weights > 0.0].min())
+            max_exp = math.frexp(max_abs)[1]
+            min_exp = math.frexp(min_pos)[1]
+            k = min(len(U), len(V))
+            if max_exp + (2 * k).bit_length() - min_exp >= 43:
+                left_matches = _exact_linear_sum_assignment(weights, min_exp)
+            else:
+                if max_abs > 1e150 or max_abs < 1e-150:
+                    weights[finite_mask] = np.ldexp(finite_weights, -max_exp)
+                left_matches = sp.optimize.linear_sum_assignment(weights)
+        else:
+            left_matches = sp.optimize.linear_sum_assignment(weights)
+    else:
+        left_matches = sp.optimize.linear_sum_assignment(weights)
     d = {U[u]: V[v] for u, v in zip(*left_matches)}
     # d will contain the matching from edges in left to right; we need to
     # add the ones from right to left as well.
