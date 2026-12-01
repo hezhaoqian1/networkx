@@ -1,10 +1,14 @@
 import itertools as it
+from decimal import Decimal
 
 import pytest
 
 import networkx as nx
 from networkx.algorithms.connectivity import EdgeComponentAuxGraph, bridge_components
-from networkx.algorithms.connectivity.edge_kcomponents import general_k_edge_subgraphs
+from networkx.algorithms.connectivity.edge_kcomponents import (
+    _high_degree_components,
+    general_k_edge_subgraphs,
+)
 from networkx.utils import pairwise
 
 # ----------------
@@ -516,3 +520,79 @@ def test_shell_directed():
 def test_karate_directed():
     G = nx.karate_club_graph().to_directed()
     _check_edge_connectivity(G)
+
+
+@pytest.mark.parametrize(
+    "bad_k",
+    [float("nan"), Decimal("NaN"), Decimal("sNaN"), Decimal("0"), Decimal("-1")],
+)
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_nan_and_invalid_k_exception(bad_k, graph_cls):
+    G = graph_cls(nx.complete_graph(4))
+    with pytest.raises(ValueError, match="k cannot be less than 1"):
+        nx.k_edge_components(G, k=bad_k)
+    with pytest.raises(ValueError, match="k cannot be less than 1"):
+        nx.k_edge_subgraphs(G, k=bad_k)
+
+    aux_graph = EdgeComponentAuxGraph.construct(G)
+    with pytest.raises(ValueError, match="k cannot be less than 1"):
+        list(aux_graph.k_edge_components(k=bad_k))
+    with pytest.raises(ValueError, match="k cannot be less than 1"):
+        list(aux_graph.k_edge_subgraphs(k=bad_k))
+    with pytest.raises(ValueError, match="k cannot be less than 1"):
+        list(general_k_edge_subgraphs(G, k=bad_k))
+
+
+def test_aux_graph_deep_tree_no_recursion_error():
+    # Deep cut trees exceeding Python's default 1000-frame recursion limit.
+    G = nx.complete_graph(4)
+    G.add_nodes_from(range(1100))
+    ccs = fset(nx.k_edge_components(G, k=3))
+    expected_u = fset([{0, 1, 2, 3}, *({i} for i in range(4, 1100))])
+    assert ccs == expected_u
+
+    G_star = nx.star_graph(60)
+    star_ccs = list(nx.k_edge_components(G_star, k=3))
+    assert len(star_ccs) == 61
+    assert all(len(cc) == 1 for cc in star_ccs)
+    assert set().union(*star_ccs) == set(G_star)
+
+    D = nx.DiGraph()
+    D.add_edges_from((u, v) for u in range(3) for v in range(3) if u != v)
+    D.add_nodes_from(range(1100))
+    d_ccs = fset(nx.k_edge_components(D, k=2))
+    expected_d = fset([{0, 1, 2}, *({i} for i in range(3, 1100))])
+    assert d_ccs == expected_d
+
+
+def test_directed_high_degree_components_peels_predecessors():
+    # Build a directed cascade where removing low-out-degree sink nodes drops
+    # their predecessors' out-degrees below k=2 all the way back to a 3-clique.
+    n = 60
+    D = nx.DiGraph()
+    D.add_edges_from((u, v) for u in range(3) for v in range(3) if u != v)
+    D.add_edges_from([(0, 3), (1, 3), (3, 4), (3, 5)])
+    for i in range(4, n - 2):
+        D.add_edges_from([(i - 2, i), (i - 1, i), (i, i + 1), (i, i + 2)])
+    D.add_edges_from([(n - 4, n - 2), (n - 3, n - 2), (n - 2, n - 1)])
+    D.add_edges_from([(n - 3, n - 1), (n - 2, n - 1)])
+
+    expected = fset([{0, 1, 2}, *({i} for i in range(3, n))])
+    hdc = list(_high_degree_components(D, k=2))
+    assert fset(hdc) == expected
+    for cc in hdc:
+        if len(cc) > 1:
+            sub = D.subgraph(cc)
+            assert all(sub.in_degree(u) >= 2 and sub.out_degree(u) >= 2 for u in cc)
+    assert fset(nx.k_edge_subgraphs(D, k=2)) == expected
+
+    # Strongly connected cascade: removing sink n-1 peels predecessors n-2..3
+    # in a single linear pass instead of leaving an unpeeled SCC for max-flow.
+    D_scc = nx.DiGraph()
+    D_scc.add_edges_from((u, v) for u in range(3) for v in range(3) if u != v)
+    for i in range(3, n - 1):
+        D_scc.add_edges_from([(i - 1, i), (i, i - 1), (i - 2, i)])
+    D_scc.add_edges_from([(n - 2, n - 1), (n - 3, n - 1)])
+    hdc_scc = list(_high_degree_components(D_scc, k=2))
+    assert fset(hdc_scc) == expected
+    assert fset(nx.k_edge_subgraphs(D_scc, k=2)) == expected

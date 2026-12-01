@@ -548,3 +548,69 @@ class TestMinimumWeightFullMatching:
             2: 0,
             3: 1,
         }
+
+    def test_minimum_weight_full_matching_decimal_overflow_and_infinity(self):
+        import decimal
+        from fractions import Fraction
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            for bad_w in (
+                Decimal("1e400"),
+                Decimal("-1e400"),
+                Fraction(10**400, 1),
+                Fraction(-(10**400), 1),
+            ):
+                # Optional edge on K_{2,2} must still raise overflow ValueError.
+                G_opt = nx.Graph()
+                G_opt.add_edge(0, 2, weight=1)
+                G_opt.add_edge(1, 3, weight=1)
+                G_opt.add_edge(0, 3, weight=bad_w)
+                G_opt.add_edge(1, 2, weight=1)
+                with pytest.raises(ValueError, match="overflows float"):
+                    minimum_weight_full_matching(G_opt, top_nodes=[0, 1])
+
+                # Parallel edge on MultiGraph must not silently drop overflowing Decimal.
+                for first_w, second_w in ((5.0, bad_w), (bad_w, 5.0)):
+                    MG = nx.MultiGraph()
+                    MG.add_edge(0, 2, weight=first_w)
+                    MG.add_edge(0, 2, weight=second_w)
+                    MG.add_edge(1, 3, weight=1.0)
+                    with pytest.raises(ValueError, match="overflows float"):
+                        minimum_weight_full_matching(MG, top_nodes=[0, 1])
+
+            # Explicit Decimal('Infinity') preserves the float('inf') contract.
+            G_inf_req = nx.Graph()
+            G_inf_req.add_edge(0, 2, weight=Decimal("Infinity"))
+            with pytest.raises(ValueError):
+                minimum_weight_full_matching(G_inf_req, top_nodes=[0])
+
+            for first_w, second_w in (
+                (Decimal("Infinity"), Decimal("1.0")),
+                (Decimal("1.0"), Decimal("Infinity")),
+            ):
+                MG_inf = nx.MultiGraph()
+                MG_inf.add_edge(0, 2, weight=first_w)
+                MG_inf.add_edge(0, 2, weight=second_w)
+                assert minimum_weight_full_matching(MG_inf, top_nodes=[0]) == {
+                    0: 2,
+                    2: 0,
+                }
+
+            G_inf_opt = nx.Graph()
+            G_inf_opt.add_edge(0, 2, weight=Decimal("1"))
+            G_inf_opt.add_edge(1, 3, weight=Decimal("1"))
+            G_inf_opt.add_edge(0, 3, weight=Decimal("Infinity"))
+            G_inf_opt.add_edge(1, 2, weight=Decimal("Infinity"))
+            assert minimum_weight_full_matching(G_inf_opt, top_nodes=[0, 1]) == {
+                0: 2,
+                1: 3,
+                2: 0,
+                3: 1,
+            }
+
+            G_neg_inf = nx.Graph()
+            G_neg_inf.add_edge(0, 2, weight=Decimal("-Infinity"))
+            with pytest.raises(ValueError):
+                minimum_weight_full_matching(G_neg_inf, top_nodes=[0])

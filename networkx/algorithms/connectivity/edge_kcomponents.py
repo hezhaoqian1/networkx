@@ -23,6 +23,16 @@ __all__ = [
 ]
 
 
+def _check_k(k):
+    if type(k) is int:
+        if k < 1:
+            raise ValueError("k cannot be less than 1")
+        return
+    is_nan = getattr(k, "is_nan", None)
+    if (is_nan() if callable(is_nan) else k != k) or k < 1:
+        raise ValueError("k cannot be less than 1")
+
+
 @not_implemented_for("multigraph")
 @nx._dispatchable
 def k_edge_components(G, k):
@@ -88,8 +98,7 @@ def k_edge_components(G, k):
         http://journals.plos.org/plosone/article?id=10.1371/journal.pone.0136264
     """
     # Compute k-edge-ccs using the most efficient algorithms available.
-    if k < 1:
-        raise ValueError("k cannot be less than 1")
+    _check_k(k)
     if G.is_directed():
         if k == 1:
             return nx.strongly_connected_components(G)
@@ -168,8 +177,7 @@ def k_edge_subgraphs(G, k):
         Technology 2012 480-–491.
         https://openproceedings.org/2012/conf/edbt/ZhouLYLCL12.pdf
     """
-    if k < 1:
-        raise ValueError("k cannot be less than 1")
+    _check_k(k)
     if G.is_directed():
         if k <= 1:
             # For directed graphs ,
@@ -336,25 +344,6 @@ class EdgeComponentAuxGraph:
         # workaround for classmethod decorator
         not_implemented_for("multigraph")(lambda G: G)(G)
 
-        def _recursive_build(H, A, source, avail):
-            # Terminate once the flow has been compute to every node.
-            if {source} == avail:
-                return
-            # pick an arbitrary node as the sink
-            sink = arbitrary_element(avail - {source})
-            # find the minimum cut and its weight
-            value, (S, T) = nx.minimum_cut(H, source, sink)
-            if H.is_directed():
-                # check if the reverse direction has a smaller cut
-                value_, (T_, S_) = nx.minimum_cut(H, sink, source)
-                if value_ < value:
-                    value, S, T = value_, S_, T_
-            # add edge with weight of cut to the aux graph
-            A.add_edge(source, sink, weight=value)
-            # recursively call until all but one node is used
-            _recursive_build(H, A, source, avail.intersection(S))
-            _recursive_build(H, A, sink, avail.intersection(T))
-
         # Copy input to ensure all edges have unit capacity
         H = G.__class__()
         H.add_nodes_from(G.nodes())
@@ -367,12 +356,33 @@ class EdgeComponentAuxGraph:
 
         # Pick an arbitrary node as the source
         if H.number_of_nodes() > 0:
+            is_directed = H.is_directed()
             source = arbitrary_element(H.nodes())
             # Initialize a set of elements that can be chosen as the sink
             avail = set(H.nodes())
 
-            # This constructs A
-            _recursive_build(H, A, source, avail)
+            # Iteratively construct A using an explicit stack to avoid
+            # hitting Python's recursion limit on deep cut trees.
+            stack = [(source, avail)]
+            while stack:
+                source, avail = stack.pop()
+                # Terminate once the flow has been computed to every node.
+                if {source} == avail:
+                    continue
+                # pick an arbitrary node as the sink
+                sink = arbitrary_element(avail - {source})
+                # find the minimum cut and its weight
+                value, (S, T) = nx.minimum_cut(H, source, sink)
+                if is_directed:
+                    # check if the reverse direction has a smaller cut
+                    value_, (T_, S_) = nx.minimum_cut(H, sink, source)
+                    if value_ < value:
+                        value, S, T = value_, S_, T_
+                # add edge with weight of cut to the aux graph
+                A.add_edge(source, sink, weight=value)
+                # push T branch first so S branch is processed first (matching DFS order)
+                stack.append((sink, avail.intersection(T)))
+                stack.append((source, avail.intersection(S)))
 
         # This class is a container the holds the auxiliary graph A and
         # provides access the k_edge_components function.
@@ -400,8 +410,7 @@ class EdgeComponentAuxGraph:
         k from the auxiliary graph.  The resulting connected components are the
         k-edge-ccs in the original graph.
         """
-        if k < 1:
-            raise ValueError("k cannot be less than 1")
+        _check_k(k)
         A = self.A
         # "traverse the auxiliary graph A and delete all edges with weights less
         # than k"
@@ -435,8 +444,7 @@ class EdgeComponentAuxGraph:
         But for multiple values of k, it can be faster to build AuxGraph and
         then use this method.
         """
-        if k < 1:
-            raise ValueError("k cannot be less than 1")
+        _check_k(k)
         H = self.H
         A = self.A
         # "traverse the auxiliary graph A and delete all edges with weights less
@@ -488,10 +496,19 @@ def _high_degree_components(G, k):
     """
     # Iteratively remove parts of the graph that are not k-edge-connected
     H = G.copy()
+    is_directed = H.is_directed()
     singletons = set(_low_degree_nodes(H, k))
     while singletons:
         # Only search neighbors of removed nodes
-        nbunch = set(it.chain.from_iterable(map(H.neighbors, singletons)))
+        if is_directed:
+            nbunch = set(
+                it.chain(
+                    it.chain.from_iterable(map(H.successors, singletons)),
+                    it.chain.from_iterable(map(H.predecessors, singletons)),
+                )
+            )
+        else:
+            nbunch = set(it.chain.from_iterable(map(H.neighbors, singletons)))
         nbunch.difference_update(singletons)
         H.remove_nodes_from(singletons)
         for node in singletons:
@@ -559,8 +576,7 @@ def general_k_edge_subgraphs(G, k):
     >>> sorted(len(k_sg) for k_sg in k_edge_subgraphs(G, k=3))
     [1, 1, 1, 4, 4]
     """
-    if k < 1:
-        raise ValueError("k cannot be less than 1")
+    _check_k(k)
 
     # Node pruning optimization (incorporates early return)
     # find_ccs is either connected_components/strongly_connected_components

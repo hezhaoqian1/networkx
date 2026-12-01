@@ -1,5 +1,6 @@
 """Functions for computing and verifying matchings in a graph."""
 
+import decimal
 import sys
 from decimal import Decimal
 from fractions import Fraction
@@ -318,7 +319,7 @@ def min_weight_matching(G, weight="weight"):
         if _is_nan(w):
             edges.append((u, v, float("nan") if isinstance(w, Decimal) else w))
         else:
-            edges.append((u, v, -w))
+            edges.append((u, v, w.copy_negate() if isinstance(w, Decimal) else -w))
 
     if not edges:
         return set()
@@ -330,6 +331,7 @@ def min_weight_matching(G, weight="weight"):
 
 _INF = float("inf")
 _MAX_EXACT_FLOAT_INT = 1 << 53
+_MAX_EXACT_DEC_EXP = 1000
 
 
 def _unwrap_scalar(x):
@@ -902,6 +904,10 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     has_fraction = False
     has_float = False
     has_large_int = False
+    max_abs_int = 0
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_max_abs_exp = 0
     max_abs_fin = 0.0
     maxweight = 0
     for i, j, d in G.edges(data=True):
@@ -912,9 +918,10 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         if t_wt is int:
             if not has_inf and wt > maxweight:
                 maxweight = wt
-            if not has_large_int and (
-                wt > _MAX_EXACT_FLOAT_INT or wt < -_MAX_EXACT_FLOAT_INT
-            ):
+            abs_wt = -wt if wt < 0 else wt
+            if abs_wt > max_abs_int:
+                max_abs_int = abs_wt
+            if not has_large_int and abs_wt > _MAX_EXACT_FLOAT_INT:
                 has_large_int = True
         elif t_wt is float:
             if wt != wt:
@@ -944,6 +951,17 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
             allinteger = False
             if isinstance(wt, Decimal):
                 has_decimal = True
+                if wt:
+                    adj = wt.adjusted()
+                    exp = wt.as_tuple().exponent
+                    if isinstance(exp, int):
+                        if dec_max_adj is None or adj > dec_max_adj:
+                            dec_max_adj = adj
+                        if dec_min_exp is None or exp < dec_min_exp:
+                            dec_min_exp = exp
+                        abs_exp = max(abs(exp), abs(adj))
+                        if abs_exp > dec_max_abs_exp:
+                            dec_max_abs_exp = abs_exp
             elif isinstance(wt, Fraction):
                 has_fraction = True
             else:
@@ -989,9 +1007,13 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 if lw > maxweight:
                     maxweight = lw
     elif not allinteger:
-        if (has_fraction and not (has_decimal and has_float)) or (
-            not has_decimal
-            and (max_abs_fin > safe_float_limit or (has_large_int and has_float))
+        if (
+            (has_fraction and not (has_decimal and has_float))
+            or (has_decimal and not has_float and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
+            or (
+                not has_decimal
+                and (max_abs_fin > safe_float_limit or (has_large_int and has_float))
+            )
         ):
             maxweight = Fraction(0)
             for nbrs in wt_adj.values():
@@ -1001,6 +1023,30 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                     if ew > maxweight:
                         maxweight = ew
         elif has_decimal and not has_float:
+            if max_abs_int > 0:
+                int_adj = (max_abs_int.bit_length() * 30103) // 100000 + 1
+                if dec_max_adj is None or int_adj > dec_max_adj:
+                    dec_max_adj = int_adj
+                if dec_min_exp is None or 0 < dec_min_exp:
+                    dec_min_exp = 0
+            if dec_max_adj is not None and dec_min_exp is not None:
+                extra = len(str(len(gnodes))) + 6
+                needed_prec = min(decimal.MAX_PREC, (dec_max_adj - dec_min_exp) + extra)
+                needed_emax = min(decimal.MAX_EMAX, dec_max_adj + extra)
+                needed_emin = max(decimal.MIN_EMIN, dec_min_exp - 6)
+                dec_ctx = decimal.getcontext()
+                if (
+                    dec_ctx.prec < needed_prec
+                    or dec_ctx.Emax < needed_emax
+                    or dec_ctx.Emin > needed_emin
+                ):
+                    with decimal.localcontext() as ctx:
+                        ctx.prec = max(ctx.prec, needed_prec)
+                        ctx.Emax = max(ctx.Emax, needed_emax)
+                        ctx.Emin = min(ctx.Emin, needed_emin)
+                        return max_weight_matching(
+                            G, maxcardinality=maxcardinality, weight=weight
+                        )
             if type(maxweight) is int:
                 maxweight = Decimal(maxweight)
             for nbrs in wt_adj.values():

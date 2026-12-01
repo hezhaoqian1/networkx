@@ -511,6 +511,12 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
             raise ValueError("Edge weight overflows float.") from err
         if math.isnan(w):
             raise ValueError("Edge weight cannot be NaN.")
+        if math.isinf(w) and (
+            not val.is_infinite()
+            if isinstance(val, Decimal)
+            else val != INFINITY and val != -INFINITY
+        ):
+            raise ValueError("Edge weight overflows float.")
         return w
 
     is_multigraph = G.is_multigraph()

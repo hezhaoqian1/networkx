@@ -1,4 +1,6 @@
+import decimal
 from decimal import Decimal
+from fractions import Fraction
 from itertools import chain
 
 import pytest
@@ -181,3 +183,232 @@ def test_weight_none_and_zero_weights():
         cut_value, partition = nx.stoer_wagner(G_none_val, weight=None, heap=heap)
         assert cut_value == 1
         assert set(chain.from_iterable(partition)) == {0, 1, 2}
+
+
+def _exact_cut_weight(G, partition, weight="weight"):
+    s0, s1 = map(set, partition)
+    assert s0 and s1 and s0.isdisjoint(s1) and (s0 | s1) == set(G)
+    total = Fraction(0)
+    for u, v, d in G.edges(data=True):
+        if u != v and (u in s0) != (v in s0):
+            w = d.get(weight, 1)
+            total += Fraction(w)
+    return total
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_extreme_float_overflow_min_cut(heap):
+    # K4 minus (2, 3) with weight 1e308: optimal cuts are {2} or {3} (2 edges),
+    # whereas {0}, {1}, and balanced cuts cross 3 edges.
+    G = nx.Graph()
+    G.add_weighted_edges_from(
+        [
+            (0, 1, 1e308),
+            (0, 2, 1e308),
+            (1, 2, 1e308),
+            (0, 3, 1e308),
+            (1, 3, 1e308),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G, heap=heap)
+    expected = 2 * Fraction(1e308)
+    assert isinstance(cut_value, int)
+    assert cut_value == expected
+    assert _exact_cut_weight(G, partition) == expected
+    parts = {frozenset(p) for p in partition}
+    assert parts in (
+        {frozenset({2}), frozenset({0, 1, 3})},
+        {frozenset({3}), frozenset({0, 1, 2})},
+    )
+
+    # Two 1e308 triangles linked by a single 1e308 bridge: total overflows float64,
+    # while optimal cut is a single 1e308 edge that fits in float64.
+    G_bridge = nx.Graph()
+    G_bridge.add_weighted_edges_from(
+        [
+            (0, 1, 1e308),
+            (1, 2, 1e308),
+            (0, 2, 1e308),
+            (2, 3, 1e308),
+            (3, 4, 1e308),
+            (4, 5, 1e308),
+            (3, 5, 1e308),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_bridge, heap=heap)
+    assert isinstance(cut_value, float)
+    assert cut_value == 1e308
+    assert {frozenset(p) for p in partition} == {
+        frozenset({0, 1, 2}),
+        frozenset({3, 4, 5}),
+    }
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_mixed_large_int_and_float_no_overflow_or_absorption(heap):
+    # 10**400 + 1.0 must not raise OverflowError.
+    G_ovf = nx.Graph(
+        [
+            (0, 1, {"weight": 10**400}),
+            (1, 2, {"weight": 10**400}),
+            (0, 2, {"weight": 1.0}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_ovf, heap=heap)
+    assert cut_value == 10**400 + 1
+    assert isinstance(cut_value, int)
+    assert _exact_cut_weight(G_ovf, partition) == 10**400 + 1
+
+    G_ovf_small_cut = nx.Graph(
+        [
+            (0, 1, {"weight": 10**400}),
+            (1, 2, {"weight": 1.5}),
+            (0, 2, {"weight": 0.5}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_ovf_small_cut, heap=heap)
+    assert cut_value == 2.0
+    assert _exact_cut_weight(G_ovf_small_cut, partition) == 2
+
+    # 10**20 + 1.0 vs 10**20 + 2.0 must not absorb +1.0 / +2.0 in float64.
+    G_abs = nx.Graph(
+        [
+            (0, 1, {"weight": 10**20}),
+            (0, 2, {"weight": 10**20}),
+            (1, 2, {"weight": 2.0}),
+            (0, 3, {"weight": 10**20}),
+            (1, 3, {"weight": 1.0}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_abs, heap=heap)
+    assert cut_value == 10**20 + 1
+    assert {frozenset(p) for p in partition} == {
+        frozenset({3}),
+        frozenset({0, 1, 2}),
+    }
+
+    # Mixed 10**20 + 0.5 vs 10**20 + 1.0 keeps exact fractional cut value.
+    G_abs_half = nx.Graph(
+        [
+            (0, 1, {"weight": 10**20}),
+            (0, 2, {"weight": 10**20}),
+            (1, 2, {"weight": 1.0}),
+            (0, 3, {"weight": 10**20}),
+            (1, 3, {"weight": 0.5}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_abs_half, heap=heap)
+    assert cut_value == Fraction(2 * 10**20 + 1, 2)
+    assert {frozenset(p) for p in partition} == {
+        frozenset({3}),
+        frozenset({0, 1, 2}),
+    }
+
+    # Huge int mixed with +inf edge must not raise OverflowError.
+    G_big_inf = nx.Graph(
+        [
+            (0, 1, {"weight": float("inf")}),
+            (1, 2, {"weight": 10**400}),
+            (0, 2, {"weight": 1}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G_big_inf, heap=heap)
+    assert cut_value == 10**400 + 1
+    assert isinstance(cut_value, int)
+    assert {frozenset(p) for p in partition} == {
+        frozenset({2}),
+        frozenset({0, 1}),
+    }
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_decimal_multi_scale_and_float_operation_trap(heap):
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1e30")}),
+                (0, 2, {"weight": Decimal("1e30")}),
+                (1, 2, {"weight": Decimal("2")}),
+                (0, 3, {"weight": Decimal("1e30")}),
+                (1, 3, {"weight": Decimal("1")}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert cut_value == Decimal("1000000000000000000000000000001")
+        assert {frozenset(p) for p in partition} == {
+            frozenset({3}),
+            frozenset({0, 1, 2}),
+        }
+
+        # Decimal with Infinity edge alongside multi-scale finite Decimal edges.
+        G_inf = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("Infinity")}),
+                (0, 2, {"weight": Decimal("1e30")}),
+                (1, 2, {"weight": Decimal("0.5")}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G_inf, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert cut_value == Decimal("1000000000000000000000000000000.5")
+        assert {frozenset(p) for p in partition} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+        # All Decimal('Infinity') triangle.
+        G_all_inf = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("Infinity")}),
+                (1, 2, {"weight": Decimal("Infinity")}),
+                (0, 2, {"weight": Decimal("Infinity")}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G_all_inf, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert cut_value.is_infinite() and cut_value > 0
+
+        # Ultra-huge Decimal exponent (>1000) handled without materializing giant Fraction.
+        G_huge_exp = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1e5000")}),
+                (0, 2, {"weight": Decimal("1e5000")}),
+                (1, 2, {"weight": Decimal("2")}),
+                (0, 3, {"weight": Decimal("1e5000")}),
+                (1, 3, {"weight": Decimal("1")}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G_huge_exp, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert {frozenset(p) for p in partition} == {
+            frozenset({3}),
+            frozenset({0, 1, 2}),
+        }
+        assert cut_value == Decimal("1" + "0" * 4999 + "1")
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_numpy_longdouble_extreme_no_warning(heap):
+    np = pytest.importorskip("numpy")
+    w = np.longdouble(1e308)
+    G = nx.Graph(
+        [
+            (0, 1, {"weight": w}),
+            (0, 2, {"weight": w}),
+            (1, 2, {"weight": w}),
+            (0, 3, {"weight": w}),
+            (1, 3, {"weight": w}),
+        ]
+    )
+    cut_value, partition = nx.stoer_wagner(G, heap=heap)
+    expected = 2 * Fraction(float(w))
+    assert isinstance(cut_value, int)
+    assert cut_value == expected
+    parts = {frozenset(p) for p in partition}
+    assert parts in (
+        {frozenset({2}), frozenset({0, 1, 3})},
+        {frozenset({3}), frozenset({0, 1, 2})},
+    )

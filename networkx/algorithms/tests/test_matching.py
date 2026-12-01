@@ -1084,6 +1084,95 @@ class TestMaxWeightMatching:
             )
             assert edges_equal(nx.min_weight_matching(G_neg), {(0, 1), (2, 3)})
 
+    def test_decimal_multiscale_weights_and_float_operation_trap(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            # Large Decimal edge must not absorb smaller positive Decimal edges.
+            G = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("1e30")}),
+                    (2, 3, {"weight": Decimal("0")}),
+                    (3, 4, {"weight": Decimal("1")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G), {(0, 1), (3, 4)})
+            assert edges_equal(
+                nx.max_weight_matching(G, maxcardinality=True), {(0, 1), (3, 4)}
+            )
+            assert edges_equal(nx.min_weight_matching(G), {(0, 1), (2, 3)})
+
+            # 4-cycle with 0/1 Decimal weights alongside 1e30 edge.
+            G2 = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("0")}),
+                    (1, 2, {"weight": Decimal("1")}),
+                    (2, 3, {"weight": Decimal("0")}),
+                    (3, 0, {"weight": Decimal("1")}),
+                    (4, 5, {"weight": Decimal("1e30")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G2), {(1, 2), (3, 0), (4, 5)})
+            assert edges_equal(
+                nx.max_weight_matching(G2, maxcardinality=True),
+                {(1, 2), (3, 0), (4, 5)},
+            )
+            assert edges_equal(nx.min_weight_matching(G2), {(0, 1), (2, 3), (4, 5)})
+
+            G2_neg_big = G2.copy()
+            G2_neg_big[4][5]["weight"] = Decimal("-1e30")
+            assert edges_equal(
+                nx.min_weight_matching(G2_neg_big), {(0, 1), (2, 3), (4, 5)}
+            )
+
+            # Decimal beyond float64 range (1e400) mixed with int weights.
+            G_400 = nx.Graph(
+                [
+                    (0, 1, {"weight": 0}),
+                    (1, 2, {"weight": Decimal("1")}),
+                    (2, 3, {"weight": 0}),
+                    (3, 0, {"weight": Decimal("1")}),
+                    (4, 5, {"weight": Decimal("1e400")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_400), {(1, 2), (3, 0), (4, 5)})
+            assert edges_equal(
+                nx.max_weight_matching(G_400, maxcardinality=True),
+                {(1, 2), (3, 0), (4, 5)},
+            )
+            assert edges_equal(nx.min_weight_matching(G_400), {(0, 1), (2, 3), (4, 5)})
+
+            # 31-digit Decimals (> default prec=28) must not lose low digits in min_weight_matching.
+            lo = Decimal("1000000000000000000000000000001")
+            hi = Decimal("1000000000000000000000000000002")
+            G_prec = nx.Graph(
+                [
+                    (0, 1, {"weight": lo}),
+                    (1, 2, {"weight": hi}),
+                    (2, 3, {"weight": lo}),
+                    (3, 0, {"weight": hi}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_prec), {(1, 2), (3, 0)})
+            assert edges_equal(nx.min_weight_matching(G_prec), {(0, 1), (2, 3)})
+
+            # Ultra-huge Decimal exponent (>1000) handled via widened localcontext.
+            G_huge = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("0")}),
+                    (1, 2, {"weight": Decimal("1")}),
+                    (2, 3, {"weight": Decimal("0")}),
+                    (3, 0, {"weight": Decimal("1")}),
+                    (4, 5, {"weight": Decimal("1e5000")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_huge), {(1, 2), (3, 0), (4, 5)})
+            assert edges_equal(
+                nx.max_weight_matching(G_huge, maxcardinality=True),
+                {(1, 2), (3, 0), (4, 5)},
+            )
+            assert edges_equal(nx.min_weight_matching(G_huge), {(0, 1), (2, 3), (4, 5)})
+
     def test_fraction_weights_large_and_high_precision_delta3(self):
         # Large Fraction exceeding float64 range must not raise OverflowError in delta3.
         G_big = nx.Graph(
