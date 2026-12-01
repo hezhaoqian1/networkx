@@ -228,3 +228,120 @@ class TestClosenessCentrality:
         assert harmonic_centrality(G_zero, distance="weight") == pytest.approx(
             {0: 0.5, 1: 0.5, 2: 1.0}
         )
+
+    def test_harmonic_centrality_mixed_decimal_and_int_weights(self):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        # Pure Decimal and pure Fraction still preserve exact types
+        G_pure_dec = nx.path_graph(4)
+        for u, v in G_pure_dec.edges():
+            G_pure_dec[u][v]["weight"] = Decimal("0.75")
+        hc_pure_dec = harmonic_centrality(G_pure_dec, distance="weight")
+        assert isinstance(hc_pure_dec[0], Decimal)
+
+        G_pure_frac = nx.path_graph(4)
+        for u, v in G_pure_frac.edges():
+            G_pure_frac[u][v]["weight"] = Fraction(3, 4)
+        hc_pure_frac = harmonic_centrality(G_pure_frac, distance="weight")
+        assert isinstance(hc_pure_frac[0], Fraction)
+        assert hc_pure_frac[0] == Fraction(22, 9)
+
+        # Mixing Decimal with missing/default int(1) in both encounter orders
+        for edges, ref_edges in [
+            (
+                [(0, 1, {"weight": Decimal("2.0")}), (1, 2)],
+                [(0, 1, {"weight": 2.0}), (1, 2, {"weight": 1.0})],
+            ),
+            (
+                [(0, 1), (1, 2, {"weight": Decimal("2.0")})],
+                [(0, 1, {"weight": 1.0}), (1, 2, {"weight": 2.0})],
+            ),
+        ]:
+            G = nx.Graph(edges)
+            G_ref = nx.Graph(ref_edges)
+            expected = harmonic_centrality(G_ref, distance="weight")
+            got = harmonic_centrality(G, distance="weight")
+            for n in G:
+                assert float(got[n]) == pytest.approx(expected[n], abs=1e-12)
+                sub = harmonic_centrality(G, nbunch=[n], distance="weight")
+                assert float(sub[n]) == pytest.approx(expected[n], abs=1e-12)
+
+        # DiGraph with self-loop, disconnected node, Decimal + explicit int
+        DG = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("2.0")}),
+                (2, 1, {"weight": 1}),
+                (1, 1, {"weight": Decimal("5.0")}),
+            ]
+        )
+        DG.add_node(3)
+        got_dg = harmonic_centrality(DG, distance="weight")
+        assert {k: float(v) for k, v in got_dg.items()} == pytest.approx(
+            {0: 0, 1: 1.5, 2: 0, 3: 0}, abs=1e-12
+        )
+        assert float(
+            harmonic_centrality(DG, nbunch=[1], distance="weight")[1]
+        ) == pytest.approx(1.5, abs=1e-12)
+
+        # MultiGraph and MultiDiGraph mixing Decimal and missing/int edges
+        for graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            MG = graph_cls(
+                [
+                    (0, 1, {"weight": Decimal("2.0")}),
+                    (0, 1),
+                    (1, 2, {"weight": Decimal("0.5")}),
+                ]
+            )
+            MG_ref = graph_cls(
+                [
+                    (0, 1, {"weight": 2.0}),
+                    (0, 1, {"weight": 1.0}),
+                    (1, 2, {"weight": 0.5}),
+                ]
+            )
+            expected_mg = harmonic_centrality(MG_ref, distance="weight")
+            got_mg = harmonic_centrality(MG, distance="weight")
+            for n in MG:
+                assert float(got_mg[n]) == pytest.approx(expected_mg[n], abs=1e-12)
+                sub_mg = harmonic_centrality(MG, nbunch=[n], distance="weight")
+                assert float(sub_mg[n]) == pytest.approx(expected_mg[n], abs=1e-12)
+
+        # Callable distance returning mixed Decimal and int (normal + transposed)
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            GC = graph_cls()
+            GC.add_edge(0, 1, w=Decimal("2.0"))
+            if GC.is_multigraph():
+                GC.add_edge(0, 1, w=Decimal("5.0"))
+            GC.add_edge(1, 2, w=1)
+
+            def dist_fn(u, v, d, is_multi=GC.is_multigraph()):
+                if is_multi:
+                    return min(attr["w"] for attr in d.values())
+                return d["w"]
+
+            def dist_ref(u, v, d, is_multi=GC.is_multigraph()):
+                if is_multi:
+                    return float(min(attr["w"] for attr in d.values()))
+                return float(d["w"])
+
+            expected_c = harmonic_centrality(GC, distance=dist_ref)
+            got_c = harmonic_centrality(GC, distance=dist_fn)
+            for n in GC:
+                assert float(got_c[n]) == pytest.approx(expected_c[n], abs=1e-12)
+                sub_c = harmonic_centrality(GC, nbunch=[n], distance=dist_fn)
+                assert float(sub_c[n]) == pytest.approx(expected_c[n], abs=1e-12)
+
+        # Mixing Decimal and Fraction into the same target node
+        G_df = nx.DiGraph(
+            [
+                (1, 0, {"weight": Decimal("2")}),
+                (2, 0, {"weight": Fraction(1, 2)}),
+            ]
+        )
+        assert harmonic_centrality(G_df, distance="weight")[0] == pytest.approx(
+            2.5, abs=1e-12
+        )
+        assert harmonic_centrality(G_df, nbunch=[0], distance="weight")[
+            0
+        ] == pytest.approx(2.5, abs=1e-12)

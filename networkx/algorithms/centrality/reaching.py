@@ -1,6 +1,7 @@
 """Functions for computing reaching centrality of a node or a graph."""
 
 import math
+import sys
 
 import networkx as nx
 from networkx.utils import pairwise
@@ -9,10 +10,10 @@ __all__ = ["global_reaching_centrality", "local_reaching_centrality"]
 
 
 def _total_weight_and_exps(G, weight):
-    """Validate edge weights and return total weight and binary exponent bounds."""
+    """Validate edge weights and return scaled total weight, shift, and exponent bounds."""
     if weight is None:
-        return G.size(), 0, 0
-    total_weight = 0.0
+        return G.size(), 0, 0, 0
+    weights = []
     min_exp = None
     max_exp = None
     for _, _, w in G.edges(data=weight, default=1):
@@ -27,17 +28,21 @@ def _total_weight_and_exps(G, weight):
         w = float(w)
         if not math.isfinite(w) or w <= 0:
             raise nx.NetworkXError("edge weights must be positive")
-        total_weight += w
+        weights.append(w)
         _, exp = math.frexp(w)
         if min_exp is None or exp < min_exp:
             min_exp = exp
         if max_exp is None or exp > max_exp:
             max_exp = exp
-    if not math.isfinite(total_weight):
-        raise nx.NetworkXError("edge weights must be positive and finite")
     if min_exp is None or max_exp is None:
-        return total_weight, 0, 0
-    return total_weight, min_exp, max_exp
+        return 0.0, 0, 0, 0
+    if max_exp > 500 or max_exp < -500:
+        shift = -max_exp
+        total_weight = sum(math.ldexp(w, shift) for w in weights)
+    else:
+        shift = 0
+        total_weight = sum(weights)
+    return total_weight, shift, min_exp, max_exp
 
 
 def _distance_func(G, weight, min_exp, max_exp):
@@ -77,7 +82,7 @@ def _distance_func(G, weight, min_exp, max_exp):
     return as_distance
 
 
-def _average_weight(G, path, weight=None):
+def _average_weight(G, path, weight=None, shift=0):
     """Returns the average weight of an edge in a weighted path.
 
     Parameters
@@ -99,8 +104,21 @@ def _average_weight(G, path, weight=None):
     if weight is None:
         return 1 / path_length
     if G.is_multigraph():
+        if shift:
+            total_weight = sum(
+                math.ldexp(
+                    max(float(ed.get(weight, 1)) for ed in G[i][j].values()), shift
+                )
+                for i, j in pairwise(path)
+            )
+        else:
+            total_weight = sum(
+                max(float(ed.get(weight, 1)) for ed in G[i][j].values())
+                for i, j in pairwise(path)
+            )
+    elif shift:
         total_weight = sum(
-            max(float(ed.get(weight, 1)) for ed in G[i][j].values())
+            math.ldexp(float(G.edges[i, j].get(weight, 1)), shift)
             for i, j in pairwise(path)
         )
     else:
@@ -108,6 +126,22 @@ def _average_weight(G, path, weight=None):
             float(G.edges[i, j].get(weight, 1)) for i, j in pairwise(path)
         )
     return total_weight / path_length
+
+
+def _paths_max_exp(G, paths, weight):
+    """Return the maximum binary exponent among edges traversed in `paths`."""
+    max_exp = None
+    is_multi = G.is_multigraph()
+    for path in paths.values():
+        for i, j in pairwise(path):
+            if is_multi:
+                w = max(float(ed.get(weight, 1)) for ed in G[i][j].values())
+            else:
+                w = float(G.edges[i, j].get(weight, 1))
+            _, exp = math.frexp(w)
+            if max_exp is None or exp > max_exp:
+                max_exp = exp
+    return max_exp
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -163,7 +197,7 @@ def global_reaching_centrality(G, weight=None, normalized=True):
            *PLoS ONE* 7.3 (2012): e33799.
            https://doi.org/10.1371/journal.pone.0033799
     """
-    total_weight, min_exp, max_exp = _total_weight_and_exps(G, weight)
+    total_weight, _, min_exp, max_exp = _total_weight_and_exps(G, weight)
     if total_weight <= 0:
         raise nx.NetworkXError("Size of G must be positive")
     # If provided, weights must be interpreted as connection strength
@@ -189,6 +223,13 @@ def global_reaching_centrality(G, weight=None, normalized=True):
     ]
 
     max_lrc = max(lrc)
+    if max_lrc > 1e150 or (0 < max_lrc < 1e-150):
+        shift = -math.frexp(max_lrc)[1]
+        val = sum(math.ldexp(max_lrc - c, shift) for c in lrc) / (len(G) - 1)
+        try:
+            return math.ldexp(val, -shift)
+        except OverflowError:
+            return sys.float_info.max
     return sum(max_lrc - c for c in lrc) / (len(G) - 1)
 
 
@@ -251,15 +292,15 @@ def local_reaching_centrality(G, v, paths=None, weight=None, normalized=True):
            *PLoS ONE* 7.3 (2012): e33799.
            https://doi.org/10.1371/journal.pone.0033799
     """
-    total_weight, min_exp, max_exp = _total_weight_and_exps(G, weight)
+    total_weight, shift, min_exp, max_exp = _total_weight_and_exps(G, weight)
     # Corner case: graph with single node containing a self-loop
     if total_weight > 0 and len(G) == 1:
         raise nx.NetworkXError(
             "local_reaching_centrality of a single node with self-loop not well-defined"
         )
+    if total_weight <= 0 or len(G) <= 1:
+        raise nx.NetworkXError("Size of G must be positive")
     if paths is None:
-        if total_weight <= 0:
-            raise nx.NetworkXError("Size of G must be positive")
         if weight is not None:
             # Interpret weights as lengths.
             as_distance = _distance_func(G, weight, min_exp, max_exp)
@@ -270,13 +311,27 @@ def local_reaching_centrality(G, v, paths=None, weight=None, normalized=True):
     # reachable from the source node ``v``.
     if weight is None and G.is_directed():
         return (len(paths) - 1) / (len(G) - 1)
-    if weight is not None and G.size() == 0:
-        raise nx.NetworkXError("Size of G must be positive")
     if normalized and weight is not None:
         norm = total_weight / G.size()
-    else:
-        norm = 1
+        avgw = (
+            _average_weight(G, path, weight=weight, shift=shift)
+            for path in paths.values()
+        )
+        sum_avg_weight = sum(avgw) / norm
+        return sum_avg_weight / (len(G) - 1)
+    if weight is not None and (max_exp > 500 or min_exp < -500):
+        path_max_exp = _paths_max_exp(G, paths, weight)
+        if path_max_exp is not None and (path_max_exp > 500 or path_max_exp < -500):
+            local_shift = -path_max_exp
+            avgw = (
+                _average_weight(G, path, weight=weight, shift=local_shift)
+                for path in paths.values()
+            )
+            val = sum(avgw) / (len(G) - 1)
+            try:
+                return math.ldexp(val, -local_shift)
+            except OverflowError:
+                return sys.float_info.max
     # TODO This can be trivially parallelized.
     avgw = (_average_weight(G, path, weight=weight) for path in paths.values())
-    sum_avg_weight = sum(avgw) / norm
-    return sum_avg_weight / (len(G) - 1)
+    return sum(avgw) / (len(G) - 1)

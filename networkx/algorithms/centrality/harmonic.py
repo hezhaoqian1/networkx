@@ -109,6 +109,11 @@ def harmonic_centrality(G, nbunch=None, distance=None, sources=None):
         for u, d_uv in dist.items():
             # Ignore self-loops and edges with 0 weight
             if d_uv != 0 and u in nbunch:
-                centrality[v if transposed else u] += 1 / _unwrap_scalar(d_uv)
+                target = v if transposed else u
+                inv = 1 / _unwrap_scalar(d_uv)
+                try:
+                    centrality[target] += inv
+                except TypeError:
+                    centrality[target] = float(centrality[target]) + float(inv)
 
     return centrality

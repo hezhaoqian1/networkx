@@ -1,9 +1,25 @@
 """Trophic levels"""
 
+import math
+from fractions import Fraction
+
 import networkx as nx
 from networkx.utils import not_implemented_for
 
 __all__ = ["trophic_levels", "trophic_differences", "trophic_incoherence_parameter"]
+
+
+def _sum_shifted_weights(ws):
+    """Return ``(scaled_sum, shift)`` with ``scaled_sum * 2**(-shift) == sum(ws)``."""
+    try:
+        return math.fsum(ws), 0
+    except OverflowError:
+        pair_max = max(abs(w) for w in ws)
+        pair_shift = -math.frexp(pair_max)[1]
+        s = math.fsum(math.ldexp(w, pair_shift) for w in ws)
+        if abs(s) < 1e-150:
+            return float(sum((Fraction(w) for w in ws), Fraction(0))), 0
+        return s, pair_shift
 
 
 @not_implemented_for("undirected")
@@ -51,23 +67,72 @@ def trophic_levels(G, weight="weight"):
             "Trophic levels are not defined without at least one basal node."
         )
 
-    G_mat = G
-    if weight is None and any(None in d for _, _, d in G.edges(data=True)):
-        G_mat = nx.MultiDiGraph() if G.is_multigraph() else nx.DiGraph()
-        G_mat.add_nodes_from(G)
-        G_mat.add_edges_from(G.edges())
+    if G.is_multigraph():
+        node_idx = {node: idx for idx, node in enumerate(nodelist)}
+        n_nodes = len(nodelist)
+        a = np.zeros((n_nodes, n_nodes), dtype=float)
+        if weight is None:
+            for v_idx, v in enumerate(nodelist):
+                for u, keydict in G._pred[v].items():
+                    a[v_idx, node_idx[u]] = float(len(keydict))
+        else:
+            for v_idx, v in enumerate(nodelist):
+                bundles = []
+                row_max_exp = None
+                for u, keydict in G._pred[v].items():
+                    ws = []
+                    for d in keydict.values():
+                        raw_w = d.get(weight, 1)
+                        if raw_w is None:
+                            raise nx.NetworkXError(
+                                "Edge weights must be finite numbers."
+                            )
+                        try:
+                            fw = float(raw_w)
+                        except (TypeError, ValueError, OverflowError) as err:
+                            raise nx.NetworkXError(
+                                "Edge weights must be finite numbers."
+                            ) from err
+                        if not math.isfinite(fw):
+                            raise nx.NetworkXError(
+                                "Edge weights must be finite numbers."
+                            )
+                        ws.append(fw)
+                    s_uv, pair_shift = _sum_shifted_weights(ws)
+                    if s_uv == 0.0:
+                        continue
+                    true_exp = math.frexp(abs(s_uv))[1] - pair_shift
+                    if row_max_exp is None or true_exp > row_max_exp:
+                        row_max_exp = true_exp
+                    bundles.append((node_idx[u], s_uv, pair_shift))
+                if bundles:
+                    row_shift = (
+                        -row_max_exp
+                        if (
+                            row_max_exp is not None
+                            and (row_max_exp > 500 or row_max_exp < -500)
+                        )
+                        else 0
+                    )
+                    for u_idx, s_uv, pair_shift in bundles:
+                        a[v_idx, u_idx] = math.ldexp(s_uv, row_shift - pair_shift)
+    else:
+        G_mat = G
+        if weight is None and any(None in d for _, _, d in G.edges(data=True)):
+            G_mat = nx.DiGraph()
+            G_mat.add_nodes_from(G)
+            G_mat.add_edges_from(G.edges())
 
-    # find adjacency matrix (transposed so row i has incoming weights to node i)
-    try:
-        a = nx.to_numpy_array(
-            G_mat,
-            nodelist=nodelist,
-            weight=weight,
-            dtype=float,
-            multigraph_weight=lambda ws: sum(map(float, ws)),
-        ).T
-    except (TypeError, ValueError, OverflowError) as err:
-        raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+        # find adjacency matrix (transposed so row i has incoming weights to node i)
+        try:
+            a = nx.to_numpy_array(
+                G_mat,
+                nodelist=nodelist,
+                weight=weight,
+                dtype=float,
+            ).T
+        except (TypeError, ValueError, OverflowError) as err:
+            raise nx.NetworkXError("Edge weights must be finite numbers.") from err
 
     if not np.all(np.isfinite(a)):
         raise nx.NetworkXError("Edge weights must be finite numbers.")
@@ -109,9 +174,14 @@ def trophic_levels(G, weight="weight"):
 
     # calculate trophic levels
     nn = p.shape[0]
-    i = np.eye(nn)
+    a_noself = a.copy()
+    np.fill_diagonal(a_noself, 0.0)
+    i_minus_p = -p
+    np.fill_diagonal(
+        i_minus_p, np.sum(a_noself, axis=1)[nonbasal_mask] / rowsum[nonbasal_mask]
+    )
     try:
-        n = np.linalg.inv(i - p)
+        y = np.linalg.solve(i_minus_p, np.ones(nn)) + 1
     except np.linalg.LinAlgError as err:
         # LinAlgError is raised when there is a non-basal node
         msg = (
@@ -120,7 +190,6 @@ def trophic_levels(G, weight="weight"):
             + "with no incoming edges)."
         )
         raise nx.NetworkXError(msg) from err
-    y = n.sum(axis=1) + 1
 
     levels = {node_id: 1 for node_id, is_basal in zip(nodelist, basal_mask) if is_basal}
     nonbasal_nodes = [

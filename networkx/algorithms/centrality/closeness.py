@@ -5,12 +5,22 @@ Closeness centrality measures.
 import functools
 import math
 from collections import defaultdict
+from decimal import Decimal
+from fractions import Fraction
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.generic import _reversed_weight
 from networkx.utils.decorators import not_implemented_for
 
 __all__ = ["closeness_centrality", "incremental_closeness_centrality"]
+
+
+def _is_finite_distance(d):
+    if type(d) is int or isinstance(d, Fraction):
+        return True
+    if isinstance(d, Decimal):
+        return d.is_finite()
+    return math.isfinite(d)
 
 
 @nx._dispatchable(edge_attrs="distance")
@@ -150,21 +160,107 @@ def closeness_centrality(G, u=None, distance=None, wf_improved=True, *, sp=None)
         else:
             sp_node = sp[n]
 
+        len_G = len(G)
+        _closeness_centrality = 0.0
         if distance is not None or sp is not None:
-            finite_dists = [float(d) for d in sp_node.values() if math.isfinite(d)]
-            totsp = sum(finite_dists)
-            n_reachable = len(finite_dists)
+            finite_dists = []
+            overflowed = False
+            for d in sp_node.values():
+                if not _is_finite_distance(d):
+                    continue
+                try:
+                    fd = float(d)
+                except OverflowError:
+                    overflowed = True
+                    break
+                if not math.isfinite(fd):
+                    overflowed = True
+                    break
+                finite_dists.append(fd)
+
+            if overflowed:
+                raw_dists = [d for d in sp_node.values() if _is_finite_distance(d)]
+                n_reachable = len(raw_dists)
+                if len_G > 1 and n_reachable > 1:
+                    if any(isinstance(d, Decimal) for d in raw_dists):
+                        dec_dists = [
+                            d
+                            if isinstance(d, Decimal)
+                            else Decimal(d)
+                            if isinstance(d, int)
+                            else Decimal(d.numerator) / Decimal(d.denominator)
+                            if isinstance(d, Fraction)
+                            else Decimal.from_float(float(d))
+                            for d in raw_dists
+                        ]
+                        tot_dec = sum(dec_dists, Decimal(0))
+                        if tot_dec > 0:
+                            if wf_improved:
+                                num_dec = Decimal((n_reachable - 1) ** 2)
+                                den_dec = Decimal(len_G - 1) * tot_dec
+                            else:
+                                num_dec = Decimal(n_reachable - 1)
+                                den_dec = tot_dec
+                            _closeness_centrality = float(num_dec / den_dec)
+                    elif all(type(d) is int for d in raw_dists):
+                        tot_int = sum(raw_dists)
+                        if tot_int > 0:
+                            if wf_improved:
+                                _closeness_centrality = ((n_reachable - 1) ** 2) / (
+                                    (len_G - 1) * tot_int
+                                )
+                            else:
+                                _closeness_centrality = (n_reachable - 1) / tot_int
+                    else:
+                        frac_dists = [
+                            d
+                            if isinstance(d, Fraction)
+                            else Fraction(d)
+                            if isinstance(d, int)
+                            else Fraction(float(d))
+                            for d in raw_dists
+                        ]
+                        tot_frac = sum(frac_dists, Fraction(0))
+                        if tot_frac > 0:
+                            if wf_improved:
+                                ratio = (
+                                    Fraction((n_reachable - 1) ** 2, len_G - 1)
+                                    / tot_frac
+                                )
+                            else:
+                                ratio = Fraction(n_reachable - 1) / tot_frac
+                            try:
+                                _closeness_centrality = float(ratio)
+                            except OverflowError:
+                                _closeness_centrality = float("inf")
+            else:
+                n_reachable = len(finite_dists)
+                max_abs = max((abs(d) for d in finite_dists), default=0.0)
+                if max_abs > 1e150:
+                    shift = math.frexp(max_abs)[1]
+                    tot_s = sum(math.ldexp(d, -shift) for d in finite_dists)
+                    if tot_s > 0.0 and len_G > 1:
+                        val = (n_reachable - 1.0) / tot_s
+                        if wf_improved:
+                            val *= (n_reachable - 1.0) / (len_G - 1)
+                        _closeness_centrality = math.ldexp(val, -shift)
+                else:
+                    totsp = sum(finite_dists)
+                    if totsp > 0.0 and len_G > 1:
+                        _closeness_centrality = (n_reachable - 1.0) / totsp
+                        # normalize to number of nodes-1 in connected part
+                        if wf_improved:
+                            s = (n_reachable - 1.0) / (len_G - 1)
+                            _closeness_centrality *= s
         else:
             totsp = sum(sp_node.values())
             n_reachable = len(sp_node)
-        len_G = len(G)
-        _closeness_centrality = 0.0
-        if totsp > 0.0 and len_G > 1:
-            _closeness_centrality = (n_reachable - 1.0) / totsp
-            # normalize to number of nodes-1 in connected part
-            if wf_improved:
-                s = (n_reachable - 1.0) / (len_G - 1)
-                _closeness_centrality *= s
+            if totsp > 0.0 and len_G > 1:
+                _closeness_centrality = (n_reachable - 1.0) / totsp
+                # normalize to number of nodes-1 in connected part
+                if wf_improved:
+                    s = (n_reachable - 1.0) / (len_G - 1)
+                    _closeness_centrality *= s
         closeness_dict[n] = _closeness_centrality
     if u is not None:
         return closeness_dict[u]

@@ -456,3 +456,170 @@ class TestLocalReachingCentrality:
                 nx.local_reaching_centrality(
                     G1, 0, paths={0: [0]}, weight="weight", normalized=normalized
                 )
+
+    def test_extreme_weights_no_sum_overflow_and_decimal_fraction(self):
+        from fractions import Fraction
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # 1e308 + 7e307: total_weight is finite (1.7e308), but sum(avgw) = 1.85e308
+            # overflows to inf -> global_reaching_centrality yields nan without scaling
+            G = nx.DiGraph([(0, 1, {"weight": 1e308}), (1, 2, {"weight": 7e307})])
+            G_ref = nx.DiGraph([(0, 1, {"weight": 10.0}), (1, 2, {"weight": 7.0})])
+            assert nx.local_reaching_centrality(
+                G, 0, weight="weight", normalized=True
+            ) == pytest.approx(
+                nx.local_reaching_centrality(
+                    G_ref, 0, weight="weight", normalized=True
+                ),
+                rel=1e-12,
+            )
+            assert nx.global_reaching_centrality(
+                G, weight="weight", normalized=True
+            ) == pytest.approx(
+                nx.global_reaching_centrality(G_ref, weight="weight", normalized=True),
+                rel=1e-12,
+            )
+            assert nx.local_reaching_centrality(
+                G, 0, weight="weight", normalized=False
+            ) == pytest.approx(
+                nx.local_reaching_centrality(
+                    G_ref, 0, weight="weight", normalized=False
+                )
+                * 1e307,
+                rel=1e-12,
+            )
+            assert nx.global_reaching_centrality(
+                G, weight="weight", normalized=False
+            ) == pytest.approx(
+                nx.global_reaching_centrality(G_ref, weight="weight", normalized=False)
+                * 1e307,
+                rel=1e-12,
+            )
+
+            # Multiple 1e308 edges whose unscaled total_weight overflows float64
+            for graph_cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+                G_big = graph_cls(
+                    [
+                        (0, 1, {"weight": 1e308}),
+                        (1, 2, {"weight": 1e308}),
+                        (0, 2, {"weight": 1e307}),
+                    ]
+                )
+                G_big_ref = graph_cls(
+                    [
+                        (0, 1, {"weight": 10.0}),
+                        (1, 2, {"weight": 10.0}),
+                        (0, 2, {"weight": 1.0}),
+                    ]
+                )
+                if G_big.is_multigraph():
+                    G_big.add_edge(0, 1, weight=1e308)
+                    G_big_ref.add_edge(0, 1, weight=10.0)
+                assert nx.local_reaching_centrality(
+                    G_big, 0, weight="weight", normalized=True
+                ) == pytest.approx(
+                    nx.local_reaching_centrality(
+                        G_big_ref, 0, weight="weight", normalized=True
+                    ),
+                    rel=1e-12,
+                )
+                assert nx.global_reaching_centrality(
+                    G_big, weight="weight", normalized=True
+                ) == pytest.approx(
+                    nx.global_reaching_centrality(
+                        G_big_ref, weight="weight", normalized=True
+                    ),
+                    rel=1e-12,
+                )
+                assert nx.local_reaching_centrality(
+                    G_big, 0, weight="weight", normalized=False
+                ) == pytest.approx(
+                    nx.local_reaching_centrality(
+                        G_big_ref, 0, weight="weight", normalized=False
+                    )
+                    * 1e307,
+                    rel=1e-12,
+                )
+                assert nx.global_reaching_centrality(
+                    G_big, weight="weight", normalized=False
+                ) == pytest.approx(
+                    nx.global_reaching_centrality(
+                        G_big_ref, weight="weight", normalized=False
+                    )
+                    * 1e307,
+                    rel=1e-12,
+                )
+
+            # Subnormal weights: power-of-2 scaling preserves full precision
+            G_sub = nx.DiGraph([(0, 1, {"weight": 5e-324}), (1, 2, {"weight": 1e-323})])
+            G_sub_ref = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 2, {"weight": 2.0})])
+            assert nx.local_reaching_centrality(
+                G_sub, 0, weight="weight", normalized=True
+            ) == pytest.approx(
+                nx.local_reaching_centrality(
+                    G_sub_ref, 0, weight="weight", normalized=True
+                ),
+                rel=1e-12,
+            )
+            assert nx.global_reaching_centrality(
+                G_sub, weight="weight", normalized=True
+            ) == pytest.approx(
+                nx.global_reaching_centrality(
+                    G_sub_ref, weight="weight", normalized=True
+                ),
+                rel=1e-12,
+            )
+
+            # Disconnected extreme components: unnormalized must not underflow tiny edge
+            G_disc = nx.DiGraph([(0, 1, {"weight": 1e200}), (2, 3, {"weight": 1e-200})])
+            assert nx.local_reaching_centrality(
+                G_disc, 2, weight="weight", normalized=False
+            ) == pytest.approx(1e-200 / 3, rel=1e-12, abs=0)
+
+            # Decimal extreme and Fraction weights
+            G_dec = nx.DiGraph(
+                [
+                    (0, 1, {"weight": Decimal("1e308")}),
+                    (1, 2, {"weight": Decimal("7e307")}),
+                ]
+            )
+            assert nx.global_reaching_centrality(
+                G_dec, weight="weight", normalized=True
+            ) == pytest.approx(
+                nx.global_reaching_centrality(G_ref, weight="weight", normalized=True),
+                rel=1e-12,
+            )
+
+            G_frac = nx.DiGraph(
+                [
+                    (0, 1, {"weight": Fraction(10, 1)}),
+                    (1, 2, {"weight": Fraction(7, 1)}),
+                ]
+            )
+            for normalized in (True, False):
+                assert nx.global_reaching_centrality(
+                    G_frac, weight="weight", normalized=normalized
+                ) == pytest.approx(
+                    nx.global_reaching_centrality(
+                        G_ref, weight="weight", normalized=normalized
+                    ),
+                    rel=1e-12,
+                )
+
+    def test_edgeless_and_single_node_explicit_paths_unweighted(self):
+        for graph_cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph):
+            for n_nodes in (1, 2):
+                G = nx.empty_graph(n_nodes, create_using=graph_cls)
+                for normalized in (True, False):
+                    with pytest.raises(
+                        nx.NetworkXError, match="Size of G must be positive"
+                    ):
+                        nx.local_reaching_centrality(
+                            G,
+                            0,
+                            paths={0: [0]},
+                            weight=None,
+                            normalized=normalized,
+                        )

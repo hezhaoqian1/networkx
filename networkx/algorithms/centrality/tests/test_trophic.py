@@ -474,3 +474,158 @@ def test_trophic_levels_key_order_and_empty_incoherence_warning_free():
         assert math.isnan(
             nx.trophic_incoherence_parameter(G_edgeless, cannibalism=True)
         )
+
+
+def test_trophic_levels_heavy_self_loop():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Heavy self-loop 1e16: 1.0 - a_ii / rowsum_i cancels to 0.0 naively
+        G16 = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 1, {"weight": 1e16})])
+        levels16 = nx.trophic_levels(G16)
+        assert levels16[0] == 1
+        assert levels16[1] == pytest.approx(1e16 + 2.0, rel=1e-12)
+
+        # Self-loop 1e14: avoids 0.08% catastrophic cancellation loss
+        G14 = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 1, {"weight": 1e14})])
+        levels14 = nx.trophic_levels(G14)
+        assert levels14[0] == 1
+        assert levels14[1] == pytest.approx(1e14 + 2.0, rel=1e-12)
+
+        # Downstream node above a heavy self-loop node
+        G_chain = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 1, {"weight": 1e16}),
+                (1, 2, {"weight": 1.0}),
+            ]
+        )
+        levels_chain = nx.trophic_levels(G_chain)
+        assert levels_chain[0] == 1
+        assert levels_chain[1] == pytest.approx(1e16 + 2.0, rel=1e-12)
+        assert levels_chain[2] == pytest.approx(1e16 + 3.0, rel=1e-12)
+
+        # Genuinely unreachable self-loop must still raise NetworkXError
+        G_unreach = nx.DiGraph([(0, 1), (2, 2)])
+        with pytest.raises(nx.NetworkXError, match="path from a basal node"):
+            nx.trophic_levels(G_unreach)
+
+
+def test_trophic_levels_multidigraph_extreme_parallel_weights():
+    from fractions import Fraction
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # MultiDiGraph with parallel 1e308 edges must rescale per target before summing
+        MG = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+            ]
+        )
+        mg_levels = nx.trophic_levels(MG)
+        assert mg_levels[0] == 1
+        assert mg_levels[1] == pytest.approx(2.0, abs=1e-12)
+        assert mg_levels[2] == pytest.approx(8.0 / 3.0, abs=1e-12)
+
+        # MultiDiGraph with parallel 1e308 self-loops + basal edge
+        MG_loop = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e300}),
+                (1, 1, {"weight": 1e308}),
+                (1, 1, {"weight": 1e308}),
+            ]
+        )
+        mg_loop_levels = nx.trophic_levels(MG_loop)
+        assert mg_loop_levels[0] == 1
+        assert mg_loop_levels[1] == pytest.approx(2e8 + 2.0, rel=1e-12)
+
+        # MultiDiGraph with mixed row scales (1e308 on target 1, 5e-324 on target 2)
+        MG_mixed = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 5e-324}),
+                (0, 2, {"weight": 5e-324}),
+                (1, 2, {"weight": 5e-324}),
+            ]
+        )
+        mg_mixed_levels = nx.trophic_levels(MG_mixed)
+        assert mg_mixed_levels[0] == 1
+        assert mg_mixed_levels[1] == pytest.approx(2.0, abs=1e-12)
+        assert mg_mixed_levels[2] == pytest.approx(7.0 / 3.0, abs=1e-12)
+
+        # Cancelling parallel (+1e308, -1e308) pair must not crush tiny incoming edge
+        MG_cancel = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": -1e308}),
+                (2, 1, {"weight": 1e-20}),
+            ]
+        )
+        levels_cancel = nx.trophic_levels(MG_cancel)
+        assert levels_cancel[0] == 1
+        assert levels_cancel[2] == 1
+        assert levels_cancel[1] == pytest.approx(2.0, abs=1e-12)
+
+        # Same-pair overflowing cancellation + tiny residual preserves incoming edge
+        MG_cancel_same = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": -1e308}),
+                (0, 1, {"weight": -1e308}),
+                (0, 1, {"weight": 1e-20}),
+            ]
+        )
+        levels_cancel_same = nx.trophic_levels(MG_cancel_same)
+        assert levels_cancel_same[0] == 1
+        assert levels_cancel_same[1] == pytest.approx(2.0, abs=1e-12)
+
+        # Combined parallel 1e308+1e308, cancelling (+1e308,-1e308)+1e-20, and 1e16 self-loop
+        MG_combo = nx.MultiDiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (0, 2, {"weight": 1e308}),
+                (0, 2, {"weight": -1e308}),
+                (1, 2, {"weight": 1e-20}),
+                (2, 2, {"weight": 1e-4}),
+            ]
+        )
+        levels_combo = nx.trophic_levels(MG_combo)
+        assert levels_combo[0] == 1
+        assert levels_combo[1] == pytest.approx(2.0, abs=1e-12)
+        assert levels_combo[2] == pytest.approx(1e16 + 3.0, rel=1e-12)
+
+        # MultiDiGraph with Decimal and Fraction weights
+        for val in (Decimal("1.5"), Fraction(3, 2)):
+            MG_exact = nx.MultiDiGraph(
+                [
+                    (0, 1, {"weight": val}),
+                    (0, 1, {"weight": val}),
+                    (1, 2, {"weight": val}),
+                ]
+            )
+            assert nx.trophic_levels(MG_exact) == {
+                0: 1,
+                1: pytest.approx(2.0, abs=1e-12),
+                2: pytest.approx(3.0, abs=1e-12),
+            }
+
+        # MultiDiGraph invalid parallel weight raises NetworkXError
+        for bad_w in (float("nan"), float("inf"), None, Decimal("sNaN")):
+            MG_bad = nx.MultiDiGraph(
+                [(0, 1, {"weight": 1.0}), (0, 1, {"weight": bad_w})]
+            )
+            with pytest.raises(nx.NetworkXError):
+                nx.trophic_levels(MG_bad)
+
+        # Edgeless DiGraph (all nodes basal, nn == 0)
+        G_basal = nx.DiGraph()
+        G_basal.add_nodes_from([0, 1])
+        assert nx.trophic_levels(G_basal) == {0: 1, 1: 1}

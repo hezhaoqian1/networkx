@@ -539,3 +539,132 @@ def test_closeness_narrow_numpy_weights():
     assert got8 == pytest.approx(
         nx.closeness_centrality(G8_ref, distance="weight"), abs=1e-12
     )
+
+
+@pytest.mark.parametrize("precompute_sp", (False, True))
+def test_closeness_extreme_float_weights(precompute_sp):
+    import warnings
+
+    def _run(G, distance="weight", wf_improved=True, u=None):
+        sp = (
+            dict(nx.all_pairs_dijkstra_path_length(G, weight=distance))
+            if precompute_sp
+            else None
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            return nx.closeness_centrality(
+                G, u=u, distance=distance, wf_improved=wf_improved, sp=sp
+            )
+
+    # Star graph with 1e308 edges: center sum overflows naive float sum to inf -> 0.0
+    G_star = nx.star_graph(3)
+    for u, v in G_star.edges():
+        G_star[u][v]["weight"] = 1e308
+    for wf in (True, False):
+        cc = _run(G_star, wf_improved=wf)
+        assert cc[0] == pytest.approx(1e-308, rel=1e-12, abs=0)
+        if wf:
+            assert cc[0] > cc[1] > 0.0
+            assert cc[1] == pytest.approx(1e-308 / 3.0, rel=1e-12, abs=0)
+        else:
+            assert cc[1] == pytest.approx(1e-308, rel=1e-12, abs=0)
+
+    # Star graph with 0.6e308: all 2-hop distances (1.2e308) finite, sums overflow float64
+    G_star2 = nx.star_graph(3)
+    for u, v in G_star2.edges():
+        G_star2[u][v]["weight"] = 0.6e308
+    cc2 = _run(G_star2, wf_improved=True)
+    assert cc2[0] == pytest.approx((5.0 / 3.0) * 1e-308, rel=1e-12, abs=0)
+    assert cc2[1] == pytest.approx(1e-308, rel=1e-12, abs=0)
+    assert cc2[0] > cc2[1] > 0.0
+
+    # Disconnected star with 1e308 + MultiGraph parallel edges & self-loop
+    MG = nx.MultiGraph()
+    for leaf in (1, 2, 3):
+        MG.add_edge(0, leaf, weight=1e308)
+        MG.add_edge(0, leaf, weight=1.5e308)
+    MG.add_edge(0, 0, weight=1e308)
+    MG.add_node(4)
+    cc_mg_wf = _run(MG, wf_improved=True)
+    cc_mg_raw = _run(MG, wf_improved=False)
+    assert cc_mg_raw[0] == pytest.approx(1e-308, rel=1e-12, abs=0)
+    assert cc_mg_wf[0] == pytest.approx(0.75e-308, rel=1e-12, abs=0)
+    assert cc_mg_wf[4] == 0.0
+
+
+@pytest.mark.parametrize("precompute_sp", (False, True))
+def test_closeness_large_exact_int_decimal_and_fraction_weights(precompute_sp):
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+
+    def _run(G, distance="weight", wf_improved=True, u=None):
+        sp = (
+            dict(nx.all_pairs_dijkstra_path_length(G, weight=distance))
+            if precompute_sp
+            else None
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            return nx.closeness_centrality(
+                G, u=u, distance=distance, wf_improved=wf_improved, sp=sp
+            )
+
+    # Values exceeding float64 max (10**400, Fraction(10**400), Decimal("1e400"))
+    for huge_val in (10**400, Fraction(10**400, 1), Decimal("1e400")):
+        G_huge = nx.path_graph(3)
+        for u, v in G_huge.edges():
+            G_huge[u][v]["weight"] = huge_val
+        assert _run(G_huge) == {0: 0.0, 1: 0.0, 2: 0.0}
+
+        # Mixing huge finite edge with weight 1 must NOT silently drop the huge edge
+        one = Decimal("1") if isinstance(huge_val, Decimal) else 1
+        G_mix = nx.Graph([(0, 1, {"weight": huge_val}), (1, 2, {"weight": one})])
+        cc_mix = _run(G_mix)
+        assert cc_mix == {0: 0.0, 1: 0.0, 2: 0.0}
+
+    # Exact values just past float64 max (10**309) whose reciprocal is nonzero subnormal
+    for sub_val in (10**309, Fraction(10**309, 1), Decimal("1e309")):
+        G_sub = nx.path_graph(3)
+        for u, v in G_sub.edges():
+            G_sub[u][v]["weight"] = sub_val
+        G_sub.add_node(3)
+        cc_raw = _run(G_sub, wf_improved=False)
+        cc_wf = _run(G_sub, wf_improved=True)
+        assert cc_raw[1] == pytest.approx(1e-309, rel=1e-10, abs=0)
+        assert cc_raw[0] == pytest.approx(2 / (3 * 10**309), rel=1e-10, abs=0)
+        assert cc_raw[1] > cc_raw[0] > 0.0
+        assert cc_wf[1] == pytest.approx((2 / 3) * 1e-309, rel=1e-10, abs=0)
+        assert cc_wf[3] == 0.0
+
+    # Decimal sNaN is still treated as non-finite
+    G_snan = nx.Graph([(0, 1, {"weight": Decimal("sNaN")}), (1, 2, {"weight": 1})])
+    if precompute_sp:
+        sp_snan = {
+            0: {0: 0, 1: Decimal("sNaN")},
+            1: {1: 0, 0: Decimal("sNaN"), 2: 1},
+            2: {2: 0, 1: 1, 0: Decimal("sNaN")},
+        }
+        assert nx.closeness_centrality(G_snan, sp=sp_snan) == pytest.approx(
+            {0: 0.0, 1: 0.5, 2: 0.5}
+        )
+
+    # Directed & MultiDiGraph callable distance returning 1e308 and 10**309
+    for graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+        for val, exp_center in ((1e308, 0.5e-308), (10**309, 0.5e-309)):
+            GD = graph_cls()
+            GD.add_edge(0, 2, w=val)
+            GD.add_edge(1, 2, w=val)
+            if GD.is_multigraph():
+                GD.add_edge(0, 2, w=val)
+
+            def dist_fn(u, v, d, is_multi=GD.is_multigraph()):
+                if is_multi:
+                    return min(attr["w"] for attr in d.values())
+                return d["w"]
+
+            cc_d = _run(GD, distance=dist_fn, wf_improved=True)
+            assert cc_d[2] == pytest.approx(2.0 * exp_center, rel=1e-10, abs=0)
+            assert cc_d[0] == 0.0
+            assert cc_d[1] == 0.0

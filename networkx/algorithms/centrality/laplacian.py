@@ -3,10 +3,24 @@ Laplacian centrality measures.
 """
 
 import math
+from fractions import Fraction
 
 import networkx as nx
 
 __all__ = ["laplacian_centrality"]
+
+
+def _sum_shifted_weights(ws):
+    """Return ``(scaled_sum, shift)`` with ``scaled_sum * 2**(-shift) == sum(ws)``."""
+    try:
+        return math.fsum(ws), 0
+    except OverflowError:
+        pair_max = max(abs(w) for w in ws)
+        pair_shift = -math.frexp(pair_max)[1]
+        s = math.fsum(math.ldexp(w, pair_shift) for w in ws)
+        if abs(s) < 1e-150:
+            return float(sum((Fraction(w) for w in ws), Fraction(0))), 0
+        return s, pair_shift
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -141,18 +155,24 @@ def laplacian_centrality(
 
     G_mat = G
     if (
-        not (G.is_directed() and G.is_multigraph())
+        not G.is_multigraph()
         and weight is None
         and any(None in d for _, _, d in G.edges(data=True))
     ):
-        if G.is_multigraph():
-            G_mat = nx.MultiGraph()
-        else:
-            G_mat = nx.DiGraph() if G.is_directed() else nx.Graph()
+        G_mat = nx.DiGraph() if G.is_directed() else nx.Graph()
         G_mat.add_nodes_from(G)
         G_mat.add_edges_from(G.edges())
 
     if G.is_directed():
+        if alpha is None:
+            raise nx.NetworkXError("alpha must be a finite number")
+        try:
+            is_finite_alpha = math.isfinite(alpha)
+        except (TypeError, ValueError, OverflowError) as err:
+            raise nx.NetworkXError("alpha must be a finite number") from err
+        if not is_finite_alpha:
+            raise nx.NetworkXError("alpha must be between 0 and 1")
+        alpha = float(alpha)
         row_shifts = {
             u: -math.frexp(m)[1]
             for u, m in row_max.items()
@@ -204,19 +224,72 @@ def laplacian_centrality(
                 G_mat, nodes, weight, walk_type, alpha
             )
     else:
-        try:
-            A = nx.to_numpy_array(
-                G_mat,
-                nodelist=nodes,
-                weight=weight,
-                dtype=float,
-                multigraph_weight=lambda ws: sum(map(float, ws)),
-            )
-        except (TypeError, ValueError, OverflowError) as err:
-            raise nx.NetworkXError("Edge weights must be finite numbers.") from err
-        if not np.all(np.isfinite(A)):
-            raise nx.NetworkXError("Edge weights must be finite numbers.")
-        np.fill_diagonal(A, 0.0)
+        if G.is_multigraph():
+            node_idx = {node: idx for idx, node in enumerate(nodes)}
+            n_nodes = len(nodes)
+            A = np.zeros((n_nodes, n_nodes), dtype=float)
+            if weight is None:
+                for u_idx, u in enumerate(nodes):
+                    for v, keydict in G._adj[u].items():
+                        v_idx = node_idx[v]
+                        if v_idx <= u_idx:
+                            continue
+                        w_uv = float(len(keydict))
+                        A[u_idx, v_idx] = w_uv
+                        A[v_idx, u_idx] = w_uv
+            else:
+                pairs = []
+                max_exp = None
+                for u_idx, u in enumerate(nodes):
+                    for v, keydict in G._adj[u].items():
+                        v_idx = node_idx[v]
+                        if v_idx <= u_idx:
+                            continue
+                        ws = [float(d.get(weight, 1)) for d in keydict.values()]
+                        s_uv, pair_shift = _sum_shifted_weights(ws)
+                        if s_uv == 0.0:
+                            continue
+                        true_exp = math.frexp(abs(s_uv))[1] - pair_shift
+                        if max_exp is None or true_exp > max_exp:
+                            max_exp = true_exp
+                        pairs.append((u_idx, v_idx, s_uv, pair_shift))
+                if pairs:
+                    if normalized:
+                        global_shift = (
+                            -max_exp
+                            if (
+                                max_exp is not None
+                                and (max_exp > 500 or max_exp < -500)
+                            )
+                            else 0
+                        )
+                        for u_idx, v_idx, s_uv, pair_shift in pairs:
+                            w_uv = math.ldexp(s_uv, global_shift - pair_shift)
+                            A[u_idx, v_idx] = w_uv
+                            A[v_idx, u_idx] = w_uv
+                    else:
+                        for u_idx, v_idx, s_uv, pair_shift in pairs:
+                            try:
+                                w_uv = math.ldexp(s_uv, -pair_shift)
+                            except OverflowError as err:
+                                raise nx.NetworkXError(
+                                    "Edge weights must be finite numbers."
+                                ) from err
+                            A[u_idx, v_idx] = w_uv
+                            A[v_idx, u_idx] = w_uv
+        else:
+            try:
+                A = nx.to_numpy_array(
+                    G_mat,
+                    nodelist=nodes,
+                    weight=weight,
+                    dtype=float,
+                )
+            except (TypeError, ValueError, OverflowError) as err:
+                raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+            if not np.all(np.isfinite(A)):
+                raise nx.NetworkXError("Edge weights must be finite numbers.")
+            np.fill_diagonal(A, 0.0)
         if normalized:
             max_abs = float(np.max(np.abs(A)))
             if max_abs > 1e150 or (0 < max_abs < 1e-150):

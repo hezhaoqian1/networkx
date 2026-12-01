@@ -679,3 +679,161 @@ def test_laplacian_centrality_directed_zero_weight_disconnected():
                 ),
                 abs=1e-7,
             )
+
+
+def test_laplacian_centrality_multigraph_extreme_weights():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Undirected MultiGraph with parallel 1e308, 5e-324, and Decimal("1e308")
+        G_ref = nx.Graph([(0, 1, {"weight": 2.0}), (1, 2, {"weight": 1.0})])
+        expected_mg = nx.laplacian_centrality(G_ref, normalized=True)
+        for val in (1e308, 5e-324, Decimal("1e308")):
+            MG = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": val}),
+                    (0, 1, {"weight": val}),
+                    (1, 2, {"weight": val}),
+                ]
+            )
+            assert nx.laplacian_centrality(MG, normalized=True) == pytest.approx(
+                expected_mg, abs=1e-12
+            )
+
+            # With extreme self-loop (must be ignored without overflow)
+            MG_loop = MG.copy()
+            MG_loop.add_edge(0, 0, weight=val)
+            assert nx.laplacian_centrality(MG_loop, normalized=True) == pytest.approx(
+                expected_mg, abs=1e-12
+            )
+
+        # Unnormalized MultiGraph with overflowing parallel 1e308 still raises cleanly
+        MG_unnorm = nx.MultiGraph(
+            [(0, 1, {"weight": 1e308}), (0, 1, {"weight": 1e308})]
+        )
+        with pytest.raises(nx.NetworkXError):
+            nx.laplacian_centrality(MG_unnorm, normalized=False)
+
+        # Discarded extreme self-loop must not crush tiny off-diagonal edges
+        MG1 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1e-20}),
+                (1, 2, {"weight": 1e-20}),
+                (0, 0, {"weight": 1e308}),
+            ]
+        )
+        assert nx.laplacian_centrality(MG1, normalized=True) == pytest.approx(
+            {0: 0.6, 1: 1.0, 2: 0.6}, abs=1e-12
+        )
+
+        # Discarded extreme self-loop must not degrade off-diagonal float64 precision
+        MG2 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1e-10}),
+                (1, 2, {"weight": 2e-10}),
+                (0, 0, {"weight": 1e308}),
+            ]
+        )
+        assert nx.laplacian_centrality(MG2, normalized=True) == pytest.approx(
+            {0: 1 / 3, 1: 1.0, 2: 5 / 6}, abs=1e-14
+        )
+
+        # Cancelling parallel (+1e308, -1e308) pair must not crush tiny edges
+        MG3 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": -1e308}),
+                (1, 2, {"weight": 1e-20}),
+                (2, 3, {"weight": 1e-20}),
+            ]
+        )
+        assert nx.laplacian_centrality(MG3, normalized=True) == pytest.approx(
+            {0: 0.0, 1: 0.6, 2: 1.0, 3: 0.6}, abs=1e-12
+        )
+
+        # Parallel overflowing self-loops are discarded cleanly for both normalized modes
+        MG4 = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (0, 0, {"weight": 1e308}),
+                (0, 0, {"weight": 1e308}),
+            ]
+        )
+        assert nx.laplacian_centrality(MG4, normalized=True) == pytest.approx(
+            {0: 0.6, 1: 1.0, 2: 0.6}, abs=1e-12
+        )
+        assert nx.laplacian_centrality(MG4, normalized=False) == pytest.approx(
+            {0: 6.0, 1: 10.0, 2: 6.0}, abs=1e-12
+        )
+
+        # Same-pair overflowing cancellation with tiny residual preserves exact weight
+        MG_cancel_same = nx.MultiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": 1e308}),
+                (0, 1, {"weight": -1e308}),
+                (0, 1, {"weight": -1e308}),
+                (0, 1, {"weight": 1e-20}),
+                (1, 2, {"weight": 1e-20}),
+            ]
+        )
+        assert nx.laplacian_centrality(
+            MG_cancel_same, normalized=True
+        ) == pytest.approx({0: 0.6, 1: 1.0, 2: 0.6}, abs=1e-12)
+
+        # weight=None uses parallel multiplicity, skips self-loops, ignores None attr key
+        MG_unweighted = nx.MultiGraph()
+        MG_unweighted.add_edges_from([(0, 1, {None: "ignored"})])
+        MG_unweighted.add_edge(0, 1)
+        MG_unweighted.add_edge(1, 2)
+        MG_unweighted.add_edge(0, 0)
+        assert nx.laplacian_centrality(
+            MG_unweighted, normalized=True, weight=None
+        ) == pytest.approx(expected_mg, abs=1e-12)
+
+        # Non-finite weight on a discarded self-loop still raises NetworkXError
+        for bad_w in (float("nan"), float("inf"), None):
+            MG_bad_loop = nx.MultiGraph(
+                [(0, 1, {"weight": 1.0}), (0, 0, {"weight": bad_w})]
+            )
+            with pytest.raises(nx.NetworkXError):
+                nx.laplacian_centrality(MG_bad_loop, normalized=True)
+
+
+def test_laplacian_centrality_directed_alpha_coercion_and_validation():
+    from fractions import Fraction
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Directed branch: alpha=Decimal/Fraction/float32 on DiGraph & MultiDiGraph
+        for graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+            DG = graph_cls([(0, 1), (1, 2)])
+            if DG.is_multigraph():
+                DG.add_edge(0, 1)
+            for alpha_val in (Decimal("0.95"), Fraction(19, 20), np.float32(0.95)):
+                expected_dg = nx.laplacian_centrality(DG, alpha=float(alpha_val))
+                for walk_type in (None, "pagerank"):
+                    assert nx.laplacian_centrality(
+                        DG, walk_type=walk_type, alpha=alpha_val
+                    ) == pytest.approx(expected_dg, abs=1e-7)
+
+            for bad_alpha in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                Decimal("NaN"),
+                Decimal("sNaN"),
+                Decimal("Infinity"),
+                0.0,
+                1.0,
+                -0.1,
+                1.5,
+                Decimal("0"),
+                Decimal("1.5"),
+                None,
+                "0.95",
+            ):
+                with pytest.raises(nx.NetworkXError):
+                    nx.laplacian_centrality(DG, walk_type="pagerank", alpha=bad_alpha)
