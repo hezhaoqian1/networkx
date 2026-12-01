@@ -4,8 +4,10 @@ Cycle finding algorithms
 ========================
 """
 
+import decimal
 import sys
 from collections import defaultdict
+from contextlib import nullcontext
 from decimal import Decimal
 from fractions import Fraction
 from itertools import combinations, product
@@ -24,6 +26,9 @@ __all__ = [
     "chordless_cycles",
     "girth",
 ]
+
+_EXACT_FLOAT_INT_LIMIT = 1 << 53
+_MAX_EXACT_DEC_EXP = 1000
 
 
 @not_implemented_for("directed")
@@ -1153,54 +1158,185 @@ def _min_cycle_basis(G, weight):
     chords = G.edges - tree_edges - {(v, u) for u, v in tree_edges}
 
     use_fraction = False
+    use_dec_localctx = False
+    dec_needed_prec = 0
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_extra_digits = 0
     if weight is not None and chords:
         max_safe_float = sys.float_info.max / (2 * len(G))
         max_safe_int = int(sys.float_info.max) // (2 * len(G))
         has_float = False
-        has_huge_int = False
+        has_inf_float = False
+        has_extreme_float = False
+        has_huge_exact = False
+        has_large_int = False
+        has_fraction = False
+        has_decimal = False
+        has_inf_decimal = False
+        int_sum = 0
+        float_sum = 0.0
+        min_pos_float = inf
+        dec_max_abs_exp = 0
+        edge_count = 0
         for _, _, wt in G.edges(data=weight, default=1):
+            edge_count += 1
             tw = type(wt)
             if tw is float:
-                has_float = True
-                if isfinite(wt) and abs(wt) > max_safe_float:
-                    use_fraction = True
-                    break
+                if isfinite(wt):
+                    has_float = True
+                    awt = abs(wt)
+                    float_sum += awt
+                    if 0.0 < awt < min_pos_float:
+                        min_pos_float = awt
+                    if awt > max_safe_float:
+                        has_extreme_float = True
+                elif isinf(wt):
+                    has_inf_float = True
             elif tw is int:
-                if abs(wt) > max_safe_int:
-                    has_huge_int = True
+                awt = abs(wt)
+                int_sum += awt
+                if awt >= _EXACT_FLOAT_INT_LIMIT:
+                    has_large_int = True
+                    if awt > max_safe_int:
+                        has_huge_exact = True
             else:
                 item = getattr(wt, "item", None)
                 if callable(item):
                     wt = item()
+                if getattr(getattr(wt, "dtype", None), "kind", None) == "f":
+                    wt = float(wt)
                 if isinstance(wt, float):
-                    has_float = True
-                    if isfinite(wt) and abs(wt) > max_safe_float:
-                        use_fraction = True
-                        break
-                elif isinstance(wt, Integral) and abs(int(wt)) > max_safe_int:
-                    has_huge_int = True
-        if has_float and has_huge_int:
-            use_fraction = True
+                    if isfinite(wt):
+                        has_float = True
+                        awt = abs(wt)
+                        float_sum += awt
+                        if 0.0 < awt < min_pos_float:
+                            min_pos_float = awt
+                        if awt > max_safe_float:
+                            has_extreme_float = True
+                    elif isinf(wt):
+                        has_inf_float = True
+                elif isinstance(wt, Fraction):
+                    has_fraction = True
+                    if abs(wt) > max_safe_int:
+                        has_huge_exact = True
+                elif isinstance(wt, Decimal):
+                    if wt.is_finite():
+                        has_decimal = True
+                        if wt:
+                            adj = wt.adjusted()
+                            exp = wt.as_tuple().exponent
+                            if isinstance(exp, int):
+                                if dec_max_adj is None or adj > dec_max_adj:
+                                    dec_max_adj = adj
+                                if dec_min_exp is None or exp < dec_min_exp:
+                                    dec_min_exp = exp
+                                abs_exp = max(abs(exp), abs(adj))
+                                if abs_exp > dec_max_abs_exp:
+                                    dec_max_abs_exp = abs_exp
+                    elif wt.is_infinite():
+                        has_inf_decimal = True
+                elif isinstance(wt, Integral):
+                    awt = abs(int(wt))
+                    int_sum += awt
+                    if awt >= _EXACT_FLOAT_INT_LIMIT:
+                        has_large_int = True
+                        if awt > max_safe_int:
+                            has_huge_exact = True
+
+        if int_sum >= _EXACT_FLOAT_INT_LIMIT:
+            has_large_int = True
+
+        float_total = 2.0 * float_sum
+        has_float_int_loss = False
+        if has_float and int_sum > 0:
+            if has_large_int or not isfinite(float_total):
+                has_float_int_loss = True
+            else:
+                combined = float_total + 2.0 * float(int_sum)
+                has_float_int_loss = (
+                    not isfinite(combined)
+                    or combined >= _EXACT_FLOAT_INT_LIMIT
+                    or (min_pos_float < inf and combined + min_pos_float == combined)
+                )
+
+        has_float_loss = has_float and (
+            has_extreme_float
+            or not isfinite(float_total)
+            or has_float_int_loss
+            or has_fraction
+            or (min_pos_float < inf and float_total + min_pos_float == float_total)
+        )
+
+        dec_needs_exact = False
+        if has_decimal and not has_float and not has_inf_float:
+            dec_ctx = decimal.getcontext()
+            if int_sum > 0:
+                int_adj = (int_sum.bit_length() * 30103) // 100000 + 1
+                if dec_max_adj is None or int_adj > dec_max_adj:
+                    dec_max_adj = int_adj
+                if dec_min_exp is None or 0 < dec_min_exp:
+                    dec_min_exp = 0
+                if int_adj > dec_max_abs_exp:
+                    dec_max_abs_exp = int_adj
+            if dec_max_adj is not None and dec_min_exp is not None:
+                dec_extra_digits = len(str(max(1, 2 * edge_count))) + 4
+                dec_needed_prec = (dec_max_adj - dec_min_exp) + dec_extra_digits
+                dec_needs_exact = (
+                    dec_needed_prec > dec_ctx.prec
+                    or dec_max_adj + dec_extra_digits > dec_ctx.Emax
+                    or dec_min_exp < dec_ctx.Emin
+                )
+
+        use_fraction = (
+            (has_float_loss and not has_decimal)
+            or (
+                (has_float or has_inf_float)
+                and (has_huge_exact or has_fraction)
+                and not has_decimal
+            )
+            or (dec_needs_exact and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
+            or (
+                (has_decimal or has_inf_decimal)
+                and has_fraction
+                and not has_float
+                and not has_inf_float
+                and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP
+            )
+        )
+        use_dec_localctx = (
+            dec_needs_exact and not use_fraction and not has_float and not has_inf_float
+        )
 
     # We maintain a set of vectors orthogonal to sofar found cycles
     set_orth = [{edge} for edge in chords]
-    while set_orth:
-        base = set_orth.pop()
-        # kth cycle is "parallel" to kth vector in set_orth
-        cycle_edges = _min_cycle(G, base, weight, use_fraction=use_fraction)
-        cb.append([v for u, v in cycle_edges])
+    ctx_mgr = decimal.localcontext() if use_dec_localctx else nullcontext()
+    with ctx_mgr as ctx:
+        if ctx is not None:
+            ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+            if dec_max_adj is not None and dec_min_exp is not None:
+                ctx.Emax = min(
+                    decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + dec_extra_digits)
+                )
+                ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - 4))
+        while set_orth:
+            base = set_orth.pop()
+            # kth cycle is "parallel" to kth vector in set_orth
+            cycle_edges = _min_cycle(G, base, weight, use_fraction=use_fraction)
+            cb.append([v for u, v in cycle_edges])
 
-        # now update set_orth so that k+1,k+2... th elements are
-        # orthogonal to the newly found cycle, as per [p. 336, 1]
-        set_orth = [
-            (
-                {e for e in orth if e not in base if e[::-1] not in base}
-                | {e for e in base if e not in orth if e[::-1] not in orth}
-            )
-            if sum((e in orth or e[::-1] in orth) for e in cycle_edges) % 2
-            else orth
-            for orth in set_orth
-        ]
+            # now update set_orth so that k+1,k+2... th elements are
+            # orthogonal to the newly found cycle, as per [p. 336, 1]
+            set_orth = [
+                (
+                    {e for e in orth if e not in base if e[::-1] not in base}
+                    | {e for e in base if e not in orth if e[::-1] not in orth}
+                )
+                if sum((e in orth or e[::-1] in orth) for e in cycle_edges) % 2
+                else orth
+                for orth in set_orth
+            ]
     return cb
 
 
@@ -1228,6 +1364,8 @@ def _min_cycle(G, orth, weight, use_fraction=False):
                 item = getattr(wt, "item", None)
                 if callable(item):
                     wt = item()
+                if getattr(getattr(wt, "dtype", None), "kind", None) == "f":
+                    wt = float(wt)
             if wt is not None and not _is_nan_weight(wt):
                 if isinstance(wt, Decimal):
                     if wt.is_infinite():

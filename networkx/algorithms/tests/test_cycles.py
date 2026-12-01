@@ -1262,6 +1262,120 @@ class TestMinimumCycleBasis:
         with pytest.raises(ValueError, match="Contradictory paths found"):
             nx.minimum_cycle_basis(G, weight="weight")
 
+    @pytest.mark.parametrize("big", [Fraction(10**308, 1), Fraction(10**400, 1)])
+    @pytest.mark.parametrize("other", [1.0, float("inf")])
+    def test_huge_fraction_mixed_with_float_and_inf(self, big, other):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": big}),
+                (1, 2, {"weight": big}),
+                (2, 0, {"weight": other}),
+                (0, 3, {"weight": big}),
+                (3, 2, {"weight": 1.0}),
+            ]
+        )
+        mcb = nx.minimum_cycle_basis(G, weight="weight")
+        assert len(mcb) == 2
+        check_independent(mcb)
+        for cyc in mcb:
+            assert all(G.has_edge(u, v) for u, v in nx.utils.pairwise(cyc, cyclic=True))
+        if other == 1.0:
+            total = sum(
+                (
+                    Fraction(G[u][v]["weight"])
+                    for cyc in mcb
+                    for u, v in nx.utils.pairwise(cyc, cyclic=True)
+                ),
+                Fraction(0),
+            )
+            assert total == 3 * big + 3
+        else:
+            assert frozenset({0, 1, 2, 3}) in {frozenset(c) for c in mcb}
+
+    def test_float64_and_decimal_absorption_k4(self):
+        import decimal
+        from time import perf_counter
+
+        def make_k4(big, w12, w13, w23):
+            return nx.Graph(
+                [
+                    (0, 1, {"weight": big}),
+                    (0, 2, {"weight": big}),
+                    (0, 3, {"weight": big}),
+                    (1, 2, {"weight": w12}),
+                    (1, 3, {"weight": w13}),
+                    (2, 3, {"weight": w23}),
+                ]
+            )
+
+        def exact_frac_weight(G, basis):
+            return sum(
+                (
+                    Fraction(G[u][v]["weight"])
+                    for cyc in basis
+                    for u, v in nx.utils.pairwise(cyc, cyclic=True)
+                ),
+                Fraction(0),
+            )
+
+        for big, smalls in (
+            (1e18, (50, 1, 2)),
+            (1e18, (50.0, 1.0, 2.0)),
+            (10**18, (50.0, 1.0, 2.0)),
+            (Fraction(10**18, 1), (50.0, 1.0, 2.0)),
+        ):
+            G = make_k4(big, *smalls)
+            mcb = nx.minimum_cycle_basis(G, weight="weight")
+            assert len(mcb) == 3
+            check_independent(mcb)
+            assert exact_frac_weight(G, mcb) == 4 * Fraction(big) + 56
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            for smalls in ((50, 1, 2), (Decimal("50"), Decimal("1"), Decimal("2"))):
+                G_dec = make_k4(Decimal("1e30"), *smalls)
+                mcb_dec = nx.minimum_cycle_basis(G_dec, weight="weight")
+                assert len(mcb_dec) == 3
+                check_independent(mcb_dec)
+                assert exact_frac_weight(G_dec, mcb_dec) == 4 * Fraction(10**30) + 56
+
+            # Ultra-huge Decimal exponent (>1000) widens localcontext cleanly without OOM.
+            G_huge = make_k4(
+                Decimal("1e5000"), Decimal("50"), Decimal("1"), Decimal("2")
+            )
+            t0 = perf_counter()
+            mcb_huge = nx.minimum_cycle_basis(G_huge, weight="weight")
+            assert perf_counter() - t0 < 1.0
+            assert len(mcb_huge) == 3
+            check_independent(mcb_huge)
+            with decimal.localcontext() as check_ctx:
+                check_ctx.prec = 5100
+                total_huge = sum(
+                    (
+                        G_huge[u][v]["weight"]
+                        for cyc in mcb_huge
+                        for u, v in nx.utils.pairwise(cyc, cyclic=True)
+                    ),
+                    Decimal(0),
+                )
+                assert total_huge == Decimal(4) * Decimal("1e5000") + Decimal(56)
+
+            # Mixed Decimal and Fraction under FloatOperation trap.
+            G_mix = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("1.5")}),
+                    (1, 2, {"weight": Fraction(1, 3)}),
+                    (2, 0, {"weight": Fraction(1, 2)}),
+                    (0, 3, {"weight": Decimal("2.5")}),
+                    (3, 2, {"weight": Fraction(1, 6)}),
+                ]
+            )
+            mcb_mix = nx.minimum_cycle_basis(G_mix, weight="weight")
+            assert len(mcb_mix) == 2
+            check_independent(mcb_mix)
+            assert exact_frac_weight(G_mix, mcb_mix) == Fraction(11, 2)
+
 
 class TestGirth:
     @pytest.mark.parametrize(

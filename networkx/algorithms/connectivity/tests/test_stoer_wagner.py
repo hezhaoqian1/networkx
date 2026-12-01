@@ -412,3 +412,68 @@ def test_numpy_longdouble_extreme_no_warning(heap):
         {frozenset({2}), frozenset({0, 1, 3})},
         {frozenset({3}), frozenset({0, 1, 2})},
     )
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_mixed_decimal_and_fraction_weights(heap):
+    from time import perf_counter
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Small-exponent Decimal mixed with Fraction (dec_needs_exact is False).
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+                (0, 2, {"weight": Decimal("10")}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G, heap=heap)
+        assert isinstance(cut_value, Fraction)
+        assert cut_value == Fraction(11, 6)
+        assert _exact_cut_weight(G, partition) == Fraction(11, 6)
+        assert {frozenset(p) for p in partition} == {
+            frozenset({1}),
+            frozenset({0, 2}),
+        }
+
+        # Decimal('Infinity') mixed with Fraction (finite min-cut vs infinite min-cut).
+        G_inf_fin = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("Infinity")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+                (0, 2, {"weight": Fraction(1, 2)}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G_inf_fin, heap=heap)
+        assert isinstance(cut_value, Fraction)
+        assert cut_value == Fraction(5, 6)
+        assert {frozenset(p) for p in partition} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+        G_inf_all = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("Infinity")}),
+                (1, 2, {"weight": Decimal("Infinity")}),
+                (0, 2, {"weight": Fraction(1, 3)}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G_inf_all, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert cut_value.is_infinite() and cut_value > 0
+
+        # Huge-exponent Decimal (>1000) mixed with Fraction must not materialize a giant Fraction.
+        G_huge = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1e5000")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+                (0, 2, {"weight": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        with pytest.raises(TypeError):
+            nx.stoer_wagner(G_huge, heap=heap)
+        assert perf_counter() - t0 < 0.5

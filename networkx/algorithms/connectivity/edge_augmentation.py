@@ -19,6 +19,16 @@ from networkx.utils import not_implemented_for, py_random_state
 __all__ = ["k_edge_augmentation", "is_k_edge_connected", "is_locally_k_edge_connected"]
 
 
+def _check_k(k):
+    if type(k) is int:
+        if k < 1:
+            raise ValueError(f"k must be a positive integer, not {k}")
+        return
+    is_nan = getattr(k, "is_nan", None)
+    if (is_nan() if callable(is_nan) else k != k) or k < 1:
+        raise ValueError(f"k must be a positive integer, not {k}")
+
+
 @not_implemented_for("directed")
 @not_implemented_for("multigraph")
 @nx._dispatchable
@@ -53,8 +63,7 @@ def is_k_edge_connected(G, k):
     >>> nx.is_k_edge_connected(G, k=2)
     False
     """
-    if k < 1:
-        raise ValueError(f"k must be positive, not {k}")
+    _check_k(k)
     # First try to quickly determine if G is not k-edge-connected
     if G.number_of_nodes() < k + 1:
         return False
@@ -113,8 +122,7 @@ def is_locally_k_edge_connected(G, s, t, k):
     >>> is_locally_k_edge_connected(G, 1, 5, k=2)
     True
     """
-    if k < 1:
-        raise ValueError(f"k must be positive, not {k}")
+    _check_k(k)
 
     # First try to quickly determine s, t is not k-locally-edge-connected in G
     if G.degree(s) < k or G.degree(t) < k:
@@ -242,9 +250,8 @@ def k_edge_augmentation(G, k, avail=None, weight=None, partial=False):
     [(1, 5)]
     """
     try:
-        if k <= 0:
-            raise ValueError(f"k must be a positive integer, not {k}")
-        elif G.number_of_nodes() < k + 1:
+        _check_k(k)
+        if G.number_of_nodes() < k + 1:
             msg = f"impossible to {k} connect in graph with less than {k + 1} nodes"
             raise nx.NetworkXUnfeasible(msg)
         elif avail is not None and len(avail) == 0:
@@ -334,6 +341,8 @@ def partial_k_edge_augmentation(G, k, avail, weight=None):
     >>> sorted(partial_k_edge_augmentation(G, k=2, avail=avail))
     [(1, 5), (1, 8)]
     """
+
+    _check_k(k)
 
     def _edges_between_disjoint(H, only1, only2):
         """finds edges between disjoint nodes"""

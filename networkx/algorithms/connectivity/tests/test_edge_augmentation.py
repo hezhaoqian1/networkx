@@ -734,3 +734,73 @@ def test_avail_numpy_scalar_weights():
             list(k_edge_augmentation(G, 2, avail=[(0, 2, nan_val)]))
         with pytest.raises(ValueError, match="NaN"):
             _unpack_available_edges({(0, 2): {"w": nan_val}}, weight="w", G=G)
+
+
+def test_invalid_k_nan_and_decimal():
+    import decimal
+
+    from networkx.algorithms.connectivity.edge_augmentation import (
+        partial_k_edge_augmentation,
+    )
+
+    G = nx.complete_graph(4)
+    avail = [(0, 3, 1)]
+    bad_ks = (
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        0,
+        -1,
+        0.5,
+        float("-inf"),
+        Decimal("0"),
+        Decimal("-1"),
+        Decimal("0.5"),
+        Decimal("-Infinity"),
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        for k in bad_ks:
+            with pytest.raises(ValueError):
+                is_k_edge_connected(G, k)
+            with pytest.raises(ValueError):
+                is_locally_k_edge_connected(G, 0, 1, k)
+            with pytest.raises(ValueError):
+                list(k_edge_augmentation(G, k))
+            with pytest.raises(ValueError):
+                list(k_edge_augmentation(G, k, partial=True))
+            with pytest.raises(ValueError):
+                list(partial_k_edge_augmentation(G, k, avail=avail))
+            with pytest.raises(ValueError):
+                list(greedy_k_edge_augmentation(G, k))
+
+        # Valid Decimal k values work cleanly under FloatOperation trap.
+        assert is_k_edge_connected(G, Decimal("3"))
+        assert not is_k_edge_connected(G, Decimal("4"))
+        assert not is_k_edge_connected(G, Decimal("Infinity"))
+        assert is_locally_k_edge_connected(G, 0, 1, Decimal("3"))
+        assert not is_locally_k_edge_connected(G, 0, 1, Decimal("Infinity"))
+        P = nx.path_graph(4)
+        assert sorted(k_edge_augmentation(P, Decimal("2"))) == [(0, 3)]
+
+
+def test_invalid_k_numpy_nan():
+    np = pytest.importorskip("numpy")
+    from networkx.algorithms.connectivity.edge_augmentation import (
+        partial_k_edge_augmentation,
+    )
+
+    G = nx.complete_graph(4)
+    for k in (np.float16("nan"), np.float32("nan"), np.float64("nan")):
+        with pytest.raises(ValueError):
+            is_k_edge_connected(G, k)
+        with pytest.raises(ValueError):
+            is_locally_k_edge_connected(G, 0, 1, k)
+        with pytest.raises(ValueError):
+            list(k_edge_augmentation(G, k))
+        with pytest.raises(ValueError):
+            list(k_edge_augmentation(G, k, partial=True))
+        with pytest.raises(ValueError):
+            list(partial_k_edge_augmentation(G, k, avail=[(0, 3, 1)]))
+        with pytest.raises(ValueError):
+            list(greedy_k_edge_augmentation(G, k))

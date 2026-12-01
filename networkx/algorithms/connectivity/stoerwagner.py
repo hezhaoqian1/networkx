@@ -219,8 +219,20 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
     has_inf = has_inf_float or has_inf_decimal
     use_exact = (
         (has_float_loss and not has_decimal and not has_inf_decimal)
-        or (has_inf_float and (has_large_int or has_fraction) and not has_decimal)
+        or (
+            has_inf_float
+            and (has_large_int or has_fraction)
+            and not has_decimal
+            and not has_inf_decimal
+        )
         or (dec_needs_exact and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
+        or (
+            (has_decimal or has_inf_decimal)
+            and has_fraction
+            and not has_float
+            and not has_inf_float
+            and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP
+        )
     )
     use_dec_localctx = (
         dec_needs_exact and not use_exact and not has_float and not has_inf_float
