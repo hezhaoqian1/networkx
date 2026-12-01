@@ -1,12 +1,15 @@
 import decimal
 import math
+import random
 import warnings
 from decimal import Decimal
 from fractions import Fraction
+from unittest.mock import patch
 
 import pytest
 
 import networkx as nx
+from networkx.algorithms.shortest_paths import weighted as weighted_mod
 from networkx.utils import pairwise
 
 
@@ -3499,3 +3502,654 @@ class TestWeightedBatch50ARegressions:
             assert dist_z_bf == {0: 0, 1: 0, 2: 1}
             assert pred_z_bf[0] == [1]
             assert pred_z_bf[1] == [0]
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_ordinary_negative_float_no_exact_bf_fallback(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+
+                def _mw(u, v, d):
+                    vals = [
+                        a["weight"]
+                        for a in d.values()
+                        if a["weight"] is not None and a["weight"] == a["weight"]
+                    ]
+                    return min(vals) if vals else float("nan")
+
+                return _mw
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Minimal 3-node negative-float path (-0.1, -0.7) + self-loop + isolated + NaN/+inf.
+        G = graph_cls()
+        G.add_edge(0, 1, weight=-0.1)
+        G.add_edge(1, 2, weight=-0.7)
+        G.add_edge(1, 1, weight=0.0)
+        G.add_edge(0, 2, weight=float("nan"))
+        G.add_edge(2, 0, weight=math.inf)
+        if G.is_multigraph():
+            G.add_edge(0, 1, weight=5.0)
+            G.add_edge(1, 2, weight=1.0)
+        G.add_node(99)
+        H = _wrap(G)
+        w = _make_weight(H)
+
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            paths = nx.johnson(H, weight=w)
+            assert spy.call_count == 0
+        assert paths[0] == {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+        assert paths[99] == {99: [99]}
+
+        # 2. Mixed int/float where dist_bellman is all int yet edge (1, 2) has w < 0.
+        G_mix = graph_cls()
+        G_mix.add_edge(0, 1, weight=-1)
+        G_mix.add_edge(0, 2, weight=-1)
+        G_mix.add_edge(1, 2, weight=-1e-17)
+        H_mix = _wrap(G_mix)
+        w_mix = _make_weight(H_mix)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            paths_mix = nx.johnson(H_mix, weight=w_mix)
+            assert spy.call_count == 0
+        assert paths_mix[0][2] == [0, 1, 2]
+
+        # 3. Exact 0-weight 4-cycle with no feasible single-float64 potential.
+        #    _bellman_ford invokes _inner_bellman_ford_exact once to certify the
+        #    float-absorbed cycle is non-negative, while johnson's double-double
+        #    potentials avoid the O(V^2 E) _all_pairs_bf_paths fallback (1 vs 5).
+        eps = 2.0**-53
+        G_cyc = graph_cls()
+        G_cyc.add_edge(0, 1, weight=-1.0)
+        G_cyc.add_edge(1, 2, weight=-eps)
+        G_cyc.add_edge(2, 3, weight=-eps)
+        G_cyc.add_edge(3, 0, weight=1.0 + 2.0 * eps)
+        H_cyc = _wrap(G_cyc)
+        w_cyc = _make_weight(H_cyc)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            paths_cyc = nx.johnson(H_cyc, weight=w_cyc)
+            assert spy.call_count == 1
+        assert paths_cyc[0][3] == [0, 1, 2, 3]
+
+    def test_johnson_narrow_numpy_negative_float_no_exact_fallback(self):
+        np = pytest.importorskip("numpy")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for dtype in (np.float32, np.float16):
+                G = nx.DiGraph(
+                    [
+                        (0, 1, {"weight": dtype(-0.1)}),
+                        (1, 2, {"weight": dtype(-0.7)}),
+                    ]
+                )
+                with patch.object(
+                    weighted_mod,
+                    "_inner_bellman_ford_exact",
+                    wraps=weighted_mod._inner_bellman_ford_exact,
+                ) as spy:
+                    paths = nx.johnson(G)
+                    assert spy.call_count == 0
+                assert paths[0][2] == [0, 1, 2]
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_johnson_random_ordinary_negative_float_no_exact_fallback(
+        self, graph_cls, weight_mode
+    ):
+        rng = random.Random(38)
+        n = 30
+        pot = [rng.uniform(-10.0, 10.0) for _ in range(n)]
+        G = graph_cls()
+        G.add_nodes_from(range(n))
+        for u in range(n):
+            for v in range(n):
+                if u != v and rng.random() < 0.25:
+                    w_val = pot[v] - pot[u] + rng.uniform(0.01, 5.0)
+                    G.add_edge(u, v, weight=w_val)
+                    if G.is_multigraph() and rng.random() < 0.3:
+                        G.add_edge(u, v, weight=w_val + rng.uniform(0.5, 3.0))
+        # Add 0-weight self-loop and disconnected negative-float component.
+        G.add_edge(0, 0, weight=0.0)
+        G.add_edge(30, 31, weight=-0.1)
+        G.add_edge(31, 32, weight=-0.7)
+        G.add_node(33)
+
+        if weight_mode == "attr":
+            w_arg = "weight"
+        elif G.is_multigraph():
+
+            def w_arg(u, v, d):
+                return min(a["weight"] for a in d.values())
+
+        else:
+
+            def w_arg(u, v, d):
+                return d["weight"]
+
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            j_paths = nx.johnson(G, weight=w_arg)
+            assert spy.call_count == 0
+
+        wf = weighted_mod._weight_function(G, w_arg)
+        bf_dists = dict(nx.all_pairs_bellman_ford_path_length(G, weight=w_arg))
+        for u in G:
+            assert set(j_paths[u].keys()) == set(bf_dists[u].keys())
+            for v, path in j_paths[u].items():
+                assert path[0] == u and path[-1] == v
+                j_len = math.fsum(wf(a, b, G._adj[a][b]) for a, b in pairwise(path))
+                assert j_len == pytest.approx(bf_dists[u][v], rel=1e-12, abs=1e-12)
+        assert j_paths[30][32] == [30, 31, 32]
+        assert j_paths[33] == {33: [33]}
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_multiscale_adversarial_exact_parity(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Multi-scale 1e16: naive ulp clamping on (0, 1) flips [0, 1, 4, 3] vs [0, 2, 3].
+        G_1e16 = graph_cls()
+        G_1e16.add_edge(9, 0, weight=-0.9)
+        G_1e16.add_edge(0, 1, weight=-1e16)
+        G_1e16.add_edge(1, 4, weight=1e16)
+        G_1e16.add_edge(4, 3, weight=3.0)
+        G_1e16.add_edge(0, 2, weight=1.3)
+        G_1e16.add_edge(2, 3, weight=2.0)
+        H = _wrap(G_1e16)
+        assert nx.johnson(H, weight=_make_weight(H))[0][3] == [0, 1, 4, 3]
+
+        # 2. Multi-scale 1e8: naive ulp clamping flips [0, 1, 4, 3] vs [0, 2, 3].
+        G_1e8 = graph_cls()
+        G_1e8.add_edge(9, 0, weight=-0.7e-8)
+        G_1e8.add_edge(0, 1, weight=-1e8)
+        G_1e8.add_edge(1, 4, weight=1e8)
+        G_1e8.add_edge(4, 3, weight=3.0e-8)
+        G_1e8.add_edge(0, 2, weight=1.0e-8)
+        G_1e8.add_edge(2, 3, weight=2.2e-8)
+        H = _wrap(G_1e8)
+        assert nx.johnson(H, weight=_make_weight(H))[0][3] == [0, 1, 4, 3]
+
+        # 3. Subcase 2c (1e15): all local ratios on (0, 1) are ~1e-16, yet local
+        #    clamping flips [0, 1, 4, 3] (cost 1e15 + 0.2) vs [0, 5, 3] (cost 1e15 + 0.25).
+        G_2c = graph_cls()
+        G_2c.add_edge(9, 0, weight=-1e15 - 0.125)
+        G_2c.add_edge(0, 1, weight=-1e15)
+        G_2c.add_edge(1, 4, weight=2e15)
+        G_2c.add_edge(4, 3, weight=0.2)
+        G_2c.add_edge(0, 5, weight=1e15 + 0.125)
+        G_2c.add_edge(5, 3, weight=0.125)
+        H = _wrap(G_2c)
+        assert nx.johnson(H, weight=_make_weight(H))[0][3] == [0, 1, 4, 3]
+
+        # 4. G2_mid (-1e8) scaled infeasible-potential diamond.
+        G2_mid = graph_cls()
+        G2_mid.add_edge(9, 0, weight=-1e8)
+        G2_mid.add_edge(0, 1, weight=-0.5e-8)
+        G2_mid.add_edge(1, 2, weight=4.0e-8)
+        G2_mid.add_edge(0, 2, weight=3.8e-8)
+        H = _wrap(G2_mid)
+        assert nx.johnson(H, weight=_make_weight(H))[0][2] == [0, 1, 2]
+
+        # 5. G1b_mid (-1e15 and -10**15 int): partial precision collapse in reweighted cost.
+        for neg_pot in (-1e15, -(10**15)):
+            G1b_mid = graph_cls()
+            G1b_mid.add_edge(9, 2, weight=neg_pot)
+            G1b_mid.add_edge(0, 1, weight=0.07)
+            G1b_mid.add_edge(1, 2, weight=0.07)
+            G1b_mid.add_edge(0, 2, weight=0.15)
+            H = _wrap(G1b_mid)
+            assert nx.johnson(H, weight=_make_weight(H))[0][2] == [0, 1, 2]
+
+        # 6. 3-scale adversarial graph (-1e32, -1e16, -0.9) exceeding double-double:
+        #    must fall back cleanly and return exact [0, 10, 1, 4, 3].
+        G_3s = graph_cls()
+        G_3s.add_edge(8, 9, weight=-1e32)
+        G_3s.add_edge(9, 0, weight=-1e16)
+        G_3s.add_edge(0, 10, weight=-0.9)
+        G_3s.add_edge(10, 1, weight=1e16)
+        G_3s.add_edge(1, 4, weight=1e32)
+        G_3s.add_edge(4, 3, weight=3.0)
+        G_3s.add_edge(0, 5, weight=1e16)
+        G_3s.add_edge(5, 6, weight=1e32)
+        G_3s.add_edge(6, 3, weight=2.5)
+        H = _wrap(G_3s)
+        assert nx.johnson(H, weight=_make_weight(H))[0][3] == [0, 10, 1, 4, 3]
+
+        # 7. Negative float self-loop still raises NetworkXUnbounded.
+        G_sl = graph_cls()
+        G_sl.add_edge(0, 0, weight=-0.1)
+        H = _wrap(G_sl)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.johnson(H, weight=_make_weight(H))
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_decimal_tie_no_exact_bf_fallback(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Minimal 4-node decimal tie (-0.1 + -0.2 vs -0.3) leaves ~1-ULP
+        #    positive reduced cost; must not fall back to exact Bellman-Ford.
+        G_tie = graph_cls()
+        G_tie.add_edge(0, 1, weight=-0.1)
+        G_tie.add_edge(1, 2, weight=-0.2)
+        G_tie.add_edge(0, 2, weight=-0.3)
+        G_tie.add_edge(2, 3, weight=1.0)
+        if G_tie.is_multigraph():
+            G_tie.add_edge(0, 2, weight=2.0)
+        H_tie = _wrap(G_tie)
+        w_tie = _make_weight(H_tie)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            paths_tie = nx.johnson(H_tie, weight=w_tie)
+            assert spy.call_count == 0
+        assert paths_tie[0][3] == [0, 1, 2, 3]
+
+        # 2. Cancelling decimal path (-0.1, -0.2, +0.3) paired with a 0.0 edge:
+        #    residual ~1-ULP reduced cost on the 0.0 edge must not trigger fallback.
+        G_zero = graph_cls()
+        G_zero.add_edge(0, 1, weight=-0.1)
+        G_zero.add_edge(1, 2, weight=-0.2)
+        G_zero.add_edge(2, 3, weight=0.3)
+        G_zero.add_edge(4, 3, weight=0.0)
+        G_zero.add_edge(3, 5, weight=1.0)
+        H_zero = _wrap(G_zero)
+        w_zero = _make_weight(H_zero)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            paths_zero = nx.johnson(H_zero, weight=w_zero)
+            assert spy.call_count == 0
+        assert paths_zero[4][5] == [4, 3, 5]
+
+        # 3. 10x10 decimal DAG grid with {-0.1, 0.1, 0.2, 0.3}: zero fallbacks
+        #    and full distance parity against all-pairs Bellman-Ford.
+        rng = random.Random(1)
+        vals = [-0.1, 0.1, 0.2, 0.3]
+        G_grid = graph_cls()
+        for r in range(10):
+            for c in range(10):
+                u = (r, c)
+                if r + 1 < 10:
+                    w_val = rng.choice(vals)
+                    G_grid.add_edge(u, (r + 1, c), weight=w_val)
+                    if G_grid.is_multigraph():
+                        G_grid.add_edge(u, (r + 1, c), weight=w_val + 1.0)
+                if c + 1 < 10:
+                    w_val = rng.choice(vals)
+                    G_grid.add_edge(u, (r, c + 1), weight=w_val)
+                    if G_grid.is_multigraph():
+                        G_grid.add_edge(u, (r, c + 1), weight=w_val + 1.0)
+        H_grid = _wrap(G_grid)
+        w_grid = _make_weight(H_grid)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            j_paths = nx.johnson(H_grid, weight=w_grid)
+            assert spy.call_count == 0
+        wf = weighted_mod._weight_function(H_grid, w_grid)
+        bf_dists = dict(nx.all_pairs_bellman_ford_path_length(H_grid, weight=w_grid))
+        for u in H_grid:
+            assert set(j_paths[u].keys()) == set(bf_dists[u].keys())
+            for v, path in j_paths[u].items():
+                assert path[0] == u and path[-1] == v
+                j_len = math.fsum(
+                    wf(a, b, H_grid._adj[a][b]) for a, b in pairwise(path)
+                )
+                assert j_len == pytest.approx(bf_dists[u][v], rel=1e-12, abs=1e-12)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_mixed_int_potential_small_float_exact_parity(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Mixed int negative potential -(2 * 10**15) with small float edges
+        #    after a 0.0 float or 1 int bridge edge: true shortest 0 -> 3 is
+        #    [0, 1, 3] (0.13 vs 0.14).
+        for neg_pot in (-(2 * 10**15), -2e15):
+            for bridge_w in (0.0, 1):
+                G = graph_cls()
+                G.add_edge(9, 1, weight=neg_pot)
+                G.add_edge(9, 2, weight=neg_pot)
+                G.add_edge(9, 3, weight=neg_pot)
+                G.add_edge(0, 1, weight=bridge_w)
+                G.add_edge(1, 2, weight=0.07)
+                G.add_edge(2, 3, weight=0.07)
+                G.add_edge(1, 3, weight=0.13)
+                H = _wrap(G)
+                assert nx.johnson(H, weight=_make_weight(H))[0][3] == [0, 1, 3]
+
+        # 2. Large common potential offset cancelling with -1e6 + 0.07 edges
+        #    (both int and float potentials): true shortest 0 -> 3 is [0, 1, 3].
+        for neg_pot, offset in (
+            (-(2 * 10**15), 10**6),
+            (-2e15, 1e6),
+        ):
+            G_off = graph_cls()
+            G_off.add_edge(9, 1, weight=neg_pot)
+            G_off.add_edge(9, 2, weight=neg_pot - offset)
+            G_off.add_edge(9, 3, weight=neg_pot - 2 * offset)
+            G_off.add_edge(0, 1, weight=0.0 if isinstance(neg_pot, float) else 1)
+            G_off.add_edge(1, 2, weight=-float(offset) + 0.07)
+            G_off.add_edge(2, 3, weight=-float(offset) + 0.07)
+            G_off.add_edge(1, 3, weight=-2.0 * float(offset) + 0.13)
+            H_off = _wrap(G_off)
+            assert nx.johnson(H_off, weight=_make_weight(H_off))[0][3] == [0, 1, 3]
+
+        # 3. -(2**53) int potential with a 0.0 float edge converting int sums
+        #    into float64 where +1 is absorbed (cost 3 would falsely beat cost 2).
+        G_pow53 = graph_cls()
+        neg53 = -(2**53)
+        for dst in (1, 2, 3, 4):
+            G_pow53.add_edge(9, dst, weight=neg53)
+        G_pow53.add_edge(0, 1, weight=1)
+        G_pow53.add_edge(1, 2, weight=0.0)
+        G_pow53.add_edge(2, 4, weight=1)
+        G_pow53.add_edge(4, 3, weight=1)
+        G_pow53.add_edge(1, 3, weight=1)
+        H_pow53 = _wrap(G_pow53)
+        assert nx.johnson(H_pow53, weight=_make_weight(H_pow53))[0][3] == [0, 1, 3]
+
+    @pytest.mark.parametrize(
+        "case_name",
+        [
+            "1a_off_1e12",
+            "1b_n1000_off_1e6",
+            "1c_60x_alt",
+            "1d_zero_dd_bypass",
+            "2a_neg53_5node",
+            "2b_neg53_6node",
+            "2c_neg53_zero_bridge",
+            "2d_neg53_large_int",
+            "3_int_pot_cancel_float",
+            "4_alt_1ulp_low",
+            "5_beyond_dd_1e18",
+        ],
+    )
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_multiscale_and_mixed_int_blocking_regressions(
+        self, case_name, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        G = graph_cls()
+        neg53 = -(2**53)
+        if case_name == "1a_off_1e12":
+            # 1a. 5-node G_off at offset=1e12: true shortest 0 -> 3 is [0, 1, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": -2e15}),
+                    (9, 2, {"weight": -2e15 - 1e12}),
+                    (9, 3, {"weight": -2e15 - 2e12}),
+                    (0, 1, {"weight": 0.0}),
+                    (1, 2, {"weight": -1e12 + 0.07}),
+                    (2, 3, {"weight": -1e12 + 0.07}),
+                    (1, 3, {"weight": -2e12 + 0.13}),
+                ]
+            )
+            expected = [0, 1, 3]
+        elif case_name == "1b_n1000_off_1e6":
+            # 1b. offset=1e6 inside n=1000 graph: true shortest 0 -> 3 is [0, 1, 3].
+            G.add_nodes_from(range(1000))
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": -2e12}),
+                    (9, 2, {"weight": -2e12 - 1e6}),
+                    (9, 3, {"weight": -2e12 - 2e6}),
+                    (0, 1, {"weight": 0.0}),
+                    (1, 2, {"weight": -1e6 + 9e-5}),
+                    (2, 3, {"weight": -1e6 + 9e-5}),
+                    (1, 3, {"weight": -2e6 + 1.5e-4}),
+                ]
+            )
+            expected = [0, 1, 3]
+        elif case_name == "1c_60x_alt":
+            # 1c. 60x length-error alternating +/-off + 0.09375 (M=-2e15, off=1e12):
+            #     3-hop 0->1->4->3 (len 0.15625) vs 100 alternating hops (len 9.375).
+            M = -2e15
+            off = 1e12
+            G.add_edge(9, 1, weight=M)
+            G.add_edge(9, 4, weight=M - off)
+            G.add_edge(9, 3, weight=M)
+            G.add_edge(0, 1, weight=0.0)
+            G.add_edge(1, 4, weight=-off)
+            G.add_edge(4, 3, weight=off + 0.15625)
+            prev = 1
+            for i in range(100):
+                nxt = 3 if i == 99 else 100 + i
+                if i % 2 == 0:
+                    G.add_edge(9, nxt, weight=M - off)
+                    G.add_edge(prev, nxt, weight=-off + 0.09375)
+                else:
+                    if nxt != 3:
+                        G.add_edge(9, nxt, weight=M)
+                    G.add_edge(prev, nxt, weight=off + 0.09375)
+                prev = nxt
+            expected = [0, 1, 4, 3]
+        elif case_name == "1d_zero_dd_bypass":
+            # 1d. 0.0-weight edge + DD lo bypass: true shortest 0 -> 3 is [0, 1, 12, 3].
+            G.add_edges_from(
+                [
+                    (9, 10, {"weight": -2e15}),
+                    (10, 1, {"weight": 0.0}),
+                    (10, 11, {"weight": -1e12}),
+                    (11, 2, {"weight": 1e12 - 0.09375}),
+                    (11, 3, {"weight": 1e12 - 0.1875}),
+                    (0, 1, {"weight": 0.0}),
+                    (1, 2, {"weight": 0.0}),
+                    (2, 3, {"weight": 0.0}),
+                    (1, 12, {"weight": -1e12}),
+                    (12, 3, {"weight": 1e12 - 0.03125}),
+                ]
+            )
+            expected = [0, 1, 12, 3]
+        elif case_name == "2a_neg53_5node":
+            # 2a. -(2**53) int potential + int/float mix (5-node): shortest is [0, 2, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": neg53}),
+                    (9, 2, {"weight": neg53}),
+                    (9, 3, {"weight": neg53}),
+                    (0, 1, {"weight": 1}),
+                    (1, 3, {"weight": 1000000.75}),
+                    (0, 2, {"weight": 0}),
+                    (2, 3, {"weight": 1000001.25}),
+                ]
+            )
+            expected = [0, 2, 3]
+        elif case_name == "2b_neg53_6node":
+            # 2b. -(2**53) int potential + 1000000.0 float edge (6-node): [0, 1, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": neg53}),
+                    (9, 2, {"weight": neg53}),
+                    (9, 3, {"weight": neg53}),
+                    (9, 4, {"weight": neg53}),
+                    (0, 1, {"weight": 1}),
+                    (1, 2, {"weight": 1000000.0}),
+                    (2, 4, {"weight": 1}),
+                    (4, 3, {"weight": 1}),
+                    (1, 3, {"weight": 1000001}),
+                ]
+            )
+            expected = [0, 1, 3]
+        elif case_name == "2c_neg53_zero_bridge":
+            # 2c. -(2**53) int potential with 0-weight bridges and 1000000.25 vs
+            #     1000000.75 (0.5 diff < ulp(2**53) = 2.0): shortest is [0, 1, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": neg53}),
+                    (9, 2, {"weight": neg53}),
+                    (9, 3, {"weight": neg53}),
+                    (0, 2, {"weight": 0}),
+                    (2, 3, {"weight": 1000000.75}),
+                    (0, 1, {"weight": 0}),
+                    (1, 3, {"weight": 1000000.25}),
+                ]
+            )
+            expected = [0, 1, 3]
+        elif case_name == "2d_neg53_large_int":
+            # 2d. -(2**53) int potential with large int bridges (1000001 vs 1000000)
+            #     where 2**53 + 1000001 loses +1 in float64: shortest is [0, 2, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": neg53}),
+                    (9, 2, {"weight": neg53}),
+                    (9, 3, {"weight": neg53}),
+                    (0, 1, {"weight": 1000001}),
+                    (1, 3, {"weight": 1000000.75}),
+                    (0, 2, {"weight": 1000000}),
+                    (2, 3, {"weight": 1000001.25}),
+                ]
+            )
+            expected = [0, 2, 3]
+        elif case_name == "3_int_pot_cancel_float":
+            # 3. int negative potentials + cancelling float edges: shortest is [0, 1, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": -(2 * 10**15)}),
+                    (9, 2, {"weight": -(2 * 10**15 + 10**12)}),
+                    (9, 3, {"weight": -(2 * 10**15 + 2 * 10**12)}),
+                    (0, 1, {"weight": 1}),
+                    (1, 2, {"weight": -1e12 + 0.07}),
+                    (2, 3, {"weight": -1e12 + 0.07}),
+                    (1, 3, {"weight": -2e12 + 0.13}),
+                ]
+            )
+            expected = [0, 1, 3]
+        elif case_name == "4_alt_1ulp_low":
+            # 4. 50x alternating error at M=-2e12, off=1e12, delta=2**-13 (1 ULP of off).
+            M_low = -2e12
+            off = 1e12
+            G.add_edge(9, 1, weight=M_low)
+            G.add_edge(9, 4, weight=M_low - off)
+            G.add_edge(9, 3, weight=M_low)
+            G.add_edge(0, 1, weight=0.0)
+            G.add_edge(1, 4, weight=-off)
+            G.add_edge(4, 3, weight=off + 2.0**-12)
+            prev = 1
+            for i in range(100):
+                nxt = 3 if i == 99 else 100 + i
+                if i % 2 == 0:
+                    G.add_edge(9, nxt, weight=M_low - off)
+                    G.add_edge(prev, nxt, weight=-off + 2.0**-13)
+                else:
+                    if nxt != 3:
+                        G.add_edge(9, nxt, weight=M_low)
+                    G.add_edge(prev, nxt, weight=off + 2.0**-13)
+                prev = nxt
+            expected = [0, 1, 4, 3]
+        else:
+            # 5. Beyond-106-bit scale (1e18 vs 1.0 + 2**-52) must fall back to
+            #    exact Bellman-Ford and preserve the 53rd bit: shortest is [0, 2, 3].
+            G.add_edges_from(
+                [
+                    (9, 1, {"weight": -1e18}),
+                    (9, 2, {"weight": -1e18}),
+                    (9, 3, {"weight": -1e18}),
+                    (0, 1, {"weight": 0.0}),
+                    (1, 3, {"weight": 1.0 + 2.0**-52}),
+                    (0, 2, {"weight": 0.0}),
+                    (2, 3, {"weight": 1.0}),
+                ]
+            )
+            expected = [0, 2, 3]
+
+        H = nx.subgraph_view(G) if use_view else G
+        assert nx.johnson(H, weight=_make_weight(H))[0][3] == expected
+
+    def test_johnson_2dec_general_graph_no_exact_bf_fallback(self):
+        # General 2-decimal graph with tight decimal ties across multiple scales
+        # must not fall back to exact Bellman-Ford.
+        rng = random.Random(1)
+        n = 60
+        pot_c = [rng.randint(-500, 500) for _ in range(n)]
+        G = nx.DiGraph()
+        G.add_nodes_from(range(n))
+        for u in range(n):
+            for _ in range(8):
+                v = rng.randrange(n)
+                if u != v:
+                    slack_c = rng.choice([1, 2, 5, 10, 20, 50, 100])
+                    G.add_edge(u, v, weight=(pot_c[v] - pot_c[u] + slack_c) / 100.0)
+        with patch.object(
+            weighted_mod,
+            "_inner_bellman_ford_exact",
+            wraps=weighted_mod._inner_bellman_ford_exact,
+        ) as spy:
+            j_paths = nx.johnson(G)
+            assert spy.call_count == 0
+        bf_dists = dict(nx.all_pairs_bellman_ford_path_length(G))
+        for u in G:
+            assert set(j_paths[u].keys()) == set(bf_dists[u].keys())
+            for v, path in j_paths[u].items():
+                assert path[0] == u and path[-1] == v
+                j_len = math.fsum(G[a][b]["weight"] for a, b in pairwise(path))
+                assert j_len == pytest.approx(bf_dists[u][v], rel=1e-12, abs=1e-12)

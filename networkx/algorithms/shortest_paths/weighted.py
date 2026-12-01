@@ -4545,6 +4545,319 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
     raise nx.NetworkXNoPath(f"No path between {source} and {target}.")
 
 
+def _reweight_float_johnson(G, weight, dist_bellman):
+    """Build non-negative double-double Johnson reduced costs, using
+    double-double SPFA potentials if single-float potentials incur round-up
+    infeasibility or severe single-edge inflation.
+
+    Every returned edge weight ``(w_hi, w_lo)`` represents the exact reduced
+    cost ``wf + hi[u] + lo[u] - hi[v] - lo[v] >= 0`` to 106-bit double-double
+    precision without clamping, certifying that ``H(v) = hi[v] + lo[v]`` is
+    an exact feasible potential for ``G``. Raises ``OverflowError`` to trigger
+    exact ``Fraction`` Bellman-Ford fallback on non-float/huge-int weights,
+    overflow, persistent infeasibility, or scale ratios exceeding double-double
+    capacity.
+    """
+    G_succ = G._adj
+    inf = float("inf")
+    isfinite = math.isfinite
+    fsum = math.fsum
+    max_safe_int = _MAX_EXACT_FLOAT_INT
+    n = len(G)
+
+    h_f = {}
+    for node, d_val in dist_bellman.items():
+        td = type(d_val)
+        if td is float:
+            if not isfinite(d_val):
+                raise OverflowError
+            h_f[node] = d_val
+        elif td is int:
+            if d_val > max_safe_int or d_val < -max_safe_int:
+                raise OverflowError
+            h_f[node] = float(d_val)
+        else:
+            item_fn = getattr(d_val, "item", None)
+            if callable(item_fn):
+                d_val = item_fn()
+                td = type(d_val)
+            if td is float:
+                if not isfinite(d_val):
+                    raise OverflowError
+                h_f[node] = d_val
+            elif td is int:
+                if d_val > max_safe_int or d_val < -max_safe_int:
+                    raise OverflowError
+                h_f[node] = float(d_val)
+            else:
+                raise OverflowError
+
+    parsed = {}
+    rw_hi = {}
+    rw_lo = {}
+    need_dd = False
+    has_lo = False
+    max_rw = 0.0
+    min_pos_rw = inf
+    min_abs_wf = inf
+
+    for u in G:
+        u_edges = []
+        hu = 0.0
+        rw_hi_u = {}
+        rw_lo_u = {}
+        if not need_dd:
+            hu = h_f[u]
+        for v, e in G_succ[u].items():
+            w_e = weight(u, v, e)
+            tw = type(w_e)
+            if tw is float:
+                if w_e != w_e or w_e == inf:
+                    continue
+                if w_e == -inf:
+                    raise OverflowError
+                wf = w_e
+            elif tw is int:
+                if w_e > max_safe_int or w_e < -max_safe_int:
+                    raise OverflowError
+                wf = float(w_e)
+            else:
+                if w_e is None:
+                    continue
+                item_fn = getattr(w_e, "item", None)
+                if callable(item_fn):
+                    w_e = item_fn()
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
+                if tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if w_e == -inf:
+                        raise OverflowError
+                    wf = w_e
+                elif tw is int:
+                    if w_e > max_safe_int or w_e < -max_safe_int:
+                        raise OverflowError
+                    wf = float(w_e)
+                else:
+                    raise OverflowError
+            u_edges.append((v, wf))
+            abs_wf = -wf if wf < 0.0 else wf
+            if wf != 0.0 and abs_wf < min_abs_wf:
+                min_abs_wf = abs_wf
+            if not need_dd:
+                hv = h_f[v]
+                w_hi = fsum((wf, hu, -hv))
+                if not isfinite(w_hi):
+                    raise OverflowError
+                w_lo = fsum((wf, hu, -hv, -w_hi))
+                if not isfinite(w_lo):
+                    raise OverflowError
+                if (
+                    w_hi < 0.0
+                    or (w_hi == 0.0 and w_lo < 0.0)
+                    or (w_hi > 0.0 and wf != 0.0 and w_hi > abs_wf * 1e10)
+                ):
+                    need_dd = True
+                    rw_hi.clear()
+                    rw_lo.clear()
+                else:
+                    if w_hi > 0.0:
+                        if w_hi > max_rw:
+                            max_rw = w_hi
+                        if w_hi < min_pos_rw:
+                            min_pos_rw = w_hi
+                    rw_hi_u[v] = w_hi
+                    if w_lo != 0.0:
+                        has_lo = True
+                    rw_lo_u[v] = w_lo
+        parsed[u] = u_edges
+        if not need_dd:
+            rw_hi[u] = rw_hi_u
+            rw_lo[u] = rw_lo_u
+
+    def _exceeds_dd_precision(max_w, min_pos):
+        if max_w == 0.0:
+            return False
+        if min_abs_wf < 1e-280 or min_pos < 1e-280:
+            return True
+        if min_abs_wf < inf and max_w > min_abs_wf * 1e10:
+            return True
+        return min_pos < inf and max_w > min_pos * 1e22
+
+    if not need_dd:
+        if _exceeds_dd_precision(max_rw, min_pos_rw):
+            need_dd = True
+        else:
+            return rw_hi, (rw_lo if has_lo else None)
+
+    # Double-double (hi, lo) SPFA via Knuth TwoSum (no magnitude precondition).
+    hi = {v: 0.0 for v in G}
+    lo = {v: 0.0 for v in G}
+    q = deque(G)
+    in_q = set(G)
+    count = {}
+    while q:
+        u = q.popleft()
+        in_q.remove(u)
+        hu = hi[u]
+        lu = lo[u]
+        for v, wf in parsed[u]:
+            s1 = hu + wf
+            if not isfinite(s1):
+                raise OverflowError
+            v1 = s1 - hu
+            e1 = (hu - (s1 - v1)) + (wf - v1)
+            t = lu + e1
+            nhi = s1 + t
+            if not isfinite(nhi):
+                raise OverflowError
+            v2 = nhi - s1
+            nlo = (s1 - (nhi - v2)) + (t - v2)
+            if not isfinite(nlo):
+                raise OverflowError
+            oh = hi[v]
+            if nhi < oh or (nhi == oh and nlo < lo[v]):
+                hi[v] = nhi
+                lo[v] = nlo
+                if v not in in_q:
+                    c = count.get(v, 0) + 1
+                    if c >= n:
+                        raise OverflowError
+                    count[v] = c
+                    q.append(v)
+                    in_q.add(v)
+
+    rw_hi = {}
+    rw_lo = {}
+    has_lo = False
+    max_rw = 0.0
+    min_pos_rw = inf
+    for u, u_edges in parsed.items():
+        hu = hi[u]
+        lu = lo[u]
+        rw_hi_u = {}
+        rw_lo_u = {}
+        for v, wf in u_edges:
+            hv = hi[v]
+            lv = lo[v]
+            w_hi = fsum((wf, hu, lu, -hv, -lv))
+            if not isfinite(w_hi):
+                raise OverflowError
+            w_lo = fsum((wf, hu, lu, -hv, -lv, -w_hi))
+            if not isfinite(w_lo):
+                raise OverflowError
+            if w_hi < 0.0 or (w_hi == 0.0 and w_lo < 0.0):
+                raise OverflowError
+            if w_hi > 0.0:
+                if wf != 0.0 and w_hi > (-wf if wf < 0.0 else wf) * 1e10:
+                    raise OverflowError
+                if w_hi > max_rw:
+                    max_rw = w_hi
+                if w_hi < min_pos_rw:
+                    min_pos_rw = w_hi
+            rw_hi_u[v] = w_hi
+            if w_lo != 0.0:
+                has_lo = True
+            rw_lo_u[v] = w_lo
+        rw_hi[u] = rw_hi_u
+        rw_lo[u] = rw_lo_u
+
+    if _exceeds_dd_precision(max_rw, min_pos_rw):
+        raise OverflowError
+    return rw_hi, (rw_lo if has_lo else None)
+
+
+def _dijkstra_dd_paths(source, rw_hi, rw_lo):
+    """Single-source Dijkstra shortest paths using 106-bit double-double
+    distances over certified non-negative canonical reduced costs.
+    """
+    paths = {source: [source]}
+    parent = {}
+    dist_hi = {}
+    seen_hi = {source: 0.0}
+    seen_lo = {source: 0.0}
+    seen_hi_get = seen_hi.get
+    isfinite = math.isfinite
+    push = heappush
+    pop = heappop
+    c = 0
+    fringe = [(0.0, 0.0, 0, source)]
+    if rw_lo is None:
+        while fringe:
+            d_hi, d_lo, _, v = pop(fringe)
+            if v in dist_hi:
+                continue
+            dist_hi[v] = d_hi
+            for u, wh in rw_hi[v].items():
+                if u in dist_hi:
+                    continue
+                s1 = d_hi + wh
+                if not isfinite(s1):
+                    raise OverflowError
+                v1 = s1 - d_hi
+                e1 = (d_hi - (s1 - v1)) + (wh - v1)
+                t = d_lo + e1
+                nhi = s1 + t
+                if not isfinite(nhi):
+                    raise OverflowError
+                v2 = nhi - s1
+                nlo = (s1 - (nhi - v2)) + (t - v2)
+                if not isfinite(nlo):
+                    raise OverflowError
+                sh = seen_hi_get(u)
+                if sh is None or nhi < sh or (nhi == sh and nlo < seen_lo[u]):
+                    seen_hi[u] = nhi
+                    seen_lo[u] = nlo
+                    parent[u] = v
+                    c += 1
+                    push(fringe, (nhi, nlo, c, u))
+    else:
+        while fringe:
+            d_hi, d_lo, _, v = pop(fringe)
+            if v in dist_hi:
+                continue
+            dist_hi[v] = d_hi
+            rw_lo_v = rw_lo[v]
+            for u, wh in rw_hi[v].items():
+                if u in dist_hi:
+                    continue
+                wl = rw_lo_v[u]
+                s1 = d_hi + wh
+                if not isfinite(s1):
+                    raise OverflowError
+                v1 = s1 - d_hi
+                e1 = (d_hi - (s1 - v1)) + (wh - v1)
+                s2 = d_lo + wl
+                v2 = s2 - d_lo
+                e2 = (d_lo - (s2 - v2)) + (wl - v2)
+                t1 = e1 + s2
+                vh = s1 + t1
+                if not isfinite(vh):
+                    raise OverflowError
+                vv = vh - s1
+                vl = (s1 - (vh - vv)) + (t1 - vv)
+                t2 = e2 + vl
+                nhi = vh + t2
+                if not isfinite(nhi):
+                    raise OverflowError
+                nv = nhi - vh
+                nlo = (vh - (nhi - nv)) + (t2 - nv)
+                if not isfinite(nlo):
+                    raise OverflowError
+                sh = seen_hi_get(u)
+                if sh is None or nhi < sh or (nhi == sh and nlo < seen_lo[u]):
+                    seen_hi[u] = nhi
+                    seen_lo[u] = nlo
+                    parent[u] = v
+                    c += 1
+                    push(fringe, (nhi, nlo, c, u))
+    for v in islice(dist_hi, 1, None):
+        paths[v] = [*paths[parent[v]], v]
+    return paths
+
+
 @nx._dispatchable(edge_attrs="weight")
 def johnson(G, weight="weight"):
     r"""Uses Johnson's Algorithm to compute shortest paths.
@@ -4652,6 +4965,9 @@ def johnson(G, weight="weight"):
         not _is_nan(d_val) and d_val < 0 for d_val in dist_bellman.values()
     )
 
+    class _NeedFloatReweight(Exception):
+        pass
+
     # Update the weight function to take into account the Bellman--Ford
     # relaxation distances.
     def new_weight(u, v, d):
@@ -4692,6 +5008,8 @@ def johnson(G, weight="weight"):
             and (thu is int or thu is float)
             and (thv is int or thv is float)
         ):
+            if has_neg_potential:
+                raise _NeedFloatReweight
             if (
                 (tw is int and (w_e > max_safe_int or w_e < -max_safe_int))
                 or (thu is int and (hu > max_safe_int or hu < -max_safe_int))
@@ -4736,6 +5054,15 @@ def johnson(G, weight="weight"):
         return paths
 
     try:
-        return {v: dist_path(v) for v in G}
+        if has_neg_potential and any(
+            type(d_val) is float for d_val in dist_bellman.values()
+        ):
+            rw_hi, rw_lo = _reweight_float_johnson(G, weight, dist_bellman)
+            return {v: _dijkstra_dd_paths(v, rw_hi, rw_lo) for v in G}
+        try:
+            return {v: dist_path(v) for v in G}
+        except _NeedFloatReweight:
+            rw_hi, rw_lo = _reweight_float_johnson(G, weight, dist_bellman)
+            return {v: _dijkstra_dd_paths(v, rw_hi, rw_lo) for v in G}
     except OverflowError:
         return _all_pairs_bf_paths()
