@@ -37,6 +37,10 @@ from lab.suite_dist_comm_cycles import (
     check_dist_cluster_comm,
     generate_dist_cluster_comm_cases,
 )
+from lab.suite_hardened_algo_combo import (
+    check_hardened_algo_combo,
+    generate_hardened_algo_combo_cases,
+)
 from lab.suite_hardened_matrix_iso import (
     check_hardened_matrix_iso,
     generate_hardened_matrix_iso_cases,
@@ -61,6 +65,10 @@ SUITES: dict[str, tuple[CaseGenerator, CaseChecker]] = {
     "hardened_matrix_iso": (
         generate_hardened_matrix_iso_cases,
         check_hardened_matrix_iso,
+    ),
+    "hardened_algo_combo": (
+        generate_hardened_algo_combo_cases,
+        check_hardened_algo_combo,
     ),
 }
 
