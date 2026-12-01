@@ -664,6 +664,265 @@ class TestWeightedDistance:
             assert nx.radius(G_zero, usebounds=True, weight="w") == 0
             assert nx.centroid(G_zero, weight="w") == [0, 1, 2]
 
+    @pytest.mark.parametrize(
+        ("name", "budgets"),
+        [
+            ("path_200_float", (15, 15, 15, 15)),
+            ("tree_200_dyadic", (25, 25, 25, 25)),
+            ("grid_12x12_float", (35, 35, 35, 35)),
+            # In barbell_graph(30, m2), 58 of 74-75 nodes are peripheral (both K_30
+            # cliques), so periphery naturally evaluates one clique (~31-32 calls)
+            # while diameter, radius, and center converge in <= 5 calls.
+            ("barbell_30_15_unweighted", (10, 10, 10, 35)),
+            ("barbell_30_14_unweighted", (10, 10, 10, 35)),
+        ],
+    )
+    def test_bound_pruning_efficiency(self, monkeypatch, name, budgets):
+        # _extrema_bounding must tighten global bound extremes across iterations
+        # so usebounds=True prunes strongly on float-weighted and unweighted graphs.
+        if name == "path_200_float":
+            G = nx.path_graph(200)
+            for u, v in G.edges():
+                G[u][v]["w"] = 1.0
+            weight = "w"
+        elif name == "tree_200_dyadic":
+            rng = Random(42)
+            G = nx.random_labeled_tree(200, seed=42)
+            for u, v in G.edges():
+                G[u][v]["w"] = rng.choice([0.5, 1.0, 1.5, 2.0])
+            weight = "w"
+        elif name == "grid_12x12_float":
+            rng = Random(42)
+            G = nx.grid_2d_graph(12, 12)
+            for u, v in G.edges():
+                G[u][v]["w"] = rng.uniform(0.5, 2.0)
+            weight = "w"
+        elif name == "barbell_30_15_unweighted":
+            G = nx.barbell_graph(30, 15)
+            weight = None
+        else:
+            G = nx.barbell_graph(30, 14)
+            weight = None
+
+        metrics = (nx.diameter, nx.radius, nx.center, nx.periphery)
+        orig_spl = nx.shortest_path_length
+        ref_e = nx.eccentricity(G, weight=weight)
+        for metric, max_calls in zip(metrics, budgets):
+            calls = 0
+
+            def counting_spl(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_spl(*args, **kwargs)
+
+            monkeypatch.setattr(nx, "shortest_path_length", counting_spl)
+            got = metric(G, usebounds=True, weight=weight)
+            monkeypatch.setattr(nx, "shortest_path_length", orig_spl)
+
+            expected = metric(G, e=ref_e, weight=weight)
+            assert got == expected, f"{name} {metric.__name__} mismatch"
+            assert calls <= max_calls, (
+                f"{name} {metric.__name__} made {calls}/{len(G)} calls "
+                f"(budget <= {max_calls})"
+            )
+
+    def test_bound_mixed_and_narrow_weight_types(self, monkeypatch):
+        metrics = (nx.diameter, nx.radius, nx.center, nx.periphery)
+
+        def assert_all_modes_parity(G_test, weight):
+            for metric in metrics:
+                assert metric(G_test, usebounds=True, weight=weight) == metric(
+                    G_test, usebounds=False, weight=weight
+                )
+            assert _extrema_bounding(
+                G_test, compute="eccentricities", weight=weight
+            ) == nx.eccentricity(G_test, weight=weight)
+
+        # Mixed int + float reproducers where early shortest-path trees use only
+        # int edges while float edges yield d_hat(v, u) < d_int(u, v) via
+        # IEEE-754 non-associativity (catching premature minlower >= minupper
+        # break, early rule-out into ro_*, and premature ecc_lower == ecc_upper).
+        x = 0.3 + 0.3 + 0.3 + 0.1  # 0.9999999999999999
+        G_min_rad = nx.Graph(
+            [
+                (0, 1, {"w": 1}),
+                (0, 2, {"w": 2}),
+                (0, 3, {"w": 3}),
+                (0, 4, {"w": 4}),
+                (0, 5, {"w": 4}),
+                (1, 5, {"w": 4}),
+                (2, 5, {"w": 4}),
+                (3, 5, {"w": 4}),
+                (4, 5, {"w": 3}),
+                (1, 2, {"w": x}),
+                (2, 3, {"w": x}),
+                (3, 4, {"w": x}),
+            ]
+        )
+        G_late_ro = nx.Graph(
+            [
+                (0, 1, {"w": 1}),
+                (0, 2, {"w": 2}),
+                (0, 3, {"w": 3}),
+                (0, 4, {"w": 4}),
+                (0, 5, {"w": 4}),
+                (0, 6, {"w": 1}),
+                (1, 2, {"w": x}),
+                (2, 3, {"w": x}),
+                (3, 4, {"w": x}),
+                (5, 4, {"w": 1}),
+                (5, 3, {"w": 2}),
+                (5, 2, {"w": 3}),
+                (5, 1, {"w": 4}),
+                (5, 6, {"w": 3}),
+                (4, 6, {"w": 3}),
+                (1, 6, {"w": 2}),
+                (2, 6, {"w": 2}),
+                (3, 6, {"w": 3}),
+                (0, 7, {"w": 4}),
+                (5, 7, {"w": 4}),
+                (6, 7, {"w": 3.5}),
+                (4, 7, {"w": 3}),
+                (1, 7, {"w": 4}),
+                (2, 7, {"w": 4}),
+                (3, 7, {"w": 4}),
+                (0, 8, {"w": 4}),
+                (5, 8, {"w": 4}),
+                (6, 8, {"w": 4}),
+                (4, 8, {"w": 3}),
+                (1, 8, {"w": 4}),
+                (2, 8, {"w": 4}),
+                (3, 8, {"w": 4}),
+                (7, 8, {"w": 4}),
+            ]
+        )
+        G_per = nx.Graph(
+            [
+                (0, 1, {"w": 1}),
+                (0, 2, {"w": 2}),
+                (0, 3, {"w": 3}),
+                (0, 4, {"w": 4}),
+                (0, 5, {"w": 2}),
+                (5, 4, {"w": 2}),
+                (5, 1, {"w": 1}),
+                (5, 2, {"w": 1}),
+                (5, 3, {"w": 1}),
+                (0, 6, {"w": 4}),
+                (5, 6, {"w": 2}),
+                (1, 6, {"w": 3}),
+                (2, 6, {"w": 2}),
+                (3, 6, {"w": 2}),
+                (4, 6, {"w": 3}),
+                (1, 2, {"w": x}),
+                (2, 3, {"w": x}),
+                (3, 4, {"w": x}),
+                (0, 7, {"w": 1}),
+                (5, 7, {"w": 2}),
+                (6, 7, {"w": 3}),
+                (4, 7, {"w": 3}),
+                (0, 8, {"w": 1}),
+                (5, 8, {"w": 2}),
+                (6, 8, {"w": 3}),
+                (4, 8, {"w": 3}),
+            ]
+        )
+
+        def callable_attr_weight(u, v, d):
+            return d["w"]
+
+        for G_mixed in (G_min_rad, G_late_ro, G_per):
+            for w in ("w", callable_attr_weight):
+                assert_all_modes_parity(G_mixed, w)
+
+        for w in ("w", callable_attr_weight):
+            assert nx.radius(G_min_rad, usebounds=True, weight=w) < 4
+            assert nx.radius(G_late_ro, usebounds=True, weight=w) < 4
+            assert nx.periphery(G_per, usebounds=True, weight=w) == [0, 6]
+
+        # MultiGraph with parallel edges, self-loops, exact/float/callable weights
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, w=0.5)
+        MG.add_edge(0, 1, w=2.5)
+        MG.add_edge(1, 2, w=0.3)
+        MG.add_edge(2, 3, w=0.7)
+        MG.add_edge(2, 3, w=0.2)
+        MG.add_edge(3, 4, w=0.4)
+        MG.add_edge(1, 3, w=0.9)
+        MG.add_edge(2, 2, w=0.1)
+        assert_all_modes_parity(MG, "w")
+
+        def callable_float_weight(u, v, d):
+            if isinstance(d, dict) and "w" in d:
+                return float(d["w"])
+            return min(float(attr.get("w", 1.0)) for attr in d.values())
+
+        assert_all_modes_parity(MG, callable_float_weight)
+
+        # Callable returning Decimal under FloatOperation trap
+        G_dec = nx.path_graph(8)
+        for u, v in G_dec.edges():
+            G_dec[u][v]["w"] = Decimal(u + 1) / Decimal(10)
+
+        def callable_dec_weight(u, v, d):
+            return d["w"]
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            assert_all_modes_parity(G_dec, callable_dec_weight)
+
+        # Zero-weight float graph and single-node graph
+        G_zero_f = nx.path_graph(6)
+        for u, v in G_zero_f.edges():
+            G_zero_f[u][v]["w"] = 0.0
+        for G_edge in (G_zero_f, nx.path_graph(1)):
+            assert_all_modes_parity(G_edge, "w")
+
+        # Narrow NumPy float16/float32 and mixed float64+float16 graphs
+        np = pytest.importorskip("numpy")
+        rng = Random(123)
+        for dtype in (np.float16, np.float32):
+            G_np = nx.compose(
+                nx.random_labeled_tree(12, seed=rng),
+                nx.erdos_renyi_graph(12, 0.2, seed=rng),
+            )
+            for u, v in G_np.edges():
+                G_np[u][v]["w"] = dtype(rng.choice([0.1, 0.3, 0.7, 1.1, 1.5]))
+            assert_all_modes_parity(G_np, "w")
+
+        # Mixed float64 + float16 where float16 appears on a non-eccentricity edge
+        G_mix_np = nx.Graph(
+            [
+                (0, 1, {"w": 1.0}),
+                (0, 2, {"w": 1.0}),
+                (0, 3, {"w": 10.0}),
+                (1, 2, {"w": np.float16(0.3)}),
+                (2, 4, {"w": np.float16(0.7)}),
+                (1, 4, {"w": np.float16(1.1)}),
+            ]
+        )
+        assert_all_modes_parity(G_mix_np, "w")
+
+        # Dijkstra unwraps NumPy float16 scalars to Python float64 via .item(),
+        # so pre-scan should retain tight float64 pruning on float16 graphs.
+        G_path_f16 = nx.path_graph(200)
+        for u, v in G_path_f16.edges():
+            G_path_f16[u][v]["w"] = np.float16(1.0)
+        orig_spl = nx.shortest_path_length
+        ref_e = nx.eccentricity(G_path_f16, weight="w")
+        for metric in metrics:
+            calls = 0
+
+            def counting_spl(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_spl(*args, **kwargs)
+
+            monkeypatch.setattr(nx, "shortest_path_length", counting_spl)
+            got = metric(G_path_f16, usebounds=True, weight="w")
+            monkeypatch.setattr(nx, "shortest_path_length", orig_spl)
+            assert got == metric(G_path_f16, e=ref_e, weight="w")
+            assert calls <= 15
+
 
 class TestResistanceDistance:
     @classmethod

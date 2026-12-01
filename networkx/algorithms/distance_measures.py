@@ -36,6 +36,19 @@ def _float_epsilon(x):
     return None
 
 
+def _edge_weight_epsilon(x):
+    """Return machine epsilon for a raw edge weight after Dijkstra scalar unwrapping."""
+    if getattr(x, "ndim", None) == 0:
+        item_fn = getattr(x, "item", None)
+        if callable(item_fn):
+            x = item_fn()
+    if x is None or type(x) is int:
+        return None
+    if type(x) is float:
+        return None if x != x else sys.float_info.epsilon
+    return _float_epsilon(x)
+
+
 def _extrema_bounding(G, compute="diameter", weight=None):
     """Compute requested extreme distance metric of undirected graph G
 
@@ -125,15 +138,54 @@ def _extrema_bounding(G, compute="diameter", weight=None):
     ecc_upper = dict.fromkeys(G, None)
     candidates = set(G)
 
-    # (re)set bound extremes
+    # bound extremes across ruled-out nodes and all nodes
+    ro_minlower = None
+    ro_maxlower = None
+    ro_minupper = None
+    ro_maxupper = None
     minlower = None
     maxlower = None
     minupper = None
     maxupper = None
 
+    evaluated = set()
     float_eps = None
+    applied_eps = None
     lower_factor = 1.0
     upper_factor = 1.0
+
+    # Determine float_eps before iteration 1 updates bounds or rules out nodes.
+    inspect_weight = None
+    if weight is not None:
+        if callable(weight):
+
+            def _inspect_weight(u, v, d):
+                nonlocal float_eps
+                w = weight(u, v, d)
+                if u != v and type(w) is not int and w is not None:
+                    if type(w) is float:
+                        if w != w:
+                            return w
+                        eps = sys.float_info.epsilon
+                    else:
+                        eps = _edge_weight_epsilon(w)
+                    if eps is not None and (float_eps is None or eps > float_eps):
+                        float_eps = eps
+                return w
+
+            inspect_weight = _inspect_weight
+        else:
+            for u, v, val in G.edges(data=weight, default=1):
+                if u == v or type(val) is int or val is None:
+                    continue
+                if type(val) is float:
+                    if val != val:
+                        continue
+                    eps = sys.float_info.epsilon
+                else:
+                    eps = _edge_weight_epsilon(val)
+                if eps is not None and (float_eps is None or eps > float_eps):
+                    float_eps = eps
 
     # repeat the following until there are no more candidates
     while candidates:
@@ -144,7 +196,10 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         high = not high
 
         # get distances from/to current node and derive eccentricity
-        dist = nx.shortest_path_length(G, source=current, weight=weight)
+        iter_weight = (
+            inspect_weight if (not evaluated and inspect_weight is not None) else weight
+        )
+        dist = nx.shortest_path_length(G, source=current, weight=iter_weight)
 
         if len(dist) != N:
             msg = "Cannot compute metric because graph is not connected."
@@ -152,49 +207,43 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         current_ecc = max(dist.values())
 
         if weight is not None:
-            prev_eps = float_eps
-            if float_eps is None:
-                for val in dist.values():
+            for val in dist.values():
+                if type(val) is int:
+                    continue
+                if type(val) is float:
+                    eps = sys.float_info.epsilon
+                else:
                     eps = _float_epsilon(val)
-                    if eps is not None and (float_eps is None or eps > float_eps):
-                        float_eps = eps
-            else:
-                eps = _float_epsilon(current_ecc)
-                if eps is not None and eps > float_eps:
+                if eps is not None and (float_eps is None or eps > float_eps):
                     float_eps = eps
-            if float_eps is not None and float_eps != prev_eps:
+            if float_eps is not None and float_eps != applied_eps:
+                applied_eps = float_eps
                 # Account for up to N-2 path additions plus triangle-bound rounding
                 lower_factor = (1.0 - float_eps) ** (N + 1)
                 try:
                     upper_factor = (1.0 + 2.0 * float_eps) ** (N + 1)
                 except OverflowError:
                     upper_factor = math.inf
-                if minlower is not None:
+                if evaluated:
+                    # Defensive fallback if a wider float precision is first observed
+                    # after iteration 1 (e.g., custom numeric addition or backend):
+                    # re-admit unevaluated nodes with fresh bounds and rebuild ro_*.
+                    candidates = set(G) - evaluated
                     for i in candidates:
-                        if ecc_lower[i] > 0:
-                            ecc_lower[i] = max(
-                                0.0,
-                                math.nextafter(
-                                    float(ecc_lower[i]) * lower_factor, -math.inf
-                                ),
-                            )
-                        if ecc_upper[i] is not None and ecc_upper[i] > 0:
-                            scaled_upp = float(ecc_upper[i]) * upper_factor
-                            if math.isfinite(scaled_upp):
-                                scaled_upp = math.nextafter(scaled_upp, math.inf)
-                            ecc_upper[i] = scaled_upp
-                    minlower = min(ecc_lower.values())
-                    maxlower = max(ecc_lower.values())
-                    minupper = min(ecc_upper.values())
-                    maxupper = max(ecc_upper.values())
+                        ecc_lower[i] = 0
+                        ecc_upper[i] = None
+                    ro_minlower = ro_minupper = min(ecc_lower[v] for v in evaluated)
+                    ro_maxlower = ro_maxupper = max(ecc_lower[v] for v in evaluated)
 
-        # (re)set bound extremes
+        # (re)set bound extremes from ruled-out nodes before scanning candidates
+        minlower = ro_minlower
+        maxlower = ro_maxlower
+        minupper = ro_minupper
+        maxupper = ro_maxupper
         maxuppernode = None
         minlowernode = None
 
         # update node bounds
-        old_low = ecc_lower[current]
-        old_upp = ecc_upper[current]
         ecc_lower[current] = current_ecc
         ecc_upper[current] = current_ecc
         if float_eps is None:
@@ -254,19 +303,18 @@ def _extrema_bounding(G, compute="diameter", weight=None):
                 if maxupper is None or ecc_upper[i] > maxupper:
                     maxupper = ecc_upper[i]
 
-        if old_low > current_ecc:
-            maxlower = max(ecc_lower.values())
-        if old_upp is not None and old_upp < current_ecc:
-            minupper = min(ecc_upper.values())
-
         # update candidate set
         if compute == "diameter":
+            if maxlower >= maxupper:
+                break
             ruled_out = {
                 i
                 for i in candidates
-                if ecc_upper[i] <= maxlower and 2 * ecc_lower[i] >= maxupper
+                if ecc_upper[i] <= maxlower and 2 * ecc_lower[i] > maxupper
             }
         elif compute == "radius":
+            if minlower >= minupper:
+                break
             ruled_out = {
                 i
                 for i in candidates
@@ -278,7 +326,7 @@ def _extrema_bounding(G, compute="diameter", weight=None):
                 for i in candidates
                 if ecc_upper[i] < maxlower
                 and ecc_lower[i] < maxlower
-                and (maxlower == maxupper or ecc_lower[i] > maxupper)
+                and (maxlower >= maxupper or ecc_lower[i] > maxupper)
             }
         elif compute == "center":
             ruled_out = {
@@ -286,7 +334,7 @@ def _extrema_bounding(G, compute="diameter", weight=None):
                 for i in candidates
                 if ecc_lower[i] > minupper
                 and ecc_upper[i] > minupper
-                and (minlower == minupper or ecc_upper[i] + 1 < 2 * minlower)
+                and (minlower >= minupper or ecc_upper[i] + 1 < 2 * minlower)
             }
         elif compute == "eccentricities":
             ruled_out = set()
@@ -297,6 +345,18 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         if float_eps is None:
             ruled_out.update(i for i in candidates if ecc_lower[i] == ecc_upper[i])
         ruled_out.add(current)
+        evaluated.add(current)
+        for i in ruled_out:
+            low = ecc_lower[i]
+            upp = ecc_upper[i]
+            if ro_minlower is None or low < ro_minlower:
+                ro_minlower = low
+            if ro_maxlower is None or low > ro_maxlower:
+                ro_maxlower = low
+            if ro_minupper is None or upp < ro_minupper:
+                ro_minupper = upp
+            if ro_maxupper is None or upp > ro_maxupper:
+                ro_maxupper = upp
         candidates -= ruled_out
 
         #        for i in ruled_out:
