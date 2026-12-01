@@ -7,7 +7,11 @@ Biadjacency matrices
 import itertools
 
 import networkx as nx
-from networkx.convert_matrix import _generate_weighted_edges
+from networkx.convert_matrix import (
+    _generate_weighted_edges,
+    _prepare_sparse_data,
+    _sum_duplicates,
+)
 
 __all__ = ["biadjacency_matrix", "from_biadjacency_matrix"]
 
@@ -94,19 +98,33 @@ def biadjacency_matrix(
     row_index = dict(zip(row_order, itertools.count()))
     col_index = dict(zip(column_order, itertools.count()))
 
-    if G.number_of_edges() == 0:
-        row, col, data = [], [], []
-    else:
-        triples = [
-            (row_index[u], col_index[v], 1 if weight is None else d.get(weight, 1))
-            for u, v, d in G.edges(row_order, data=True)
-            if u in row_index and v in col_index
-        ]
-        if triples:
-            row, col, data = zip(*triples)
+    row, col, data = [], [], []
+    if G.number_of_edges() > 0:
+        if G.is_directed():
+            for u, v, d in G.edges(row_order, data=True):
+                if u in row_index and v in col_index:
+                    row.append(row_index[u])
+                    col.append(col_index[v])
+                    data.append(1 if weight is None else d.get(weight, 1))
         else:
-            row, col, data = [], [], []
+            for u, v, d in G.edges(row_order, data=True):
+                in_uv = u in row_index and v in col_index
+                in_vu = u != v and v in row_index and u in col_index
+                if in_uv or in_vu:
+                    wt = 1 if weight is None else d.get(weight, 1)
+                    if in_uv:
+                        row.append(row_index[u])
+                        col.append(col_index[v])
+                        data.append(wt)
+                    if in_vu:
+                        row.append(row_index[v])
+                        col.append(col_index[u])
+                        data.append(wt)
+    if dtype is None and len(data) > 0:
+        data = _prepare_sparse_data(data, G.is_multigraph())
     A = sp.sparse.coo_array((data, (row, col)), shape=(nlen, mlen), dtype=dtype)
+    if G.is_multigraph() and format not in ("csr", "csc", "bsr", "lil"):
+        _sum_duplicates(A)
     try:
         return A.asformat(format)
     except ValueError as err:
@@ -157,7 +175,9 @@ def from_biadjacency_matrix(
     ------
     ValueError
         If `row_order` or `column_order` are provided and are not the same
-        length as the number of rows or columns in `A`, respectively.
+        length as the number of rows or columns in `A`, respectively, or if
+        `create_using` is a multigraph and integer matrix `A` contains
+        negative entries.
 
     Notes
     -----
@@ -201,8 +221,17 @@ def from_biadjacency_matrix(
     # positive entry in the adjacency matrix and set the weight of that edge to
     # be the entry in the matrix.
     if A.dtype.kind in ("i", "u") and G.is_multigraph():
-        chain = itertools.chain.from_iterable
-        triples = chain(((u, v, 1) for d in range(w)) for (u, v, w) in triples)
+
+        def _parallel_edges(edge_triples):
+            for u, v, w in edge_triples:
+                if w < 0:
+                    raise ValueError(
+                        "Negative integer entries cannot be converted to parallel edges"
+                    )
+                for _ in range(w):
+                    yield u, v, 1
+
+        triples = _parallel_edges(triples)
     G.add_weighted_edges_from(triples, weight=edge_attribute)
     return G
 
