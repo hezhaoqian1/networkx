@@ -503,6 +503,7 @@ def build_residual_network(G, capacity):
                         if (
                             promote_multiscale_float
                             or has_fraction
+                            or has_decimal
                             or safe_bound > max_val
                         ):
                             cap = int(cap)
@@ -654,6 +655,23 @@ def _decimal_context_for_bounds(max_adj, min_exp, extra_digits):
     ctx.Emax = min(decimal.MAX_EMAX, max(ctx.Emax, needed_emax))
     ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, needed_emin))
     return decimal.localcontext(ctx)
+
+
+def _decimal_add_sub_exact(a, b, subtract=False):
+    """Compute `a - b` or `a + b` for two `Decimal`s without precision loss."""
+    max_adj = None
+    min_exp = None
+    for val in (a, b):
+        if val.is_finite() and val:
+            adj = val.adjusted()
+            exp = val.as_tuple().exponent
+            if isinstance(exp, int):
+                if max_adj is None or adj > max_adj:
+                    max_adj = adj
+                if min_exp is None or exp < min_exp:
+                    min_exp = exp
+    with _decimal_context_for_bounds(max_adj, min_exp, 4):
+        return a - b if subtract else a + b
 
 
 def _residual_decimal_context(R, cutoff=None):
@@ -1779,6 +1797,19 @@ def _augment_residual_edge(attr_fwd, attr_rev, flow):
         if not saturated:
             saturated = not _lt_residual(new_flow, cap)
     else:
+        if has_decimal:
+            if cap_is_int and t_cap is not int:
+                cap = int(cap)
+                t_cap = int
+            if old_is_int and t_old is not int:
+                old_flow = int(old_flow)
+                t_old = int
+            if rev_is_int and t_rev is not int:
+                old_rev = int(old_rev)
+                t_rev = int
+            if flow_is_int and t_flow is not int:
+                flow = int(flow)
+                t_flow = int
         if cap_is_int and old_is_int:
             saturated = bool(int(cap) - int(old_flow) <= flow)
         else:
@@ -1984,9 +2015,58 @@ def _add_sub_residual(a, b, subtract=False):
             b = float(b)
             tb = float
 
+    # Handle Decimal operands (pure Decimal, Integral, Fraction, float, NumPy floats)
+    # without precision loss or triggering the Decimal FloatOperation trap.
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        if isinstance(a, Decimal) and isinstance(b, Decimal):
+            return a - b if subtract else a + b
+        if a_is_int:
+            if ta is not int:
+                a = int(a)
+            return a - b if subtract else a + b
+        if b_is_int:
+            if tb is not int:
+                b = int(b)
+            return a - b if subtract else a + b
+        if isinstance(a, Fraction) or isinstance(b, Fraction):
+            if _is_finite_number(a) and _is_finite_number(b):
+                qa = _to_fraction(a)
+                qb = _to_fraction(b)
+                exact = qa - qb if subtract else qa + qb
+                return exact.numerator if exact.denominator == 1 else exact
+            if isinstance(a, Decimal):
+                return a + Decimal(0)
+            return Decimal(0) - b if subtract else Decimal(0) + b
+        a_is_float_like = isinstance(a, float) or (
+            _is_non_builtin_float(a) and getattr(a.dtype, "itemsize", 8) <= 8
+        )
+        b_is_float_like = isinstance(b, float) or (
+            _is_non_builtin_float(b) and getattr(b.dtype, "itemsize", 8) <= 8
+        )
+        if a_is_float_like or b_is_float_like:
+            da = Decimal.from_float(float(a)) if a_is_float_like else a
+            db = Decimal.from_float(float(b)) if b_is_float_like else b
+            return _decimal_add_sub_exact(da, db, subtract=subtract)
+        if _is_non_builtin_float(a) or _is_non_builtin_float(b):
+            nb = a if _is_non_builtin_float(a) else b
+            if nb in (_POS_INF, _NEG_INF) or nb != nb:
+                da = Decimal.from_float(float(a)) if nb is a else a
+                db = Decimal.from_float(float(b)) if nb is b else b
+                return _decimal_add_sub_exact(da, db, subtract=subtract)
+            if (_is_finite_number(a) or _is_wide_finite_float(a)) and (
+                _is_finite_number(b) or _is_wide_finite_float(b)
+            ):
+                qa = _to_fraction(a)
+                qb = _to_fraction(b)
+                exact = qa - qb if subtract else qa + qb
+                return exact.numerator if exact.denominator == 1 else exact
+            if isinstance(a, Decimal):
+                return a + Decimal(0)
+            return Decimal(0) - b if subtract else Decimal(0) + b
+        return a - b if subtract else a + b
+
     # Exact Fraction path when mixing large exact values (above floating-point
     # exact int limit) with non-Decimal floats/Fractions.
-    has_decimal = isinstance(a, Decimal) or isinstance(b, Decimal)
     exact_int_limit = _EXACT_FLOAT_INT_LIMIT
     for val in (a, b):
         dtype = getattr(val, "dtype", None)
@@ -2021,7 +2101,6 @@ def _add_sub_residual(a, b, subtract=False):
         not has_large_int
         and not has_large_float
         and has_exact_operand
-        and not has_decimal
         and _is_finite_number(a)
         and _is_finite_number(b)
         and abs(float(a)) + abs(float(b)) >= exact_int_limit
@@ -2029,7 +2108,6 @@ def _add_sub_residual(a, b, subtract=False):
         has_large_float = True
     if (
         (has_large_int or has_large_float)
-        and not has_decimal
         and _is_finite_number(a)
         and _is_finite_number(b)
     ):
@@ -2073,8 +2151,8 @@ def _add_sub_residual(a, b, subtract=False):
                 return res_f
         return exact
 
-    # General non-builtin path (Decimal, Fraction, np.float*, small NumPy int + float).
-    if not has_decimal and (_is_non_builtin_float(a) or _is_non_builtin_float(b)):
+    # General non-builtin path (Fraction, np.float*, small NumPy int + float).
+    if _is_non_builtin_float(a) or _is_non_builtin_float(b):
         if a_is_int and int(a) == 0:
             return -b if subtract else b
         if b_is_int and int(b) == 0:
@@ -2138,19 +2216,13 @@ def _add_sub_residual(a, b, subtract=False):
             exact = qa - qb if subtract else qa + qb
             return exact.numerator if exact.denominator == 1 else exact
     elif isinstance(a, Fraction) or isinstance(b, Fraction):
-        if has_decimal and _is_finite_number(a) and _is_finite_number(b):
-            qa = _to_fraction(a)
-            qb = _to_fraction(b)
-            exact = qa - qb if subtract else qa + qb
-            return exact.numerator if exact.denominator == 1 else exact
         if isinstance(a, float) and a == 0.0 and isinstance(b, Fraction):
             return -b if subtract else b
         if isinstance(b, float) and b == 0.0 and isinstance(a, Fraction):
             return a
     res = a - b if subtract else a + b
     if (
-        not has_decimal
-        and (
+        (
             (isinstance(res, float) and not math.isfinite(res))
             or (
                 _is_non_builtin_float(res)
@@ -2171,15 +2243,24 @@ def _normalize_cmp_operand(val, other):
     t = type(val)
     if _is_non_builtin_float(val):
         if getattr(val.dtype, "itemsize", 8) <= 8:
-            return float(val)
-        if isinstance(other, (Fraction, Integral)):
+            val_f = float(val)
+            return Decimal.from_float(val_f) if isinstance(other, Decimal) else val_f
+        if isinstance(other, (Fraction, Integral, Decimal)):
             if val in (_POS_INF, _NEG_INF) or val != val:
-                return float(val)
+                val_f = float(val)
+                return (
+                    Decimal.from_float(val_f) if isinstance(other, Decimal) else val_f
+                )
             q = _exact_wide_fraction(val)
             if q is not None:
                 return q
             if not _is_wide_finite_float(val):
-                return float(val)
+                val_f = float(val)
+                return (
+                    Decimal.from_float(val_f) if isinstance(other, Decimal) else val_f
+                )
+            if isinstance(other, Decimal):
+                return _to_fraction(val)
         return val
     if (
         isinstance(val, (Fraction, Integral))
@@ -2188,8 +2269,9 @@ def _normalize_cmp_operand(val, other):
     ):
         frac = val if isinstance(val, Fraction) else Fraction(int(val))
         return _fraction_as_float_like(frac, other)
-    if t is not float and isinstance(val, float):
-        return float(val)
+    if isinstance(val, float):
+        val_f = val if t is float else float(val)
+        return Decimal.from_float(val_f) if isinstance(other, Decimal) else val_f
     if t is not int and isinstance(val, Integral):
         return int(val)
     return val

@@ -24,7 +24,9 @@ from networkx.algorithms.flow.utils import (
     _add_sub_residual,
     _augment_residual_edge,
     _capacity_function,
+    _eq_residual,
     _lt_residual,
+    _min_residual,
 )
 
 flow_funcs = {
@@ -5476,3 +5478,256 @@ def test_flow_decimal_cutoff_on_int_residual_precision(flow_func, kwargs):
             R = flow_func(G, "s", "t", cutoff=cutoff, **kwargs)
             assert R.graph["flow_value"] == 10**30 + 2
             assert R.graph["flow_value"] >= cutoff
+
+
+@pytest.mark.parametrize(
+    ("flow_func", "kwargs"),
+    [
+        *_ALL_FLOW_SOLVERS,
+        pytest.param(preflow_push, {"value_only": True}, id="preflow_push_value_only"),
+    ],
+)
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+def test_flow_decimal_mixed_numpy_int_all_solvers(flow_func, kwargs, graph_cls):
+    np = pytest.importorskip("numpy")
+
+    with (
+        warnings.catch_warnings(),
+        decimal.localcontext() as ctx,
+    ):
+        warnings.simplefilter("error", RuntimeWarning)
+        ctx.traps[decimal.FloatOperation] = True
+        for int_cls in (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint64):
+            G_int_bottleneck = graph_cls(
+                [
+                    ("s", "a", {"capacity": Decimal("10")}),
+                    ("a", "b", {"capacity": int_cls(1)}),
+                    ("b", "t", {"capacity": Decimal("10")}),
+                ]
+            )
+            G_dec_bottleneck = graph_cls(
+                [
+                    ("s", "a", {"capacity": int_cls(10)}),
+                    ("a", "b", {"capacity": Decimal("0.5")}),
+                    ("b", "t", {"capacity": int_cls(10)}),
+                ]
+            )
+            G_multiscale = graph_cls(
+                [
+                    ("s", "a", {"capacity": Decimal("1e5000")}),
+                    ("a", "b", {"capacity": int_cls(1)}),
+                    ("b", "t", {"capacity": Decimal("1e5000")}),
+                    ("s", "c", {"capacity": int_cls(1)}),
+                    ("c", "t", {"capacity": Decimal("0.25")}),
+                ]
+            )
+            for G, expected in (
+                (G_int_bottleneck, Decimal("1")),
+                (G_dec_bottleneck, Decimal("0.5")),
+                (G_multiscale, Decimal("1.25")),
+            ):
+                if kwargs.get("value_only"):
+                    R_vo = flow_func(G, "s", "t", **kwargs)
+                    assert R_vo.graph["flow_value"] == expected
+                    fv = nx.maximum_flow_value(G, "s", "t", flow_func=flow_func)
+                    assert fv == expected
+                else:
+                    fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+                    assert fv == expected
+                    _assert_exact_conservation(
+                        G, fd, "s", "t", expected, exact_type=Decimal
+                    )
+                    cv, (cs, ct) = nx.minimum_cut(
+                        G, "s", "t", flow_func=flow_func, **kwargs
+                    )
+                    assert cv == expected
+                    assert "s" in cs and "t" in ct and (cs | ct) == set(G)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.Graph])
+@pytest.mark.parametrize("trap_float_op", [False, True], ids=["no_trap", "float_trap"])
+def test_flow_decimal_float_cutoff_two_phase_and_all_solvers(graph_cls, trap_float_op):
+    np = pytest.importorskip("numpy")
+
+    G_dec = graph_cls(
+        [
+            ("s", "t", {"capacity": Decimal("0.5")}),
+            ("s", "a", {"capacity": Decimal("0.5")}),
+            ("a", "b", {"capacity": Decimal("0.5")}),
+            ("b", "t", {"capacity": Decimal("0.5")}),
+        ]
+    )
+    G_flt = graph_cls(
+        [
+            ("s", "t", {"capacity": 0.5}),
+            ("s", "a", {"capacity": 0.5}),
+            ("a", "b", {"capacity": 0.5}),
+            ("b", "t", {"capacity": 0.5}),
+        ]
+    )
+    G_dec_big = graph_cls(
+        [
+            ("s", "t", {"capacity": Decimal("0.5")}),
+            ("s", "a", {"capacity": Decimal("1e5000")}),
+            ("a", "b", {"capacity": Decimal("1e5000")}),
+            ("b", "t", {"capacity": Decimal("1e5000")}),
+        ]
+    )
+    G_dec_tiny = graph_cls(
+        [
+            ("s", "t", {"capacity": Decimal("1e-5000")}),
+            ("s", "a", {"capacity": Decimal("1")}),
+            ("a", "b", {"capacity": Decimal("1")}),
+            ("b", "t", {"capacity": Decimal("1")}),
+        ]
+    )
+
+    with (
+        warnings.catch_warnings(),
+        decimal.localcontext() as ctx,
+    ):
+        warnings.simplefilter("error", RuntimeWarning)
+        ctx.traps[decimal.FloatOperation] = trap_float_op
+
+        # Uncapped reference from preflow_push agrees with all augmenting solvers.
+        ref_dec = preflow_push(G_dec, "s", "t").graph["flow_value"]
+        ref_flt = preflow_push(G_flt, "s", "t").graph["flow_value"]
+        ref_big = preflow_push(G_dec_big, "s", "t").graph["flow_value"]
+        ref_tiny = preflow_push(G_dec_tiny, "s", "t").graph["flow_value"]
+        assert ref_dec == Decimal("1.0")
+        assert ref_flt == 1.0
+
+        with decimal.localcontext() as exact_ctx:
+            exact_ctx.prec = 6000
+            exact_ctx.Emax = 100000
+            exact_ctx.Emin = -100000
+            expected_big = Decimal("1e5000") + Decimal("0.5")
+            expected_tiny = Decimal("1") + Decimal("1e-5000")
+        assert ref_big == expected_big
+        assert ref_tiny == expected_tiny
+
+        for flow_func, kwargs in (
+            (edmonds_karp, {}),
+            (dinitz, {}),
+            (boykov_kolmogorov, {}),
+            (shortest_augmenting_path, {"two_phase": False}),
+            (shortest_augmenting_path, {"two_phase": True}),
+        ):
+            for cutoff in (0.75, np.float16(0.75), np.float32(0.75)):
+                R_dec = flow_func(G_dec, "s", "t", cutoff=cutoff, **kwargs)
+                assert R_dec.graph["flow_value"] == ref_dec
+                assert isinstance(R_dec.graph["flow_value"], Decimal)
+
+            for cutoff in (Decimal("0.75"), Decimal("1e5000")):
+                R_flt = flow_func(G_flt, "s", "t", cutoff=cutoff, **kwargs)
+                assert R_flt.graph["flow_value"] == ref_flt
+                assert isinstance(R_flt.graph["flow_value"], float)
+
+            for cutoff in (0.75, 1e308):
+                R_big = flow_func(G_dec_big, "s", "t", cutoff=cutoff, **kwargs)
+                assert R_big.graph["flow_value"] == ref_big
+                assert isinstance(R_big.graph["flow_value"], Decimal)
+
+            R_tiny = flow_func(G_dec_tiny, "s", "t", cutoff=0.75, **kwargs)
+            assert R_tiny.graph["flow_value"] == ref_tiny
+            assert isinstance(R_tiny.graph["flow_value"], Decimal)
+
+        # Verify sap two_phase=True actually stops early at rem_cutoff on extra path.
+        G_extra = graph_cls(
+            [
+                ("s", "t", {"capacity": Decimal("0.5")}),
+                ("s", "a", {"capacity": Decimal("0.25")}),
+                ("a", "b", {"capacity": Decimal("0.25")}),
+                ("b", "t", {"capacity": Decimal("0.25")}),
+                ("s", "c", {"capacity": Decimal("1.0")}),
+                ("c", "d", {"capacity": Decimal("1.0")}),
+                ("d", "t", {"capacity": Decimal("1.0")}),
+            ]
+        )
+        R_stop = shortest_augmenting_path(
+            G_extra, "s", "t", two_phase=True, cutoff=0.75
+        )
+        assert R_stop.graph["flow_value"] == Decimal("0.75")
+
+
+def test_add_sub_and_cmp_residual_decimal_mixed_under_float_op_trap():
+    np = pytest.importorskip("numpy")
+
+    with (
+        warnings.catch_warnings(),
+        decimal.localcontext() as ctx,
+    ):
+        warnings.simplefilter("error", RuntimeWarning)
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Finite Decimal + float / narrow NumPy float / signed NumPy int.
+        assert _add_sub_residual(Decimal("0.5"), 0.75) == Decimal("1.25")
+        assert _add_sub_residual(0.5, Decimal("0.75")) == Decimal("1.25")
+        assert _add_sub_residual(0.75, Decimal("0.5"), subtract=True) == Decimal("0.25")
+        assert _add_sub_residual(Decimal("0.75"), 0.5, subtract=True) == Decimal("0.25")
+        assert _add_sub_residual(Decimal("0.5"), np.float16(0.75)) == Decimal("1.25")
+        assert _add_sub_residual(
+            np.float32(0.75), Decimal("0.5"), subtract=True
+        ) == Decimal("0.25")
+        assert _add_sub_residual(Decimal("10"), np.int64(1)) == Decimal("11")
+        assert _add_sub_residual(
+            np.int64(10), Decimal("0.5"), subtract=True
+        ) == Decimal("9.5")
+
+        # Extreme Decimal("1e5000") mixed with float must preserve exact precision.
+        big = Decimal("1e5000")
+        assert Fraction(_add_sub_residual(big, 0.75)) == Fraction(big) + Fraction(0.75)
+        assert Fraction(_add_sub_residual(big, 0.75, subtract=True)) == Fraction(
+            big
+        ) - Fraction(0.75)
+        assert Fraction(_add_sub_residual(0.75, big, subtract=True)) == Fraction(
+            0.75
+        ) - Fraction(big)
+        assert Fraction(_add_sub_residual(big, 1e308, subtract=True)) == Fraction(
+            big
+        ) - Fraction(1e308)
+
+        # Non-finite Decimal / float / Fraction combinations stay clean & trap-safe.
+        assert _add_sub_residual(Decimal("Infinity"), 0.75, subtract=True) == Decimal(
+            "Infinity"
+        )
+        assert _add_sub_residual(0.75, Decimal("Infinity"), subtract=True) == Decimal(
+            "-Infinity"
+        )
+        assert _add_sub_residual(Decimal("0.5"), float("inf")) == Decimal("Infinity")
+        assert _add_sub_residual(
+            Decimal("0.5"), float("inf"), subtract=True
+        ) == Decimal("-Infinity")
+        assert _add_sub_residual(Decimal("0.5"), float("nan")).is_nan()
+        assert _add_sub_residual(Decimal("NaN"), 0.5).is_nan()
+        assert _add_sub_residual(
+            Decimal("Infinity"), Fraction(1, 2), subtract=True
+        ) == Decimal("Infinity")
+        assert _add_sub_residual(
+            Fraction(1, 2), Decimal("Infinity"), subtract=True
+        ) == Decimal("-Infinity")
+
+        # Residual comparison helpers must be exact and FloatOperation-trap safe.
+        assert _lt_residual(Decimal("0.5"), 0.75) is True
+        assert _lt_residual(0.5, Decimal("0.75")) is True
+        assert _lt_residual(Decimal("0.5"), np.float16(0.75)) is True
+        assert _lt_residual(Decimal("0.5"), np.int64(1)) is True
+        assert _lt_residual(1e308, big) is True
+        assert _lt_residual(big, 1e308) is False
+        assert _eq_residual(Decimal("0.5"), 0.5) is True
+        assert _eq_residual(Decimal("1"), np.int64(1)) is True
+        assert _min_residual(Decimal("0.5"), 0.75) == Decimal("0.5")
+        assert _min_residual(0.5, Decimal("0.75")) == 0.5
+        assert _min_residual(Decimal("10"), np.int64(1)) == 1
+
+        # Prebuilt/direct residual edge augmentation mixing Decimal and signed NumPy int.
+        af = {"capacity": Decimal("10"), "flow": 0}
+        ar = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(af, ar, np.int64(1)) is False
+        assert af["flow"] == 1
+        assert ar["flow"] == -1
+        af2 = {"capacity": np.int64(1), "flow": 0}
+        ar2 = {"capacity": 0, "flow": 0}
+        assert _augment_residual_edge(af2, ar2, Decimal("1")) is True
+        assert af2["flow"] == Decimal("1")
+        assert ar2["flow"] == Decimal("-1")
