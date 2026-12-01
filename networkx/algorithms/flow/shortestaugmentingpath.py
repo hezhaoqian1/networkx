@@ -17,6 +17,7 @@ from .utils import (
     _lt_residual,
     _min_residual,
     _normalize_cutoff,
+    _residual_decimal_context,
     build_residual_network,
 )
 
@@ -127,61 +128,62 @@ def shortest_augmenting_path_impl(G, s, t, capacity, residual, two_phase, cutoff
     u = s
     d = n if not two_phase else int(min(m**0.5, 2 * n ** (2.0 / 3)))
     done = R_nodes[s]["height"] >= d
-    while not done:
-        height = R_nodes[u]["height"]
-        curr_edge = R_nodes[u]["curr_edge"]
-        # Depth-first search for the next node on the path to t.
-        while True:
-            v, attr = curr_edge.get()
-            if height == R_nodes[v]["height"] + 1 and _lt(
-                attr["flow"], attr["capacity"]
-            ):
-                # Advance to the next node following an admissible edge.
-                path.append(v)
-                u = v
-                break
-            try:
-                curr_edge.move_to_next()
-            except StopIteration:
-                counts[height] -= 1
-                if counts[height] == 0:
-                    # Gap heuristic: If relabeling causes a level to become
-                    # empty, a minimum cut has been identified. The algorithm
-                    # can now be terminated.
-                    R.graph["flow_value"] = flow_value
-                    return R
-                height = relabel(u)
-                if u == s and height >= d:
-                    if not two_phase:
-                        # t is disconnected from s in the residual network. No
-                        # more augmenting paths exist.
+    with _residual_decimal_context(R, cutoff):
+        while not done:
+            height = R_nodes[u]["height"]
+            curr_edge = R_nodes[u]["curr_edge"]
+            # Depth-first search for the next node on the path to t.
+            while True:
+                v, attr = curr_edge.get()
+                if height == R_nodes[v]["height"] + 1 and _lt(
+                    attr["flow"], attr["capacity"]
+                ):
+                    # Advance to the next node following an admissible edge.
+                    path.append(v)
+                    u = v
+                    break
+                try:
+                    curr_edge.move_to_next()
+                except StopIteration:
+                    counts[height] -= 1
+                    if counts[height] == 0:
+                        # Gap heuristic: If relabeling causes a level to become
+                        # empty, a minimum cut has been identified. The algorithm
+                        # can now be terminated.
                         R.graph["flow_value"] = flow_value
                         return R
-                    else:
-                        # t is at least d steps away from s. End of phase 1.
-                        done = True
+                    height = relabel(u)
+                    if u == s and height >= d:
+                        if not two_phase:
+                            # t is disconnected from s in the residual network. No
+                            # more augmenting paths exist.
+                            R.graph["flow_value"] = flow_value
+                            return R
+                        else:
+                            # t is at least d steps away from s. End of phase 1.
+                            done = True
+                            break
+                    counts[height] += 1
+                    R_nodes[u]["height"] = height
+                    if u != s:
+                        # After relabeling, the last edge on the path is no longer
+                        # admissible. Retreat one step to look for an alternative.
+                        path.pop()
+                        u = path[-1]
                         break
-                counts[height] += 1
-                R_nodes[u]["height"] = height
-                if u != s:
-                    # After relabeling, the last edge on the path is no longer
-                    # admissible. Retreat one step to look for an alternative.
-                    path.pop()
-                    u = path[-1]
-                    break
-        if u == t:
-            # t is reached. Augment flow along the path and reset it for a new
-            # depth-first search.
-            flow_value = _add_sub(flow_value, augment(path))
-            if cutoff is not None and not _lt(flow_value, cutoff):
-                R.graph["flow_value"] = flow_value
-                return R
-            path = [s]
-            u = s
+            if u == t:
+                # t is reached. Augment flow along the path and reset it for a new
+                # depth-first search.
+                flow_value = _add_sub(flow_value, augment(path))
+                if cutoff is not None and not _lt(flow_value, cutoff):
+                    R.graph["flow_value"] = flow_value
+                    return R
+                path = [s]
+                u = s
 
-    # Phase 2: Look for shortest augmenting paths using breadth-first search.
-    rem_cutoff = None if cutoff is None else _add_sub(cutoff, flow_value, True)
-    flow_value = _add_sub(flow_value, edmonds_karp_core(R, s, t, rem_cutoff))
+        # Phase 2: Look for shortest augmenting paths using breadth-first search.
+        rem_cutoff = None if cutoff is None else _add_sub(cutoff, flow_value, True)
+        flow_value = _add_sub(flow_value, edmonds_karp_core(R, s, t, rem_cutoff))
 
     R.graph["flow_value"] = flow_value
     return R

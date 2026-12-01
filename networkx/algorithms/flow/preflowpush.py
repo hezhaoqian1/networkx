@@ -18,6 +18,7 @@ from .utils import (
     _lt_residual,
     _min_residual,
     _normalize_cutoff,
+    _residual_decimal_context,
     build_residual_network,
     detect_unboundedness,
 )
@@ -105,22 +106,7 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
         )
         R_nodes[v]["excess"] = _add_sub_residual(R_nodes[v]["excess"], flow)
 
-    # The maximum flow must be nonzero now. Initialize the preflow by
-    # saturating all edges emanating from s.
-    for u, attr in R_succ[s].items():
-        flow = attr["capacity"]
-        if flow > 0:
-            push(s, u, flow)
-
-    # Partition nodes into levels.
     levels = [Level() for i in range(2 * n)]
-    for u in R:
-        if u != s and u != t:
-            level = levels[R_nodes[u]["height"]]
-            if R_nodes[u]["excess"] > 0:
-                level.active.add(u)
-            else:
-                level.inactive.add(u)
 
     def activate(v):
         """Move a node from the inactive set to the active set of its level."""
@@ -261,74 +247,91 @@ def preflow_push_impl(G, s, t, capacity, residual, global_relabel_freq, value_on
                 R_nodes[u]["height"] = new_height
         return max_height
 
-    # Phase 1: Find the maximum preflow by pushing as much flow as possible to
-    # t.
+    with _residual_decimal_context(R):
+        # The maximum flow must be nonzero now. Initialize the preflow by
+        # saturating all edges emanating from s.
+        for u, attr in R_succ[s].items():
+            flow = attr["capacity"]
+            if flow > 0:
+                push(s, u, flow)
 
-    height = max_height
-    while height > 0:
-        # Discharge active nodes in the current level.
-        while True:
-            level = levels[height]
-            if not level.active:
-                # All active nodes in the current level have been discharged.
-                # Move to the next lower level.
-                height -= 1
-                break
-            # Record the old height and level for the gap heuristic.
-            old_height = height
-            old_level = level
-            u = arbitrary_element(level.active)
-            height = discharge(u, True)
-            if grt.is_reached():
-                # Global relabeling heuristic: Recompute the exact heights of
-                # all nodes.
-                height = global_relabel(True)
-                max_height = height
-                grt.clear_work()
-            elif not old_level.active and not old_level.inactive:
-                # Gap heuristic: If the level at old_height is empty (a 'gap'),
-                # a minimum cut has been identified. All nodes with heights
-                # above old_height can have their heights set to n + 1 and not
-                # be further processed before a maximum preflow is found.
-                gap_heuristic(old_height)
-                height = old_height - 1
-                max_height = height
-            else:
-                # Update the height of the highest level with at least one
-                # active node.
-                max_height = max(max_height, height)
+        # Partition nodes into levels.
+        for u in R:
+            if u != s and u != t:
+                level = levels[R_nodes[u]["height"]]
+                if R_nodes[u]["excess"] > 0:
+                    level.active.add(u)
+                else:
+                    level.inactive.add(u)
 
-    # A maximum preflow has been found. The excess at t is the maximum flow
-    # value.
-    if value_only:
+        # Phase 1: Find the maximum preflow by pushing as much flow as possible to
+        # t.
+
+        height = max_height
+        while height > 0:
+            # Discharge active nodes in the current level.
+            while True:
+                level = levels[height]
+                if not level.active:
+                    # All active nodes in the current level have been discharged.
+                    # Move to the next lower level.
+                    height -= 1
+                    break
+                # Record the old height and level for the gap heuristic.
+                old_height = height
+                old_level = level
+                u = arbitrary_element(level.active)
+                height = discharge(u, True)
+                if grt.is_reached():
+                    # Global relabeling heuristic: Recompute the exact heights of
+                    # all nodes.
+                    height = global_relabel(True)
+                    max_height = height
+                    grt.clear_work()
+                elif not old_level.active and not old_level.inactive:
+                    # Gap heuristic: If the level at old_height is empty (a 'gap'),
+                    # a minimum cut has been identified. All nodes with heights
+                    # above old_height can have their heights set to n + 1 and not
+                    # be further processed before a maximum preflow is found.
+                    gap_heuristic(old_height)
+                    height = old_height - 1
+                    max_height = height
+                else:
+                    # Update the height of the highest level with at least one
+                    # active node.
+                    max_height = max(max_height, height)
+
+        # A maximum preflow has been found. The excess at t is the maximum flow
+        # value.
+        if value_only:
+            R.graph["flow_value"] = R_nodes[t]["excess"]
+            return R
+
+        # Phase 2: Convert the maximum preflow into a maximum flow by returning the
+        # excess to s.
+
+        # Relabel all nodes so that they have accurate heights.
+        height = global_relabel(False)
+        grt.clear_work()
+
+        # Continue to discharge the active nodes.
+        while height > n:
+            # Discharge active nodes in the current level.
+            while True:
+                level = levels[height]
+                if not level.active:
+                    # All active nodes in the current level have been discharged.
+                    # Move to the next lower level.
+                    height -= 1
+                    break
+                u = arbitrary_element(level.active)
+                height = discharge(u, False)
+                if grt.is_reached():
+                    # Global relabeling heuristic.
+                    height = global_relabel(False)
+                    grt.clear_work()
+
         R.graph["flow_value"] = R_nodes[t]["excess"]
-        return R
-
-    # Phase 2: Convert the maximum preflow into a maximum flow by returning the
-    # excess to s.
-
-    # Relabel all nodes so that they have accurate heights.
-    height = global_relabel(False)
-    grt.clear_work()
-
-    # Continue to discharge the active nodes.
-    while height > n:
-        # Discharge active nodes in the current level.
-        while True:
-            level = levels[height]
-            if not level.active:
-                # All active nodes in the current level have been discharged.
-                # Move to the next lower level.
-                height -= 1
-                break
-            u = arbitrary_element(level.active)
-            height = discharge(u, False)
-            if grt.is_reached():
-                # Global relabeling heuristic.
-                height = global_relabel(False)
-                grt.clear_work()
-
-    R.graph["flow_value"] = R_nodes[t]["excess"]
     return R
 
 

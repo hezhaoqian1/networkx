@@ -14,6 +14,7 @@ from networkx.algorithms.flow.utils import (
     _lt_residual,
     _min_residual,
     _normalize_cutoff,
+    _residual_decimal_context,
     build_residual_network,
 )
 from networkx.utils import pairwise
@@ -253,14 +254,17 @@ def dinitz_impl(G, s, t, capacity, residual, cutoff):
         return total_flow
 
     flow_value = 0
-    while cutoff is None or _lt(flow_value, cutoff):
-        parents = breath_first_search()
-        if t not in parents:
-            break
-        this_flow = depth_first_search(parents)
-        if _is_unbounded_flow(this_flow, INF):
-            raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
-        flow_value = _add_sub(flow_value, this_flow)
+    with _residual_decimal_context(R, cutoff):
+        while cutoff is None or _lt(flow_value, cutoff):
+            parents = breath_first_search()
+            if t not in parents:
+                break
+            this_flow = depth_first_search(parents)
+            if _is_unbounded_flow(this_flow, INF):
+                raise nx.NetworkXUnbounded(
+                    "Infinite capacity path, flow unbounded above."
+                )
+            flow_value = _add_sub(flow_value, this_flow)
 
     R.graph["flow_value"] = flow_value
     return R

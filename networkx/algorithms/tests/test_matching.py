@@ -1314,6 +1314,186 @@ class TestMaxWeightMatching:
             assert frozenset((3, 4)) in m_edges
             assert frozenset((2, 3)) not in m_edges
 
+    def test_multiscale_float_absorption_exact_matching(self):
+        # Reproducer 2A: disjoint positive edge must not be dropped (must be maximal).
+        G_2a = nx.Graph(
+            [
+                ("n0", "n1", {"weight": 1e16}),
+                ("n2", "n3", {"weight": 1.0}),
+                ("n0", "n0", {"weight": 1e18}),
+            ]
+        )
+        m_2a = nx.max_weight_matching(G_2a)
+        assert nx.is_maximal_matching(G_2a, m_2a)
+        assert edges_equal(m_2a, {("n0", "n1"), ("n2", "n3")})
+        assert edges_equal(
+            nx.max_weight_matching(G_2a, maxcardinality=True),
+            {("n0", "n1"), ("n2", "n3")},
+        )
+        assert edges_equal(nx.min_weight_matching(G_2a), {("n0", "n1"), ("n2", "n3")})
+
+        # Reproducer 2B: connected 4-node graph must pick weight 1e16 + 1 over 1e16.
+        G_2b = nx.Graph(
+            [
+                (0, 1, {"weight": 1e16}),
+                (0, 3, {"weight": 1e16}),
+                (1, 3, {"weight": 1e16}),
+                (2, 3, {"weight": 1.0}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_2b), {(0, 1), (2, 3)})
+        assert edges_equal(
+            nx.max_weight_matching(G_2b, maxcardinality=True), {(0, 1), (2, 3)}
+        )
+
+        # Reproducer 2C: 4-cycle min_weight_matching & max_weight_matching at 1e18 scale.
+        G_2c = nx.Graph(
+            [
+                (0, 1, {"weight": 1e18}),
+                (2, 3, {"weight": 50.0}),
+                (1, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 1.0}),
+            ]
+        )
+        assert edges_equal(nx.min_weight_matching(G_2c), {(1, 2), (0, 3)})
+        assert edges_equal(nx.max_weight_matching(G_2c), {(0, 1), (2, 3)})
+        assert edges_equal(
+            nx.max_weight_matching(G_2c, maxcardinality=True), {(0, 1), (2, 3)}
+        )
+
+        # Partial cancellation (610 vs 600 at 1e18: 2e18 + 600 != 2e18 yet diff 10 absorbed).
+        G_partial = nx.Graph(
+            [
+                (0, 1, {"weight": 1e18}),
+                (2, 3, {"weight": 610.0}),
+                (1, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 600.0}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_partial), {(0, 1), (2, 3)})
+        assert edges_equal(nx.min_weight_matching(G_partial), {(1, 2), (0, 3)})
+
+        # Sub-2**53 multi-scale floats (1.0 vs 1e-16 and 1e-100 vs 1e-116).
+        G_sub = nx.Graph(
+            [
+                ("a", "b", {"weight": 1.0}),
+                ("c", "d", {"weight": 1e-16}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_sub), {("a", "b"), ("c", "d")})
+
+        G_tiny = nx.Graph(
+            [
+                ("a", "b", {"weight": 1e-100}),
+                ("c", "d", {"weight": 1e-116}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_tiny), {("a", "b"), ("c", "d")})
+
+        # Multi-scale floats mixed with small int weights and negative weights.
+        G_mix = nx.Graph(
+            [
+                (0, 1, {"weight": 1e18}),
+                (2, 3, {"weight": 50}),
+                (1, 2, {"weight": 1e18}),
+                (0, 3, {"weight": 1}),
+                (4, 5, {"weight": -1.0}),
+                (6, 7, {"weight": 0.0}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_mix), {(0, 1), (2, 3)})
+        assert edges_equal(
+            nx.max_weight_matching(G_mix, maxcardinality=True),
+            {(0, 1), (2, 3), (4, 5), (6, 7)},
+        )
+        assert edges_equal(
+            nx.min_weight_matching(G_mix), {(1, 2), (0, 3), (4, 5), (6, 7)}
+        )
+
+    def test_multiscale_float_absorption_with_inf_nan_and_numpy(self):
+        # Multi-scale float mixed with +inf, -inf, and NaN must not drop finite edge.
+        G_inf = nx.Graph(
+            [
+                ("n0", "n1", {"weight": 1e16}),
+                ("n2", "n3", {"weight": 1.0}),
+                ("n4", "n5", {"weight": math.inf}),
+            ]
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G_inf), {("n0", "n1"), ("n2", "n3"), ("n4", "n5")}
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G_inf, maxcardinality=True),
+            {("n0", "n1"), ("n2", "n3"), ("n4", "n5")},
+        )
+
+        G_neginf = nx.Graph(
+            [
+                ("n0", "n1", {"weight": 1e16}),
+                ("n2", "n3", {"weight": 1.0}),
+                ("n4", "n5", {"weight": -math.inf}),
+            ]
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G_neginf), {("n0", "n1"), ("n2", "n3")}
+        )
+        assert edges_equal(
+            nx.max_weight_matching(G_neginf, maxcardinality=True),
+            {("n0", "n1"), ("n2", "n3"), ("n4", "n5")},
+        )
+
+        G_nan = nx.Graph(
+            [
+                ("n0", "n1", {"weight": 1e16}),
+                ("n2", "n3", {"weight": 1.0}),
+                ("n4", "n5", {"weight": math.nan}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_nan), {("n0", "n1"), ("n2", "n3")})
+
+        # Narrow NumPy float32 multi-scale absorption.
+        np = pytest.importorskip("numpy")
+        G_f32 = nx.Graph(
+            [
+                ("n0", "n1", {"weight": np.float32(1e16)}),
+                ("n2", "n3", {"weight": np.float32(1.0)}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_f32), {("n0", "n1"), ("n2", "n3")})
+
+    def test_multiscale_decimal_disjoint_and_inf_under_trap(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            for big in (Decimal("1e30"), Decimal("1e5000")):
+                G = nx.Graph(
+                    [
+                        ("n0", "n1", {"weight": big}),
+                        ("n2", "n3", {"weight": Decimal("1")}),
+                    ]
+                )
+                assert edges_equal(
+                    nx.max_weight_matching(G), {("n0", "n1"), ("n2", "n3")}
+                )
+                assert edges_equal(
+                    nx.max_weight_matching(G, maxcardinality=True),
+                    {("n0", "n1"), ("n2", "n3")},
+                )
+                assert edges_equal(
+                    nx.min_weight_matching(G), {("n0", "n1"), ("n2", "n3")}
+                )
+
+                G_inf = nx.Graph(
+                    [
+                        ("n0", "n1", {"weight": big}),
+                        ("n2", "n3", {"weight": Decimal("1")}),
+                        ("n4", "n5", {"weight": Decimal("Infinity")}),
+                    ]
+                )
+                assert edges_equal(
+                    nx.max_weight_matching(G_inf),
+                    {("n0", "n1"), ("n2", "n3"), ("n4", "n5")},
+                )
+
 
 class TestIsMatching:
     """Unit tests for the

@@ -4966,3 +4966,513 @@ def test_build_residual_network_noexact_elif_fallback_boundary():
         R_safe = build_residual_network(G_safe, "capacity")
         assert isinstance(R_safe.graph["inf"], _LinuxLongDouble80NoExact)
         assert R_safe.graph["inf"] == 3 * safe_cap
+
+
+def _assert_exact_conservation(G, fd, s, t, expected_value, *, exact_type=None):
+    if exact_type is Decimal:
+        with decimal.localcontext() as ctx:
+            ctx.prec = 6000
+            ctx.Emax = 100000
+            ctx.Emin = -100000
+            cons = {
+                u: sum((Decimal(fd[v].get(u, 0)) for v in G), Decimal(0))
+                - sum((Decimal(x) for x in fd[u].values()), Decimal(0))
+                for u in G
+            }
+            assert cons[s] == -expected_value
+            assert cons[t] == expected_value
+            for u in G:
+                if u not in (s, t):
+                    assert cons[u] == 0
+    else:
+        exp = _exact_fraction(expected_value)
+        cons = {
+            u: sum((_exact_fraction(fd[v].get(u, 0)) for v in G), Fraction(0))
+            - sum((_exact_fraction(x) for x in fd[u].values()), Fraction(0))
+            for u in G
+        }
+        assert cons[s] == -exp
+        assert cons[t] == exp
+        for u in G:
+            if u not in (s, t):
+                assert cons[u] == 0
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_multiscale_float_absorption_exact_conservation(flow_func, kwargs):
+    # Reproducer 1A: 1e18 alongside 50.0 / 100.0 (preflow_push dropped 28.0).
+    G_1a = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("s", "b", {"capacity": 50.0}),
+            ("a", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 100.0}),
+            ("a", "a", {"capacity": 1e18}),
+        ]
+    )
+    # Reproducer 1B: augmenting 1.0 before 1e18 across all 6 solvers.
+    G_1b = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("a", "t", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 1e18}),
+        ]
+    )
+    # Partial float64 rounding violation where scale + min != scale yet ULP > min.
+    G_partial = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("s", "b", {"capacity": 600.0}),
+            ("a", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 700.0}),
+        ]
+    )
+    # Suite #12 1e16 + 1.0 regime (directed & undirected).
+    G_1e16_dir = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e16}),
+            ("s", "b", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1e16}),
+            ("b", "t", {"capacity": 7.0}),
+        ]
+    )
+    G_1e16_undir = nx.Graph(
+        [
+            ("s", "a", {"capacity": 1e16}),
+            ("s", "b", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1e16}),
+            ("b", "t", {"capacity": 7.0}),
+        ]
+    )
+    # Sub-2**53 multi-scale float absorption (1e15 + 0.01 and 1.0 + 1e-18).
+    G_small_a = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e15}),
+            ("s", "b", {"capacity": 0.01}),
+            ("a", "b", {"capacity": 1e15}),
+            ("b", "t", {"capacity": 0.05}),
+        ]
+    )
+    G_small_b = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1.0}),
+            ("a", "t", {"capacity": 1e-18}),
+            ("a", "b", {"capacity": 1.0}),
+            ("b", "t", {"capacity": 1.0}),
+        ]
+    )
+    # Extreme 1e308 + 1.0 and 1e308 + 1e-308 (dyadic Fractions, zero overflow/warnings).
+    G_308_a = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e308}),
+            ("s", "b", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1e308}),
+            ("b", "t", {"capacity": 5.0}),
+        ]
+    )
+    G_308_b = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e308}),
+            ("a", "t", {"capacity": 1e-308}),
+            ("a", "b", {"capacity": 1e308}),
+            ("b", "t", {"capacity": 1e308}),
+        ]
+    )
+    # Multi-scale float with infinite-capacity edges + disconnected node.
+    G_inf = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": float("inf")}),
+            ("s", "b", {"capacity": 1.0}),
+            ("a", "b", {"capacity": float("inf")}),
+            ("b", "t", {"capacity": 5.0}),
+            ("x", "y", {"capacity": 4e15}),
+        ]
+    )
+    G_inf.add_node("iso")
+
+    cases = [
+        (G_1a, Fraction(100)),
+        (G_1b, Fraction(10**18)),
+        (G_partial, Fraction(700)),
+        (G_1e16_dir, Fraction(7)),
+        (G_1e16_undir, Fraction(7)),
+        (G_small_a, Fraction(0.05)),
+        (G_small_b, Fraction(1)),
+        (G_308_a, Fraction(5)),
+        (G_308_b, Fraction(1e308)),
+        (G_inf, Fraction(5)),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for G, expected in cases:
+            if kwargs.get("value_only"):
+                fv = nx.maximum_flow_value(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert _exact_fraction(fv) == expected
+            else:
+                fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert _exact_fraction(fv) == expected
+                _assert_exact_conservation(G, fd, "s", "t", expected)
+                cv, (cs, ct) = nx.minimum_cut(
+                    G, "s", "t", flow_func=flow_func, **kwargs
+                )
+                assert _exact_fraction(cv) == expected
+                assert "s" in cs and "t" in ct and (cs | ct) == set(G)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_multiscale_narrow_numpy_float_absorption(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G_f16 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float16(2048.0)}),
+            ("s", "b", {"capacity": np.float16(0.5)}),
+            ("a", "b", {"capacity": np.float16(2048.0)}),
+            ("b", "t", {"capacity": np.float16(3.5)}),
+        ]
+    )
+    G_f32 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float32(1e10)}),
+            ("s", "b", {"capacity": np.float32(1.0)}),
+            ("a", "b", {"capacity": np.float32(1e10)}),
+            ("b", "t", {"capacity": np.float32(5.0)}),
+        ]
+    )
+    G_f32_huge = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float32(1e38)}),
+            ("a", "t", {"capacity": np.float32(1.0)}),
+            ("a", "b", {"capacity": np.float32(1e38)}),
+            ("b", "t", {"capacity": np.float32(1e38)}),
+        ]
+    )
+    cases = [
+        (G_f16, Fraction(7, 2)),
+        (G_f32, Fraction(5)),
+        (G_f32_huge, Fraction(float(np.float32(1e38)))),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for G, expected in cases:
+            if kwargs.get("value_only"):
+                fv = nx.maximum_flow_value(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert _exact_fraction(fv) == expected
+            else:
+                fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert _exact_fraction(fv) == expected
+                _assert_exact_conservation(G, fd, "s", "t", expected)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+@pytest.mark.parametrize(
+    ("big_str", "small_str", "sink_str"),
+    [
+        ("1e30", "1", "5"),
+        ("1e5000", "1", "5"),
+        ("1e30", "0.25", "1.5"),
+    ],
+    ids=["dec_1e30", "dec_1e5000", "dec_1e30_frac"],
+)
+def test_flow_multiscale_decimal_absorption_under_float_op_trap(
+    flow_func, kwargs, big_str, small_str, sink_str
+):
+    # Reproducer 1C (1e30 + 1) and huge-exponent 1e5000 + 1 under FloatOperation trap.
+    big = Decimal(big_str)
+    small = Decimal(small_str)
+    sink = Decimal(sink_str)
+
+    G_dir = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("s", "b", {"capacity": small}),
+            ("a", "b", {"capacity": big}),
+            ("b", "t", {"capacity": sink}),
+        ]
+    )
+    G_aug = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("a", "t", {"capacity": small}),
+            ("a", "b", {"capacity": big}),
+            ("b", "t", {"capacity": big}),
+        ]
+    )
+    G_undir = nx.Graph(
+        [
+            ("s", "a", {"capacity": big}),
+            ("s", "b", {"capacity": small}),
+            ("a", "b", {"capacity": big}),
+            ("b", "t", {"capacity": sink}),
+        ]
+    )
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        for G, exp in ((G_dir, sink), (G_aug, big), (G_undir, sink)):
+            if kwargs.get("value_only"):
+                fv = nx.maximum_flow_value(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert fv == exp
+                assert isinstance(fv, Decimal)
+            else:
+                fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+                assert fv == exp
+                assert isinstance(fv, Decimal)
+                _assert_exact_conservation(G, fd, "s", "t", exp, exact_type=Decimal)
+                cv, (cs, ct) = nx.minimum_cut(
+                    G, "s", "t", flow_func=flow_func, **kwargs
+                )
+                assert cv == exp
+                assert isinstance(cv, Decimal)
+                assert "s" in cs and "t" in ct and (cs | ct) == set(G)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_multiscale_cutoffs_float_decimal_fraction(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    # Multi-scale float graph with float, int, Fraction, Decimal, and narrow NumPy cutoffs.
+    G_flt = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("a", "t", {"capacity": 0.5}),
+            ("s", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 2.0}),
+        ]
+    )
+    for cutoff in (1.0, 1, Fraction(3, 4), Decimal("0.75"), np.float16(1.0)):
+        R = flow_func(G_flt, "s", "t", cutoff=cutoff, **kwargs)
+        fv = _exact_fraction(R.graph["flow_value"])
+        assert _exact_fraction(cutoff) <= fv <= Fraction(5, 2)
+
+    # Multi-scale Decimal graph with Decimal cutoff under FloatOperation trap.
+    G_dec = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": Decimal("1e30")}),
+            ("a", "t", {"capacity": Decimal("1")}),
+            ("s", "b", {"capacity": Decimal("1e30")}),
+            ("b", "t", {"capacity": Decimal("2")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        R_dec = flow_func(G_dec, "s", "t", cutoff=Decimal("1.5"), **kwargs)
+        assert isinstance(R_dec.graph["flow_value"], Decimal)
+        assert Decimal("1.5") <= R_dec.graph["flow_value"] <= Decimal("3")
+
+    # Fraction graph with Decimal cutoff under FloatOperation trap (including sap two_phase=True).
+    G_frac = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": Fraction(1, 2)}),
+            ("s", "a", {"capacity": Fraction(1, 2)}),
+            ("a", "b", {"capacity": Fraction(1, 2)}),
+            ("b", "t", {"capacity": Fraction(1, 2)}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        R_frac = flow_func(G_frac, "s", "t", cutoff=Decimal("0.75"), **kwargs)
+        assert R_frac.graph["flow_value"] == 1
+
+
+def test_gomory_hu_tree_multiscale_float_and_decimal():
+    G_flt = nx.Graph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("s", "b", {"capacity": 50.0}),
+            ("a", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 100.0}),
+        ]
+    )
+    G_1b_flt = nx.Graph(
+        [
+            ("s", "a", {"capacity": 1e18}),
+            ("a", "t", {"capacity": 1.0}),
+            ("a", "b", {"capacity": 1e18}),
+            ("b", "t", {"capacity": 1e18}),
+        ]
+    )
+    for ff in (None, preflow_push):
+        T_flt = nx.gomory_hu_tree(G_flt, flow_func=ff)
+        path = nx.shortest_path(T_flt, "s", "t")
+        min_cut_st = min(T_flt[u][v]["weight"] for u, v in zip(path, path[1:]))
+        assert _exact_fraction(min_cut_st) == Fraction(100)
+
+        T_1b = nx.gomory_hu_tree(G_1b_flt, flow_func=ff)
+        path_at = nx.shortest_path(T_1b, "a", "t")
+        min_cut_at = min(T_1b[u][v]["weight"] for u, v in zip(path_at, path_at[1:]))
+        assert _exact_fraction(min_cut_at) == Fraction(10**18 + 1)
+
+    G_dec = nx.Graph(
+        [
+            ("s", "a", {"capacity": Decimal("1e30")}),
+            ("s", "b", {"capacity": Decimal("1")}),
+            ("a", "b", {"capacity": Decimal("1e30")}),
+            ("b", "t", {"capacity": Decimal("5")}),
+        ]
+    )
+    G_1b_dec = nx.Graph(
+        [
+            ("s", "a", {"capacity": Decimal("1e30")}),
+            ("a", "t", {"capacity": Decimal("1")}),
+            ("a", "b", {"capacity": Decimal("1e30")}),
+            ("b", "t", {"capacity": Decimal("1e30")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        for ff in (None, preflow_push):
+            T_dec = nx.gomory_hu_tree(G_dec, flow_func=ff)
+            path_d = nx.shortest_path(T_dec, "s", "t")
+            min_cut_d = min(T_dec[u][v]["weight"] for u, v in zip(path_d, path_d[1:]))
+            assert min_cut_d == Decimal("5")
+            assert isinstance(min_cut_d, Decimal)
+
+            T_1b_dec = nx.gomory_hu_tree(G_1b_dec, flow_func=ff)
+            path_at_d = nx.shortest_path(T_1b_dec, "a", "t")
+            min_cut_at_d = min(
+                T_1b_dec[u][v]["weight"] for u, v in zip(path_at_d, path_at_d[1:])
+            )
+            assert min_cut_at_d == Decimal("1000000000000000000000000000001")
+            assert isinstance(min_cut_at_d, Decimal)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_multiscale_numpy_int_exact_promotion(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    cases = []
+    for int_cls in (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint64):
+        cases.append(
+            (
+                nx.Graph(
+                    [
+                        ("s", "a", {"capacity": int_cls(1)}),
+                        ("a", "t", {"capacity": 1e-20}),
+                    ]
+                ),
+                Fraction(1e-20),
+            )
+        )
+        cases.append(
+            (
+                nx.DiGraph(
+                    [
+                        ("s", "a", {"capacity": int_cls(1)}),
+                        ("a", "t", {"capacity": 1e-20}),
+                    ]
+                ),
+                Fraction(1e-20),
+            )
+        )
+        cases.append(
+            (
+                nx.DiGraph(
+                    [
+                        ("s", "a", {"capacity": int_cls(1)}),
+                        ("a", "t", {"capacity": 1e-20}),
+                        ("a", "b", {"capacity": int_cls(1)}),
+                        ("b", "t", {"capacity": int_cls(1)}),
+                    ]
+                ),
+                Fraction(1),
+            )
+        )
+        cases.append(
+            (
+                nx.Graph(
+                    [
+                        ("s", "a", {"capacity": int_cls(1)}),
+                        ("a", "t", {"capacity": Fraction(1, 10**30)}),
+                    ]
+                ),
+                Fraction(1, 10**30),
+            )
+        )
+        cases.append(
+            (
+                nx.DiGraph(
+                    [
+                        ("s", "a", {"capacity": int_cls(1)}),
+                        ("a", "t", {"capacity": Fraction(1, 10**30)}),
+                    ]
+                ),
+                Fraction(1, 10**30),
+            )
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for G, expected in cases:
+            fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+            assert _exact_fraction(fv) == expected
+            _assert_exact_conservation(G, fd, "s", "t", expected)
+            cv, (cs, ct) = nx.minimum_cut(G, "s", "t", flow_func=flow_func, **kwargs)
+            assert _exact_fraction(cv) == expected
+            assert "s" in cs and "t" in ct and (cs | ct) == set(G)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _ALL_FLOW_SOLVERS)
+def test_flow_mixed_narrow_numpy_float_absorption(flow_func, kwargs):
+    np = pytest.importorskip("numpy")
+
+    G_f16_then_f32 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float16(2048.0)}),
+            ("a", "t", {"capacity": np.float16(0.5)}),
+            ("a", "b", {"capacity": np.float32(2048.0)}),
+            ("b", "t", {"capacity": np.float16(2048.0)}),
+        ]
+    )
+    G_f32_then_f16 = nx.DiGraph(
+        [
+            ("s", "a", {"capacity": np.float32(2048.0)}),
+            ("a", "t", {"capacity": np.float16(0.5)}),
+            ("a", "b", {"capacity": np.float16(2048.0)}),
+            ("b", "t", {"capacity": np.float16(2048.0)}),
+        ]
+    )
+    G_undir = nx.Graph(
+        [
+            ("s", "a", {"capacity": np.float16(2048.0)}),
+            ("a", "t", {"capacity": np.float16(0.5)}),
+            ("a", "b", {"capacity": np.float32(2048.0)}),
+            ("b", "t", {"capacity": np.float16(2048.0)}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for G in (G_f16_then_f32, G_f32_then_f16, G_undir):
+            fv, fd = nx.maximum_flow(G, "s", "t", flow_func=flow_func, **kwargs)
+            assert _exact_fraction(fv) == Fraction(2048)
+            _assert_exact_conservation(G, fd, "s", "t", Fraction(2048))
+            cv, (cs, ct) = nx.minimum_cut(G, "s", "t", flow_func=flow_func, **kwargs)
+            assert _exact_fraction(cv) == Fraction(2048)
+            assert "s" in cs and "t" in ct and (cs | ct) == set(G)
+
+
+@pytest.mark.parametrize(("flow_func", "kwargs"), _AUGMENTING_FLOW_FUNCS)
+def test_flow_decimal_cutoff_on_int_residual_precision(flow_func, kwargs):
+    G = nx.DiGraph(
+        [
+            ("s", "t", {"capacity": 1}),
+            ("s", "a", {"capacity": 10**30}),
+            ("a", "b", {"capacity": 10**30}),
+            ("b", "c", {"capacity": 10**30}),
+            ("c", "t", {"capacity": 10**30}),
+            ("s", "d", {"capacity": 1}),
+            ("d", "e", {"capacity": 1}),
+            ("e", "f", {"capacity": 1}),
+            ("f", "t", {"capacity": 1}),
+        ]
+    )
+    for cutoff in (
+        Decimal("1000000000000000000000000000002"),
+        Decimal("1000000000000000000000000000001.5"),
+    ):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            R = flow_func(G, "s", "t", cutoff=cutoff, **kwargs)
+            assert R.graph["flow_value"] == 10**30 + 2
+            assert R.graph["flow_value"] >= cutoff

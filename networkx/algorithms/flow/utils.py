@@ -2,9 +2,11 @@
 Utility classes and functions for network flow algorithms.
 """
 
+import decimal
 import math
 import sys
 from collections import deque
+from contextlib import nullcontext
 from decimal import Decimal
 from fractions import Fraction
 from numbers import Integral
@@ -148,9 +150,17 @@ def build_residual_network(G, capacity):
     has_fraction = False
     has_large_float = False
     has_decimal = False
+    has_wide_nonbuiltin_float = False
+    has_unexact_wide_float = False
     single_narrow_type = None
+    min_narrow_itemsize = None
     narrow_max_finite = None
     max_int_cap = 0
+    min_int_cap = 0
+    min_pos_float = pos_inf
+    min_cap_exp = None
+    dec_max_adj = None
+    dec_min_exp = None
     n_inf_edges = 0
     finite_sum = 0
     narrow_sum = 0.0
@@ -163,6 +173,8 @@ def build_residual_network(G, capacity):
                 has_other_finite = True
                 if cap > max_int_cap:
                     max_int_cap = cap
+                if min_int_cap == 0 or cap < min_int_cap:
+                    min_int_cap = cap
                 if type(finite_sum) is int:
                     finite_sum += cap
                 else:
@@ -172,6 +184,8 @@ def build_residual_network(G, capacity):
                 has_other_finite = True
                 if cap >= _EXACT_FLOAT_INT_LIMIT:
                     has_large_float = True
+                if cap < min_pos_float:
+                    min_pos_float = cap
                 finite_sum = _add_finite_cap(finite_sum, cap)
             else:
                 dtype = getattr(cap, "dtype", None)
@@ -181,6 +195,8 @@ def build_residual_network(G, capacity):
                     cap_i = int(cap)
                     if cap_i > max_int_cap:
                         max_int_cap = cap_i
+                    if min_int_cap == 0 or cap_i < min_int_cap:
+                        min_int_cap = cap_i
                     finite_sum = _add_finite_cap(finite_sum, cap_i)
                 elif (
                     dtype is not None
@@ -192,6 +208,11 @@ def build_residual_network(G, capacity):
                         single_narrow_type = t_cap
                     elif single_narrow_type is not t_cap:
                         single_narrow_type = None
+                    min_narrow_itemsize = (
+                        dtype.itemsize
+                        if min_narrow_itemsize is None
+                        else min(min_narrow_itemsize, dtype.itemsize)
+                    )
                     try:
                         cap_f = float(cap)
                     except OverflowError:
@@ -199,9 +220,26 @@ def build_residual_network(G, capacity):
                     if math.isfinite(cap_f):
                         if cap_f >= _EXACT_FLOAT_INT_LIMIT:
                             has_large_float = True
+                        if cap_f > 0.0:
+                            if cap_f < min_pos_float:
+                                min_pos_float = cap_f
+                        else:
+                            cap_q = _exact_wide_fraction(cap)
+                            if cap_q is not None:
+                                cap_exp = (
+                                    cap_q.numerator.bit_length()
+                                    - cap_q.denominator.bit_length()
+                                )
+                                if min_cap_exp is None or cap_exp < min_cap_exp:
+                                    min_cap_exp = cap_exp
+                            else:
+                                has_unexact_wide_float = True
                         narrow_sum = _add_finite_cap(narrow_sum, cap_f)
                     else:
                         has_large_float = True
+                        has_wide_nonbuiltin_float = True
+                        if _exact_wide_fraction(cap) is None:
+                            has_unexact_wide_float = True
                         narrow_sum = _add_finite_cap(narrow_sum, cap)
                     if dtype.itemsize == 2:
                         max_finite = _FLOAT16_MAX
@@ -222,17 +260,32 @@ def build_residual_network(G, capacity):
                         cap_f = float(cap)
                         if cap_f >= _EXACT_FLOAT_INT_LIMIT:
                             has_large_float = True
+                        if cap_f < min_pos_float:
+                            min_pos_float = cap_f
                         finite_sum = _add_finite_cap(finite_sum, cap_f)
                     elif isinstance(cap, Fraction):
                         has_fraction = True
+                        cap_exp = (
+                            cap.numerator.bit_length() - cap.denominator.bit_length()
+                        )
+                        if min_cap_exp is None or cap_exp < min_cap_exp:
+                            min_cap_exp = cap_exp
                         finite_sum = _add_finite_cap(finite_sum, cap)
                     elif isinstance(cap, Decimal):
                         has_decimal = True
-                        finite_sum = _add_finite_cap(finite_sum, cap)
+                        adj = cap.adjusted()
+                        exp = cap.as_tuple().exponent
+                        if isinstance(exp, int):
+                            if dec_max_adj is None or adj > dec_max_adj:
+                                dec_max_adj = adj
+                            if dec_min_exp is None or exp < dec_min_exp:
+                                dec_min_exp = exp
                     elif isinstance(cap, Integral):
                         cap_i = int(cap)
                         if cap_i > max_int_cap:
                             max_int_cap = cap_i
+                        if min_int_cap == 0 or cap_i < min_int_cap:
+                            min_int_cap = cap_i
                         finite_sum = _add_finite_cap(finite_sum, cap_i)
                     else:
                         finite_sum = _add_finite_cap(finite_sum, cap)
@@ -240,75 +293,154 @@ def build_residual_network(G, capacity):
         finite_sum = _add_finite_cap(finite_sum, narrow_sum)
     if type(finite_sum) is Fraction and finite_sum.denominator == 1:
         finite_sum = finite_sum.numerator
-    if (
-        not has_decimal
-        and (max_int_cap > 0 or has_fraction)
-        and (isinstance(finite_sum, float) or _is_non_builtin_float(finite_sum))
-        and (
-            (
-                _is_finite_number(finite_sum)
-                and (
-                    float(finite_sum) >= _EXACT_FLOAT_INT_LIMIT / 3
-                    or (
-                        n_inf_edges
-                        and (3 * (1 if G.is_directed() else 2) * n_inf_edges + 1)
-                        * float(finite_sum)
-                        >= _EXACT_FLOAT_INT_LIMIT
+    edge_mult = 1 if G.is_directed() else 2
+    float_overflowed_sum = False
+    if has_decimal:
+        if type(finite_sum) is int and finite_sum > 0:
+            int_adj = (finite_sum.bit_length() * 30103) // 100000 + 1
+            if dec_max_adj is None or int_adj > dec_max_adj:
+                dec_max_adj = int_adj
+            if dec_min_exp is None or 0 < dec_min_exp:
+                dec_min_exp = 0
+        dec_mult = 6 * edge_mult * n_inf_edges + 6
+        dec_extra = len(str(dec_mult * max(1, len(edge_list)))) + 4
+        with _decimal_context_for_bounds(dec_max_adj, dec_min_exp, dec_extra):
+            for _, _, cap in edge_list:
+                if isinstance(cap, Decimal) and cap != pos_inf:
+                    finite_sum = _add_finite_cap(finite_sum, cap)
+            inf = 3 * finite_sum or 1
+            safe_bound = (
+                2 * (finite_sum + edge_mult * n_inf_edges * inf) if n_inf_edges else inf
+            )
+    else:
+        if (
+            not has_wide_nonbuiltin_float
+            and (has_wide_float or has_narrow_float)
+            and not (max_int_cap > 0 or has_fraction)
+            and isinstance(finite_sum, (Integral, Fraction))
+        ):
+            float_overflowed_sum = True
+        if (
+            (max_int_cap > 0 or has_fraction)
+            and (isinstance(finite_sum, float) or _is_non_builtin_float(finite_sum))
+            and (
+                (
+                    _is_finite_number(finite_sum)
+                    and (
+                        float(finite_sum) >= _EXACT_FLOAT_INT_LIMIT / 3
+                        or (
+                            n_inf_edges
+                            and (3 * edge_mult * n_inf_edges + 1) * float(finite_sum)
+                            >= _EXACT_FLOAT_INT_LIMIT
+                        )
                     )
                 )
+                or (
+                    _is_wide_finite_float(finite_sum)
+                    and _exact_wide_fraction(finite_sum) is not None
+                )
             )
+        ):
+            fs_q = _to_fraction(finite_sum)
+            finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+        if isinstance(finite_sum, float) and (
+            not math.isfinite(3 * finite_sum)
             or (
-                _is_wide_finite_float(finite_sum)
-                and _exact_wide_fraction(finite_sum) is not None
+                n_inf_edges
+                and not math.isfinite((6 * edge_mult * n_inf_edges + 2) * finite_sum)
             )
-        )
-    ):
-        fs_q = _to_fraction(finite_sum)
-        finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
-    if isinstance(finite_sum, float) and (
-        not math.isfinite(3 * finite_sum)
-        or (
-            n_inf_edges
-            and not math.isfinite(
-                (6 * (1 if G.is_directed() else 2) * n_inf_edges + 2) * finite_sum
-            )
-        )
-    ):
-        fs_q = _to_fraction(finite_sum)
-        finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
-    elif _is_non_builtin_float(finite_sum):
-        mult = 6 * (1 if G.is_directed() else 2) * n_inf_edges + 2 if n_inf_edges else 3
-        fmax_exact = _float_like_max_exact(finite_sum)
-        fs_q = _exact_wide_fraction(finite_sum)
-        if fs_q is not None and fmax_exact is not None:
-            if fs_q * (mult + 1) > fmax_exact:
-                finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
-        elif (fmax := _float_like_max(finite_sum)) is not None:
-            if finite_sum >= fmax / (mult + 1):
-                fs_q = _to_fraction(finite_sum)
-                finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
-    inf = 3 * finite_sum or 1
-    promote_narrow_float = False
-    safe_bound = inf
-    if has_fixed_int or has_narrow_float or has_float_subclass:
-        edge_mult = 1 if G.is_directed() else 2
+        ):
+            float_overflowed_sum = True
+            fs_q = _to_fraction(finite_sum)
+            finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+        elif _is_non_builtin_float(finite_sum):
+            mult = 6 * edge_mult * n_inf_edges + 2 if n_inf_edges else 3
+            fmax_exact = _float_like_max_exact(finite_sum)
+            fs_q = _exact_wide_fraction(finite_sum)
+            if fs_q is not None and fmax_exact is not None:
+                if fs_q * (mult + 1) > fmax_exact:
+                    finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+            elif (fmax := _float_like_max(finite_sum)) is not None:
+                if finite_sum >= fmax / (mult + 1):
+                    fs_q = _to_fraction(finite_sum)
+                    finite_sum = fs_q.numerator if fs_q.denominator == 1 else fs_q
+        inf = 3 * finite_sum or 1
         safe_bound = (
             2 * (finite_sum + edge_mult * n_inf_edges * inf) if n_inf_edges else inf
         )
-        if has_narrow_float:
-            promote_narrow_float = (
-                max_int_cap > 0
-                or has_wide_float
-                or has_fraction
-                or not _is_finite_number(safe_bound)
-                or (narrow_max_finite is not None and safe_bound > narrow_max_finite)
+    promote_multiscale_float = False
+    narrow_absorption = False
+    if (
+        not has_decimal
+        and not has_unexact_wide_float
+        and (has_wide_float or has_narrow_float)
+    ):
+        if min_pos_float < pos_inf:
+            f_min_exp = math.frexp(min_pos_float)[1]
+            if min_cap_exp is None or f_min_exp < min_cap_exp:
+                min_cap_exp = f_min_exp
+        if min_int_cap > 0:
+            i_min_exp = min_int_cap.bit_length()
+            if min_cap_exp is None or i_min_exp < min_cap_exp:
+                min_cap_exp = i_min_exp
+        scale_exp = None
+        if isinstance(safe_bound, int):
+            if safe_bound > 0:
+                scale_exp = safe_bound.bit_length()
+        elif isinstance(safe_bound, Fraction):
+            if safe_bound > 0:
+                scale_exp = (
+                    safe_bound.numerator.bit_length()
+                    - safe_bound.denominator.bit_length()
+                )
+        elif isinstance(safe_bound, float):
+            if safe_bound > 0.0 and math.isfinite(safe_bound):
+                scale_exp = math.frexp(safe_bound)[1]
+        elif _is_non_builtin_float(safe_bound) and _is_finite_number(safe_bound):
+            sb_f = float(safe_bound)
+            if sb_f > 0.0 and math.isfinite(sb_f):
+                scale_exp = math.frexp(sb_f)[1]
+        if (
+            float_overflowed_sum
+            or (
+                scale_exp is not None
+                and min_cap_exp is not None
+                and scale_exp - min_cap_exp >= 43
             )
-            if (
-                not promote_narrow_float
-                and not has_other_finite
-                and single_narrow_type is not None
-            ):
-                inf = single_narrow_type(inf)
+            or (
+                has_wide_nonbuiltin_float
+                and min_cap_exp is not None
+                and min_cap_exp < 1000
+            )
+        ):
+            promote_multiscale_float = True
+        elif (
+            has_narrow_float
+            and min_narrow_itemsize is not None
+            and scale_exp is not None
+            and min_cap_exp is not None
+        ):
+            if min_narrow_itemsize == 2 and scale_exp - min_cap_exp >= 7:
+                narrow_absorption = True
+            elif min_narrow_itemsize == 4 and scale_exp - min_cap_exp >= 18:
+                narrow_absorption = True
+    promote_narrow_float = False
+    if has_narrow_float:
+        promote_narrow_float = (
+            narrow_absorption
+            or max_int_cap > 0
+            or has_wide_float
+            or has_fraction
+            or not _is_finite_number(safe_bound)
+            or (narrow_max_finite is not None and safe_bound > narrow_max_finite)
+        )
+        if (
+            not promote_narrow_float
+            and not promote_multiscale_float
+            and not has_other_finite
+            and single_narrow_type is not None
+        ):
+            inf = single_narrow_type(inf)
     promote_large_float = (
         not has_decimal
         and (max_int_cap > 0 or has_fraction)
@@ -328,12 +460,13 @@ def build_residual_network(G, capacity):
         has_fixed_int
         or promote_narrow_float
         or promote_large_float
+        or promote_multiscale_float
         or unwrap_overflow_float
     ):
         normalized = []
         for u, v, cap in edge_list:
             t_cap = type(cap)
-            if promote_large_float and (
+            if (promote_multiscale_float or promote_large_float) and (
                 t_cap is float
                 or isinstance(cap, float)
                 or (
@@ -343,7 +476,11 @@ def build_residual_network(G, capacity):
             ):
                 if _is_finite_number(cap):
                     cap_f = float(cap)
-                    if cap_f >= _EXACT_FLOAT_INT_LIMIT or cap_f.is_integer():
+                    if (
+                        promote_multiscale_float
+                        or cap_f >= _EXACT_FLOAT_INT_LIMIT
+                        or cap_f.is_integer()
+                    ):
                         cap_q = _to_fraction(cap)
                         cap = cap_q.numerator if cap_q.denominator == 1 else cap_q
                         t_cap = type(cap)
@@ -363,7 +500,11 @@ def build_residual_network(G, capacity):
                         cap = int(cap)
                     elif has_fixed_int and dtype.kind == "i":
                         max_val = (1 << (8 * dtype.itemsize - 1)) - 1
-                        if safe_bound > max_val:
+                        if (
+                            promote_multiscale_float
+                            or has_fraction
+                            or safe_bound > max_val
+                        ):
                             cap = int(cap)
                     elif (
                         promote_narrow_float
@@ -376,6 +517,17 @@ def build_residual_network(G, capacity):
                             cap = cap_f
             normalized.append((u, v, cap))
         edge_list = normalized
+        if promote_multiscale_float:
+            exact_sum = Fraction(0)
+            for _, _, cap in edge_list:
+                if cap != pos_inf:
+                    exact_sum += (
+                        cap if isinstance(cap, (int, Fraction)) else _to_fraction(cap)
+                    )
+            finite_sum = (
+                exact_sum.numerator if exact_sum.denominator == 1 else exact_sum
+            )
+            inf = 3 * finite_sum or 1
     if G.is_directed():
         for u, v, cap in edge_list:
             r = inf if cap == pos_inf else _min_residual(cap, inf)
@@ -481,6 +633,75 @@ _FLOAT32_MAX = 0xFFFFFF << 104
 _FLOAT64_MAX = 0x1FFFFFFFFFFFFF << 971
 _POS_INF = float("inf")
 _NEG_INF = float("-inf")
+
+
+def _decimal_context_for_bounds(max_adj, min_exp, extra_digits):
+    """Return a widened `decimal.localcontext` when needed for exact Decimal arithmetic."""
+    if max_adj is None or min_exp is None:
+        return nullcontext()
+    needed_prec = (max_adj - min_exp) + extra_digits
+    needed_emax = max_adj + extra_digits
+    needed_emin = min_exp - 4
+    dec_ctx = decimal.getcontext()
+    if (
+        dec_ctx.prec >= needed_prec
+        and dec_ctx.Emax >= needed_emax
+        and dec_ctx.Emin <= needed_emin
+    ):
+        return nullcontext()
+    ctx = dec_ctx.copy()
+    ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, needed_prec))
+    ctx.Emax = min(decimal.MAX_EMAX, max(ctx.Emax, needed_emax))
+    ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, needed_emin))
+    return decimal.localcontext(ctx)
+
+
+def _residual_decimal_context(R, cutoff=None):
+    """Return a widened `decimal.localcontext` if residual `R` has multi-scale Decimals."""
+    inf_val = R.graph.get("inf")
+    if cutoff is not None and type(cutoff) is not int and type(cutoff) is not float:
+        cutoff = _normalize_cutoff(cutoff)
+    if not isinstance(inf_val, Decimal) and not isinstance(cutoff, Decimal):
+        return nullcontext()
+    max_adj = None
+    min_exp = None
+    edge_count = 0
+
+    def _record(val):
+        nonlocal max_adj, min_exp
+        if isinstance(val, Decimal):
+            if val.is_finite() and val:
+                adj = val.adjusted()
+                exp = val.as_tuple().exponent
+                if isinstance(exp, int):
+                    if max_adj is None or adj > max_adj:
+                        max_adj = adj
+                    if min_exp is None or exp < min_exp:
+                        min_exp = exp
+        elif isinstance(val, Integral):
+            iv = abs(int(val))
+            if iv > 0:
+                int_adj = (iv.bit_length() * 30103) // 100000 + 1
+                if max_adj is None or int_adj > max_adj:
+                    max_adj = int_adj
+                if min_exp is None or 0 < min_exp:
+                    min_exp = 0
+
+    has_decimal = isinstance(inf_val, Decimal) or isinstance(cutoff, Decimal)
+    _record(inf_val)
+    if cutoff is not None:
+        _record(cutoff)
+    for nbrs in R._succ.values():
+        for attr in nbrs.values():
+            edge_count += 1
+            cap = attr["capacity"]
+            if isinstance(cap, Decimal):
+                has_decimal = True
+            _record(cap)
+    if not has_decimal:
+        return nullcontext()
+    extra_digits = len(str(max(1, 2 * edge_count))) + 4
+    return _decimal_context_for_bounds(max_adj, min_exp, extra_digits)
 
 
 def _is_non_builtin_float(val):
@@ -1917,6 +2138,11 @@ def _add_sub_residual(a, b, subtract=False):
             exact = qa - qb if subtract else qa + qb
             return exact.numerator if exact.denominator == 1 else exact
     elif isinstance(a, Fraction) or isinstance(b, Fraction):
+        if has_decimal and _is_finite_number(a) and _is_finite_number(b):
+            qa = _to_fraction(a)
+            qb = _to_fraction(b)
+            exact = qa - qb if subtract else qa + qb
+            return exact.numerator if exact.denominator == 1 else exact
         if isinstance(a, float) and a == 0.0 and isinstance(b, Fraction):
             return -b if subtract else b
         if isinstance(b, float) and b == 0.0 and isinstance(a, Fraction):

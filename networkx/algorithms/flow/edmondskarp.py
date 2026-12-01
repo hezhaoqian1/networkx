@@ -12,6 +12,7 @@ from networkx.algorithms.flow.utils import (
     _lt_residual,
     _min_residual,
     _normalize_cutoff,
+    _residual_decimal_context,
     build_residual_network,
 )
 
@@ -136,7 +137,8 @@ def edmonds_karp_impl(G, s, t, capacity, residual, cutoff):
         for e in nbrs.values():
             e["flow"] = 0
 
-    R.graph["flow_value"] = edmonds_karp_core(R, s, t, cutoff)
+    with _residual_decimal_context(R, cutoff):
+        R.graph["flow_value"] = edmonds_karp_core(R, s, t, cutoff)
 
     return R
 

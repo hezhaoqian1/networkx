@@ -15,6 +15,7 @@ from networkx.algorithms.flow.utils import (
     _lt_residual,
     _min_residual,
     _normalize_cutoff,
+    _residual_decimal_context,
     build_residual_network,
 )
 
@@ -375,18 +376,21 @@ def boykov_kolmogorov_impl(G, s, t, capacity, residual, cutoff):
     time = 1
     timestamp = {s: time, t: time}
     dist = {s: 0, t: 0}
-    while cutoff is None or _lt(flow_value, cutoff):
-        # Growth stage
-        u, v = grow()
-        if u is None:
-            break
-        time += 1
-        # Augmentation stage
-        flow_value = _add_sub(flow_value, augment(u, v))
-        if _is_unbounded_flow(flow_value, INF):
-            raise nx.NetworkXUnbounded("Infinite capacity path, flow unbounded above.")
-        # Adoption stage
-        adopt()
+    with _residual_decimal_context(R, cutoff):
+        while cutoff is None or _lt(flow_value, cutoff):
+            # Growth stage
+            u, v = grow()
+            if u is None:
+                break
+            time += 1
+            # Augmentation stage
+            flow_value = _add_sub(flow_value, augment(u, v))
+            if _is_unbounded_flow(flow_value, INF):
+                raise nx.NetworkXUnbounded(
+                    "Infinite capacity path, flow unbounded above."
+                )
+            # Adoption stage
+            adopt()
 
     # Add source and target tree in a graph attribute.
     # A partition that defines a minimum cut can be directly

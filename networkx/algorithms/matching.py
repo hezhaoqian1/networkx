@@ -5,7 +5,7 @@ import sys
 from decimal import Decimal
 from fractions import Fraction
 from itertools import repeat
-from math import isnan
+from math import frexp, isfinite, isnan
 from numbers import Integral, Real
 
 import networkx as nx
@@ -905,10 +905,12 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     has_float = False
     has_large_int = False
     max_abs_int = 0
+    min_pos_int = 0
     dec_max_adj = None
     dec_min_exp = None
     dec_max_abs_exp = 0
     max_abs_fin = 0.0
+    min_pos_fin = inf
     maxweight = 0
     for i, j, d in G.edges(data=True):
         if i == j:
@@ -921,6 +923,8 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
             abs_wt = -wt if wt < 0 else wt
             if abs_wt > max_abs_int:
                 max_abs_int = abs_wt
+            if abs_wt > 0 and (min_pos_int == 0 or abs_wt < min_pos_int):
+                min_pos_int = abs_wt
             if not has_large_int and abs_wt > _MAX_EXACT_FLOAT_INT:
                 has_large_int = True
         elif t_wt is float:
@@ -935,6 +939,8 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 abs_wt = abs(wt)
                 if abs_wt > max_abs_fin:
                     max_abs_fin = abs_wt
+                if 0.0 < abs_wt < min_pos_fin:
+                    min_pos_fin = abs_wt
                 if not has_inf and wt > maxweight:
                     maxweight = wt
         elif _is_nan(wt):
@@ -969,17 +975,50 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 abs_wt = abs(float(wt))
                 if abs_wt > max_abs_fin:
                     max_abs_fin = abs_wt
+                if 0.0 < abs_wt < min_pos_fin and isfinite(abs_wt):
+                    min_pos_fin = abs_wt
             if not has_inf and wt > maxweight:
                 maxweight = wt
         wt_adj[i][j] = wt_adj[j][i] = wt
 
     safe_float_limit = sys.float_info.max / (8 * max(len(gnodes), 1))
+    has_float_absorption = False
+    if has_float and not has_decimal:
+        if (
+            max_abs_fin > safe_float_limit
+            or has_large_int
+            or max_abs_fin >= _MAX_EXACT_FLOAT_INT / 2
+            or max_abs_int >= _MAX_EXACT_FLOAT_INT // 2
+        ):
+            has_float_absorption = True
+        else:
+            min_pos_exp = frexp(min_pos_fin)[1] if min_pos_fin < inf else None
+            if min_pos_int > 0:
+                int_min_exp = min_pos_int.bit_length()
+                if min_pos_exp is None or int_min_exp < min_pos_exp:
+                    min_pos_exp = int_min_exp
+            if min_pos_exp is not None:
+                max_exp = (
+                    frexp(max_abs_fin)[1]
+                    if max_abs_fin > 0.0 and isfinite(max_abs_fin)
+                    else None
+                )
+                if max_abs_int > 0:
+                    int_max_exp = max_abs_int.bit_length()
+                    if max_exp is None or int_max_exp > max_exp:
+                        max_exp = int_max_exp
+                if max_exp is not None:
+                    dual_scale_exp = max_exp + (2 * len(gnodes)).bit_length()
+                    if dual_scale_exp - min_pos_exp >= 43:
+                        has_float_absorption = True
+
     if has_inf or (
         has_nan
         and (
             has_decimal
             or has_fraction
             or has_large_int
+            or has_float_absorption
             or max_abs_fin > safe_float_limit
         )
     ):
@@ -987,6 +1026,7 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
             has_decimal
             or has_fraction
             or has_large_int
+            or has_float_absorption
             or max_abs_fin > safe_float_limit
         )
         zero_fin = 0 if (allinteger or use_exact_fin) else 0.0
@@ -1010,10 +1050,7 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         if (
             (has_fraction and not (has_decimal and has_float))
             or (has_decimal and not has_float and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
-            or (
-                not has_decimal
-                and (max_abs_fin > safe_float_limit or (has_large_int and has_float))
-            )
+            or (not has_decimal and has_float_absorption)
         ):
             maxweight = Fraction(0)
             for nbrs in wt_adj.values():
