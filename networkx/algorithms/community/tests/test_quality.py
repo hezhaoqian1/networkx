@@ -951,3 +951,167 @@ def test_partition_quality_self_loops_excluded_from_performance():
     cov_d, perf_d = partition_quality(DG, [{0, 1, 2}])
     assert cov_d == pytest.approx(1.0)
     assert perf_d == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [
+        Decimal("1e400"),
+        Decimal("1e-400"),
+        pytest.param("frac_big", id="Fraction(10**400)"),
+        pytest.param("frac_tiny", id="Fraction(1,10**400)"),
+    ],
+)
+def test_quality_extreme_decimal_and_fraction_weights(scale):
+    from fractions import Fraction
+
+    if scale == "frac_big":
+        scale = Fraction(10**400, 1)
+    elif scale == "frac_tiny":
+        scale = Fraction(1, 10**400)
+
+    C = [{0, 1, 2}, {3, 4, 5}]
+    cover = [{0, 1, 2, 3}, {2, 3, 4, 5}]
+
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ext = graph_cls()
+        base_edges = [
+            (0, 1, 2),
+            (1, 2, 3),
+            (2, 0, 1),
+            (3, 4, 2),
+            (4, 5, 3),
+            (5, 3, 1),
+            (2, 3, 1),
+            (0, 0, 2),
+        ]
+        if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            base_edges.append((0, 1, 1))
+        for u, v, w in base_edges:
+            G_ref.add_edge(u, v, weight=float(w))
+            G_ext.add_edge(u, v, weight=scale * w)
+
+        for gamma in (1, 0.5):
+            assert modularity(G_ext, C, resolution=gamma) == pytest.approx(
+                modularity(G_ref, C, resolution=gamma)
+            )
+            if not G_ext.is_directed():
+                assert overlapping_modularity(
+                    G_ext, cover, resolution=gamma
+                ) == pytest.approx(
+                    overlapping_modularity(G_ref, cover, resolution=gamma)
+                )
+
+        # Constant Potts Model: scaling both edge weights and resolution scales Q by `scale`
+        cpm_ref = constant_potts_model(G_ref, C, node_weight=None, resolution=1)
+        cpm_ext = constant_potts_model(G_ext, C, node_weight=None, resolution=scale)
+        assert float(cpm_ext / scale) == pytest.approx(cpm_ref)
+
+        # Unscaled float resolution with extreme Decimal/Fraction weights must match math
+        cpm_unscaled = constant_potts_model(G_ext, C, node_weight=None, resolution=0.5)
+        if scale < 1:
+            expected_tiny = -9.0 if G_ext.is_directed() else -4.5
+            assert float(cpm_unscaled) == pytest.approx(expected_tiny)
+        else:
+            expected_internal = 15.0 if G_ext.is_multigraph() else 14.0
+            assert float(cpm_unscaled / scale) == pytest.approx(expected_internal)
+
+
+def test_constant_potts_model_huge_int_undirected_and_directed():
+    scale = 10**400
+    C = [{0, 1, 2}, {3, 4, 5}]
+    base_edges = [
+        (0, 1, 2),
+        (1, 2, 3),
+        (2, 0, 1),
+        (3, 4, 2),
+        (4, 5, 3),
+        (5, 3, 1),
+        (2, 3, 1),
+        (0, 0, 2),
+    ]
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ext = graph_cls()
+        edges = list(base_edges)
+        if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            edges.append((0, 1, 1))
+        for u, v, w in edges:
+            G_ref.add_edge(u, v, weight=w)
+            G_ext.add_edge(u, v, weight=scale * w)
+
+        cpm_ref = constant_potts_model(G_ref, C, node_weight=None, resolution=1)
+        cpm_ext = constant_potts_model(G_ext, C, node_weight=None, resolution=scale)
+        assert float(cpm_ext / scale) == pytest.approx(cpm_ref)
+
+        expected_internal = 15.0 if G_ext.is_multigraph() else 14.0
+        for gamma in (1, 0.5):
+            cpm_unscaled = constant_potts_model(
+                G_ext, C, node_weight=None, resolution=gamma
+            )
+            assert float(cpm_unscaled / scale) == pytest.approx(expected_internal)
+
+
+@pytest.mark.parametrize(
+    ("bad_wt", "expected_cpm"),
+    [
+        (float("nan"), "nan"),
+        (Decimal("NaN"), "nan"),
+        (Decimal("sNaN"), "nan"),
+        (float("inf"), "inf"),
+        (Decimal("Infinity"), "inf"),
+        (float("-inf"), "-inf"),
+        (Decimal("-Infinity"), "-inf"),
+    ],
+)
+def test_quality_nonfinite_float_and_decimal_consistent_contract(bad_wt, expected_cpm):
+    import math
+    import warnings
+
+    G = nx.Graph([(0, 1, {"weight": bad_wt}), (1, 2, {"weight": Decimal("1")})])
+    C = [{0, 1}, {2}]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert math.isnan(modularity(G, C))
+        assert math.isnan(overlapping_modularity(G, C))
+        cpm = constant_potts_model(G, C)
+        if expected_cpm == "nan":
+            assert math.isnan(cpm)
+        elif expected_cpm == "inf":
+            assert cpm == float("inf")
+        else:
+            assert cpm == float("-inf")
+
+
+def test_quality_mixed_exact_and_nonfinite_float():
+    import math
+    import warnings
+    from fractions import Fraction
+
+    C = [{0, 1}, {2}]
+    C_all = [{0, 1, 2}]
+    for exact_wt in (Decimal("1"), 10**400, Fraction(10**400, 1)):
+        for bad_wt in (float("nan"), float("inf")):
+            # Both edge orderings (exact first and non-finite first)
+            for edges in (
+                [(0, 1, {"weight": exact_wt}), (1, 2, {"weight": bad_wt})],
+                [(0, 1, {"weight": bad_wt}), (1, 2, {"weight": exact_wt})],
+            ):
+                G = nx.Graph(edges)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    assert math.isnan(modularity(G, C))
+                    assert math.isnan(overlapping_modularity(G, C))
+                    cpm_all = constant_potts_model(G, C_all)
+                    if math.isnan(bad_wt):
+                        assert math.isnan(cpm_all)
+                    else:
+                        assert cpm_all == float("inf")
+
+    # Fraction and Decimal edges with non-finite resolution in constant_potts_model
+    for wt in (Fraction(1, 2), Decimal("1"), 10**400):
+        G = nx.Graph([(0, 1, {"weight": wt}), (1, 2, {"weight": wt})])
+        for res in (float("nan"), Decimal("sNaN")):
+            assert math.isnan(constant_potts_model(G, C, resolution=res))
+        assert constant_potts_model(G, C, resolution=float("inf")) == float("-inf")

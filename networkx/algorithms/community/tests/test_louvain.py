@@ -350,3 +350,92 @@ def test_louvain_weight_none_ignores_none_attr():
         nx.MultiGraph(nx.barbell_graph(3, 0)), weight=None, seed=42
     )
     assert nx.community.louvain_communities(MG, weight=None, seed=42) == expected_m
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [
+        Decimal("1e400"),
+        Decimal("1e-400"),
+        pytest.param("frac_big", id="Fraction(10**400)"),
+        pytest.param("frac_tiny", id="Fraction(1,10**400)"),
+    ],
+)
+def test_louvain_extreme_decimal_and_fraction_weights(scale):
+    from fractions import Fraction
+
+    if scale == "frac_big":
+        scale = Fraction(10**400, 1)
+    elif scale == "frac_tiny":
+        scale = Fraction(1, 10**400)
+
+    expected = {frozenset({0, 1, 2}), frozenset({3, 4, 5})}
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ext = graph_cls()
+        for u, v in nx.barbell_graph(3, 0).edges():
+            w = 1 if {u, v} == {2, 3} else 10
+            G_ref.add_edge(u, v, weight=float(w))
+            G_ext.add_edge(u, v, weight=scale * w)
+            if graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+                G_ref.add_edge(v, u, weight=float(w))
+                G_ext.add_edge(v, u, weight=scale * w)
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph) and {u, v} != {2, 3}:
+                G_ref.add_edge(u, v, weight=float(w))
+                G_ext.add_edge(u, v, weight=scale * w)
+        G_ref.add_edge(0, 0, weight=1.0)
+        G_ext.add_edge(0, 0, weight=scale)
+
+        p_ref = {
+            frozenset(c)
+            for c in nx.community.louvain_communities(G_ref, resolution=0.5, seed=42)
+        }
+        p_ext = {
+            frozenset(c)
+            for c in nx.community.louvain_communities(G_ext, resolution=0.5, seed=42)
+        }
+        assert p_ext == p_ref
+        assert {
+            frozenset(c)
+            for c in nx.community.louvain_communities(G_ext, resolution=1, seed=42)
+        } == expected
+
+
+@pytest.mark.parametrize(
+    "bad_wt",
+    [
+        float("nan"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        float("inf"),
+        Decimal("Infinity"),
+        float("-inf"),
+        Decimal("-Infinity"),
+    ],
+)
+def test_louvain_nonfinite_float_and_decimal_consistent_contract(bad_wt):
+    import warnings
+
+    G = nx.Graph([(0, 1, {"weight": bad_wt}), (1, 2, {"weight": Decimal("1")})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        P = nx.community.louvain_communities(G, seed=42)
+    assert {frozenset(c) for c in P} == {frozenset({0}), frozenset({1}), frozenset({2})}
+
+
+def test_louvain_mixed_exact_and_nonfinite_float():
+    import warnings
+    from fractions import Fraction
+
+    expected = {frozenset({0}), frozenset({1}), frozenset({2})}
+    for exact_wt in (Decimal("1"), 10**400, Fraction(10**400, 1)):
+        for bad_wt in (float("nan"), float("inf")):
+            for edges in (
+                [(0, 1, {"weight": exact_wt}), (1, 2, {"weight": bad_wt})],
+                [(0, 1, {"weight": bad_wt}), (1, 2, {"weight": exact_wt})],
+            ):
+                G = nx.Graph(edges)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    P = nx.community.louvain_communities(G, seed=42)
+                assert {frozenset(c) for c in P} == expected

@@ -325,3 +325,206 @@ class TestAttributeMixingCorrelation(BaseTestAttributeMixing):
             G.nodes[i]["v"] = i
         assert math.isnan(nx.numeric_assortativity_coefficient(G, "v"))
         assert math.isnan(nx.numeric_assortativity_coefficient(G.reverse(), "v"))
+
+    def test_attribute_ac_empty_edgeless_and_single_attribute(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            # Empty graph (was returning 0.0)
+            assert math.isnan(
+                nx.attribute_assortativity_coefficient(nx.Graph(), "color")
+            )
+
+            # Edgeless graph with node attributes (was emitting RuntimeWarning)
+            G_edgeless = nx.Graph()
+            G_edgeless.add_nodes_from([0, 1], color="red")
+            G_edgeless.add_nodes_from([2, 3], color="blue")
+            assert math.isnan(
+                nx.attribute_assortativity_coefficient(G_edgeless, "color")
+            )
+
+            # Single-attribute graph with edges (s == 1.0 was emitting RuntimeWarning)
+            G_single = nx.path_graph(4)
+            nx.set_node_attributes(G_single, "red", "color")
+            assert math.isnan(nx.attribute_assortativity_coefficient(G_single, "color"))
+
+            # Direct attribute_ac boundary matrices
+            for M in (
+                np.empty((0, 0)),
+                np.zeros((2, 2)),
+                np.array([[1.0]]),
+                np.array([[0.0, 0.0], [0.0, 5.0]]),
+                np.array([[float("nan")]]),
+                np.array([[float("inf")]]),
+            ):
+                assert math.isnan(attribute_ac(M))
+
+    @pytest.mark.parametrize(
+        "scale",
+        [
+            10**400,
+            Decimal("1e400"),
+            Decimal("1e-400"),
+            Fraction(10**400, 1),
+            Fraction(1, 10**400),
+        ],
+    )
+    def test_degree_assortativity_extreme_exact_weights(self, scale):
+        base_edges = [(0, 1, 1), (1, 2, 2), (2, 3, 1), (0, 2, 3), (0, 0, 1)]
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            G_ref = graph_cls()
+            G_ext = graph_cls()
+            for u, v, w in base_edges:
+                G_ref.add_edge(u, v, weight=float(w))
+                G_ext.add_edge(u, v, weight=scale * w)
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                G_ref.add_edge(1, 2, weight=1.0)
+                G_ext.add_edge(1, 2, weight=scale)
+
+            exp_da = nx.degree_assortativity_coefficient(G_ref, weight="weight")
+            exp_dp = nx.degree_pearson_correlation_coefficient(G_ref, weight="weight")
+            assert nx.degree_assortativity_coefficient(
+                G_ext, weight="weight"
+            ) == pytest.approx(exp_da)
+            assert nx.degree_pearson_correlation_coefficient(
+                G_ext, weight="weight"
+            ) == pytest.approx(exp_dp)
+
+            # View parity
+            view_ext = nx.subgraph_view(G_ext)
+            assert nx.degree_assortativity_coefficient(
+                view_ext, weight="weight"
+            ) == pytest.approx(exp_da)
+
+        # Negative and zero exact weights
+        G_neg_ref = nx.Graph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (1, 2, {"weight": -1.0}),
+                (2, 3, {"weight": 0.0}),
+                (3, 4, {"weight": 3.0}),
+            ]
+        )
+        G_neg_ext = nx.Graph(
+            [
+                (0, 1, {"weight": scale * 2}),
+                (1, 2, {"weight": -scale}),
+                (2, 3, {"weight": scale * 0}),
+                (3, 4, {"weight": scale * 3}),
+            ]
+        )
+        assert nx.degree_assortativity_coefficient(
+            G_neg_ext, weight="weight"
+        ) == pytest.approx(
+            nx.degree_assortativity_coefficient(G_neg_ref, weight="weight")
+        )
+
+    @pytest.mark.parametrize(
+        "attrs",
+        [
+            {0: 10**400, 1: 10**400, 2: 2 * 10**400, 3: 2 * 10**400},
+            {0: 10**400, 1: 10**400, 2: 10**400 + 1, 3: 10**400 + 1},
+            {
+                0: Decimal("1e400"),
+                1: Decimal("1e400"),
+                2: Decimal("2e400"),
+                3: Decimal("2e400"),
+            },
+            {
+                0: Decimal("1e-400"),
+                1: Decimal("1e-400"),
+                2: Decimal("2e-400"),
+                3: Decimal("2e-400"),
+            },
+            {
+                0: Decimal("1e20"),
+                1: Decimal("1e20"),
+                2: Decimal("1e20") + 1,
+                3: Decimal("1e20") + 1,
+            },
+            {
+                0: Decimal("1e400"),
+                1: Decimal("1e400"),
+                2: Decimal("1e400") + Decimal("1e380"),
+                3: Decimal("1e400") + Decimal("1e380"),
+            },
+            {
+                0: Fraction(10**400, 1),
+                1: Fraction(10**400, 1),
+                2: Fraction(2 * 10**400, 1),
+                3: Fraction(2 * 10**400, 1),
+            },
+            {
+                0: Fraction(1, 10**400),
+                1: Fraction(1, 10**400),
+                2: Fraction(2, 10**400),
+                3: Fraction(2, 10**400),
+            },
+        ],
+    )
+    def test_numeric_assortativity_extreme_exact_attributes(self, attrs):
+        G = nx.Graph([(0, 1), (2, 3)])
+        nx.set_node_attributes(G, attrs, "v")
+        assert nx.numeric_assortativity_coefficient(G, "v") == pytest.approx(1.0)
+        assert nx.numeric_assortativity_coefficient(
+            nx.subgraph_view(G), "v"
+        ) == pytest.approx(1.0)
+
+    @pytest.mark.parametrize(
+        "bad_val",
+        [Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), float("inf")],
+    )
+    def test_numeric_assortativity_nonfinite_returns_nan_without_warnings(
+        self, bad_val
+    ):
+        import warnings
+
+        G = nx.Graph([(0, 1), (2, 3)])
+        nx.set_node_attributes(G, {0: bad_val, 1: 1, 2: 2, 3: 2}, "v")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert math.isnan(nx.numeric_assortativity_coefficient(G, "v"))
+
+    @pytest.mark.parametrize(
+        "bad_val",
+        [Decimal("NaN"), Decimal("sNaN"), np.float32("nan"), float("nan")],
+    )
+    def test_numeric_assortativity_star_nonfinite_no_quadratic_memory(self, bad_val):
+        import tracemalloc
+        import warnings
+
+        G = nx.star_graph(1500)
+        attrs = {i: i for i in G}
+        attrs[0] = bad_val
+        nx.set_node_attributes(G, attrs, "v")
+
+        tracemalloc.start()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                res = nx.numeric_assortativity_coefficient(G, "v")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert math.isnan(res)
+        # Must not allocate an O(m^2) dense matrix (~72+ MB for star_graph(1500))
+        assert peak < 5 * 1024 * 1024
+
+    def test_numeric_assortativity_many_distinct_nans_no_quadratic_memory(self):
+        import tracemalloc
+
+        G = nx.path_graph(1500)
+        nx.set_node_attributes(G, {i: float("nan") for i in G}, "v")
+
+        tracemalloc.start()
+        try:
+            res = nx.numeric_assortativity_coefficient(G, "v")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert math.isnan(res)
+        assert peak < 5 * 1024 * 1024

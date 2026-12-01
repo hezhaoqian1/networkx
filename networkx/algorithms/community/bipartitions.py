@@ -2,6 +2,9 @@
 
 import math
 import random
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 
@@ -13,12 +16,21 @@ __all__ = [
 
 
 def _to_finite_weight(w):
-    if type(w) is int:
+    t = type(w)
+    if t is int:
         return w
-    if type(w) is float:
+    if t is float:
         if not math.isfinite(w):
             raise nx.NetworkXError("Edge weights must be finite numbers.")
         return w
+    if isinstance(w, Decimal):
+        if not w.is_finite():
+            raise nx.NetworkXError("Edge weights must be finite numbers.")
+        return w
+    if isinstance(w, Fraction):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
     try:
         is_finite = math.isfinite(w)
     except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
@@ -26,6 +38,48 @@ def _to_finite_weight(w):
     if not is_finite:
         raise nx.NetworkXError("Edge weights must be finite numbers.")
     return float(w)
+
+
+def _to_decimal(x):
+    if isinstance(x, Decimal):
+        return x
+    if isinstance(x, float):
+        return Decimal.from_float(x)
+    if isinstance(x, Fraction):
+        return Decimal(x.numerator) / Decimal(x.denominator)
+    return Decimal(x)
+
+
+def _div_to_float(w, scale):
+    tw, ts = type(w), type(scale)
+    if tw is ts:
+        return float(w / scale)
+    if (tw is int or tw is Decimal) and (ts is int or ts is Decimal):
+        return float(w / scale)
+    if (tw is int or tw is Fraction) and (ts is int or ts is Fraction):
+        return float(w / scale)
+    if isinstance(w, Decimal) or isinstance(scale, Decimal):
+        return float(_to_decimal(w) / _to_decimal(scale))
+    fw = Fraction(w) if isinstance(w, float) else w
+    fs = Fraction(scale) if isinstance(scale, float) else scale
+    return float(fw / fs)
+
+
+def _sum_multigraph_weights(wts):
+    if len(wts) == 1:
+        return wts[0]
+    try:
+        total = sum(wts)
+    except (TypeError, OverflowError):
+        if any(isinstance(w, Decimal) for w in wts):
+            total = sum((_to_decimal(w) for w in wts), Decimal(0))
+        else:
+            total = sum(Fraction(w) for w in wts)
+    if isinstance(total, float) and not math.isfinite(total):
+        total = sum(Fraction(w) for w in wts)
+    elif isinstance(total, Decimal) and not total.is_finite():
+        raise nx.NetworkXError("Edge weights must sum to a finite number.")
+    return total
 
 
 def _kernighan_lin_sweep(edge_info, side):
@@ -188,10 +242,7 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
             ]
             if not wts:
                 return None
-            total = sum(wts)
-            if type(total) is not int and not math.isfinite(total):
-                raise nx.NetworkXError("Edge weights must sum to a finite number.")
-            return total
+            return _sum_multigraph_weights(wts)
 
         sum_weight = _multigraph_weight
     else:
@@ -215,6 +266,43 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
             if wt is not None:
                 info_u[v] = wt
         edge_info[u] = info_u
+
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    max_abs = 0
+    for info_u in edge_info.values():
+        for wt in info_u.values():
+            tw = type(wt)
+            if tw is float:
+                has_float = True
+            elif isinstance(wt, Decimal):
+                has_decimal = True
+            elif isinstance(wt, Fraction):
+                has_fraction = True
+            aw = abs(wt)
+            if aw > max_abs:
+                max_abs = aw
+
+    if has_decimal and (has_float or has_fraction):
+        if max_abs > 1e150 or 0 < max_abs < 1e-150:
+            for info_u in edge_info.values():
+                for v, wt in info_u.items():
+                    info_u[v] = _div_to_float(wt, max_abs)
+        else:
+            for info_u in edge_info.values():
+                for v, wt in info_u.items():
+                    info_u[v] = float(wt)
+    elif has_float and (max_abs > 1e150 or 0 < max_abs < 1e-150):
+        if type(max_abs) is float:
+            shift = -math.frexp(max_abs)[1]
+            for info_u in edge_info.values():
+                for v, wt in info_u.items():
+                    info_u[v] = math.ldexp(float(wt), shift)
+        else:
+            for info_u in edge_info.values():
+                for v, wt in info_u.items():
+                    info_u[v] = _div_to_float(wt, max_abs)
 
     for i in range(max_iter):
         costs = list(_kernighan_lin_sweep(edge_info, side))

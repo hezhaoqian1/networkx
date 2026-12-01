@@ -1,15 +1,17 @@
 """Node assortativity coefficients and correlation measures."""
 
 import math
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.assortativity.mixing import (
-    attribute_mixing_dict,
     attribute_mixing_matrix,
     degree_mixing_dict,
     mixing_dict,
 )
-from networkx.algorithms.assortativity.pairs import node_degree_xy
+from networkx.algorithms.assortativity.pairs import node_attribute_xy, node_degree_xy
 from networkx.utils import dict_to_numpy_array
 
 __all__ = [
@@ -18,6 +20,71 @@ __all__ = [
     "attribute_assortativity_coefficient",
     "numeric_assortativity_coefficient",
 ]
+
+
+_NAN = float("nan")
+
+
+def _to_exact_or_float(w):
+    """Preserve exact int/Decimal/Fraction; convert other scalars to float."""
+    t = type(w)
+    if t is int:
+        return w
+    if t is float:
+        return _NAN if math.isnan(w) else w
+    if isinstance(w, Decimal):
+        if not w.is_finite():
+            return _NAN if w.is_nan() else float(w)
+        return w
+    if isinstance(w, Fraction):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    fw = float(w)
+    return _NAN if math.isnan(fw) else fw
+
+
+def _safe_float(w):
+    if type(w) is float:
+        return w
+    try:
+        return float(w)
+    except OverflowError:
+        return math.inf if w > 0 else -math.inf
+
+
+def _div_to_float(w, scale):
+    """Return ``float(w / scale)`` across exact and float types without overflow."""
+    tw, ts = type(w), type(scale)
+    if tw is ts:
+        return float(w / scale)
+    if (tw is int or tw is Decimal) and (ts is int or ts is Decimal):
+        return float(w / scale)
+    if (tw is int or tw is Fraction) and (ts is int or ts is Fraction):
+        return float(w / scale)
+    if isinstance(w, Decimal) or isinstance(scale, Decimal):
+        dw = (
+            w
+            if isinstance(w, Decimal)
+            else (
+                Decimal.from_float(w)
+                if isinstance(w, float)
+                else Decimal(w.numerator) / Decimal(w.denominator)
+            )
+        )
+        ds = (
+            scale
+            if isinstance(scale, Decimal)
+            else (
+                Decimal.from_float(scale)
+                if isinstance(scale, float)
+                else Decimal(scale.numerator) / Decimal(scale.denominator)
+            )
+        )
+        return float(dw / ds)
+    fw = Fraction(w) if isinstance(w, float) else w
+    fs = Fraction(scale) if isinstance(scale, float) else scale
+    return float(fw / fs)
 
 
 def _weighted_degree_xy(G, x, y, weight, nodes):
@@ -40,23 +107,49 @@ def _weighted_degree_xy(G, x, y, weight, nodes):
     deg_maps = {}
     for kind in kinds:
         adj = adj_map[kind]
-        max_abs = 0.0
+        max_abs = 0
+        has_exact = False
+        has_nonfinite = False
         for u in node_set:
             if is_multigraph:
                 for dd in adj[u].values():
                     for ed in dd.values():
-                        aw = abs(float(ed.get(weight, 1)))
-                        if math.isnan(aw) or aw > max_abs:
-                            max_abs = aw
+                        w = _to_exact_or_float(ed.get(weight, 1))
+                        if type(w) is float:
+                            aw = abs(w)
+                            if not math.isfinite(aw):
+                                has_nonfinite = True
+                            elif not has_nonfinite and aw > max_abs:
+                                max_abs = aw
+                        else:
+                            has_exact = True
+                            aw = abs(w)
+                            if not has_nonfinite and aw > max_abs:
+                                max_abs = aw
             else:
                 for dd in adj[u].values():
-                    aw = abs(float(dd.get(weight, 1)))
-                    if math.isnan(aw) or aw > max_abs:
-                        max_abs = aw
+                    w = _to_exact_or_float(dd.get(weight, 1))
+                    if type(w) is float:
+                        aw = abs(w)
+                        if not math.isfinite(aw):
+                            has_nonfinite = True
+                        elif not has_nonfinite and aw > max_abs:
+                            max_abs = aw
+                    else:
+                        has_exact = True
+                        aw = abs(w)
+                        if not has_nonfinite and aw > max_abs:
+                            max_abs = aw
 
-        shift = (
-            -math.frexp(max_abs)[1] if (max_abs > 0.0 and math.isfinite(max_abs)) else 0
-        )
+        exact_scale = None
+        shift = 0
+        if not has_nonfinite and max_abs > 0:
+            if not has_exact:
+                shift = -math.frexp(max_abs)[1]
+            elif max_abs > 1e150 or max_abs < 1e-150:
+                exact_scale = max_abs
+            else:
+                shift = -math.frexp(float(max_abs))[1]
 
         dmap = {}
         for u in node_set:
@@ -65,14 +158,28 @@ def _weighted_degree_xy(G, x, y, weight, nodes):
                 for nbr, dd in adj[u].items():
                     factor = 2 if (not is_directed and nbr == u) else 1
                     for ed in dd.values():
-                        w = float(ed.get(weight, 1))
-                        total += (math.ldexp(w, shift) if shift else w) * factor
+                        w = _to_exact_or_float(ed.get(weight, 1))
+                        if has_nonfinite:
+                            sw = _safe_float(w)
+                        elif exact_scale is not None:
+                            sw = _div_to_float(w, exact_scale)
+                        else:
+                            fw = float(w)
+                            sw = math.ldexp(fw, shift) if shift else fw
+                        total += sw * factor
             else:
                 for nbr, dd in adj[u].items():
                     factor = 2 if (not is_directed and nbr == u) else 1
-                    w = float(dd.get(weight, 1))
-                    total += (math.ldexp(w, shift) if shift else w) * factor
-            dmap[u] = total
+                    w = _to_exact_or_float(dd.get(weight, 1))
+                    if has_nonfinite:
+                        sw = _safe_float(w)
+                    elif exact_scale is not None:
+                        sw = _div_to_float(w, exact_scale)
+                    else:
+                        fw = float(w)
+                        sw = math.ldexp(fw, shift) if shift else fw
+                    total += sw * factor
+            dmap[u] = _NAN if math.isnan(total) else total
         deg_maps[kind] = dmap
 
     xmap = deg_maps[x] if is_directed else deg_maps["deg"]
@@ -328,13 +435,22 @@ def numeric_assortativity_coefficient(G, attribute, nodes=None):
     .. [1] M. E. J. Newman, Mixing patterns in networks
            Physical Review E, 67 026126, 2003
     """
-    d = attribute_mixing_dict(G, attribute, nodes)
+    d = {}
+    for x, y in node_attribute_xy(G, attribute, nodes):
+        vx = _to_exact_or_float(x)
+        vy = _to_exact_or_float(y)
+        if (type(vx) is float and not math.isfinite(vx)) or (
+            type(vy) is float and not math.isfinite(vy)
+        ):
+            return float("nan")
+        if vx not in d:
+            d[vx] = {}
+        if vy not in d:
+            d[vy] = {}
+        d[vx][vy] = d[vx].get(vy, 0) + 1
     if not d:
         return float("nan")
-    vals = set(d)
-    for inner in d.values():
-        vals.update(inner)
-    mapping = {v: i for i, v in enumerate(vals)}
+    mapping = {v: i for i, v in enumerate(d)}
     M = dict_to_numpy_array(d, mapping=mapping)
     return _numeric_ac(M, mapping)
 
@@ -358,12 +474,85 @@ def attribute_ac(M):
     .. [1] M. E. J. Newman, Mixing patterns in networks,
        Physical Review E, 67 026126, 2003
     """
-    if M.sum() != 1.0:
-        M = M / M.sum()
-    s = (M @ M).sum()
-    t = M.trace()
-    r = (t - s) / (1 - s)
+    import numpy as np
+
+    M = np.asarray(M, dtype=np.float64)
+    if M.size == 0:
+        return float("nan")
+    total = float(M.sum())
+    if total == 0.0 or not math.isfinite(total):
+        return float("nan")
+    if total != 1.0:
+        M = M / total
+    s = float((M @ M).sum())
+    if not math.isfinite(s) or 1.0 - s == 0.0:
+        return float("nan")
+    t = float(M.trace())
+    r = (t - s) / (1.0 - s)
     return float(r)
+
+
+def _scale_numeric_axis(vals, np):
+    if len(vals) < 2:
+        return None
+    has_exact = False
+    max_abs = 0
+    for v in vals:
+        if type(v) is float:
+            aw = abs(v)
+            if not math.isfinite(aw):
+                return None
+            if aw > max_abs:
+                max_abs = aw
+        else:
+            has_exact = True
+            aw = abs(v)
+            if aw > max_abs:
+                max_abs = aw
+
+    v0 = vals[0]
+    if all(v == v0 for v in vals):
+        return None
+
+    if not has_exact:
+        arr = np.asarray(vals, dtype=np.float64)
+        if max_abs > 0.0:
+            arr = np.ldexp(arr, -math.frexp(max_abs)[1])
+        return arr
+
+    if all(type(v) is int or isinstance(v, Fraction) for v in vals):
+        shifted = [v - v0 for v in vals]
+        max_s = max(abs(s) for s in shifted)
+        if max_s == 0:
+            return None
+        if max_s > 1e150 or max_s < 1e-150:
+            return np.asarray(
+                [_div_to_float(s, max_s) for s in shifted], dtype=np.float64
+            )
+        arr = np.asarray([float(s) for s in shifted], dtype=np.float64)
+        return np.ldexp(arr, -math.frexp(float(max_s))[1])
+    elif all(type(v) is int or isinstance(v, Decimal) for v in vals):
+        try:
+            shifted_dec = [v - v0 for v in vals]
+            max_sd = max(abs(s) for s in shifted_dec)
+        except ArithmeticError:
+            pass
+        else:
+            if max_sd == 0:
+                return None
+            if max_sd > 1e150 or max_sd < 1e-150:
+                return np.asarray(
+                    [_div_to_float(s, max_sd) for s in shifted_dec], dtype=np.float64
+                )
+            arr = np.asarray([float(s) for s in shifted_dec], dtype=np.float64)
+            return np.ldexp(arr, -math.frexp(float(max_sd))[1])
+
+    if max_abs > 1e150 or max_abs < 1e-150:
+        return np.asarray([_div_to_float(v, max_abs) for v in vals], dtype=np.float64)
+    arr = np.asarray([float(v) for v in vals], dtype=np.float64)
+    if max_abs > 0:
+        arr = np.ldexp(arr, -math.frexp(float(max_abs))[1])
+    return arr
 
 
 def _numeric_ac(M, mapping):
@@ -380,10 +569,6 @@ def _numeric_ac(M, mapping):
     if total != 1.0:
         M = M / total
 
-    x = np.empty(M.shape[0], dtype=np.float64)
-    for val, idx in mapping.items():
-        x[idx] = float(val)
-
     p = M.sum(axis=1)
     q = M.sum(axis=0)
     row_mask = p > 0
@@ -391,26 +576,20 @@ def _numeric_ac(M, mapping):
     if not np.any(row_mask) or not np.any(col_mask):
         return float("nan")
 
-    x_row = x[row_mask]
-    p_row = p[row_mask]
-    x_col = x[col_mask]
-    q_col = q[col_mask]
-    M_sub = M[np.ix_(row_mask, col_mask)]
+    idx_to_val = [None] * M.shape[0]
+    for val, idx in mapping.items():
+        idx_to_val[idx] = _to_exact_or_float(val)
 
-    if (
-        x_row.size < 2
-        or x_col.size < 2
-        or np.all(x_row == x_row[0])
-        or np.all(x_col == x_col[0])
-    ):
+    row_vals = [idx_to_val[i] for i in np.flatnonzero(row_mask)]
+    col_vals = [idx_to_val[i] for i in np.flatnonzero(col_mask)]
+    x_row = _scale_numeric_axis(row_vals, np)
+    x_col = _scale_numeric_axis(col_vals, np)
+    if x_row is None or x_col is None:
         return float("nan")
 
-    max_x = float(np.max(np.abs(x_row)))
-    if max_x > 0.0 and math.isfinite(max_x):
-        x_row = np.ldexp(x_row, -math.frexp(max_x)[1])
-    max_y = float(np.max(np.abs(x_col)))
-    if max_y > 0.0 and math.isfinite(max_y):
-        x_col = np.ldexp(x_col, -math.frexp(max_y)[1])
+    p_row = p[row_mask]
+    q_col = q[col_mask]
+    M_sub = M[np.ix_(row_mask, col_mask)]
 
     dx = x_row - float(p_row @ x_row)
     dy = x_col - float(q_col @ x_col)

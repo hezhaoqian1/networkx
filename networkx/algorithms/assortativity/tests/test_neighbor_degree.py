@@ -234,3 +234,83 @@ class TestAverageNeighbor:
         )
         assert nd_dir[0] == 0.0
         assert math.isnan(nd_dir[1])
+
+    @pytest.mark.parametrize(
+        "scale",
+        [
+            10**400,
+            Decimal("1e400"),
+            Decimal("1e-400"),
+            Fraction(10**400, 1),
+            Fraction(1, 10**400),
+        ],
+    )
+    def test_extreme_exact_weights(self, scale):
+        # Undirected Graph with self-loop
+        G_ref = nx.Graph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 4.0}),
+                (2, 3, {"weight": 1.0}),
+                (0, 0, {"weight": 2.0}),
+            ]
+        )
+        G_ext = nx.Graph(
+            [
+                (0, 1, {"weight": scale}),
+                (1, 2, {"weight": scale * 4}),
+                (2, 3, {"weight": scale}),
+                (0, 0, {"weight": scale * 2}),
+            ]
+        )
+        expected = nx.average_neighbor_degree(G_ref, weight="weight")
+        got = nx.average_neighbor_degree(G_ext, weight="weight")
+        assert got == pytest.approx(expected)
+        assert nx.average_neighbor_degree(
+            nx.subgraph_view(G_ext), weight="weight"
+        ) == pytest.approx(expected)
+
+        # MultiGraph and MultiDiGraph across source/target modes
+        for graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            M_ref = graph_cls()
+            M_ext = graph_cls()
+            for u, v, w in [(0, 1, 10), (0, 1, 20), (0, 2, 1), (1, 2, 3), (0, 0, 2)]:
+                M_ref.add_edge(u, v, weight=float(w))
+                M_ext.add_edge(u, v, weight=scale * w)
+            if M_ref.is_directed():
+                for src in ("in", "out", "in+out"):
+                    for tgt in ("in", "out", "in+out"):
+                        assert nx.average_neighbor_degree(
+                            M_ext, source=src, target=tgt, weight="weight"
+                        ) == pytest.approx(
+                            nx.average_neighbor_degree(
+                                M_ref, source=src, target=tgt, weight="weight"
+                            )
+                        )
+            else:
+                assert nx.average_neighbor_degree(
+                    M_ext, weight="weight"
+                ) == pytest.approx(nx.average_neighbor_degree(M_ref, weight="weight"))
+
+        # Cancelling negative exact weights and zero weights
+        G_neg = nx.Graph(
+            [
+                (0, 1, {"weight": scale}),
+                (0, 2, {"weight": -scale}),
+                (1, 3, {"weight": scale * 0}),
+            ]
+        )
+        assert nx.average_neighbor_degree(G_neg, weight="weight") == {
+            0: 0.0,
+            1: 2.0,
+            2: 2.0,
+            3: 0.0,
+        }
+
+    @pytest.mark.parametrize("bad_dec", [Decimal("NaN"), Decimal("sNaN")])
+    def test_decimal_nan_weights_propagate(self, bad_dec):
+        G = nx.Graph([(0, 1, {"weight": bad_dec}), (1, 2, {"weight": Decimal("1")})])
+        nd = nx.average_neighbor_degree(G, weight="weight")
+        assert math.isnan(nd[0])
+        assert math.isnan(nd[1])
+        assert nd[2] == 2.0

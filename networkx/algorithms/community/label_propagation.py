@@ -85,9 +85,17 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
        https://doi.org/10.1038/s41598-023-29610-z
     """
 
+    needs_scaling = False
     if weight is not None:
+        max_abs = 0.0
+        min_pos_abs = math.inf
         for _, _, w in G.edges(data=weight, default=1):
-            _to_finite_float(w)
+            aw = abs(_to_finite_float(w))
+            if aw > max_abs:
+                max_abs = aw
+            if 0.0 < aw < min_pos_abs:
+                min_pos_abs = aw
+        needs_scaling = max_abs > 1e150 or (0.0 < min_pos_abs < 1e-150)
 
     # Queue of nodes to be processed.
     nodes_queue = deque(G)
@@ -107,7 +115,7 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
         # Isolated nodes retain their initial label.
         if G.degree(node) > 0:
             # Compute frequency of labels in node's neighborhood.
-            label_freqs = _fast_label_count(G, comms, node, weight)
+            label_freqs = _fast_label_count(G, comms, node, weight, needs_scaling)
             max_freq = max(label_freqs.values())
 
             # Always sample new label from most frequent labels.
@@ -127,7 +135,7 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
     yield from groups(comms).values()
 
 
-def _fast_label_count(G, comms, node, weight=None):
+def _fast_label_count(G, comms, node, weight=None, needs_scaling=False):
     """Computes the frequency of labels in the neighborhood of a node.
 
     Returns a dictionary keyed by label to the frequency of that label.
@@ -158,14 +166,36 @@ def _fast_label_count(G, comms, node, weight=None):
     else:
         # Weighted undirected simple/multigraph.
         label_freqs = defaultdict(float)
-        for _, nbr, w in G.edges(node, data=weight, default=1):
-            label_freqs[comms[nbr]] += _to_finite_float(w)
+        if needs_scaling:
+            incident = [
+                (nbr, _to_finite_float(w))
+                for _, nbr, w in G.edges(node, data=weight, default=1)
+            ]
+            if G.is_directed():
+                for nbr, _, w in G.in_edges(node, data=weight, default=1):
+                    if nbr != node:
+                        incident.append((nbr, _to_finite_float(w)))
+            local_max = max((abs(w) for _, w in incident), default=0.0)
+            local_shift = (
+                -math.frexp(local_max)[1]
+                if (local_max > 1e150 or 0.0 < local_max < 1e-150)
+                else 0
+            )
+            if local_shift:
+                for nbr, w in incident:
+                    label_freqs[comms[nbr]] += math.ldexp(w, local_shift)
+            else:
+                for nbr, w in incident:
+                    label_freqs[comms[nbr]] += w
+        else:
+            for _, nbr, w in G.edges(node, data=weight, default=1):
+                label_freqs[comms[nbr]] += _to_finite_float(w)
 
-        # Weighted directed simple/multigraph.
-        if G.is_directed():
-            for nbr, _, w in G.in_edges(node, data=weight, default=1):
-                if nbr != node:
-                    label_freqs[comms[nbr]] += _to_finite_float(w)
+            # Weighted directed simple/multigraph.
+            if G.is_directed():
+                for nbr, _, w in G.in_edges(node, data=weight, default=1):
+                    if nbr != node:
+                        label_freqs[comms[nbr]] += _to_finite_float(w)
 
     return label_freqs
 
@@ -222,9 +252,17 @@ def asyn_lpa_communities(G, weight=None, seed=None):
            networks." Physical Review E 76.3 (2007): 036106.
     """
 
+    needs_scaling = False
     if weight is not None:
+        max_abs = 0.0
+        min_pos_abs = math.inf
         for _, _, wt in G.edges(data=weight, default=1):
-            _to_finite_float(wt)
+            aw = abs(_to_finite_float(wt))
+            if aw > max_abs:
+                max_abs = aw
+            if 0.0 < aw < min_pos_abs:
+                min_pos_abs = aw
+        needs_scaling = max_abs > 1e150 or (0.0 < min_pos_abs < 1e-150)
 
     labels = {n: i for i, n in enumerate(G)}
     cont = True
@@ -255,8 +293,26 @@ def asyn_lpa_communities(G, weight=None, seed=None):
                 # updating a defaultdict is substantially faster
                 # for getting weighted label frequencies
                 label_freq = defaultdict(float)
-                for _, v, wt in G.edges(node, data=weight, default=1):
-                    label_freq[labels[v]] += _to_finite_float(wt)
+                if needs_scaling:
+                    incident = [
+                        (v, _to_finite_float(wt))
+                        for _, v, wt in G.edges(node, data=weight, default=1)
+                    ]
+                    local_max = max((abs(w) for _, w in incident), default=0.0)
+                    local_shift = (
+                        -math.frexp(local_max)[1]
+                        if (local_max > 1e150 or 0.0 < local_max < 1e-150)
+                        else 0
+                    )
+                    if local_shift:
+                        for v, w in incident:
+                            label_freq[labels[v]] += math.ldexp(w, local_shift)
+                    else:
+                        for v, w in incident:
+                            label_freq[labels[v]] += w
+                else:
+                    for _, v, wt in G.edges(node, data=weight, default=1):
+                        label_freq[labels[v]] += _to_finite_float(wt)
 
             # Get the labels that appear with maximum frequency.
             max_freq = max(label_freq.values())

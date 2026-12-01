@@ -4,6 +4,8 @@ communities).
 """
 
 from collections import defaultdict
+from decimal import Decimal
+from fractions import Fraction
 from itertools import combinations
 from math import isfinite, log2
 from numbers import Integral
@@ -30,25 +32,106 @@ class NotAPartition(nx.NetworkXError):
 
 
 def _to_native_weight(wt):
-    """Promote narrow external numeric scalars to native Python int/float."""
+    """Promote narrow external numeric scalars while preserving exact Decimal/Fraction."""
     t = type(wt)
     if t is int or t is float:
+        return wt
+    if isinstance(wt, Decimal):
+        if not wt.is_finite():
+            return float("nan") if wt.is_nan() else float(wt)
+        return wt
+    if isinstance(wt, Fraction):
         return wt
     if isinstance(wt, Integral):
         return int(wt)
     return float(wt)
 
 
+def _safe_float(w):
+    if type(w) is float:
+        return w
+    try:
+        return float(w)
+    except OverflowError:
+        return float("inf") if w > 0 else float("-inf")
+
+
+def _finite_sign_or_nonfinite(x):
+    """Preserve non-finite floats; map finite values to their exact sign in float."""
+    if type(x) is float and not isfinite(x):
+        return x
+    if x > 0:
+        return 1.0
+    if x < 0:
+        return -1.0
+    return 0.0
+
+
+def _to_decimal(x):
+    if isinstance(x, Decimal):
+        return x
+    if isinstance(x, float):
+        return Decimal.from_float(x)
+    if isinstance(x, Fraction):
+        return Decimal(x.numerator) / Decimal(x.denominator)
+    return Decimal(x)
+
+
+def _div_to_float(w, scale):
+    """Return ``float(w / scale)`` across exact and float types without overflow."""
+    if type(w) is float and not isfinite(w):
+        if scale > 0:
+            return w
+        if scale < 0:
+            return -w
+        return float("nan")
+    tw, ts = type(w), type(scale)
+    if tw is ts:
+        return _safe_float(w / scale)
+    if (tw is int or tw is Decimal) and (ts is int or ts is Decimal):
+        return _safe_float(w / scale)
+    if (tw is int or tw is Fraction) and (ts is int or ts is Fraction):
+        return _safe_float(w / scale)
+    if isinstance(w, Decimal) or isinstance(scale, Decimal):
+        return _safe_float(_to_decimal(w) / _to_decimal(scale))
+    fw = Fraction(w) if isinstance(w, float) else w
+    fs = Fraction(scale) if isinstance(scale, float) else scale
+    return _safe_float(fw / fs)
+
+
+def _scaled_float(wt, scale):
+    """Convert weight to float, dividing by exact ``scale`` first if provided."""
+    w = _to_native_weight(wt)
+    if scale is None:
+        return _safe_float(w)
+    return _div_to_float(w, scale)
+
+
+def _sum_exact_compatible(values):
+    vals = list(values)
+    if not vals:
+        return 0
+    if any(type(v) is float and not isfinite(v) for v in vals):
+        return sum(_finite_sign_or_nonfinite(v) for v in vals)
+    try:
+        return sum(vals)
+    except (TypeError, OverflowError):
+        if any(isinstance(v, Decimal) for v in vals):
+            return sum((_to_decimal(v) for v in vals), Decimal(0))
+        return sum(Fraction(v) for v in vals)
+
+
 def _weight_scale(G, weight):
     """Return max absolute edge weight when extreme scaling is needed, else None."""
     max_abs = 0
     for _, _, wt in G.edges(data=weight, default=1):
-        w = abs(_to_native_weight(wt))
-        if w > max_abs:
-            max_abs = w
-    if (max_abs > 1e100 or 0 < max_abs < 1e-100) and (
-        type(max_abs) is int or isfinite(max_abs)
-    ):
+        w = _to_native_weight(wt)
+        if type(w) is float and not isfinite(w):
+            return None
+        aw = abs(w)
+        if aw > max_abs:
+            max_abs = aw
+    if max_abs > 1e100 or 0 < max_abs < 1e-100:
         return max_abs
     return None
 
@@ -625,7 +708,7 @@ def modularity(G, communities, weight="weight", resolution=1):
         raise NotAPartition(G, communities)
 
     directed = G.is_directed()
-    resolution = _to_native_weight(resolution)
+    resolution = _safe_float(_to_native_weight(resolution))
     node_to_com = {u: i for i, comm in enumerate(communities) for u in comm}
     num_comms = len(communities)
     L_c = [0.0] * num_comms
@@ -649,9 +732,7 @@ def modularity(G, communities, weight="weight", resolution=1):
     else:
         scale = _weight_scale(G, weight)
         for u, v, wt in G.edges(data=weight, default=1):
-            w = _to_native_weight(wt)
-            if scale is not None:
-                w /= scale
+            w = _scaled_float(wt, scale)
             cu = node_to_com[u]
             cv = node_to_com[v]
             m += w
@@ -803,7 +884,7 @@ def overlapping_modularity(G, communities, *, weight="weight", resolution=1):
         for node in comm:
             membership[node] += 1
 
-    resolution = _to_native_weight(resolution)
+    resolution = _safe_float(_to_native_weight(resolution))
     degree = dict.fromkeys(G, 0.0)
     if weight is None:
         for u, v in G.edges():
@@ -813,9 +894,7 @@ def overlapping_modularity(G, communities, *, weight="weight", resolution=1):
     else:
         scale = _weight_scale(G, weight)
         for u, v, wt in G.edges(data=weight, default=1):
-            w = _to_native_weight(wt)
-            if scale is not None:
-                w /= scale
+            w = _scaled_float(wt, scale)
             degree[u] += w
             degree[v] += w
 
@@ -834,15 +913,9 @@ def overlapping_modularity(G, communities, *, weight="weight", resolution=1):
                 for u, v in G.edges(comm)
                 if v in comm
             )
-        elif scale is None:
-            L_c_tilde = sum(
-                _to_native_weight(wt) / (membership[u] * membership[v])
-                for u, v, wt in G.edges(comm, data=weight, default=1)
-                if v in comm
-            )
         else:
             L_c_tilde = sum(
-                (_to_native_weight(wt) / scale) / (membership[u] * membership[v])
+                _scaled_float(wt, scale) / (membership[u] * membership[v])
                 for u, v, wt in G.edges(comm, data=weight, default=1)
                 if v in comm
             )
@@ -1041,7 +1114,7 @@ def constant_potts_model(
         if weight is None:
             E_c = sum(1 for u, v in G.edges(comm) if v in comm)
         else:
-            E_c = sum(
+            E_c = _sum_exact_compatible(
                 _to_native_weight(wt)
                 for u, v, wt in G.edges(comm, data=weight, default=1)
                 if v in comm
@@ -1050,15 +1123,59 @@ def constant_potts_model(
         if node_weight is None:
             n_c = len(comm)
         else:
-            n_c = sum(
+            n_c = _sum_exact_compatible(
                 _to_native_weight(G.nodes[node].get(node_weight, 1)) for node in comm
             )
 
-        if is_directed:
-            return E_c - resolution * (n_c**2)
-        return E_c - resolution * (n_c**2) / 2
+        if (
+            (type(E_c) is float and not isfinite(E_c))
+            or (type(n_c) is float and not isfinite(n_c))
+            or (type(resolution) is float and not isfinite(resolution))
+        ):
+            e_flt = _finite_sign_or_nonfinite(E_c)
+            n_flt = _finite_sign_or_nonfinite(n_c)
+            r_flt = _finite_sign_or_nonfinite(resolution)
+            if is_directed:
+                return e_flt - r_flt * (n_flt * n_flt)
+            return e_flt - r_flt * (n_flt * n_flt) / 2
 
-    return sum(community_contribution(c) for c in communities)
+        if (
+            isinstance(E_c, Decimal)
+            or isinstance(n_c, Decimal)
+            or isinstance(resolution, Decimal)
+        ):
+            e_d = _to_decimal(E_c)
+            n_d = _to_decimal(n_c)
+            r_d = _to_decimal(resolution)
+            if is_directed:
+                return e_d - r_d * (n_d**2)
+            return e_d - r_d * (n_d**2) / Decimal(2)
+
+        if (
+            isinstance(E_c, Fraction)
+            or isinstance(n_c, Fraction)
+            or isinstance(resolution, Fraction)
+        ):
+            e_f = Fraction(E_c)
+            n_f = Fraction(n_c)
+            r_f = Fraction(resolution)
+            if is_directed:
+                return e_f - r_f * (n_f**2)
+            return e_f - r_f * (n_f**2) / 2
+
+        try:
+            if is_directed:
+                return E_c - resolution * (n_c**2)
+            return E_c - resolution * (n_c**2) / 2
+        except OverflowError:
+            e_ov = Fraction(E_c)
+            n_ov = Fraction(n_c)
+            r_ov = Fraction(resolution)
+            if is_directed:
+                return e_ov - r_ov * (n_ov**2)
+            return e_ov - r_ov * (n_ov**2) / 2
+
+    return _sum_exact_compatible(community_contribution(c) for c in communities)
 
 
 @require_partition

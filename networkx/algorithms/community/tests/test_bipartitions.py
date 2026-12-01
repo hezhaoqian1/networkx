@@ -476,3 +476,169 @@ def test_kernighan_lin_large_int_weights():
     split_m = kernighan_lin_bisection(M, partition=({0, 2}, {1, 3}))
     assert_partition_equal(split_g, [{0, 1}, {2, 3}])
     assert_partition_equal(split_m, split_g)
+
+
+@pytest.mark.parametrize(
+    ("heavy", "light"),
+    [
+        ("1e400", "1e399"),
+        ("1e-400", "1e-401"),
+    ],
+)
+def test_kernighan_lin_extreme_decimal_weights(heavy, light):
+    from decimal import Decimal
+
+    w_heavy, w_light = Decimal(heavy), Decimal(light)
+    edges = [
+        (0, 1, {"weight": w_heavy}),
+        (2, 3, {"weight": w_heavy}),
+        (0, 2, {"weight": w_light}),
+    ]
+    G = nx.Graph(edges)
+    M = nx.MultiGraph(
+        edges + [(0, 1, {"weight": w_heavy}), (2, 3, {"weight": w_heavy})]
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(G, partition=({0, 2}, {1, 3})), [{0, 1}, {2, 3}]
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(M, partition=({0, 2}, {1, 3})), [{0, 1}, {2, 3}]
+    )
+
+
+def test_kernighan_lin_extreme_fraction_and_mixed_weights():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    for w_heavy, w_light in [
+        (Fraction(10**400, 1), Fraction(10**399, 1)),
+        (Fraction(1, 10**400), Fraction(1, 10**401)),
+    ]:
+        edges = [
+            (0, 1, {"weight": w_heavy}),
+            (2, 3, {"weight": w_heavy}),
+            (0, 2, {"weight": w_light}),
+        ]
+        G = nx.Graph(edges)
+        M = nx.MultiGraph(
+            edges + [(0, 1, {"weight": w_heavy}), (2, 3, {"weight": w_heavy})]
+        )
+        assert_partition_equal(
+            kernighan_lin_bisection(G, partition=({0, 2}, {1, 3})), [{0, 1}, {2, 3}]
+        )
+        assert_partition_equal(
+            kernighan_lin_bisection(M, partition=({0, 2}, {1, 3})), [{0, 1}, {2, 3}]
+        )
+
+    # Mixed Decimal + float and Decimal + int (missing attr) must not crash
+    for w_light in (1.5, 1):
+        G_mix = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("10.5")}),
+                (2, 3, {"weight": Decimal("10.5")}),
+                (0, 2, {"weight": w_light}),
+            ]
+        )
+        assert_partition_equal(
+            kernighan_lin_bisection(G_mix, partition=({0, 2}, {1, 3})),
+            [{0, 1}, {2, 3}],
+        )
+
+    G_mix_big = nx.Graph(
+        [
+            (0, 1, {"weight": Decimal("1e400")}),
+            (2, 3, {"weight": Decimal("1e400")}),
+            (0, 2, {"weight": 1.0}),
+        ]
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(G_mix_big, partition=({0, 2}, {1, 3})),
+        [{0, 1}, {2, 3}],
+    )
+
+    M_mix = nx.MultiGraph(
+        [
+            (0, 1, {"weight": Decimal("10.5")}),
+            (0, 1, {"weight": 1.5}),
+            (2, 3, {"weight": Decimal("10.5")}),
+            (2, 3, {"weight": 1.5}),
+            (0, 2, {"weight": 1.0}),
+        ]
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(M_mix, partition=({0, 2}, {1, 3})),
+        [{0, 1}, {2, 3}],
+    )
+
+
+@pytest.mark.parametrize("scale", [1e308, 5e-324])
+def test_kernighan_lin_extreme_float_weights_parity(scale):
+    G_ref = nx.barbell_graph(4, 0)
+    G_ext = nx.barbell_graph(4, 0)
+    for u, v in G_ref.edges():
+        G_ref[u][v]["weight"] = 1.0
+        G_ext[u][v]["weight"] = scale
+
+    for seed in range(5):
+        split_ref = kernighan_lin_bisection(G_ref, seed=seed)
+        split_ext = kernighan_lin_bisection(G_ext, seed=seed)
+        assert_partition_equal(split_ext, split_ref)
+
+    # MultiGraph with parallel 1e308 edges summing above float max
+    M = nx.MultiGraph(
+        [
+            (0, 1, {"weight": scale}),
+            (0, 1, {"weight": scale}),
+            (2, 3, {"weight": scale}),
+            (2, 3, {"weight": scale}),
+            (0, 2, {"weight": scale}),
+        ]
+    )
+    assert_partition_equal(
+        kernighan_lin_bisection(M, partition=({0, 2}, {1, 3})),
+        [{0, 1}, {2, 3}],
+    )
+
+
+def test_kernighan_lin_all_zero_mixed_decimal_weights():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    # Mixed Decimal("0") with float 0.0 and Fraction(0, 1) must not raise TypeError
+    for other_zero in (0.0, Fraction(0, 1)):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("0")}),
+                (0, 2, {"weight": other_zero}),
+                (1, 3, {"weight": Decimal("0")}),
+                (2, 3, {"weight": other_zero}),
+            ]
+        )
+        split = kernighan_lin_bisection(G, partition=({0, 2}, {1, 3}))
+        assert nx.community.is_partition(G, split)
+
+    # Cancelling MultiGraph 1e308 / -1e308 (both direct 0.0 and overflow-fallback Fraction(0))
+    # combined with Decimal("0")
+    M1 = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (0, 1, {"weight": -1e308}),
+            (0, 2, {"weight": Decimal("0")}),
+            (2, 3, {"weight": Decimal("0")}),
+        ]
+    )
+    split_m1 = kernighan_lin_bisection(M1, partition=({0, 2}, {1, 3}))
+    assert nx.community.is_partition(M1, split_m1)
+
+    M2 = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 1e308}),
+            (0, 1, {"weight": 1e308}),
+            (0, 1, {"weight": -1e308}),
+            (0, 1, {"weight": -1e308}),
+            (0, 2, {"weight": Decimal("0")}),
+            (2, 3, {"weight": Decimal("0")}),
+        ]
+    )
+    split_m2 = kernighan_lin_bisection(M2, partition=({0, 2}, {1, 3}))
+    assert nx.community.is_partition(M2, split_m2)

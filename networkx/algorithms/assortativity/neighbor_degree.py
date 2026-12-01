@@ -1,8 +1,70 @@
 import math
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 
 __all__ = ["average_neighbor_degree"]
+
+
+def _to_exact_or_float(w):
+    """Preserve exact int/Decimal/Fraction; convert other scalars to float."""
+    t = type(w)
+    if t is int or t is float:
+        return w
+    if isinstance(w, Decimal):
+        if not w.is_finite():
+            return float("nan") if w.is_nan() else float(w)
+        return w
+    if isinstance(w, Fraction):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    return float(w)
+
+
+def _safe_float(w):
+    if type(w) is float:
+        return w
+    try:
+        return float(w)
+    except OverflowError:
+        return math.inf if w > 0 else -math.inf
+
+
+def _div_to_float(w, scale):
+    """Return ``float(w / scale)`` across exact and float types without overflow."""
+    tw, ts = type(w), type(scale)
+    if tw is ts:
+        return float(w / scale)
+    if (tw is int or tw is Decimal) and (ts is int or ts is Decimal):
+        return float(w / scale)
+    if (tw is int or tw is Fraction) and (ts is int or ts is Fraction):
+        return float(w / scale)
+    if isinstance(w, Decimal) or isinstance(scale, Decimal):
+        dw = (
+            w
+            if isinstance(w, Decimal)
+            else (
+                Decimal.from_float(w)
+                if isinstance(w, float)
+                else Decimal(w.numerator) / Decimal(w.denominator)
+            )
+        )
+        ds = (
+            scale
+            if isinstance(scale, Decimal)
+            else (
+                Decimal.from_float(scale)
+                if isinstance(scale, float)
+                else Decimal(scale.numerator) / Decimal(scale.denominator)
+            )
+        )
+        return float(dw / ds)
+    fw = Fraction(w) if isinstance(w, float) else w
+    fs = Fraction(scale) if isinstance(scale, float) else scale
+    return float(fw / fs)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -152,53 +214,97 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
             avg[n] = 0.0 if deg == 0 else num / deg
         else:
             terms = []
-            max_abs = 0.0
+            max_abs = 0
+            has_exact = False
+            has_nonfinite = False
             if G_S is not None:
                 for nbr, dd in G_S[n].items():
                     factor = 2 if (not is_directed and nbr == n) else 1
                     k_nbr = t_deg[nbr]
                     if is_multigraph:
                         for ed in dd.values():
-                            w = float(ed.get(weight, 1))
-                            aw = abs(w)
-                            if math.isnan(aw) or aw > max_abs:
-                                max_abs = aw
+                            w = _to_exact_or_float(ed.get(weight, 1))
+                            if type(w) is float:
+                                aw = abs(w)
+                                if not math.isfinite(aw):
+                                    has_nonfinite = True
+                                elif not has_nonfinite and aw > max_abs:
+                                    max_abs = aw
+                            else:
+                                has_exact = True
+                                aw = abs(w)
+                                if not has_nonfinite and aw > max_abs:
+                                    max_abs = aw
                             terms.append((w, factor, k_nbr))
                     else:
-                        w = float(dd.get(weight, 1))
-                        aw = abs(w)
-                        if math.isnan(aw) or aw > max_abs:
-                            max_abs = aw
+                        w = _to_exact_or_float(dd.get(weight, 1))
+                        if type(w) is float:
+                            aw = abs(w)
+                            if not math.isfinite(aw):
+                                has_nonfinite = True
+                            elif not has_nonfinite and aw > max_abs:
+                                max_abs = aw
+                        else:
+                            has_exact = True
+                            aw = abs(w)
+                            if not has_nonfinite and aw > max_abs:
+                                max_abs = aw
                         terms.append((w, factor, k_nbr))
             if G_P is not None:
                 for nbr, dd in G_P[n].items():
                     k_nbr = t_deg[nbr]
                     if is_multigraph:
                         for ed in dd.values():
-                            w = float(ed.get(weight, 1))
-                            aw = abs(w)
-                            if math.isnan(aw) or aw > max_abs:
-                                max_abs = aw
+                            w = _to_exact_or_float(ed.get(weight, 1))
+                            if type(w) is float:
+                                aw = abs(w)
+                                if not math.isfinite(aw):
+                                    has_nonfinite = True
+                                elif not has_nonfinite and aw > max_abs:
+                                    max_abs = aw
+                            else:
+                                has_exact = True
+                                aw = abs(w)
+                                if not has_nonfinite and aw > max_abs:
+                                    max_abs = aw
                             terms.append((w, 1, k_nbr))
                     else:
-                        w = float(dd.get(weight, 1))
-                        aw = abs(w)
-                        if math.isnan(aw) or aw > max_abs:
-                            max_abs = aw
+                        w = _to_exact_or_float(dd.get(weight, 1))
+                        if type(w) is float:
+                            aw = abs(w)
+                            if not math.isfinite(aw):
+                                has_nonfinite = True
+                            elif not has_nonfinite and aw > max_abs:
+                                max_abs = aw
+                        else:
+                            has_exact = True
+                            aw = abs(w)
+                            if not has_nonfinite and aw > max_abs:
+                                max_abs = aw
                         terms.append((w, 1, k_nbr))
 
-            if not terms or max_abs == 0.0:
+            if not terms or (not has_nonfinite and max_abs == 0):
                 avg[n] = 0.0
                 continue
-            shift = (
-                -math.frexp(max_abs)[1]
-                if (math.isfinite(max_abs) and (max_abs > 1e150 or max_abs < 1e-150))
-                else 0
-            )
+            exact_scale = None
+            shift = 0
+            if not has_nonfinite:
+                if not has_exact:
+                    if max_abs > 1e150 or max_abs < 1e-150:
+                        shift = -math.frexp(max_abs)[1]
+                elif max_abs > 1e150 or max_abs < 1e-150:
+                    exact_scale = max_abs
             num_f = 0.0
             deg_f = 0.0
             for w, factor, k_nbr in terms:
-                sw = (math.ldexp(w, shift) if shift else w) * factor
+                if has_nonfinite:
+                    sw = _safe_float(w) * factor
+                elif exact_scale is not None:
+                    sw = _div_to_float(w, exact_scale) * factor
+                elif shift:
+                    sw = math.ldexp(w, shift) * factor
+                else:
+                    sw = float(w) * factor
                 deg_f += sw
                 num_f += sw * k_nbr
             avg[n] = 0.0 if deg_f == 0.0 else num_f / deg_f

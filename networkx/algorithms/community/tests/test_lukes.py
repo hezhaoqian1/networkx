@@ -320,3 +320,129 @@ def test_all_zero_weight_tree(monkeypatch):
                     UG, max_size, node_weight="nw", edge_weight="w"
                 )
             } == expected
+
+
+def test_directed_views_and_freeze():
+    DG = nx.DiGraph()
+    DG.add_edge(1, 2, **{EWL: 3})
+    DG.add_edge(1, 4, **{EWL: 2})
+    DG.add_edge(2, 3, **{EWL: 4})
+    DG.add_edge(2, 5, **{EWL: 6})
+    nx.set_node_attributes(DG, 1, NWL)
+
+    expected = {frozenset([1, 4]), frozenset([2, 3, 5])}
+
+    DG_extra = DG.copy()
+    DG_extra.add_edge(5, 99, **{EWL: 1})
+    DG_extra.nodes[99][NWL] = 1
+
+    views = [
+        nx.subgraph_view(DG),
+        nx.subgraph_view(DG_extra, filter_node=lambda n: n != 99),
+        nx.restricted_view(DG, [], []),
+        nx.restricted_view(DG_extra, [99], []),
+        nx.freeze(DG.copy()),
+        nx.reverse_view(DG.reverse()),
+    ]
+    for view in views:
+        part_explicit = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                view, 3, node_weight=NWL, edge_weight=EWL
+            )
+        }
+        assert part_explicit == expected
+
+        part_default = {frozenset(c) for c in nx.community.lukes_partitioning(view, 3)}
+        assert nx.community.is_partition(view, part_default)
+        assert all(len(c) <= 3 for c in part_default)
+
+
+def test_decimal_and_fraction_edge_weights_with_missing_default():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    for w1, w3 in [
+        (Decimal("10.5"), Decimal("0.5")),
+        (Fraction(21, 2), Fraction(1, 2)),
+    ]:
+        DG = nx.DiGraph()
+        DG.add_edge(0, 1, w=w1)
+        DG.add_edge(1, 2)  # missing 'w' defaults to 1
+        DG.add_edge(2, 3, w=w3)
+        expected = {frozenset({0, 1, 2}), frozenset({3})}
+
+        part_dir = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(DG, 3, edge_weight="w")
+        }
+        assert part_dir == expected
+
+        UG = DG.to_undirected()
+        part_undir = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(UG, 3, edge_weight="w")
+        }
+        assert part_undir == expected
+
+
+def test_numpy_integer_node_weights():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    for dtype in (np.int8, np.uint8, np.int64):
+        DG = nx.DiGraph([(0, 1, {"w": 10}), (1, 2, {"w": 100})])
+        nx.set_node_attributes(DG, {0: dtype(1), 1: dtype(1), 2: dtype(1)}, NWL)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            part = {
+                frozenset(c)
+                for c in nx.community.lukes_partitioning(
+                    DG, 2, node_weight=NWL, edge_weight="w"
+                )
+            }
+        assert part == {frozenset({0}), frozenset({1, 2})}
+
+    # Narrow uint8(200) + uint8(200) must NOT wrap to 144 <= max_size=250
+    DG_u8 = nx.DiGraph([(0, 1, {"w": 50}), (1, 2, {"w": 10})])
+    nx.set_node_attributes(
+        DG_u8, {0: np.uint8(200), 1: np.uint8(200), 2: np.uint8(40)}, NWL
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        part_u8 = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                DG_u8, 250, node_weight=NWL, edge_weight="w"
+            )
+        }
+    assert part_u8 == {frozenset({0}), frozenset({1, 2})}
+
+    # Narrow int8(100) + int8(100) must NOT wrap to -56 <= max_size=120
+    DG_i8 = nx.DiGraph([(0, 1, {"w": 50}), (1, 2, {"w": 10})])
+    nx.set_node_attributes(
+        DG_i8, {0: np.int8(100), 1: np.int8(100), 2: np.int8(10)}, NWL
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        part_i8 = {
+            frozenset(c)
+            for c in nx.community.lukes_partitioning(
+                DG_i8, 120, node_weight=NWL, edge_weight="w"
+            )
+        }
+    assert part_i8 == {frozenset({0}), frozenset({1, 2})}
+
+    # np.bool_ and np.float64 are still rejected with TypeError
+    for bad_w in (np.bool_(True), np.float64(1.0)):
+        G_bad = nx.path_graph(2)
+        nx.set_node_attributes(G_bad, {0: bad_w, 1: 1}, NWL)
+        with pytest.raises(TypeError):
+            nx.community.lukes_partitioning(G_bad, 5, node_weight=NWL)
+
+    # Negative np.int8 is rejected with ValueError
+    G_neg = nx.path_graph(2)
+    nx.set_node_attributes(G_neg, {0: np.int8(-1), 1: np.int8(1)}, NWL)
+    with pytest.raises(ValueError, match="non-negative"):
+        nx.community.lukes_partitioning(G_neg, 5, node_weight=NWL)

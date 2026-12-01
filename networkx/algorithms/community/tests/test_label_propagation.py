@@ -491,3 +491,140 @@ def test_lpa_narrow_numpy_weights():
             ]
             assert got_asyn == exp_asyn
             assert got_fast == exp_fast
+
+
+@pytest.mark.parametrize("scale", [1e308, 5e-324])
+def test_lpa_extreme_float_weight_scaling_parity(scale):
+    # Node 3 connects with 4 edges to clique {0,1,2} and 2 edges to clique {4,5,6}.
+    # At 1e308, 2 * 1e308 and 4 * 1e308 both overflow to +inf without scaling.
+    for graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ext = graph_cls()
+        for clique in ((0, 1, 2), (4, 5, 6)):
+            for u in clique:
+                for v in clique:
+                    if u != v and (G_ref.is_directed() or u < v):
+                        for _ in range(6):
+                            G_ref.add_edge(u, v, weight=1.0)
+                            G_ext.add_edge(u, v, weight=scale)
+        for _ in range(4):
+            G_ref.add_edge(3, 2, weight=1.0)
+            G_ext.add_edge(3, 2, weight=scale)
+        for _ in range(2):
+            G_ref.add_edge(3, 4, weight=1.0)
+            G_ext.add_edge(3, 4, weight=scale)
+
+        for seed in range(10):
+            got_asyn = [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G_ext, weight="weight", seed=seed
+                )
+            ]
+            exp_asyn = [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G_ref, weight="weight", seed=seed
+                )
+            ]
+            assert got_asyn == exp_asyn
+
+            got_fast = [
+                frozenset(c)
+                for c in nx.community.fast_label_propagation_communities(
+                    G_ext, weight="weight", seed=seed
+                )
+            ]
+            exp_fast = [
+                frozenset(c)
+                for c in nx.community.fast_label_propagation_communities(
+                    G_ref, weight="weight", seed=seed
+                )
+            ]
+            assert got_fast == exp_fast
+
+    # Simple Graph and DiGraph: 4 neighbors vs 2 neighbors at 1e308
+    for graph_cls in (nx.Graph, nx.DiGraph):
+        G_ref = graph_cls()
+        G_ext = graph_cls()
+        c1 = [0, 1, 2, 3, 4]
+        c2 = [6, 7, 8, 9, 10]
+        for clique in (c1, c2):
+            for u in clique:
+                for v in clique:
+                    if u != v and (G_ref.is_directed() or u < v):
+                        G_ref.add_edge(u, v, weight=1.0)
+                        G_ext.add_edge(u, v, weight=scale)
+        for dst in (0, 1, 2, 3):
+            G_ref.add_edge(5, dst, weight=1.0)
+            G_ext.add_edge(5, dst, weight=scale)
+        for dst in (6, 7):
+            G_ref.add_edge(5, dst, weight=1.0)
+            G_ext.add_edge(5, dst, weight=scale)
+
+        for seed in range(10):
+            assert [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G_ext, weight="weight", seed=seed
+                )
+            ] == [
+                frozenset(c)
+                for c in nx.community.asyn_lpa_communities(
+                    G_ref, weight="weight", seed=seed
+                )
+            ]
+            assert [
+                frozenset(c)
+                for c in nx.community.fast_label_propagation_communities(
+                    G_ext, weight="weight", seed=seed
+                )
+            ] == [
+                frozenset(c)
+                for c in nx.community.fast_label_propagation_communities(
+                    G_ref, weight="weight", seed=seed
+                )
+            ]
+
+
+@pytest.mark.parametrize(
+    ("heavy_scale", "small_scale"),
+    [
+        (1e250, 1e-100),
+        (1e308, 1e-20),
+        (1.0, 5e-324),
+    ],
+)
+def test_lpa_multiscale_components_preserve_local_weights(heavy_scale, small_scale):
+    # Component 1: heavy triangle {10, 11, 12} at heavy_scale.
+    # Component 2: cliques {0, 1, 2, 3} and {5, 6, 7, 8} joined via bridge node 4,
+    # with edge (3, 4) weight 1*small_scale and edge (4, 5) weight 2*small_scale.
+    # Global exponent shifting would underflow small_scale weights to 0.0 and
+    # destroy the 2:1 preference placing node 4 in {4, 5, 6, 7, 8}.
+    G = nx.Graph()
+    for u, v in combinations((10, 11, 12), 2):
+        G.add_edge(u, v, weight=heavy_scale)
+    for clique in ((0, 1, 2, 3), (5, 6, 7, 8)):
+        for u, v in combinations(clique, 2):
+            G.add_edge(u, v, weight=10 * small_scale)
+    G.add_edge(3, 4, weight=small_scale)
+    G.add_edge(4, 5, weight=2 * small_scale)
+
+    expected = {
+        frozenset({10, 11, 12}),
+        frozenset({0, 1, 2, 3}),
+        frozenset({4, 5, 6, 7, 8}),
+    }
+    for seed in range(20):
+        got_fast = {
+            frozenset(c)
+            for c in nx.community.fast_label_propagation_communities(
+                G, weight="weight", seed=seed
+            )
+        }
+        got_asyn = {
+            frozenset(c)
+            for c in nx.community.asyn_lpa_communities(G, weight="weight", seed=seed)
+        }
+        assert got_fast == expected
+        assert got_asyn == expected

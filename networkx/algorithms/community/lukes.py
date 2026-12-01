@@ -1,7 +1,9 @@
 """Lukes Algorithm for exact optimal weighted tree partitioning."""
 
-from copy import deepcopy
+from decimal import Decimal
+from fractions import Fraction
 from functools import lru_cache
+from numbers import Integral, Real
 from random import choice
 
 import networkx as nx
@@ -10,12 +12,25 @@ from networkx.utils import not_implemented_for
 __all__ = ["lukes_partitioning"]
 
 D_EDGE_W = "weight"
-D_EDGE_VALUE = 1.0
+D_EDGE_VALUE = 1
 D_NODE_W = "weight"
 D_NODE_VALUE = 1
 PKEY = "partitions"
 BEST_KEY = None
 CLUSTER_EVAL_CACHE_SIZE = 2048
+
+
+def _promote_edge_weight(w):
+    t = type(w)
+    if t is int or t is float:
+        return w
+    if isinstance(w, (Decimal, Fraction)):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    if isinstance(w, Real):
+        return float(w)
+    return w
 
 
 @nx._dispatchable(node_attrs="node_weight", edge_attrs="edge_weight")
@@ -73,34 +88,29 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
                 "lukes_partitioning works only on arborescences for directed graphs"
             )
         root = next(n for n, d in G.in_degree() if d == 0)
-        t_G = deepcopy(G)
+        t_G = nx.DiGraph()
+        t_G.add_nodes_from(G)
+        t_G.add_edges_from(G.edges())
     else:
         root = choice(list(G.nodes))
         # this has the desirable side effect of not inheriting attributes
         t_G = nx.dfs_tree(G, root)
 
-    # Since we do not want to screw up the original graph,
-    # if we have a blank attribute, we make a deepcopy
-    if edge_weight is None or node_weight is None:
-        safe_G = deepcopy(G)
-        if edge_weight is None:
-            nx.set_edge_attributes(safe_G, D_EDGE_VALUE, D_EDGE_W)
-            edge_weight = D_EDGE_W
-        if node_weight is None:
-            nx.set_node_attributes(safe_G, D_NODE_VALUE, D_NODE_W)
-            node_weight = D_NODE_W
-    else:
-        safe_G = G
-
     # Second sanity check
     # The values of node_weight MUST BE non-negative int and <= max_size.
-    for n in safe_G:
-        w = safe_G.nodes[n].get(node_weight, D_NODE_VALUE)
-        if not isinstance(w, int) or isinstance(w, bool):
+    node_weights = {}
+    for n in G:
+        w = (
+            D_NODE_VALUE
+            if node_weight is None
+            else G.nodes[n].get(node_weight, D_NODE_VALUE)
+        )
+        if not isinstance(w, Integral) or isinstance(w, bool):
             raise TypeError(
                 "lukes_partitioning needs integer "
                 f"values for node_weight ({node_weight})"
             )
+        w = int(w)
         if w < 0:
             raise ValueError(
                 f"lukes_partitioning needs non-negative node_weight values (got {w})"
@@ -109,13 +119,14 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
             raise ValueError(
                 f"node {n!r} has weight {w} exceeding max_size ({max_size})"
             )
+        node_weights[n] = w
 
     if len(t_G) == 1:
         return [{root}]
 
     # SUBROUTINES -----------------------
     # these functions are defined here for two reasons:
-    # - brevity: we can leverage global "safe_G"
+    # - brevity: we can leverage outer scope variables
     # - caching: signatures are hashable
 
     @not_implemented_for("undirected")
@@ -134,8 +145,13 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
 
     @lru_cache(CLUSTER_EVAL_CACHE_SIZE)
     def _value_of_cluster(cluster):
-        valid_edges = [e for e in safe_G.edges if e[0] in cluster and e[1] in cluster]
-        return sum(safe_G.edges[e].get(edge_weight, D_EDGE_VALUE) for e in valid_edges)
+        valid_edges = [e for e in G.edges if e[0] in cluster and e[1] in cluster]
+        if edge_weight is None:
+            return len(valid_edges) * D_EDGE_VALUE
+        return sum(
+            _promote_edge_weight(G.edges[e].get(edge_weight, D_EDGE_VALUE))
+            for e in valid_edges
+        )
 
     def _value_of_partition(partition):
         return sum(_value_of_cluster(frozenset(c)) for c in partition)
@@ -158,13 +174,13 @@ def lukes_partitioning(G, max_size, node_weight=None, edge_weight=None):
     leaves = set(_leaves(t_G))
     for lv in leaves:
         t_G.nodes[lv][PKEY] = {}
-        slot = safe_G.nodes[lv].get(node_weight, D_NODE_VALUE)
+        slot = node_weights[lv]
         t_G.nodes[lv][PKEY][slot] = [{lv}]
         t_G.nodes[lv][PKEY][BEST_KEY] = [{lv}]
 
     for inner in [x for x in t_G.nodes if x not in leaves]:
         t_G.nodes[inner][PKEY] = {}
-        slot = safe_G.nodes[inner].get(node_weight, D_NODE_VALUE)
+        slot = node_weights[inner]
         t_G.nodes[inner][PKEY][slot] = [{inner}]
     nx._clear_cache(t_G)
 
