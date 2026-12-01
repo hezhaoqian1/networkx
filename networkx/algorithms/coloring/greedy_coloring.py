@@ -233,7 +233,8 @@ def strategy_saturation_largest_first(G, colors):
     for node, color in colors.items():
         processed[node] = color
         for neighbor in nx.all_neighbors(G, node):
-            distinct_colors[neighbor].add(color)
+            if neighbor != node:
+                distinct_colors[neighbor].add(color)
 
     # Check that the color assignments in colors are valid
     # i.e. no neighboring nodes have the same color
@@ -262,7 +263,7 @@ def strategy_saturation_largest_first(G, colors):
             if node not in processed:
                 processed[node] = color
                 for neighbor in nx.all_neighbors(G, node):
-                    if neighbor not in colors:
+                    if neighbor != node and neighbor not in colors:
                         distinct_colors[neighbor].add(color)
 
         # Yield the uncolored node with the highest saturation, breaking ties by

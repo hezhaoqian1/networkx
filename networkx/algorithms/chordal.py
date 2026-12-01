@@ -163,12 +163,14 @@ def find_induced_nodes(G, s, t, treewidth_bound=sys.maxsize):
                 H.add_edge(s, n)
         triplet = _find_chordality_breaker(H, s, treewidth_bound)
     if induced_nodes:
-        # Add t and the second node in the induced path from s to t.
+        induced_nodes.add(s)
         induced_nodes.add(t)
-        for u in G[s]:
-            if len(induced_nodes & set(G[u])) == 2:
+        g_s = set(G[s]) - {s}
+        g_t = set(G[t]) - {t}
+        target_set = induced_nodes - g_s - {s}
+        for u in g_s - g_t:
+            if (set(G[u]) - {u}) & target_set:
                 induced_nodes.add(u)
-                break
     return induced_nodes
 
 
@@ -339,7 +341,7 @@ def _find_chordality_breaker(G, s=None, treewidth_bound=sys.maxsize):
         v = max(unnumbered, key=lambda n: len(G._adj[n].keys() & numbered))
         unnumbered.remove(v)
         numbered.add(v)
-        clique_wanna_be = set(G[v]) & numbered
+        clique_wanna_be = (set(G[v]) - {v}) & numbered
         sg = G.subgraph(clique_wanna_be)
         if _is_complete_graph(sg):
             # The graph seems to be chordal by now. We update the treewidth

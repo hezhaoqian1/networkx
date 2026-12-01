@@ -555,6 +555,113 @@ class TestColoring:
         # Only node 2 is currently colored (with 1); highest-degree neighbor of 2 is 0.
         assert third == 0
 
+    def test_equitable_color_recursive_excluded_colors(self):
+        # 36-node max_deg=5, num_colors=6 graph that triggers depth-2 recursion
+        # in procedure_P with non-empty excluded_colors.
+        G = nx.Graph()
+        G.add_nodes_from(range(36))
+        G.add_edges_from(_RECURSIVE_EXCLUDED_36_EDGES)
+        assert max_degree(G) == 5
+
+        coloring = nx.coloring.equitable_color(G, num_colors=6)
+        assert len(coloring) == 36
+        assert is_equitable(G, coloring, num_colors=6)
+
+        # Also verify on a self-loop-free subgraph_view and disconnected graph.
+        G_with_loop = G.copy()
+        G_with_loop.add_edge(36, 36)
+        view = nx.subgraph_view(G_with_loop, filter_node=lambda n: n != 36)
+        col_view = nx.coloring.equitable_color(view, num_colors=6)
+        assert len(col_view) == 36
+        assert is_equitable(view, col_view, num_colors=6)
+
+        G_disc = nx.disjoint_union(G, nx.path_graph(5))
+        col_disc = nx.coloring.equitable_color(G_disc, num_colors=6)
+        assert is_equitable(G_disc, col_disc, num_colors=6)
+
+    def test_procedure_P_excluded_colors_and_immutability(self):
+        # Case II must not mutate caller's excluded_colors set in-place.
+        num_colors, s = 10, 4
+        G = nx.Graph()
+        G.add_edges_from(_HARDEST_PROB_EDGES)
+        F = {node: node // s for node in range(num_colors * s)}
+        F[s - 1] = num_colors - 1
+        params = make_params_from_graph(G=G, F=F)
+        caller_excluded = set()
+        nx.algorithms.coloring.equitable_coloring.procedure_P(
+            V_minus=0,
+            V_plus=num_colors - 1,
+            excluded_colors=caller_excluded,
+            **params,
+        )
+        assert caller_excluded == set()
+        check_state(**params)
+
+        # With an extra isolated excluded color class 10, procedure_P must
+        # exclude color 10 from b, solo-neighbor selection, and W_plus.
+        G_ext = G.copy()
+        G_ext.add_nodes_from(range(40, 44))
+        F_ext = {node: node // s for node in range(num_colors * s)}
+        F_ext[s - 1] = num_colors - 1
+        for u in range(40, 44):
+            F_ext[u] = 10
+        params_ext = make_params_from_graph(G=G_ext, F=F_ext)
+        excluded_ext = {10}
+        nx.algorithms.coloring.equitable_coloring.procedure_P(
+            V_minus=0,
+            V_plus=num_colors - 1,
+            excluded_colors=excluded_ext,
+            **params_ext,
+        )
+        assert excluded_ext == {10}
+        assert set(params_ext["C"][10]) == {40, 41, 42, 43}
+        check_state(**params_ext)
+
+    @pytest.mark.parametrize(
+        "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+    )
+    def test_strategy_saturation_largest_first_partial_coloring_selfloops(
+        self, graph_cls
+    ):
+        G = graph_cls([(0, 0), (0, 1), (1, 2), (2, 2), (2, 3)])
+        if G.is_multigraph():
+            G.add_edge(0, 0)
+
+        # Valid partial coloring with len(colors) >= 2 on a graph with self-loops
+        # must not be rejected.
+        colors = {0: 0, 1: 1}
+        order = []
+        for u in nx.coloring.strategy_saturation_largest_first(G, colors):
+            order.append(u)
+            nbr_colors = {
+                colors[v] for v in nx.all_neighbors(G, u) if v != u and v in colors
+            }
+            colors[u] = next(c for c in itertools.count() if c not in nbr_colors)
+        assert order == [2, 3]
+        assert all(colors[u] != colors[v] for u, v in G.edges() if u != v)
+
+        # Already-fully-colored graph with self-loops yields nothing without error.
+        G2 = graph_cls([(0, 0), (0, 1)])
+        assert (
+            list(nx.coloring.strategy_saturation_largest_first(G2, {0: 0, 1: 1})) == []
+        )
+
+        # Fallback rebuild when colors shrinks between yields must ignore self-loops.
+        colors_mut = {0: 0, 1: 1}
+        gen = nx.coloring.strategy_saturation_largest_first(G, colors_mut)
+        first = next(gen)
+        assert first == 2
+        colors_mut[2] = 0
+        del colors_mut[0]
+        nxt = next(gen)
+        assert nxt in {0, 3}
+
+        # Actual conflict between distinct adjacent nodes must still raise.
+        with pytest.raises(
+            nx.NetworkXError, match="Neighboring nodes must have different colors"
+        ):
+            next(nx.coloring.strategy_saturation_largest_first(G, {0: 0, 1: 0}))
+
 
 #  ############################  Utility functions ############################
 def verify_coloring(graph, coloring):
@@ -1066,4 +1173,78 @@ _HARDEST_PROB_EDGES = [
     (39, 15),
     (39, 22),
     (39, 23),
+]
+
+_RECURSIVE_EXCLUDED_36_EDGES = [
+    (0, 2),
+    (0, 8),
+    (0, 14),
+    (0, 20),
+    (0, 31),
+    (1, 5),
+    (1, 6),
+    (1, 10),
+    (1, 29),
+    (2, 17),
+    (2, 29),
+    (3, 6),
+    (3, 16),
+    (3, 29),
+    (3, 35),
+    (4, 13),
+    (4, 18),
+    (4, 21),
+    (4, 23),
+    (4, 26),
+    (5, 7),
+    (5, 9),
+    (5, 16),
+    (5, 31),
+    (6, 7),
+    (6, 13),
+    (6, 19),
+    (7, 28),
+    (8, 23),
+    (9, 12),
+    (10, 12),
+    (10, 14),
+    (10, 27),
+    (10, 35),
+    (11, 14),
+    (11, 19),
+    (11, 20),
+    (11, 21),
+    (11, 25),
+    (12, 26),
+    (12, 29),
+    (12, 33),
+    (13, 16),
+    (13, 23),
+    (14, 22),
+    (14, 34),
+    (15, 23),
+    (15, 30),
+    (16, 30),
+    (16, 32),
+    (17, 26),
+    (17, 28),
+    (17, 32),
+    (17, 33),
+    (18, 22),
+    (18, 25),
+    (18, 32),
+    (18, 34),
+    (21, 30),
+    (21, 34),
+    (22, 25),
+    (22, 27),
+    (22, 35),
+    (23, 34),
+    (25, 34),
+    (26, 28),
+    (27, 28),
+    (27, 30),
+    (27, 35),
+    (28, 30),
+    (29, 35),
 ]

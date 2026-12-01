@@ -182,7 +182,7 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
         reachable.extend(next_layer)
 
     # Variables for the algorithm
-    b = len(C) - len(A_cal)
+    b = len(C) - len(excluded_colors) - len(A_cal)
 
     if V_plus in A_cal:
         # Easy case: V+ is in A_cal
@@ -206,6 +206,8 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
                 for U in C:
                     if N[(v, U)] == 0 and U in A_cal and U != W_1:
                         X = U
+                        if U not in A_cal_0:
+                            break
 
                 # v does not witness an edge in H[A_cal]
                 if X is None:
@@ -213,7 +215,7 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
 
                 for U in C:
                     # Note: Departing from the paper here.
-                    if N[(v, U)] >= 1 and U not in A_cal:
+                    if N[(v, U)] >= 1 and U not in A_cal and U not in excluded_colors:
                         X_prime = U
                         w = v
 
@@ -362,14 +364,21 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
 
                                 # change color of w to some color in B_cal
                                 W_plus = next(
-                                    k for k in C if N[(w, k)] == 0 and k not in A_cal
+                                    (k for k in B_cal_prime if N[(w, k)] == 0),
+                                    None,
                                 )
+                                if W_plus is None:
+                                    W_plus = next(
+                                        k
+                                        for k in C
+                                        if N[(w, k)] == 0
+                                        and k not in A_cal
+                                        and k not in excluded_colors
+                                    )
                                 change_color(w, W, W_plus, N=N, H=H, F=F, C=C, L=L)
 
                                 # recurse with G[B \cup W*]
-                                excluded_colors.update(
-                                    [k for k in C if k != W and k not in B_cal_prime]
-                                )
+                                next_excluded = excluded_colors | (A_cal - {W})
                                 procedure_P(
                                     V_minus=W,
                                     V_plus=W_plus,
@@ -378,7 +387,7 @@ def procedure_P(V_minus, V_plus, N, H, F, C, L, excluded_colors=None):
                                     C=C,
                                     F=F,
                                     L=L,
-                                    excluded_colors=excluded_colors,
+                                    excluded_colors=next_excluded,
                                 )
 
                                 made_equitable = True

@@ -143,6 +143,100 @@ class TestMCS:
         assert Induced_nodes == {1, 2, 4, 6}
         pytest.raises(nx.NetworkXError, nx.find_induced_nodes, self.non_chordal_G, 1, 5)
 
+    def test_find_induced_nodes_treewidth_bound_ignores_selfloops(self):
+        # Self-loops must not inflate current_treewidth in _find_chordality_breaker.
+        G = nx.path_graph(5)
+        G.add_edge(2, 2)
+        assert (
+            nx.algorithms.chordal._find_chordality_breaker(G, treewidth_bound=1) == ()
+        )
+        assert nx.find_induced_nodes(G, 0, 1, treewidth_bound=1) == set()
+        assert nx.find_induced_nodes(G, 0, 4, treewidth_bound=2) == {0, 1, 2, 3, 4}
+        with pytest.raises(nx.NetworkXTreewidthBoundExceeded):
+            nx.find_induced_nodes(G, 0, 4, treewidth_bound=1)
+
+        # Self-loops on every node must give the same tight treewidth behavior.
+        G_all = nx.path_graph(5)
+        G_all.add_edges_from((u, u) for u in G_all)
+        assert nx.find_induced_nodes(G_all, 0, 4, treewidth_bound=2) == {0, 1, 2, 3, 4}
+
+    def test_find_induced_nodes_symmetry_connectivity_and_edge_cases(self):
+        # 1. Previously omitted source node s when s did not appear in a breaker triplet.
+        G_omit_s = nx.Graph()
+        G_omit_s.add_nodes_from([3, 5, 0, 1, 4, 2])
+        G_omit_s.add_edges_from(
+            [
+                (0, 1),
+                (3, 0),
+                (3, 1),
+                (3, 2),
+                (3, 5),
+                (4, 2),
+                (5, 1),
+                (5, 2),
+                (5, 4),
+            ]
+        )
+        assert nx.is_chordal(G_omit_s)
+        assert nx.find_induced_nodes(G_omit_s, 0, 2) == {0, 1, 5, 2}
+        assert nx.find_induced_nodes(G_omit_s, 2, 0) == {0, 1, 5, 2}
+
+        # 2. Previously returned a disconnected set when the unique neighbor u of s
+        #    had len(induced_nodes & set(G[u])) > 2, and broke s <-> t symmetry.
+        G_disc = nx.Graph([(0, 1), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4)])
+        assert nx.is_chordal(G_disc)
+        assert nx.find_induced_nodes(G_disc, 0, 4) == {0, 1, 2, 3, 4}
+        assert nx.find_induced_nodes(G_disc, 4, 0) == {0, 1, 2, 3, 4}
+
+        # 3. Parallel chordless paths requiring multiple second-path nodes from g_s - g_t,
+        #    plus a universal apex (common neighbor of s and t) that must be excluded.
+        G_par = nx.Graph(
+            [
+                (0, 1),
+                (0, 2),
+                (1, 2),
+                (1, 3),
+                (1, 4),
+                (2, 3),
+                (2, 4),
+                (3, 4),
+                (3, 5),
+                (4, 5),
+            ]
+        )
+        assert nx.is_chordal(G_par)
+        assert nx.find_induced_nodes(G_par, 0, 5) == {0, 1, 2, 3, 4, 5}
+        assert nx.find_induced_nodes(G_par, 5, 0) == {0, 1, 2, 3, 4, 5}
+
+        G_fan = G_par.copy()
+        for u in range(6):
+            G_fan.add_edge(99, u)
+        assert nx.is_chordal(G_fan)
+        assert nx.find_induced_nodes(G_fan, 0, 5) == {0, 1, 2, 3, 4, 5}
+        assert nx.find_induced_nodes(G_fan, 5, 0) == {0, 1, 2, 3, 4, 5}
+
+        # 4. Pendant triangle neighbor on (s, u) must NOT be added spuriously.
+        G_tri = nx.Graph()
+        G_tri.add_edges_from([(0, 9), (1, 9), (0, 1), (1, 2), (2, 3), (3, 4)])
+        assert nx.is_chordal(G_tri)
+        assert nx.find_induced_nodes(G_tri, 0, 4) == {0, 1, 2, 3, 4}
+        assert nx.find_induced_nodes(G_tri, 4, 0) == {0, 1, 2, 3, 4}
+
+        # 5. Edge cases: s == t, adjacent (s, t), disconnected s/t, self-loops, subgraph_view.
+        assert nx.find_induced_nodes(G_disc, 0, 0) == set()
+        assert nx.find_induced_nodes(G_disc, 0, 1) == set()
+        assert nx.find_induced_nodes(self.chordal_G, 1, 7) == set()
+        assert nx.find_induced_nodes(self.chordal_G, 1, 9) == set()
+
+        G_loops = G_disc.copy()
+        G_loops.add_edges_from([(0, 0), (1, 1), (4, 4)])
+        assert nx.find_induced_nodes(G_loops, 0, 4) == {0, 1, 2, 3, 4}
+        assert nx.find_induced_nodes(G_loops, 4, 0) == {0, 1, 2, 3, 4}
+
+        view = nx.subgraph_view(G_fan, filter_node=lambda n: n != 99)
+        assert nx.find_induced_nodes(view, 0, 5) == {0, 1, 2, 3, 4, 5}
+        assert nx.find_induced_nodes(view, 5, 0) == {0, 1, 2, 3, 4, 5}
+
     def test_graph_treewidth(self):
         with pytest.raises(nx.NetworkXError, match="Input graph is not chordal"):
             nx.chordal_graph_treewidth(self.non_chordal_G)
