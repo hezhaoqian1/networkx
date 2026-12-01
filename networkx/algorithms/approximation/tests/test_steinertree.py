@@ -453,3 +453,84 @@ def test_steiner_tree_multigraph_nan_parallel_edge(method, nan_val):
     MG_rev.add_edge(1, 2, key=0, weight=2)
     SM_rev = steiner_tree(MG_rev, [0, 2], method=method)
     assert edges_equal(SM_rev.edges(keys=True), [(0, 1, 0), (1, 2, 0)])
+
+
+def test_steiner_tree_mehlhorn_preserves_isolated_terminal_components():
+    # Component {0, 1} with 2 terminals + isolated terminal 2 with attrs
+    G = nx.Graph(tag="multi")
+    G.add_node(0, color="blue")
+    G.add_node(1, color="green")
+    G.add_node(2, color="red")
+    G.add_edge(0, 1, weight=3, label="e01")
+    S = steiner_tree(G, [0, 1, 2], method="mehlhorn")
+    assert set(S.nodes) == {0, 1, 2}
+    assert edges_equal(S.edges(data=True), [(0, 1, {"weight": 3, "label": "e01"})])
+    assert S.graph["tag"] == "multi"
+    assert S.nodes[2]["color"] == "red"
+    assert S.nodes[0]["color"] == "blue"
+
+    # Component {2, 3} with only 1 terminal (2) alongside component {0, 1}
+    G2 = nx.Graph(tag="single_in_comp")
+    G2.add_edge(0, 1, weight=2)
+    G2.add_edge(2, 3, weight=5)
+    G2.nodes[2]["role"] = "solo"
+    S2 = steiner_tree(G2, [0, 1, 2], method="mehlhorn")
+    assert set(S2.nodes) == {0, 1, 2}
+    assert edges_equal(S2.edges(), [(0, 1)])
+    assert S2.nodes[2]["role"] == "solo"
+    assert S2.graph["tag"] == "single_in_comp"
+
+    # Two isolated single-node terminal components (0 edges total)
+    G_iso = nx.Graph(name="isolated")
+    G_iso.add_node(0, k="a")
+    G_iso.add_node(1, k="b")
+    S_iso = steiner_tree(G_iso, [0, 1], method="mehlhorn")
+    assert set(S_iso.nodes) == {0, 1}
+    assert len(S_iso.edges) == 0
+    assert S_iso.nodes[0]["k"] == "a" and S_iso.nodes[1]["k"] == "b"
+    assert S_iso.graph["name"] == "isolated"
+
+    # MultiGraph with isolated terminal + subgraph view
+    MG = nx.MultiGraph(tag="mg")
+    MG.add_edge(0, 1, key="slow", weight=10)
+    MG.add_edge(0, 1, key="fast", weight=1)
+    MG.add_node(2, flag=True)
+    for graph in (MG, nx.subgraph_view(MG)):
+        SM = steiner_tree(graph, [0, 1, 2], method="mehlhorn")
+        assert isinstance(SM, nx.MultiGraph)
+        assert set(SM.nodes) == {0, 1, 2}
+        assert edges_equal(SM.edges(keys=True), [(0, 1, "fast")])
+        assert SM.nodes[2]["flag"] is True
+        assert SM.graph["tag"] == "mg"
+
+
+@pytest.mark.parametrize(
+    "hidden_w", [None, float("nan"), Decimal("NaN"), Decimal("sNaN")]
+)
+def test_steiner_tree_mehlhorn_hidden_edge_isolated_nonterminal(hidden_w):
+    # Connected component with terminals 0, 2 and non-terminals 3, 4 isolated
+    # only by a hidden (weight=None / NaN) edge (1, 3), with normal edge (3, 4).
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=1)
+    G.add_edge(1, 2, weight=1)
+    G.add_edge(1, 3, weight=hidden_w)
+    G.add_edge(3, 4, weight=1)
+    S = steiner_tree(G, [0, 2], method="mehlhorn")
+    assert edges_equal(S.edges(), [(0, 1), (1, 2)])
+
+    # Same on a MultiGraph where all parallel edges to 3 are hidden/NaN
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key=0, weight=1)
+    MG.add_edge(1, 2, key=0, weight=1)
+    MG.add_edge(1, 3, key=0, weight=hidden_w)
+    MG.add_edge(3, 4, key=0, weight=1)
+    SM = steiner_tree(MG, [0, 2], method="mehlhorn")
+    assert edges_equal(SM.edges(keys=True), [(0, 1, 0), (1, 2, 0)])
+
+
+def test_steiner_tree_mehlhorn_component_without_terminal_still_raises_keyerror():
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=1)
+    G.add_edge(2, 3, weight=1)
+    with pytest.raises(KeyError):
+        steiner_tree(G, [0, 1], method="mehlhorn")

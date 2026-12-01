@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -121,3 +123,69 @@ class TestMinWeightDominatingSet:
         dom = min_edge_dominating_set(G_path_loop)
         covered = {u for e in dom for u in e}
         assert all(u in covered or v in covered for u, v in G_path_loop.edges())
+
+    def test_large_int_weights_no_overflow(self):
+        big = 10**400
+        G = nx.star_graph(4)
+        G.nodes[0]["w"] = big
+        for i in range(1, 5):
+            G.nodes[i]["w"] = big
+        dom = min_weighted_dominating_set(G, weight="w")
+        assert nx.is_dominating_set(G, dom)
+        assert dom == {0}
+
+        # Distinguish 10**400 vs 10**400 + 1 accurately via exact Fraction
+        G2 = nx.Graph([(0, 1)])
+        G2.nodes[0]["w"] = big + 1
+        G2.nodes[1]["w"] = big
+        dom2 = min_weighted_dominating_set(G2, weight="w")
+        assert dom2 == {1}
+
+    @pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_nan_weights_ranked_worse_than_finite_and_inf(self, nan_val):
+        # NaN-weight node ordered FIRST must not beat finite hub
+        G = nx.Graph()
+        G.add_node(0, w=nan_val)
+        G.add_node(1, w=1)
+        G.add_node(2, w=10)
+        G.add_edges_from([(0, 1), (1, 2)])
+        dom = min_weighted_dominating_set(G, weight="w")
+        assert nx.is_dominating_set(G, dom)
+        assert dom == {1}
+
+        # Isolated NaN node alongside finite component must still be selected
+        # without adding redundant already-covered nodes
+        G_iso = nx.Graph([(0, 1)])
+        G_iso.add_node(0, w=1)
+        G_iso.add_node(1, w=1)
+        G_iso.add_node(2, w=nan_val)
+        dom_iso = min_weighted_dominating_set(G_iso, weight="w")
+        assert nx.is_dominating_set(G_iso, dom_iso)
+        assert dom_iso == {0, 2}
+
+        # +inf uncovered node beats NaN uncovered node ordered first
+        G_inf = nx.Graph([(0, 1)])
+        G_inf.add_node(0, w=nan_val)
+        G_inf.add_node(1, w=float("inf"))
+        dom_inf = min_weighted_dominating_set(G_inf, weight="w")
+        assert dom_inf == {1}
+
+    def test_mixed_int_float_tie_breaking(self):
+        # Mixed default int(1) vs float(1.0) must preserve first-node tie-breaking
+        # identically to float division (no Fraction vs float 1/3 or 1/5 bias).
+        G3 = nx.complete_graph(3)
+        G3.nodes[1]["w"] = 1.0
+        G3.nodes[2]["w"] = 100.0
+        assert min_weighted_dominating_set(G3, weight="w") == {0}
+
+        G5 = nx.complete_graph(5)
+        G5.nodes[0]["w"] = 1.0
+        for i in range(2, 5):
+            G5.nodes[i]["w"] = 100.0
+        assert min_weighted_dominating_set(G5, weight="w") == {0}
+
+        # Exact precision still kicks in at >= 2**53 (both int and Integral)
+        G_thresh = nx.Graph([(0, 1)])
+        G_thresh.nodes[0]["w"] = (1 << 53) + 1
+        G_thresh.nodes[1]["w"] = 1 << 53
+        assert min_weighted_dominating_set(G_thresh, weight="w") == {1}

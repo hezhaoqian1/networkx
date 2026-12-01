@@ -8,9 +8,17 @@ is incident to at least one node in the subset.
 
 """
 
+from decimal import Decimal
+
 import networkx as nx
 
 __all__ = ["min_weighted_vertex_cover"]
+
+
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
 
 
 def _unwrap_scalar(w):
@@ -86,10 +94,21 @@ def min_weighted_vertex_cover(G, weight=None):
     for u, v in G.edges():
         if u in cover or v in cover:
             continue
-        if cost[u] <= cost[v]:
+        cu, cv = cost[u], cost[v]
+        u_nan, v_nan = _is_nan(cu), _is_nan(cv)
+        if u_nan and v_nan:
             cover.add(u)
-            cost[v] -= cost[u]
+        elif u_nan:
+            cover.add(v)
+        elif v_nan:
+            cover.add(u)
+        elif cu == cv:
+            cover.add(u)
+            cost[v] = 0
+        elif cu < cv:
+            cover.add(u)
+            cost[v] -= cu
         else:
             cover.add(v)
-            cost[u] -= cost[v]
+            cost[u] -= cv
     return cover

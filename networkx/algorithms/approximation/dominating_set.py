@@ -11,12 +11,22 @@ incident to an endpoint of at least one edge in *F*.
 
 """
 
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
+
 import networkx as nx
 
 from ...utils import not_implemented_for
 from ..matching import maximal_matching
 
 __all__ = ["min_weighted_dominating_set", "min_edge_dominating_set"]
+
+
+def _is_nan(x):
+    if isinstance(x, Decimal):
+        return x.is_nan()
+    return bool(x != x)
 
 
 # TODO Why doesn't this algorithm work for directed graphs?
@@ -95,8 +105,21 @@ def min_weighted_dominating_set(G, weight=None):
         # without being in dom_set themselves.  See #8523.
         uncovered = len(neighborhood & uncovered_nodes)
         if uncovered == 0:
+            return (2, 0)
+        if weight is None:
+            return (0, -uncovered)
+        node_weight = G.nodes[v].get(weight, 1)
+        if _is_nan(node_weight):
             return (1, 0)
-        node_weight = 1 if weight is None else G.nodes[v].get(weight, 1)
+        if type(node_weight) is int:
+            if abs(node_weight) >= (1 << 53):
+                return (0, Fraction(node_weight, uncovered))
+            return (0, node_weight / uncovered)
+        if isinstance(node_weight, Integral):
+            w_int = int(node_weight)
+            if abs(w_int) >= (1 << 53):
+                return (0, Fraction(w_int, uncovered))
+            return (0, w_int / uncovered)
         return (0, node_weight / uncovered)
 
     # A set of all nodes not yet covered by the dominating set.

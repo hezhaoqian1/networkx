@@ -97,7 +97,20 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
 
     d_1 = {}
     s = {}
+    uncovered_nodes = None
     for v in G.nodes():
+        if v not in paths:
+            if uncovered_nodes is None:
+                terminal_set = set(terminal_nodes)
+                uncovered_nodes = {
+                    n
+                    for comp in nx.connected_components(G)
+                    if comp.isdisjoint(terminal_set)
+                    for n in comp
+                }
+            if v in uncovered_nodes:
+                raise KeyError(v)
+            continue
         s[v] = paths[v][0]
         d_1[(v, s[v])] = distances[v]
 
@@ -105,6 +118,8 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
     G_1_prime = nx.Graph()
     # iterate over all edges to complete d1
     for u, v, data in G.edges(data=True):
+        if u not in s or v not in s:
+            continue
         w = 1 if weight is None else data.get(weight, 1)
         if w is None or _is_nan(w):
             continue
@@ -341,4 +356,17 @@ def steiner_tree(G, terminal_nodes, weight="weight", method=None):
             for u, v in edges
         )
     T = G.edge_subgraph(edges)
+    missing_terminals = [n for n in terminal_nodes if n not in T]
+    if missing_terminals:
+        T_full = G.__class__()
+        T_full.graph.update(G.graph)
+        T_full.add_nodes_from((n, G.nodes[n].copy()) for n in T)
+        T_full.add_nodes_from((n, G.nodes[n].copy()) for n in missing_terminals)
+        if G.is_multigraph():
+            T_full.add_edges_from(
+                (u, v, k, d.copy()) for u, v, k, d in T.edges(keys=True, data=True)
+            )
+        else:
+            T_full.add_edges_from((u, v, d.copy()) for u, v, d in T.edges(data=True))
+        return T_full
     return T

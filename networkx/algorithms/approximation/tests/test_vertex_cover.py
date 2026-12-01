@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -85,3 +87,53 @@ class TestMWVC:
         cover = min_weighted_vertex_cover(G, weight="w")
         assert cover == {0, 2}
         assert is_cover(G, cover)
+
+    @pytest.mark.parametrize(
+        ("inf_val", "fin_hi", "fin_lo"),
+        [
+            (float("inf"), 100.0, 1.0),
+            (float("-inf"), 100.0, 1.0),
+            (Decimal("Infinity"), Decimal("100"), Decimal("1")),
+            (Decimal("-Infinity"), Decimal("100"), Decimal("1")),
+        ],
+    )
+    def test_infinite_and_decimal_infinite_weights(self, inf_val, fin_hi, fin_lo):
+        # Equal infinite weights on (0, 1) must set residual cost[1] = 0
+        # without producing inf - inf = NaN or Decimal InvalidOperation,
+        # preserving tie-breaking (picks 0) and not corrupting finite nodes.
+        G = nx.Graph()
+        G.add_node(0, w=inf_val)
+        G.add_node(1, w=inf_val)
+        G.add_node(2, w=fin_hi)
+        G.add_node(3, w=fin_lo)
+        G.add_edges_from([(0, 1), (2, 1), (2, 3)])
+        cover = min_weighted_vertex_cover(G, weight="w")
+        assert is_cover(G, cover)
+        assert 0 in cover
+        assert 1 in cover
+        assert 2 not in cover and 3 in cover
+
+    @pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN"), Decimal("sNaN")])
+    def test_nan_weights_do_not_corrupt_finite_neighbors(self, nan_val):
+        # Edge (finite, NaN) and (NaN, finite) both avoid picking the NaN node
+        # and never corrupt finite neighbor costs with cost[w] -= NaN.
+        for edge_order in ([(1, 0), (2, 1), (3, 2)], [(0, 1), (2, 1), (3, 2)]):
+            G = nx.Graph()
+            G.add_node(0, w=nan_val)
+            G.add_node(1, w=10)
+            G.add_node(2, w=100)
+            G.add_node(3, w=1)
+            G.add_edges_from(edge_order)
+            cover = min_weighted_vertex_cover(G, weight="w")
+            assert is_cover(G, cover)
+            assert 0 not in cover
+            assert cover == {1, 3}
+
+        # Edge whose endpoints are BOTH NaN still produces a valid cover
+        G_both = nx.Graph()
+        G_both.add_node(0, w=nan_val)
+        G_both.add_node(1, w=nan_val)
+        G_both.add_edge(0, 1)
+        cover_both = min_weighted_vertex_cover(G_both, weight="w")
+        assert is_cover(G_both, cover_both)
+        assert cover_both == {0}

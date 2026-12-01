@@ -89,6 +89,164 @@ def _normalize_weight(w):
     return w
 
 
+def _min_edge_weight(G, u, v, weight):
+    if weight is None:
+        return 1
+    if G.is_multigraph():
+        return min(
+            (
+                _normalize_weight(w)
+                for d in G[u][v].values()
+                if (w := d.get(weight, 1)) is not None and not _is_nan(w)
+            ),
+            default=None,
+        )
+    w = G[u][v].get(weight, 1)
+    return None if w is None or _is_nan(w) else _normalize_weight(w)
+
+
+def _cycle_cost(G, cycle, weight):
+    total = 0
+    for u, v in pairwise(cycle):
+        w = _min_edge_weight(G, u, v, weight)
+        if w is None:
+            return math.inf
+        total += w
+    return total
+
+
+def _cost_diff(a, b):
+    if _is_nan(a) or _is_nan(b):
+        return math.nan
+    a_fin = _is_finite(a)
+    b_fin = _is_finite(b)
+    if not a_fin or not b_fin:
+        if not a_fin and not b_fin:
+            if (a > 0) == (b > 0):
+                return math.nan
+            return math.inf if a > 0 else -math.inf
+        if not a_fin:
+            return math.inf if a > 0 else -math.inf
+        return -math.inf if b > 0 else math.inf
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a - Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) - b
+    return a - b
+
+
+def _cost_lt(a, b):
+    if _is_nan(a) or _is_nan(b):
+        return False
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a < Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) < b
+    return a < b
+
+
+def _cost_le(a, b):
+    if _is_nan(a) or _is_nan(b):
+        return False
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a <= Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) <= b
+    return a <= b
+
+
+def _decay_param(value, alpha):
+    if _is_nan(value) or _is_nan(alpha):
+        return math.nan
+    val_fin = _is_finite(value)
+    alpha_fin = _is_finite(alpha)
+    if not val_fin or not alpha_fin:
+        if not val_fin and not alpha_fin:
+            return math.inf if (value > 0) == (alpha < 0) else -math.inf
+        if not val_fin:
+            if alpha == 1:
+                return math.nan
+            return math.inf if (value > 0) == (alpha < 1) else -math.inf
+        if value == 0:
+            return math.nan
+        return math.inf if (value > 0) == (alpha < 0) else -math.inf
+    if isinstance(value, Decimal) and isinstance(alpha, float):
+        return value - value * Decimal.from_float(alpha)
+    if isinstance(value, float) and isinstance(alpha, Decimal):
+        d_value = Decimal.from_float(value)
+        return d_value - d_value * alpha
+    if isinstance(value, Decimal) and isinstance(alpha, Fraction):
+        return value - value * (Decimal(alpha.numerator) / Decimal(alpha.denominator))
+    if isinstance(value, Fraction) and isinstance(alpha, Decimal):
+        return value * (1 - Fraction(alpha))
+    if isinstance(value, Fraction) and isinstance(alpha, float):
+        return value * (1 - Fraction(alpha))
+    if isinstance(value, float) and isinstance(alpha, Fraction):
+        return Fraction(value) * (1 - alpha)
+    try:
+        return value - value * alpha
+    except OverflowError:
+        return Fraction(value) * (1 - Fraction(alpha))
+
+
+def _sa_accept_prob(delta, temp):
+    if _is_nan(delta) or _is_nan(temp):
+        return math.nan
+    if temp == 0:
+        if delta > 0:
+            return 0.0
+        if delta < 0:
+            return math.inf
+        return math.nan
+    delta_fin = _is_finite(delta)
+    temp_fin = _is_finite(temp)
+    if not delta_fin or not temp_fin:
+        if not delta_fin and not temp_fin:
+            return math.nan
+        if not delta_fin:
+            return 0.0 if (delta > 0) == (temp > 0) else math.inf
+        return 1.0
+    if isinstance(delta, Decimal) or isinstance(temp, Decimal):
+        if isinstance(delta, Fraction) or isinstance(temp, Fraction):
+            q = Fraction(delta) / Fraction(temp)
+            try:
+                ratio = float(q)
+            except OverflowError:
+                return 0.0 if q > 0 else math.inf
+        else:
+            d_delta = Decimal.from_float(delta) if isinstance(delta, float) else delta
+            d_temp = Decimal.from_float(temp) if isinstance(temp, float) else temp
+            try:
+                ratio = float(d_delta / d_temp)
+            except decimal.Overflow:
+                if isinstance(d_delta, Decimal) and isinstance(d_temp, Decimal):
+                    return 0.0 if (delta > 0) == (temp > 0) else math.inf
+                q = Fraction(delta) / Fraction(temp)
+                try:
+                    ratio = float(q)
+                except OverflowError:
+                    return 0.0 if q > 0 else math.inf
+    elif isinstance(delta, Fraction) or isinstance(temp, Fraction):
+        q = Fraction(delta) / Fraction(temp)
+        try:
+            ratio = float(q)
+        except OverflowError:
+            return 0.0 if q > 0 else math.inf
+    else:
+        try:
+            ratio = float(delta) / float(temp)
+        except OverflowError:
+            q = Fraction(delta) / Fraction(temp)
+            try:
+                ratio = float(q)
+            except OverflowError:
+                return 0.0 if q > 0 else math.inf
+    try:
+        return math.exp(-ratio)
+    except OverflowError:
+        return 0.0 if ratio > 0 else math.inf
+
+
 def swap_two_nodes(soln, seed):
     """Swap two nodes in `soln` to give a neighbor solution.
 
@@ -197,16 +355,29 @@ def christofides(G, weight="weight", tree=None):
        the travelling salesman problem." No. RR-388. Carnegie-Mellon Univ
        Pittsburgh Pa Management Sciences Research Group, 1976.
     """
-    # Remove selfloops if necessary
-    loop_nodes = nx.nodes_with_selfloops(G)
-    try:
-        node = next(loop_nodes)
-    except StopIteration:
-        pass
+    if G.is_multigraph():
+        H = nx.Graph()
+        H.add_nodes_from(G)
+        for u, nbrs in G.adj.items():
+            for v in nbrs:
+                if u != v and not H.has_edge(u, v):
+                    w = _min_edge_weight(G, u, v, weight)
+                    if w is not None:
+                        H.add_edge(u, v)
+                        if weight is not None:
+                            H[u][v][weight] = w
+        G = H
     else:
-        G = G.copy()
-        G.remove_edge(node, node)
-        G.remove_edges_from((n, n) for n in loop_nodes)
+        # Remove selfloops if necessary
+        loop_nodes = nx.nodes_with_selfloops(G)
+        try:
+            node = next(loop_nodes)
+        except StopIteration:
+            pass
+        else:
+            G = G.copy()
+            G.remove_edge(node, node)
+            G.remove_edges_from((n, n) for n in loop_nodes)
     # Check that G is a complete graph
     N = len(G) - 1
     # This check ignores selfloops which is what we want here.
@@ -355,6 +526,11 @@ def traveling_salesman_problem(
             method = christofides
     if nodes is None:
         nodes = list(G.nodes)
+    else:
+        nodes = list(dict.fromkeys(nodes))
+        for u in nodes:
+            if u not in G:
+                raise nx.NodeNotFound(f"Node {u} is not in G")
 
     dist = {}
     path = {}
@@ -369,29 +545,47 @@ def traveling_salesman_problem(
         GG = nx.DiGraph()
     else:
         GG = nx.Graph()
-    weight_key = "weight" if weight is None else weight
+
+    if len(nodes) == 0:
+        return []
+    if len(nodes) == 1:
+        return list(nodes)
+
+    weight_key = weight if isinstance(weight, str) else "weight"
     for u in nodes:
         for v in nodes:
             if u == v:
                 continue
+            if v not in dist[u]:
+                msg = (
+                    "G is not strongly connected"
+                    if G.is_directed()
+                    else "G is not connected"
+                )
+                raise nx.NetworkXError(msg)
             # Ensure that the weight attribute on GG has the
             # same name as the input graph
-            GG.add_edge(u, v, **{weight_key: dist[u][v]})
+            GG.add_edge(u, v)
+            GG[u][v][weight_key] = dist[u][v]
 
     best_GG = method(GG, weight=weight_key, **kwargs)
+    if len(best_GG) > 1 and best_GG[0] != best_GG[-1]:
+        best_GG = list(best_GG) + [best_GG[0]]
 
-    if not cycle:
+    if not cycle and len(best_GG) > 1:
         # find and remove the biggest edge
         (u, v) = max(pairwise(best_GG), key=lambda x: dist[x[0]][x[1]])
         pos = best_GG.index(u) + 1
         while best_GG[pos] != v:
-            pos = best_GG[pos:].index(u) + 1
+            pos = best_GG.index(u, pos) + 1
         best_GG = best_GG[pos:-1] + best_GG[:pos]
 
+    if not best_GG:
+        return []
     best_path = []
     for u, v in pairwise(best_GG):
         best_path.extend(path[u][v][:-1])
-    best_path.append(v)
+    best_path.append(best_GG[-1])
     return best_path
 
 
@@ -502,17 +696,18 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
         # returned from eulerian_circuit to a list of nodes
         return _shortcutting(nx.eulerian_circuit(z_star, source=source))
 
-    def _edge_weight(u, v):
-        if weight is None:
-            return 1
-        w = G[u][v].get(weight, 1)
-        return math.inf if w is None or _is_nan(w) else w
-
     # Create the undirected support of z_star
     z_support = nx.MultiGraph()
     for u, v in z_star:
         if (u, v) not in z_support.edges:
-            edge_weight = min(_edge_weight(u, v), _edge_weight(v, u))
+            w_uv = _min_edge_weight(G, u, v, weight)
+            w_vu = _min_edge_weight(G, v, u, weight)
+            if w_uv is None:
+                edge_weight = math.inf if w_vu is None else w_vu
+            elif w_vu is None:
+                edge_weight = w_uv
+            else:
+                edge_weight = min(w_uv, w_vu)
             if weight is None:
                 z_support.add_edge(u, v)
             else:
@@ -555,13 +750,13 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
     # Orient the edges in that tree to keep the cost of the tree the same.
     t_star = nx.MultiDiGraph()
     for u, v in minimum_sampled_tree.edges():
-        w_uv = _edge_weight(u, v)
-        w_vu = _edge_weight(v, u)
-        if w_uv <= w_vu:
+        w_uv = _min_edge_weight(G, u, v, weight)
+        w_vu = _min_edge_weight(G, v, u, weight)
+        if w_vu is None or (w_uv is not None and w_uv <= w_vu):
             if weight is None:
                 t_star.add_edge(u, v)
             else:
-                t_star.add_edge(u, v, **{weight: w_uv})
+                t_star.add_edge(u, v, **{weight: math.inf if w_uv is None else w_uv})
         else:
             if weight is None:
                 t_star.add_edge(v, u)
@@ -576,8 +771,11 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
     for u, v, d in G.edges(data=True):
         if u != v:
             w = 1 if weight is None else d.get(weight, 1)
-            if w is not None and not _is_nan(w) and math.isfinite(w):
-                flow_G.add_edge(u, v, weight=w)
+            if w is not None and not _is_nan(w):
+                w = _normalize_weight(w)
+                if _is_finite(w):
+                    if not flow_G.has_edge(u, v) or w < flow_G[u][v]["weight"]:
+                        flow_G.add_edge(u, v, weight=w)
 
     # Find the min_cost_flow
     flow_dict = nx.min_cost_flow(flow_G, demand="demand", weight="weight")
@@ -650,15 +848,9 @@ def held_karp_ascent(G, weight="weight"):
         u, v = G.nodes()
         if not (G.has_edge(u, v) and G.has_edge(v, u)):
             raise nx.NetworkXError("G is not a complete DiGraph")
-        w_uv = 1 if weight is None else G[u][v].get(weight, 1)
-        w_vu = 1 if weight is None else G[v][u].get(weight, 1)
-        if (
-            w_uv is None
-            or w_vu is None
-            or _is_nan(w_uv)
-            or _is_nan(w_vu)
-            or not (_is_finite(w_uv) and _is_finite(w_vu))
-        ):
+        w_uv = _min_edge_weight(G, u, v, weight)
+        w_vu = _min_edge_weight(G, v, u, weight)
+        if w_uv is None or w_vu is None or not (_is_finite(w_uv) and _is_finite(w_vu)):
             raise nx.NetworkXError("No minimum 1-arborescence found in G.")
         tour = nx.DiGraph()
         if weight is None:
@@ -667,7 +859,7 @@ def held_karp_ascent(G, weight="weight"):
         else:
             tour.add_edge(u, v, **{weight: w_uv})
             tour.add_edge(v, u, **{weight: w_vu})
-        return float(_normalize_weight(w_uv) + _normalize_weight(w_vu)), tour
+        return float(w_uv + w_vu), tour
 
     w_key = weight if weight is not None else "_held_karp_weight"
 
@@ -689,8 +881,9 @@ def held_karp_ascent(G, weight="weight"):
                     "Held-Karp LP is unbounded (negative infinite edge weight)."
                 )
             continue
-        original_edge_weights[(u, v)] = w
-        H.add_edge(u, v, **{w_key: w})
+        if (u, v) not in original_edge_weights or w < original_edge_weights[(u, v)]:
+            original_edge_weights[(u, v)] = w
+            H.add_edge(u, v, **{w_key: w})
 
     # Promote mixed Decimal+int or Fraction+int edge weights consistently so
     # rational/decimal dual steps never degrade to float or raise TypeError.
@@ -1979,8 +2172,15 @@ def greedy_tsp(G, weight="weight", source=None):
     cycle = [source]
     next_node = source
     while nodeset:
-        nbrdict = G[next_node]
-        next_node = min(nodeset, key=lambda n: nbrdict[n].get(weight, 1))
+        curr = next_node
+        next_node = min(
+            nodeset,
+            key=lambda n: (
+                (1, 0)
+                if (w := _min_edge_weight(G, curr, n, weight)) is None
+                else (0, w)
+            ),
+        )
         cycle.append(next_node)
         nodeset.remove(next_node)
     cycle.append(cycle[0])
@@ -2186,33 +2386,33 @@ def simulated_annealing_tsp(
             return [source, neighbor, source]
 
     # Find the cost of initial solution
-    cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(cycle))
+    cost = _cycle_cost(G, cycle, weight)
 
     count = 0
     best_cycle = cycle.copy()
     best_cost = cost
-    while count <= max_iterations and temp > 0:
+    while count <= max_iterations and _cost_lt(0, temp):
         count += 1
         for i in range(N_inner):
             adj_sol = move(cycle.copy(), seed)
-            adj_cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(adj_sol))
-            delta = adj_cost - cost
-            if delta <= 0:
+            adj_cost = _cycle_cost(G, adj_sol, weight)
+            delta = _cost_diff(adj_cost, cost)
+            if _cost_le(delta, 0):
                 # Set current solution the adjacent solution.
                 cycle = adj_sol
                 cost = adj_cost
 
-                if cost < best_cost:
+                if _cost_lt(cost, best_cost):
                     count = 0
                     best_cycle = cycle.copy()
                     best_cost = cost
             else:
                 # Accept even a worse solution with probability p.
-                p = math.exp(-delta / temp)
+                p = _sa_accept_prob(delta, temp)
                 if p >= seed.random():
                     cycle = adj_sol
                     cost = adj_cost
-        temp -= temp * alpha
+        temp = _decay_param(temp, alpha)
 
     return best_cycle
 
@@ -2421,7 +2621,7 @@ def threshold_accepting_tsp(
             return [source, neighbor, source]
 
     # Find the cost of initial solution
-    cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(cycle))
+    cost = _cycle_cost(G, cycle, weight)
 
     count = 0
     best_cycle = cycle.copy()
@@ -2431,20 +2631,20 @@ def threshold_accepting_tsp(
         accepted = False
         for i in range(N_inner):
             adj_sol = move(cycle.copy(), seed)
-            adj_cost = sum(G[u][v].get(weight, 1) for u, v in pairwise(adj_sol))
-            delta = adj_cost - cost
-            if delta <= threshold:
+            adj_cost = _cycle_cost(G, adj_sol, weight)
+            delta = _cost_diff(adj_cost, cost)
+            if _cost_le(delta, threshold):
                 accepted = True
 
                 # Set current solution the adjacent solution.
                 cycle = adj_sol
                 cost = adj_cost
 
-                if cost < best_cost:
+                if _cost_lt(cost, best_cost):
                     count = 0
                     best_cycle = cycle.copy()
                     best_cost = cost
         if accepted:
-            threshold -= threshold * alpha
+            threshold = _decay_param(threshold, alpha)
 
     return best_cycle

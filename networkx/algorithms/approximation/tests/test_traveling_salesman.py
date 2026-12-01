@@ -2137,3 +2137,522 @@ def test_held_karp_ascent_numeric_state_transition_parity():
     assert nx.utils.edges_equal(
         sol_s.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
     )
+
+
+def test_tsp_two_node_directed_and_single_node():
+    # Complete 2-node DiGraph with asymmetric weights
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, 10), (1, 0, 2)])
+
+    # Direct asadpour_atsp 2-node contract remains untouched ([u, v])
+    assert nx_app.asadpour_atsp(G, source=0) == [0, 1]
+
+    # traveling_salesman_problem must close the cycle for cycle=True
+    cyc = nx_app.traveling_salesman_problem(G, cycle=True)
+    assert cyc in ([0, 1, 0], [1, 0, 1])
+
+    # traveling_salesman_problem must drop the heaviest leg and keep both nodes
+    path = nx_app.traveling_salesman_problem(G, cycle=False)
+    assert path == [1, 0]
+
+    # Reversed asymmetry: (1, 0) heavier -> keep (0, 1)
+    G_rev = nx.DiGraph()
+    G_rev.add_weighted_edges_from([(0, 1, 2), (1, 0, 10)])
+    assert nx_app.traveling_salesman_problem(G_rev, cycle=False) == [0, 1]
+
+    # Incomplete directed graph with 2 target nodes
+    D = nx.DiGraph()
+    D.add_weighted_edges_from([(0, 1, 1), (1, 2, 1), (2, 3, 5), (3, 0, 5)])
+    cyc_sub = nx_app.traveling_salesman_problem(D, nodes=[0, 2], cycle=True)
+    assert cyc_sub in ([0, 1, 2, 3, 0], [2, 3, 0, 1, 2])
+    path_sub = nx_app.traveling_salesman_problem(D, nodes=[0, 2], cycle=False)
+    assert path_sub == [0, 1, 2]
+
+    # Single-node subsets and 1-node graphs
+    for graph in (
+        nx.path_graph(3),
+        nx.cycle_graph(3, create_using=nx.DiGraph),
+        nx.empty_graph(1),
+        nx.empty_graph(1, create_using=nx.DiGraph),
+    ):
+        for cyc_flag in (True, False):
+            assert nx_app.traveling_salesman_problem(
+                graph, nodes=[0], cycle=cyc_flag
+            ) == [0]
+            assert nx_app.traveling_salesman_problem(
+                graph, nodes=[0, 0], cycle=cyc_flag
+            ) == [0]
+
+
+def test_tsp_callable_weight_disconnected_and_repeated_node_cycle_false():
+    # Callable weight on undirected Graph and directed DiGraph
+    G = nx.cycle_graph(6)
+    for u, v in G.edges():
+        G[u][v]["cost"] = 1
+    G[2][3]["cost"] = 10
+
+    G_pre = nx.cycle_graph(6)
+    for u, v in G_pre.edges():
+        G_pre[u][v]["weight"] = 2 * G[u][v]["cost"]
+
+    def w_fn(u, v, d):
+        return 2 * d["cost"]
+
+    p_call = nx_app.traveling_salesman_problem(G, weight=w_fn, cycle=False)
+    p_ref = nx_app.traveling_salesman_problem(G_pre, weight="weight", cycle=False)
+    assert p_call in (p_ref, p_ref[::-1])
+    assert set(p_call) == set(G)
+
+    c_call = nx_app.traveling_salesman_problem(G, weight=w_fn, cycle=True)
+    assert c_call[0] == c_call[-1] and set(c_call) == set(G)
+
+    # Directed graph with callable weight
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    D = nx.DiGraph()
+    D.add_edges_from(
+        [
+            (0, 1, {"cost": 1}),
+            (1, 2, {"cost": 1}),
+            (2, 0, {"cost": 5}),
+            (0, 2, {"cost": 10}),
+            (2, 1, {"cost": 10}),
+            (1, 0, {"cost": 10}),
+        ]
+    )
+    dp = nx_app.traveling_salesman_problem(D, weight=w_fn, cycle=False)
+    assert dp == [0, 1, 2]
+    dc = nx_app.traveling_salesman_problem(D, weight=w_fn, cycle=True)
+    assert dc[0] == dc[-1] and set(dc) == {0, 1, 2}
+
+    # Non-string hashable attribute key
+    G_intkey = nx.cycle_graph(4)
+    for u, v in G_intkey.edges():
+        G_intkey[u][v][0] = 1
+    G_intkey[1][2][0] = 10
+    p_intkey = nx_app.traveling_salesman_problem(G_intkey, weight=0, cycle=False)
+    assert p_intkey in ([2, 3, 0, 1], [1, 0, 3, 2])
+
+    # Disconnected undirected graph raises NetworkXError (not KeyError)
+    G_disc = nx.Graph([(0, 1), (2, 3)])
+    with pytest.raises(nx.NetworkXError, match="not connected"):
+        nx_app.traveling_salesman_problem(G_disc)
+    with pytest.raises(nx.NetworkXError, match="not connected"):
+        nx_app.traveling_salesman_problem(G_disc, nodes=[0, 2])
+
+    # Directed graph broken by hidden weight=None edge raises NetworkXError
+    D_hidden = nx.DiGraph()
+    D_hidden.add_edge(0, 1, weight=1)
+    D_hidden.add_edge(1, 0, weight=None)
+    with pytest.raises(nx.NetworkXError, match="not strongly connected"):
+        nx_app.traveling_salesman_problem(D_hidden)
+
+    # cycle=False when best_GG repeats node u before heaviest edge (u, v)
+    G_rep = nx.complete_graph(4)
+    for u, v in G_rep.edges():
+        G_rep[u][v]["weight"] = 1
+    G_rep[1][3]["weight"] = 100
+
+    def non_simple_method(GG, weight="weight"):
+        return [0, 1, 2, 1, 3, 0]
+
+    rep_path = nx_app.traveling_salesman_problem(
+        G_rep, cycle=False, method=non_simple_method
+    )
+    assert rep_path == [3, 0, 1, 2, 1]
+
+
+def test_tsp_multigraph_and_multidigraph_solvers():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    # Complete MultiGraph with heavy parallel edges added both before and after
+    # light edges, hidden None/NaN parallel edges, and multiple parallel self-loops.
+    MG = nx.MultiGraph()
+    base_edges = [
+        ("A", "B", 1),
+        ("B", "C", 1),
+        ("C", "D", 1),
+        ("D", "A", 1),
+        ("A", "C", 20),
+        ("B", "D", 20),
+    ]
+    for u, v, w in base_edges:
+        MG.add_edge(u, v, key="heavy_first", weight=100)
+        MG.add_edge(u, v, key="none_edge", weight=None)
+        MG.add_edge(u, v, key="nan_edge", weight=float("nan"))
+        MG.add_edge(u, v, key="best", weight=w)
+        MG.add_edge(u, v, key="heavy_last", weight=200)
+    # Multiple parallel self-loops on same node + colliding key="weight"
+    MG.add_edge("A", "A", key=0, weight=1)
+    MG.add_edge("A", "A", key=1, weight=2)
+    MG.add_edge("A", "B", key="weight", weight=50)
+
+    def mg_cost(G, cyc):
+        return sum(
+            min(
+                d["weight"]
+                for d in G[u][v].values()
+                if d.get("weight", 1) is not None and not math.isnan(d.get("weight", 1))
+            )
+            for u, v in pairwise(cyc)
+        )
+
+    for cyc in (
+        nx_app.christofides(MG),
+        nx_app.christofides(nx.subgraph_view(MG)),
+    ):
+        assert cyc[0] == cyc[-1]
+        assert len(cyc) == len(MG) + 1
+        assert set(cyc) == set(MG)
+        assert mg_cost(MG, cyc) == 4
+
+    # MultiGraph with explicit MultiGraph MST passed via tree=
+    MG_finite = nx.MultiGraph()
+    for u, v, w in base_edges:
+        MG_finite.add_edge(u, v, key="heavy", weight=100)
+        MG_finite.add_edge(u, v, key="best", weight=w)
+    MG_finite.add_edge("A", "A", key=0, weight=1)
+    MG_finite.add_edge("A", "A", key=1, weight=2)
+    cyc_tree = nx_app.christofides(MG_finite, tree=nx.minimum_spanning_tree(MG_finite))
+    assert cyc_tree[0] == cyc_tree[-1]
+    assert len(cyc_tree) == len(MG_finite) + 1
+    assert set(cyc_tree) == set(MG_finite)
+    assert mg_cost(MG_finite, cyc_tree) == 4
+
+    g_cyc = nx_app.greedy_tsp(MG, source="A")
+    assert g_cyc in (["A", "B", "C", "D", "A"], ["A", "D", "C", "B", "A"])
+    assert mg_cost(MG, g_cyc) == 4
+
+    sa_cyc = nx_app.simulated_annealing_tsp(
+        MG, ["A", "C", "B", "D", "A"], source="A", seed=42
+    )
+    assert sa_cyc[0] == sa_cyc[-1] == "A"
+    assert mg_cost(MG, sa_cyc) == 4
+
+    ta_cyc = nx_app.threshold_accepting_tsp(
+        MG, ["A", "C", "B", "D", "A"], source="A", seed=42
+    )
+    assert ta_cyc[0] == ta_cyc[-1] == "A"
+    assert mg_cost(MG, ta_cyc) == 4
+
+    # Complete MultiDiGraph (2-node, 4-node integral, 6-node fractional)
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    MD2 = nx.MultiDiGraph()
+    MD2.add_edge(0, 1, key=0, weight=100)
+    MD2.add_edge(0, 1, key=1, weight=3)
+    MD2.add_edge(0, 1, key=2, weight=50)
+    MD2.add_edge(1, 0, key="weight", weight=4)
+    MD2.add_edge(1, 0, key=1, weight=80)
+    opt2, sol2 = tsp.held_karp_ascent(MD2)
+    assert opt2 == pytest.approx(7.0)
+    assert sol2[0][1]["weight"] == 3 and sol2[1][0]["weight"] == 4
+
+    MD4 = nx.MultiDiGraph()
+    for u in range(4):
+        for v in range(4):
+            if u != v:
+                w = 1 if v == (u + 1) % 4 else 20
+                MD4.add_edge(u, v, key="best", weight=w)
+                MD4.add_edge(u, v, key="decoy_last", weight=500)
+                MD4.add_edge(u, v, key="none_edge", weight=None)
+    MD4.add_edge(0, 0, key=0, weight=1)
+    MD4.add_edge(0, 0, key=1, weight=2)
+
+    opt4, sol4 = tsp.held_karp_ascent(MD4)
+    assert opt4 == pytest.approx(4.0)
+    assert nx.utils.edges_equal(
+        sol4.edges, [(0, 1), (1, 2), (2, 3), (3, 0)], directed=True
+    )
+
+    assert nx_app.asadpour_atsp(MD4, source=0, seed=0) == [0, 1, 2, 3, 0]
+    assert nx_app.greedy_tsp(MD4, source=0) == [0, 1, 2, 3, 0]
+    assert nx_app.simulated_annealing_tsp(MD4, [0, 2, 1, 3, 0], source=0, seed=42) == [
+        0,
+        1,
+        2,
+        3,
+        0,
+    ]
+    assert nx_app.threshold_accepting_tsp(MD4, [0, 2, 1, 3, 0], source=0, seed=42) == [
+        0,
+        1,
+        2,
+        3,
+        0,
+    ]
+
+    # Reverse view of MultiDiGraph
+    MD4_rev = nx.reverse_view(MD4)
+    assert nx_app.asadpour_atsp(MD4_rev, source=0, seed=0) == [0, 3, 2, 1, 0]
+    assert nx_app.greedy_tsp(MD4_rev, source=0) == [0, 3, 2, 1, 0]
+
+    # Fractional Asadpour MultiDiGraph with heavy decoy parallel edge added LAST
+    base_frac = _asymmetric_fractional_metric_graph()
+    MD_frac = nx.MultiDiGraph()
+    for u, v, d in base_frac.edges(data=True):
+        MD_frac.add_edge(u, v, key="best", weight=d["weight"])
+        MD_frac.add_edge(u, v, key="decoy", weight=d["weight"] + 1000)
+    ftour = nx_app.asadpour_atsp(MD_frac, source=0, seed=19)
+    assert ftour[0] == ftour[-1] == 0
+    assert len(ftour) == len(MD_frac) + 1
+    assert set(ftour) == set(MD_frac)
+    fcost = sum(
+        min(d["weight"] for d in MD_frac[u][v].values()) for u, v in pairwise(ftour)
+    )
+    assert fcost <= 310
+
+
+def test_tsp_decimal_fraction_and_narrow_numpy_weights():
+    np = pytest.importorskip("numpy")
+
+    base = nx.DiGraph()
+    base.add_weighted_edges_from(
+        [
+            (0, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (3, 0, 1),
+            (0, 2, 10),
+            (2, 1, 10),
+            (1, 3, 10),
+            (3, 2, 10),
+            (0, 3, 10),
+            (1, 0, 10),
+            (2, 0, 10),
+            (3, 1, 10),
+        ]
+    )
+
+    # Decimal weights (starting from optimal tour so SA proposes delta > 0 moves
+    # and exercises math.exp(-float(delta) / float(temp)), and TA decays threshold)
+    G_dec = nx.DiGraph()
+    for u, v, d in base.edges(data=True):
+        G_dec.add_edge(u, v, weight=Decimal(str(d["weight"])))
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx_app.greedy_tsp(G_dec, source=0) == [0, 1, 2, 3, 0]
+        assert nx_app.simulated_annealing_tsp(
+            G_dec, [0, 1, 2, 3, 0], source=0, temp=100, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+        assert nx_app.threshold_accepting_tsp(
+            G_dec, [0, 2, 1, 3, 0], source=0, threshold=15, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+
+    # Fraction and huge int weights (10**400)
+    for wrap in (lambda x: Fraction(x, 3), lambda x: x * 10**400):
+        G_num = nx.DiGraph()
+        for u, v, d in base.edges(data=True):
+            G_num.add_edge(u, v, weight=wrap(d["weight"]))
+        assert nx_app.greedy_tsp(G_num, source=0) == [0, 1, 2, 3, 0]
+        assert nx_app.simulated_annealing_tsp(
+            G_num, [0, 2, 1, 3, 0], source=0, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+        assert nx_app.threshold_accepting_tsp(
+            G_num, [0, 2, 1, 3, 0], source=0, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+
+    # Narrow unsigned/signed NumPy weights (uint8 sums > 255 and subtraction < 0
+    # must not wrap around or emit RuntimeWarning)
+    for dtype, lo, hi in ((np.uint8, 50, 200), (np.int8, 20, 100), (np.float16, 1, 20)):
+        G_np = nx.DiGraph()
+        for u in range(4):
+            for v in range(4):
+                if u != v:
+                    w = dtype(lo if v == (u + 1) % 4 else hi)
+                    G_np.add_edge(u, v, weight=w)
+        assert nx_app.greedy_tsp(G_np, source=0) == [0, 1, 2, 3, 0]
+        assert nx_app.simulated_annealing_tsp(
+            G_np, [0, 2, 1, 3, 0], source=0, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+        assert nx_app.threshold_accepting_tsp(
+            G_np, [0, 2, 1, 3, 0], source=0, N_inner=50, seed=42
+        ) == [0, 1, 2, 3, 0]
+
+
+def test_tsp_nodes_missing_raises_node_not_found():
+    G = nx.path_graph(3)
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(G, nodes=[0, 99])
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(G, nodes=[99])
+
+    D = nx.cycle_graph(3, create_using=nx.DiGraph)
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(D, nodes=[0, 99])
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(D, nodes=[99])
+
+    D_nc = nx.path_graph(3, create_using=nx.DiGraph)
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(D_nc, nodes=[0, 99])
+
+
+def test_asadpour_fractional_narrow_numpy_weights_no_overflow():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    base = _asymmetric_fractional_metric_graph()
+    ref_tour = nx_app.asadpour_atsp(base, source=0, seed=19)
+
+    for dtype in (np.uint8, np.float16):
+        G_np = nx.DiGraph()
+        for u, v, d in base.edges(data=True):
+            G_np.add_edge(u, v, weight=dtype(d["weight"]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            tour_np = nx_app.asadpour_atsp(G_np, source=0, seed=19)
+        assert tour_np == ref_tour
+
+
+def test_tsp_local_search_nonfinite_and_decimal_threshold():
+    def make_complete_4(opt_w, heavy_w, none_edge=None):
+        G = nx.DiGraph()
+        for u in range(4):
+            for v in range(4):
+                if u != v:
+                    w = opt_w if v == (u + 1) % 4 else heavy_w
+                    G.add_edge(u, v, weight=w)
+        if none_edge is not None:
+            G[none_edge[0]][none_edge[1]]["weight"] = None
+        return G
+
+    # Huge int (10**400) and huge Fraction(10**400, 3) with a None edge must not
+    # raise OverflowError when computing _cost_diff against math.inf.
+    for opt_w, heavy_w in (
+        (10**400, 10 * 10**400),
+        (Fraction(10**400, 3), Fraction(10 * 10**400, 3)),
+    ):
+        G_huge = make_complete_4(opt_w, heavy_w, none_edge=(0, 2))
+        for init in ([0, 2, 1, 3, 0], [0, 1, 2, 3, 0]):
+            assert nx_app.simulated_annealing_tsp(
+                G_huge, init, source=0, N_inner=50, seed=42
+            ) == [0, 1, 2, 3, 0]
+            assert nx_app.threshold_accepting_tsp(
+                G_huge, init, source=0, N_inner=50, seed=42
+            ) == [0, 1, 2, 3, 0]
+
+    # Decimal("Infinity") edges must not raise decimal.InvalidOperation on inf - inf
+    G_dinf = make_complete_4(Decimal("1"), Decimal("Infinity"))
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        for init in ([0, 2, 1, 3, 0], [0, 1, 2, 3, 0]):
+            assert nx_app.simulated_annealing_tsp(
+                G_dinf, init, source=0, N_inner=50, seed=42
+            ) == [0, 1, 2, 3, 0]
+            assert nx_app.threshold_accepting_tsp(
+                G_dinf, init, source=0, N_inner=50, seed=42
+            ) == [0, 1, 2, 3, 0]
+
+    # threshold_accepting_tsp with Decimal threshold and float weights
+    G_flt = make_complete_4(1.0, 10.0)
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx_app.threshold_accepting_tsp(
+            G_flt,
+            [0, 2, 1, 3, 0],
+            source=0,
+            threshold=Decimal("15"),
+            alpha=Decimal("0.1"),
+            N_inner=50,
+            seed=42,
+        ) == [0, 1, 2, 3, 0]
+        assert nx_app.threshold_accepting_tsp(
+            G_flt,
+            [0, 2, 1, 3, 0],
+            source=0,
+            threshold=Decimal("15"),
+            N_inner=50,
+            seed=42,
+        ) == [0, 1, 2, 3, 0]
+
+
+def test_tsp_local_search_mixed_decimal_alpha_and_large_scale():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    def make_complete_4(opt_w, heavy_w):
+        G = nx.DiGraph()
+        for u in range(4):
+            for v in range(4):
+                if u != v:
+                    w = opt_w if v == (u + 1) % 4 else heavy_w
+                    G.add_edge(u, v, weight=w)
+        return G
+
+    # Float temp/threshold with Decimal alpha must not raise TypeError/FloatOperation
+    G_flt = make_complete_4(1.0, 5.0)
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx_app.simulated_annealing_tsp(
+            G_flt,
+            [0, 1, 2, 3, 0],
+            temp=100.0,
+            alpha=Decimal("0.01"),
+            N_inner=5,
+            seed=42,
+        ) == [0, 1, 2, 3, 0]
+        assert nx_app.threshold_accepting_tsp(
+            G_flt,
+            [0, 1, 2, 3, 0],
+            threshold=15.0,
+            alpha=Decimal("0.1"),
+            N_inner=5,
+            seed=42,
+        ) == [0, 1, 2, 3, 0]
+
+    # Huge 10**400 weights with 10**400 threshold / temp must not raise OverflowError
+    big = 10**400
+    G_big = make_complete_4(big, 2 * big)
+    assert nx_app.simulated_annealing_tsp(
+        G_big, [0, 1, 2, 3, 0], source=0, temp=big, N_inner=50, seed=42
+    ) == [0, 1, 2, 3, 0]
+    assert nx_app.simulated_annealing_tsp(
+        G_big, [0, 2, 1, 3, 0], source=0, temp=big, N_inner=50, seed=42
+    ) == [0, 1, 2, 3, 0]
+    assert nx_app.threshold_accepting_tsp(
+        G_big, [0, 2, 1, 3, 0], source=0, threshold=big, N_inner=50, seed=42
+    ) == [0, 1, 2, 3, 0]
+    assert nx_app.threshold_accepting_tsp(
+        G_big, [0, 1, 2, 3, 0], source=0, threshold=10 * big, N_inner=50, seed=42
+    ) == [0, 1, 2, 3, 0]
+
+    # Direct checks for _sa_accept_prob and _decay_param across huge/mixed/nonfinite inputs
+    assert tsp._sa_accept_prob(big, big) == pytest.approx(math.exp(-1))
+    assert tsp._sa_accept_prob(1, big) == 1.0
+    assert tsp._sa_accept_prob(big, 1) == 0.0
+    assert tsp._sa_accept_prob(Fraction(big, 3), Fraction(big, 3)) == pytest.approx(
+        math.exp(-1)
+    )
+    assert tsp._sa_accept_prob(Fraction(1, big), Fraction(1, big)) == pytest.approx(
+        math.exp(-1)
+    )
+    assert tsp._sa_accept_prob(Decimal("1e400"), Decimal("1e400")) == pytest.approx(
+        math.exp(-1)
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert tsp._sa_accept_prob(Decimal("10"), 10.0) == pytest.approx(math.exp(-1))
+        assert tsp._sa_accept_prob(10.0, Decimal("10")) == pytest.approx(math.exp(-1))
+        assert tsp._sa_accept_prob(Decimal("10"), Fraction(10, 1)) == pytest.approx(
+            math.exp(-1)
+        )
+        assert tsp._sa_accept_prob(Fraction(10, 1), Decimal("10")) == pytest.approx(
+            math.exp(-1)
+        )
+        assert tsp._decay_param(Decimal("100"), Fraction(1, 10)) == Decimal("90")
+        assert tsp._decay_param(Fraction(100, 1), Decimal("0.1")) == Fraction(90, 1)
+        assert tsp._decay_param(0, Decimal("0.1")) == Decimal("0")
+        assert tsp._decay_param(0.0, Decimal("0.1")) == Decimal("0")
+
+    assert math.isnan(tsp._sa_accept_prob(float("nan"), 10.0))
+    assert math.isnan(tsp._sa_accept_prob(Decimal("sNaN"), 10.0))
+    assert math.isnan(tsp._sa_accept_prob(math.inf, math.inf))
+    assert tsp._sa_accept_prob(math.inf, 10.0) == 0.0
+    assert tsp._sa_accept_prob(10.0, math.inf) == 1.0
+    assert tsp._sa_accept_prob(10.0, 0) == 0.0
+    assert tsp._sa_accept_prob(-1000.0, 1.0) == math.inf
+    assert tsp._decay_param(Fraction(big, 1), 0.5) == Fraction(big, 2)
+    assert tsp._decay_param(100.0, Fraction(1, 4)) == Fraction(75, 1)
