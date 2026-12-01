@@ -4153,3 +4153,525 @@ class TestWeightedBatch50ARegressions:
                 assert path[0] == u and path[-1] == v
                 j_len = math.fsum(G[a][b]["weight"] for a, b in pairwise(path))
                 assert j_len == pytest.approx(bf_dists[u][v], rel=1e-12, abs=1e-12)
+
+
+class TestWeightedLongdoubleRegressions:
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_longdouble_overflow_positive_no_runtime_warning(
+        self, graph_cls, weight_mode
+    ):
+        np = pytest.importorskip("numpy")
+        w = np.longdouble(1e308)
+        is_8byte = w.dtype.itemsize <= 8
+        expected_sum = math.inf if is_8byte else w + w
+        unwrapped_0d = weighted_mod._unwrap_scalar(np.array(w))
+        assert unwrapped_0d == (float(w) if is_8byte else w)
+        if is_8byte:
+            assert type(unwrapped_0d) is float
+
+        G = graph_cls()
+        G.add_edge(0, 1, weight=w)
+        G.add_edge(1, 2, weight=w)
+        if G.is_multigraph():
+            G.add_edge(0, 1, key="alt", weight=np.longdouble("inf"))
+            G.add_edge(1, 2, key="alt", weight=w)
+
+        if weight_mode == "attr":
+            w_arg = "weight"
+        elif G.is_multigraph():
+
+            def w_arg(u, v, d):
+                return min(a["weight"] for a in d.values())
+
+        else:
+
+            def w_arg(u, v, d):
+                return d["weight"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            assert nx.dijkstra_path(G, 0, 2, weight=w_arg) == [0, 1, 2]
+            d_len = nx.dijkstra_path_length(G, 0, 2, weight=w_arg)
+            assert d_len == expected_sum
+            if is_8byte:
+                assert type(d_len) is float
+
+            bd_len, bd_path = nx.bidirectional_dijkstra(G, 0, 2, weight=w_arg)
+            assert bd_len == expected_sum
+            assert bd_path == [0, 1, 2]
+
+            ss_dist, ss_paths = nx.single_source_dijkstra(
+                G, 0, cutoff=np.longdouble("inf"), weight=w_arg
+            )
+            assert ss_dist[2] == expected_sum
+            assert ss_paths[2] == [0, 1, 2]
+
+            pred_d, dist_d = nx.dijkstra_predecessor_and_distance(
+                G, 0, cutoff=w, weight=w_arg
+            )
+            assert dist_d == {0: 0, 1: float(w) if is_8byte else w}
+            assert pred_d[1] == [0]
+
+            assert nx.bellman_ford_path(G, 0, 2, weight=w_arg) == [0, 1, 2]
+            _, bf_dist = nx.bellman_ford_predecessor_and_distance(G, 0, weight=w_arg)
+            assert bf_dist[2] == expected_sum
+
+            _, gr_dist = nx.goldberg_radzik(G, 0, weight=w_arg)
+            assert gr_dist[2] == expected_sum
+
+            j_paths = nx.johnson(G, weight=w_arg)
+            assert j_paths[0][2] == [0, 1, 2]
+
+            assert not nx.negative_edge_cycle(G, weight=w_arg, heuristic=True)
+            assert not nx.negative_edge_cycle(G, weight=w_arg, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G, 0, weight=w_arg)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_longdouble_negative_weights_and_johnson_no_exact_fallback(
+        self, graph_cls, weight_mode
+    ):
+        np = pytest.importorskip("numpy")
+        is_8byte = np.longdouble(0.0).dtype.itemsize <= 8
+
+        G = graph_cls()
+        G.add_edge(0, 1, weight=np.longdouble(-0.1))
+        G.add_edge(1, 2, weight=np.longdouble(-0.7))
+        G.add_edge(0, 2, weight=np.longdouble(-0.5))
+        if G.is_multigraph():
+            G.add_edge(0, 1, key="alt", weight=np.longdouble(0.5))
+            G.add_edge(1, 2, key="alt", weight=np.longdouble(-0.2))
+
+        if weight_mode == "attr":
+            w_arg = "weight"
+        elif G.is_multigraph():
+
+            def w_arg(u, v, d):
+                return min(a["weight"] for a in d.values())
+
+        else:
+
+            def w_arg(u, v, d):
+                return d["weight"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            assert nx.bellman_ford_path(G, 0, 2, weight=w_arg) == [0, 1, 2]
+            _, bf_dist = nx.bellman_ford_predecessor_and_distance(G, 0, weight=w_arg)
+            assert bf_dist[2] == pytest.approx(-0.8)
+            if is_8byte:
+                assert type(bf_dist[2]) is float
+
+            _, gr_dist = nx.goldberg_radzik(G, 0, weight=w_arg)
+            assert gr_dist[2] == pytest.approx(-0.8)
+            if is_8byte:
+                assert type(gr_dist[2]) is float
+
+            assert not nx.negative_edge_cycle(G, weight=w_arg, heuristic=True)
+            assert not nx.negative_edge_cycle(G, weight=w_arg, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G, 0, weight=w_arg)
+
+            with patch.object(
+                weighted_mod,
+                "_inner_bellman_ford_exact",
+                wraps=weighted_mod._inner_bellman_ford_exact,
+            ) as spy:
+                j_paths = nx.johnson(G, weight=w_arg)
+                if is_8byte:
+                    assert spy.call_count == 0
+            assert j_paths[0][2] == [0, 1, 2]
+
+        # Non-cycle negative overflowing longdouble path.
+        G_neg_path = graph_cls()
+        G_neg_path.add_edge(0, 1, weight=np.longdouble(-1e308))
+        G_neg_path.add_edge(1, 2, weight=np.longdouble(-1e308))
+        if G_neg_path.is_multigraph():
+            G_neg_path.add_edge(0, 1, key="alt", weight=np.longdouble(1.0))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            assert not nx.negative_edge_cycle(G_neg_path, weight=w_arg, heuristic=True)
+            assert not nx.negative_edge_cycle(G_neg_path, weight=w_arg, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G_neg_path, 0, weight=w_arg)
+            assert nx.bellman_ford_path(G_neg_path, 0, 2, weight=w_arg) == [0, 1, 2]
+            _, bf_neg_dist = nx.bellman_ford_predecessor_and_distance(
+                G_neg_path, 0, weight=w_arg
+            )
+            assert bf_neg_dist[2] == -math.inf
+            _, gr_neg_dist = nx.goldberg_radzik(G_neg_path, 0, weight=w_arg)
+            assert gr_neg_dist[2] == -math.inf
+            assert nx.johnson(G_neg_path, weight=w_arg)[0][2] == [0, 1, 2]
+
+        # Negative cycle with overflowing longdouble magnitudes.
+        G_neg = graph_cls()
+        G_neg.add_edge(0, 1, weight=np.longdouble(-1e308))
+        G_neg.add_edge(1, 2, weight=np.longdouble(-1e308))
+        G_neg.add_edge(2, 0, weight=np.longdouble(1e308))
+        if G_neg.is_multigraph():
+            G_neg.add_edge(0, 1, key="alt", weight=np.longdouble(1.0))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            assert nx.negative_edge_cycle(G_neg, weight=w_arg, heuristic=True)
+            assert nx.negative_edge_cycle(G_neg, weight=w_arg, heuristic=False)
+            cyc = nx.find_negative_cycle(G_neg, 0, weight=w_arg)
+            assert cyc[0] == cyc[-1]
+            assert set(cyc) == {0, 1, 2}
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(G_neg, 0, weight=w_arg)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.goldberg_radzik(G_neg, 0, weight=w_arg)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.johnson(G_neg, weight=w_arg)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    def test_longdouble_nan_inf_neg_inf_weights(self, graph_cls):
+        np = pytest.importorskip("numpy")
+        nan_ld = np.longdouble("nan")
+        inf_ld = np.longdouble("inf")
+        ninf_ld = np.longdouble("-inf")
+
+        G = graph_cls()
+        G.add_edge(0, 1, weight=nan_ld)
+        G.add_edge(0, 2, weight=inf_ld)
+        G.add_edge(0, 3, weight=np.longdouble(2.0))
+        G.add_edge(3, 4, weight=np.longdouble(3.0))
+        if G.is_multigraph():
+            # Parallel non-NaN edge must beat NaN edge.
+            G.add_edge(0, 1, key="good", weight=np.longdouble(1.5))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            assert nx.dijkstra_path_length(G, 0, 4) == 5.0
+            assert nx.bidirectional_dijkstra(G, 0, 4) == (5.0, [0, 3, 4])
+            assert nx.dijkstra_path_length(G, 0, 2) == math.inf
+            assert nx.bidirectional_dijkstra(G, 0, 2) == (math.inf, [0, 2])
+            if G.is_multigraph():
+                assert nx.dijkstra_path_length(G, 0, 1) == 1.5
+                assert nx.bidirectional_dijkstra(G, 0, 1) == (1.5, [0, 1])
+            else:
+                with pytest.raises(nx.NetworkXNoPath):
+                    nx.dijkstra_path_length(G, 0, 1)
+                with pytest.raises(nx.NetworkXNoPath):
+                    nx.bidirectional_dijkstra(G, 0, 1)
+
+            # NaN cutoff returns empty / NetworkXNoPath without warning.
+            assert nx.single_source_dijkstra_path_length(G, 0, cutoff=nan_ld) == {}
+            with pytest.raises(nx.NetworkXNoPath):
+                nx.single_source_dijkstra(G, 0, target=4, cutoff=nan_ld)
+
+            _, bf_dist = nx.bellman_ford_predecessor_and_distance(G, 0)
+            assert bf_dist[4] == 5.0
+            assert 2 not in bf_dist
+            _, gr_dist = nx.goldberg_radzik(G, 0)
+            assert gr_dist[4] == 5.0
+            assert 2 not in gr_dist
+            j_paths = nx.johnson(G)
+            assert j_paths[0][4] == [0, 3, 4]
+            assert 2 not in j_paths[0]
+
+            # -inf edge without cycle.
+            G_ninf = graph_cls()
+            G_ninf.add_edge(0, 1, weight=ninf_ld)
+            G_ninf.add_edge(1, 2, weight=np.longdouble(1.0))
+            _, bf_ninf = nx.bellman_ford_predecessor_and_distance(G_ninf, 0)
+            assert bf_ninf[2] == -math.inf
+            _, gr_ninf = nx.goldberg_radzik(G_ninf, 0)
+            assert gr_ninf[2] == -math.inf
+            assert nx.johnson(G_ninf)[0][2] == [0, 1, 2]
+            assert not nx.negative_edge_cycle(G_ninf)
+
+            # 1-node negative and NaN longdouble self-loops.
+            G_self_neg = graph_cls()
+            G_self_neg.add_edge(0, 0, weight=np.longdouble(-0.1))
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(G_self_neg, 0)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.goldberg_radzik(G_self_neg, 0)
+
+            G_self_nan = graph_cls()
+            G_self_nan.add_edge(0, 0, weight=nan_ld)
+            assert nx.bellman_ford_predecessor_and_distance(G_self_nan, 0) == (
+                {0: []},
+                {0: 0},
+            )
+            assert nx.goldberg_radzik(G_self_nan, 0) == ({0: None}, {0: 0})
+
+    def test_to_fraction_and_exact_cycle_wide_float_as_integer_ratio(self):
+        import numbers
+
+        class _WideDType:
+            kind = "f"
+            itemsize = 16
+
+        class _WideFloat:
+            dtype = _WideDType()
+
+            def __init__(self, num, den=1, special=None):
+                self._num = num
+                self._den = den
+                self._special = special
+
+            def item(self):
+                return self
+
+            def as_integer_ratio(self):
+                if self._special is not None:
+                    raise OverflowError("non-finite")
+                return (self._num, self._den)
+
+            def __float__(self):
+                if self._special is not None:
+                    return self._special
+                raise OverflowError("exceeds float64 range")
+
+            def _to_frac(self, other):
+                if isinstance(other, _WideFloat):
+                    return Fraction(other._num, other._den)
+                return Fraction(other)
+
+            def __add__(self, other):
+                if self._special is not None:
+                    return self._special + other
+                q = Fraction(self._num, self._den) + self._to_frac(other)
+                return _WideFloat(q.numerator, q.denominator)
+
+            def __radd__(self, other):
+                return self.__add__(other)
+
+            def __sub__(self, other):
+                if self._special is not None:
+                    return self._special - other
+                q = Fraction(self._num, self._den) - self._to_frac(other)
+                return _WideFloat(q.numerator, q.denominator)
+
+            def __rsub__(self, other):
+                if self._special is not None:
+                    return other - self._special
+                q = self._to_frac(other) - Fraction(self._num, self._den)
+                return _WideFloat(q.numerator, q.denominator)
+
+            def __lt__(self, other):
+                if self._special is not None:
+                    return self._special < other
+                if isinstance(other, float) and not math.isfinite(other):
+                    return False if math.isnan(other) else other > 0
+                return Fraction(self._num, self._den) < self._to_frac(other)
+
+            def __gt__(self, other):
+                if self._special is not None:
+                    return self._special > other
+                if isinstance(other, float) and not math.isfinite(other):
+                    return False if math.isnan(other) else other < 0
+                return Fraction(self._num, self._den) > self._to_frac(other)
+
+            def __eq__(self, other):
+                if self._special is not None:
+                    return self._special == other
+                if isinstance(other, float) and not math.isfinite(other):
+                    return False
+                if isinstance(other, _WideFloat):
+                    if other._special is not None:
+                        return False
+                    return self._num * other._den == other._num * self._den
+                if isinstance(other, (int, Fraction)):
+                    return Fraction(self._num, self._den) == other
+                return False
+
+            def __ne__(self, other):
+                return not self.__eq__(other)
+
+        class _CustomIntegral(numbers.Integral):
+            def __init__(self, v):
+                self._v = int(v)
+
+            def __int__(self):
+                return self._v
+
+            def __index__(self):
+                return self._v
+
+            def __abs__(self):
+                return _CustomIntegral(abs(self._v))
+
+            def __add__(self, other):
+                return self._v + other
+
+            def __radd__(self, other):
+                return other + self._v
+
+            def __neg__(self):
+                return _CustomIntegral(-self._v)
+
+            def __pos__(self):
+                return self
+
+            def __mul__(self, other):
+                return self._v * other
+
+            def __rmul__(self, other):
+                return other * self._v
+
+            def __truediv__(self, other):
+                return self._v / other
+
+            def __rtruediv__(self, other):
+                return other / self._v
+
+            def __floordiv__(self, other):
+                return self._v // other
+
+            def __rfloordiv__(self, other):
+                return other // self._v
+
+            def __mod__(self, other):
+                return self._v % other
+
+            def __rmod__(self, other):
+                return other % self._v
+
+            def __pow__(self, exponent, modulus=None):
+                return pow(self._v, exponent, modulus)
+
+            def __rpow__(self, base):
+                return pow(base, self._v)
+
+            def __lshift__(self, other):
+                return self._v << other
+
+            def __rlshift__(self, other):
+                return other << self._v
+
+            def __rshift__(self, other):
+                return self._v >> other
+
+            def __rrshift__(self, other):
+                return other >> self._v
+
+            def __and__(self, other):
+                return self._v & other
+
+            def __rand__(self, other):
+                return other & self._v
+
+            def __xor__(self, other):
+                return self._v ^ other
+
+            def __rxor__(self, other):
+                return other ^ self._v
+
+            def __or__(self, other):
+                return self._v | other
+
+            def __ror__(self, other):
+                return other | self._v
+
+            def __invert__(self):
+                return ~self._v
+
+            def __trunc__(self):
+                return self._v
+
+            def __floor__(self):
+                return self._v
+
+            def __ceil__(self):
+                return self._v
+
+            def __round__(self, ndigits=None):
+                return round(self._v, ndigits)
+
+            def __eq__(self, other):
+                return self._v == other
+
+            def __lt__(self, other):
+                return self._v < other
+
+            def __le__(self, other):
+                return self._v <= other
+
+        wide_huge = _WideFloat(1 << 2000, 1)
+        assert weighted_mod._unwrap_scalar(wide_huge) is wide_huge
+        assert weighted_mod._to_fraction(wide_huge) == Fraction(1 << 2000, 1)
+
+        wide_nan = _WideFloat(0, 1, special=float("nan"))
+        wide_inf = _WideFloat(0, 1, special=math.inf)
+        wide_ninf = _WideFloat(0, 1, special=-math.inf)
+        assert math.isnan(weighted_mod._unwrap_scalar(wide_nan))
+        assert type(weighted_mod._unwrap_scalar(wide_nan)) is float
+        assert weighted_mod._unwrap_scalar(wide_inf) == math.inf
+        assert type(weighted_mod._unwrap_scalar(wide_inf)) is float
+        assert weighted_mod._unwrap_scalar(wide_ninf) == -math.inf
+        assert type(weighted_mod._unwrap_scalar(wide_ninf)) is float
+
+        wide_64bit = _WideFloat((1 << 60) + 1, 1 << 60)
+        assert weighted_mod._to_fraction(wide_64bit) == Fraction((1 << 60) + 1, 1 << 60)
+
+        custom_int = _CustomIntegral((1 << 100) + 7)
+        assert weighted_mod._to_fraction(custom_int) == Fraction((1 << 100) + 7)
+
+        # Exact cycle sign with wide floats beyond float64 range and precision.
+        assert weighted_mod._exact_cycle_is_negative(
+            [_WideFloat(1 << 2000, 1), _WideFloat(-(1 << 2000) - 1, 1)]
+        )
+        assert not weighted_mod._exact_cycle_is_negative(
+            [_WideFloat(1 << 2000, 1), _WideFloat(-(1 << 2000) + 1, 1)]
+        )
+        assert weighted_mod._exact_cycle_is_negative(
+            [_WideFloat(1, 1), _WideFloat(-((1 << 60) + 1), 1 << 60)]
+        )
+
+        # End-to-end exact Bellman-Ford / Goldberg-Radzik / Johnson with >53-bit
+        # wide floats where float64 truncation would collapse both paths to 0.
+        G_wide = nx.DiGraph()
+        G_wide.add_edge(0, 1, weight=_WideFloat((1 << 58) + 1, 1 << 58))
+        G_wide.add_edge(1, 2, weight=_WideFloat(-1, 1))
+        G_wide.add_edge(0, 3, weight=_WideFloat((1 << 59) + 1, 1 << 59))
+        G_wide.add_edge(3, 2, weight=_WideFloat(-1, 1))
+        assert nx.bellman_ford_path(G_wide, 0, 2) == [0, 3, 2]
+        assert nx.johnson(G_wide)[0][2] == [0, 3, 2]
+        pred_gr, _ = nx.goldberg_radzik(G_wide, 0)
+        assert pred_gr[2] == 3
+
+        # End-to-end exact path selection with wide floats exceeding 1e308.
+        G_huge = nx.DiGraph()
+        G_huge.add_edge(0, 1, weight=_WideFloat(1 << 2000, 1))
+        G_huge.add_edge(1, 2, weight=_WideFloat(-(1 << 2000) + 5, 1))
+        G_huge.add_edge(0, 3, weight=_WideFloat(1 << 2000, 1))
+        G_huge.add_edge(3, 2, weight=_WideFloat(-(1 << 2000) + 3, 1))
+        assert nx.bellman_ford_path(G_huge, 0, 2) == [0, 3, 2]
+        assert nx.johnson(G_huge)[0][2] == [0, 3, 2]
+        assert not nx.negative_edge_cycle(G_huge)
+
+        # Simulated 16-byte wide float path with two -1e308 edges routes through
+        # exact Bellman-Ford and converts Fraction(-2e308) to -math.inf.
+        w_neg_wide = _WideFloat(*(-1e308).as_integer_ratio())
+        G_wide_neg = nx.DiGraph()
+        G_wide_neg.add_edge(0, 1, weight=w_neg_wide)
+        G_wide_neg.add_edge(1, 2, weight=w_neg_wide)
+        _, bf_wide_neg_dist = nx.bellman_ford_predecessor_and_distance(G_wide_neg, 0)
+        assert bf_wide_neg_dist[2] == -math.inf
+        _, gr_wide_neg_dist = nx.goldberg_radzik(G_wide_neg, 0)
+        assert gr_wide_neg_dist[2] == -math.inf
+        assert nx.bellman_ford_path(G_wide_neg, 0, 2) == [0, 1, 2]
+        assert nx.johnson(G_wide_neg)[0][2] == [0, 1, 2]
+
+        # Positive 16-byte wide float 1e308 + 1e308 stays finite across Dijkstra,
+        # Bellman-Ford, and Goldberg-Radzik without entering exact fallback.
+        w_pos_wide = _WideFloat(*(1e308).as_integer_ratio())
+        G_wide_pos = nx.DiGraph()
+        G_wide_pos.add_edge(0, 1, weight=w_pos_wide)
+        G_wide_pos.add_edge(1, 2, weight=w_pos_wide)
+        expected_wide_pos = w_pos_wide + w_pos_wide
+        assert nx.dijkstra_path_length(G_wide_pos, 0, 2) == expected_wide_pos
+        _, bf_wide_pos_dist = nx.bellman_ford_predecessor_and_distance(G_wide_pos, 0)
+        assert bf_wide_pos_dist[2] == expected_wide_pos
+        _, gr_wide_pos_dist = nx.goldberg_radzik(G_wide_pos, 0)
+        assert gr_wide_pos_dist[2] == expected_wide_pos

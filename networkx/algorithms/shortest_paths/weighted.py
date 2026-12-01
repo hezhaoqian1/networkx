@@ -87,9 +87,7 @@ def _weight_function(G, weight):
                 w = attr.get(weight, 1)
                 tw = type(w)
                 if tw is not int and tw is not float:
-                    item_fn = getattr(w, "item", None)
-                    if callable(item_fn):
-                        w = item_fn()
+                    w = _unwrap_scalar(w)
                 return w
             best = None
             nan_val = None
@@ -104,11 +102,9 @@ def _weight_function(G, weight):
                 elif tw is not int:
                     if w is None:
                         continue
-                    item_fn = getattr(w, "item", None)
-                    if callable(item_fn):
-                        w = item_fn()
-                        if w is None:
-                            continue
+                    w = _unwrap_scalar(w)
+                    if w is None:
+                        continue
                     if _is_nan(w):
                         if nan_val is None:
                             nan_val = w
@@ -126,9 +122,7 @@ def _weight_function(G, weight):
         w = data.get(weight, 1)
         tw = type(w)
         if tw is not int and tw is not float:
-            item_fn = getattr(w, "item", None)
-            if callable(item_fn):
-                w = item_fn()
+            w = _unwrap_scalar(w)
         return w
 
     setattr(attr_weight, "_nx_internal_weight", True)
@@ -150,11 +144,26 @@ def _is_nan(x):
     return bool(x != x)
 
 
+def _unwrap_scalar(w):
+    """Unwrap NumPy-like scalars to Python int/float when lossless."""
+    item_fn = getattr(w, "item", None)
+    if callable(item_fn):
+        w = item_fn()
+    tw = type(w)
+    if tw is not int and tw is not float:
+        dtype = getattr(w, "dtype", None)
+        if dtype is not None and getattr(dtype, "kind", None) == "f":
+            itemsize = getattr(dtype, "itemsize", None)
+            if itemsize is not None and itemsize <= 8:
+                return float(w)
+            if w != w or w == math.inf or w == -math.inf:
+                return float(w)
+    return w
+
+
 def _unwrap_check_cost(cost):
     """Unwrap scalar-like weights (e.g. NumPy scalars) and return None if NaN."""
-    item_fn = getattr(cost, "item", None)
-    if callable(item_fn):
-        cost = item_fn()
+    cost = _unwrap_scalar(cost)
     if cost is None or _is_nan(cost):
         return None
     return cost
@@ -165,11 +174,9 @@ def _normalize_cutoff(cutoff):
     tc = type(cutoff)
     if tc is int or tc is float:
         return cutoff
-    item_fn = getattr(cutoff, "item", None)
-    if callable(item_fn):
-        unwrapped = item_fn()
-        if unwrapped is not None:
-            return unwrapped
+    unwrapped = _unwrap_scalar(cutoff)
+    if unwrapped is not None:
+        return unwrapped
     return cutoff
 
 
@@ -187,14 +194,19 @@ def _overflow_add_inf(a, b):
 def _to_fraction(w):
     """Convert a finite numeric weight to an exact Fraction."""
     tw = type(w)
-    if tw is not int and tw is not float:
-        item_fn = getattr(w, "item", None)
-        if callable(item_fn):
-            w = item_fn()
+    if tw is int or tw is float:
+        return Fraction(w)
+    w = _unwrap_scalar(w)
+    tw = type(w)
+    if tw is int or tw is float:
+        return Fraction(w)
     if isinstance(w, (int, Fraction, Decimal)):
         return Fraction(w)
     if isinstance(w, Integral):
         return Fraction(int(w))
+    as_ratio = getattr(w, "as_integer_ratio", None)
+    if callable(as_ratio):
+        return Fraction(*as_ratio())
     return Fraction(float(w))
 
 
@@ -215,9 +227,7 @@ def _exact_cycle_is_negative(weights):
     for w in weights:
         tw = type(w)
         if tw is not int and tw is not float:
-            item_fn = getattr(w, "item", None)
-            if callable(item_fn):
-                w = item_fn()
+            w = _unwrap_scalar(w)
         unwrapped.append(w)
         if isinstance(w, Decimal):
             if w.is_nan():
@@ -241,7 +251,7 @@ def _exact_cycle_is_negative(weights):
             elif isinstance(w, Integral):
                 if abs(int(w)) > _MAX_EXACT_FLOAT_INT:
                     use_fraction = True
-            elif isinstance(w, Fraction):
+            elif type(w) is not float:
                 use_fraction = True
     if has_pos_inf or has_neg_inf:
         return has_neg_inf and not has_pos_inf
@@ -317,12 +327,10 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
             else:
                 if w_e is None:
                     continue
-                item_fn = getattr(w_e, "item", None)
-                if callable(item_fn):
-                    w_e = item_fn()
-                    if w_e is None:
-                        continue
-                    tw = type(w_e)
+                w_e = _unwrap_scalar(w_e)
+                if w_e is None:
+                    continue
+                tw = type(w_e)
                 if tw is float:
                     if w_e != w_e or w_e == inf:
                         continue
@@ -477,12 +485,10 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 else:
                     if w_e is None:
                         continue
-                    item_fn = getattr(w_e, "item", None)
-                    if callable(item_fn):
-                        w_e = item_fn()
-                        if w_e is None:
-                            continue
-                        tw = type(w_e)
+                    w_e = _unwrap_scalar(w_e)
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
                     if tw is float:
                         if w_e != w_e or w_e == inf:
                             continue
@@ -2063,9 +2069,7 @@ def bellman_ford_predecessor_and_distance(
             w = weight(source, source, G._adj[source][source])
             tw = type(w)
             if tw is not int and tw is not float:
-                item_fn = getattr(w, "item", None)
-                if callable(item_fn):
-                    w = item_fn()
+                w = _unwrap_scalar(w)
             if w is not None and not _is_nan(w) and w < 0:
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
         return pred, dist
@@ -2231,10 +2235,8 @@ def _inner_bellman_ford_exact(
         d0 = init_dist.get(s, 0)
         td0 = type(d0)
         if td0 is not int and td0 is not float:
-            item_fn = getattr(d0, "item", None)
-            if callable(item_fn):
-                d0 = item_fn()
-                td0 = type(d0)
+            d0 = _unwrap_scalar(d0)
+            td0 = type(d0)
         if isinstance(d0, Decimal):
             if d0.is_nan():
                 continue
@@ -2297,23 +2299,21 @@ def _inner_bellman_ford_exact(
                 continue
             if w_e is None:
                 continue
-            item_fn = getattr(w_e, "item", None)
-            if callable(item_fn):
-                w_e = item_fn()
-                if w_e is None:
+            w_e = _unwrap_scalar(w_e)
+            if w_e is None:
+                continue
+            tw = type(w_e)
+            if tw is int:
+                edges.append((v, False, Fraction(w_e), 0, None))
+                continue
+            if tw is float:
+                if w_e != w_e or w_e == inf:
                     continue
-                tw = type(w_e)
-                if tw is int:
-                    edges.append((v, False, Fraction(w_e), 0, None))
-                    continue
-                if tw is float:
-                    if w_e != w_e or w_e == inf:
-                        continue
-                    if w_e == -inf:
-                        edges.append((v, True, None, 2, float))
-                    else:
-                        edges.append((v, False, Fraction(w_e), 2, float))
-                    continue
+                if w_e == -inf:
+                    edges.append((v, True, None, 2, float))
+                else:
+                    edges.append((v, False, Fraction(w_e), 2, float))
+                continue
             if isinstance(w_e, Decimal):
                 if w_e.is_nan():
                     continue
@@ -2616,7 +2616,7 @@ def _inner_bellman_ford(
     has_decimal = False
     has_non_float_inexact = False
     has_neg_inf = False
-    for d0 in init_dist.values():
+    for k, d0 in init_dist.items():
         td = type(d0)
         if td is int:
             if not has_large_int and (d0 > max_safe_int or d0 < -max_safe_int):
@@ -2625,24 +2625,33 @@ def _inner_bellman_ford(
             has_inexact = True
             if d0 == -inf:
                 has_neg_inf = True
-        elif isinstance(d0, float):
-            has_inexact = True
-            if d0 == -inf:
-                has_neg_inf = True
-        elif isinstance(d0, Integral):
-            if not has_large_int and abs(int(d0)) > max_safe_int:
-                has_large_int = True
-        elif isinstance(d0, Decimal):
-            has_inexact = True
-            has_non_float_inexact = True
-            has_decimal = True
-            if d0.is_infinite() and d0 < 0:
-                has_neg_inf = True
-        elif not isinstance(d0, Fraction):
-            has_inexact = True
-            has_non_float_inexact = True
-            if not _is_nan(d0) and d0 == -inf:
-                has_neg_inf = True
+        else:
+            d0_u = _unwrap_scalar(d0)
+            if d0_u is not d0:
+                d0 = d0_u
+                dist[k] = d0
+                td = type(d0)
+            if td is int:
+                if not has_large_int and (d0 > max_safe_int or d0 < -max_safe_int):
+                    has_large_int = True
+            elif td is float or isinstance(d0, float):
+                has_inexact = True
+                if d0 == -inf:
+                    has_neg_inf = True
+            elif isinstance(d0, Integral):
+                if not has_large_int and abs(int(d0)) > max_safe_int:
+                    has_large_int = True
+            elif isinstance(d0, Decimal):
+                has_inexact = True
+                has_non_float_inexact = True
+                has_decimal = True
+                if d0.is_infinite() and d0 < 0:
+                    has_neg_inf = True
+            elif not isinstance(d0, Fraction):
+                has_inexact = True
+                has_non_float_inexact = True
+                if not _is_nan(d0) and d0 == -inf:
+                    has_neg_inf = True
 
     needs_exact = False
     count = {}
@@ -2688,12 +2697,10 @@ def _inner_bellman_ford(
                 else:
                     if w_e is None:
                         continue
-                    item_fn = getattr(w_e, "item", None)
-                    if callable(item_fn):
-                        w_e = item_fn()
-                        if w_e is None:
-                            continue
-                        tw = type(w_e)
+                    w_e = _unwrap_scalar(w_e)
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
                     if tw is int:
                         if not has_neg and w_e < 0:
                             has_neg = True
@@ -3476,9 +3483,7 @@ def goldberg_radzik(G, source, weight="weight"):
             w = weight(source, source, G._adj[source][source])
             tw = type(w)
             if tw is not int and tw is not float:
-                item_fn = getattr(w, "item", None)
-                if callable(item_fn):
-                    w = item_fn()
+                w = _unwrap_scalar(w)
             if w is not None and not _is_nan(w) and w < 0:
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
         return {source: None}, {source: 0}
@@ -3539,12 +3544,10 @@ def goldberg_radzik(G, source, weight="weight"):
                 else:
                     if w_e is None:
                         continue
-                    item_fn = getattr(w_e, "item", None)
-                    if callable(item_fn):
-                        w_e = item_fn()
-                        if w_e is None:
-                            continue
-                        tw = type(w_e)
+                    w_e = _unwrap_scalar(w_e)
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
                     if tw is int:
                         if not has_neg and w_e < 0:
                             has_neg = True
@@ -3672,12 +3675,10 @@ def goldberg_radzik(G, source, weight="weight"):
                 else:
                     if w_e is None:
                         continue
-                    item_fn = getattr(w_e, "item", None)
-                    if callable(item_fn):
-                        w_e = item_fn()
-                        if w_e is None:
-                            continue
-                        tw = type(w_e)
+                    w_e = _unwrap_scalar(w_e)
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
                     if tw is int:
                         if not has_neg and w_e < 0:
                             has_neg = True
@@ -3820,12 +3821,10 @@ def goldberg_radzik(G, source, weight="weight"):
                 else:
                     if w_e is None:
                         continue
-                    item_fn = getattr(w_e, "item", None)
-                    if callable(item_fn):
-                        w_e = item_fn()
-                        if w_e is None:
-                            continue
-                        tw = type(w_e)
+                    w_e = _unwrap_scalar(w_e)
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
                     if tw is int:
                         if not has_neg and w_e < 0:
                             has_neg = True
@@ -4577,10 +4576,8 @@ def _reweight_float_johnson(G, weight, dist_bellman):
                 raise OverflowError
             h_f[node] = float(d_val)
         else:
-            item_fn = getattr(d_val, "item", None)
-            if callable(item_fn):
-                d_val = item_fn()
-                td = type(d_val)
+            d_val = _unwrap_scalar(d_val)
+            td = type(d_val)
             if td is float:
                 if not isfinite(d_val):
                     raise OverflowError
@@ -4624,12 +4621,10 @@ def _reweight_float_johnson(G, weight, dist_bellman):
             else:
                 if w_e is None:
                     continue
-                item_fn = getattr(w_e, "item", None)
-                if callable(item_fn):
-                    w_e = item_fn()
-                    if w_e is None:
-                        continue
-                    tw = type(w_e)
+                w_e = _unwrap_scalar(w_e)
+                if w_e is None:
+                    continue
+                tw = type(w_e)
                 if tw is float:
                     if w_e != w_e or w_e == inf:
                         continue
@@ -4979,12 +4974,10 @@ def johnson(G, weight="weight"):
         elif tw is not int:
             if w_e is None:
                 return None
-            item_fn = getattr(w_e, "item", None)
-            if callable(item_fn):
-                w_e = item_fn()
-                if w_e is None:
-                    return None
-                tw = type(w_e)
+            w_e = _unwrap_scalar(w_e)
+            if w_e is None:
+                return None
+            tw = type(w_e)
             if tw is float:
                 if w_e != w_e or w_e == inf:
                     return None
