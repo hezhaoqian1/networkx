@@ -11,6 +11,7 @@ sequences to labeled trees.
 
 from collections import Counter
 from itertools import chain
+from numbers import Integral
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -383,22 +384,30 @@ def from_prufer_sequence(sequence):
 
     """
     n = len(sequence) + 2
+    normalized = []
+    for v in sequence:
+        if not isinstance(v, Integral) or isinstance(v, bool):
+            raise nx.NetworkXError(
+                f"Invalid Prufer sequence: Values must be integers between 0 and {n - 1}, got {v}"
+            )
+        v = int(v)
+        if v < 0 or v > n - 1:
+            raise nx.NetworkXError(
+                f"Invalid Prufer sequence: Values must be between 0 and {n - 1}, got {v}"
+            )
+        normalized.append(v)
+
     # `degree` stores the remaining degree (plus one) for each node. The
     # degree of a node in the decoded tree is one more than the number
     # of times it appears in the code.
-    degree = Counter(chain(sequence, range(n)))
+    degree = Counter(chain(normalized, range(n)))
     T = nx.empty_graph(n)
     # `not_orphaned` is the set of nodes that have a parent in the
     # tree. After the loop, there should be exactly two nodes that are
     # not in this set.
     not_orphaned = set()
     index = u = next(k for k in range(n) if degree[k] == 1)
-    for v in sequence:
-        # check the validity of the prufer sequence
-        if v < 0 or v > n - 1:
-            raise nx.NetworkXError(
-                f"Invalid Prufer sequence: Values must be between 0 and {n - 1}, got {v}"
-            )
+    for v in normalized:
         T.add_edge(u, v)
         not_orphaned.add(u)
         degree[v] -= 1

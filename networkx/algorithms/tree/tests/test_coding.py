@@ -1,5 +1,6 @@
 """Unit tests for the :mod:`~networkx.algorithms.tree.coding` module."""
 
+from decimal import Decimal
 from itertools import product
 
 import pytest
@@ -69,6 +70,65 @@ class TestPruferSequence:
         for seq in product(range(4), repeat=2):
             seq2 = nx.to_prufer_sequence(nx.from_prufer_sequence(seq))
             assert list(seq) == seq2
+
+    def test_decoding_empty_sequence(self):
+        T = nx.from_prufer_sequence([])
+        assert nodes_equal(list(T), [0, 1])
+        assert edges_equal(list(T.edges()), [(0, 1)])
+        assert all(type(u) is int for u in T._adj)
+        assert all(type(v) is int for nbrs in T._adj.values() for v in nbrs)
+
+    @pytest.mark.parametrize(
+        "seq",
+        [
+            [0.5],
+            [1.0],
+            [float("nan")],
+            [float("inf")],
+            [Decimal("0.5")],
+            [Decimal("1")],
+            [Decimal("NaN")],
+            [Decimal("sNaN")],
+            [True],
+            [False],
+            [-1],
+            [3],
+            [0, -1],
+            [0, 4],
+            ["0"],
+            [None],
+        ],
+    )
+    def test_decoding_invalid_entries(self, seq):
+        with pytest.raises(nx.NetworkXError):
+            nx.from_prufer_sequence(seq)
+
+    def test_decoding_numpy_sequence(self):
+        np = pytest.importorskip("numpy")
+
+        seq = np.array([3, 3, 3, 4], dtype=np.int8)
+        T = nx.from_prufer_sequence(seq)
+        assert nodes_equal(list(T), list(range(6)))
+        assert edges_equal(list(T.edges()), [(0, 3), (1, 3), (2, 3), (3, 4), (4, 5)])
+        assert all(type(u) is int for u in T._adj)
+        assert all(type(v) is int for nbrs in T._adj.values() for v in nbrs)
+
+        T_empty = nx.from_prufer_sequence(np.array([], dtype=np.int8))
+        assert nodes_equal(list(T_empty), [0, 1])
+        assert edges_equal(list(T_empty.edges()), [(0, 1)])
+        assert all(type(u) is int for u in T_empty._adj)
+        assert all(type(v) is int for nbrs in T_empty._adj.values() for v in nbrs)
+
+        for bad_seq in (
+            np.array([0.5]),
+            np.array([np.nan]),
+            np.array([True]),
+            np.array([-1], dtype=np.int8),
+            np.array([3], dtype=np.int8),
+            np.array([[0, 1]], dtype=np.int8),
+        ):
+            with pytest.raises(nx.NetworkXError):
+                nx.from_prufer_sequence(bad_seq)
 
 
 class TestNestedTuple:

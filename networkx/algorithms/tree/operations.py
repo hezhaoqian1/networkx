@@ -1,5 +1,6 @@
 """Operations on trees."""
 
+import operator
 from functools import partial
 from itertools import accumulate
 
@@ -68,6 +69,7 @@ def join_trees(rooted_trees, *, label_attribute=None, first_label=0):
         True
 
     """
+    first_label = operator.index(first_label)
     rooted_trees = list(rooted_trees)
     if not rooted_trees:
         G = nx.Graph()
@@ -99,7 +101,12 @@ def join_trees(rooted_trees, *, label_attribute=None, first_label=0):
 
     # Add all sets of nodes and edges, attributes
     for tree in new_trees:
-        R.update(tree)
+        if R.is_multigraph() and tree.is_multigraph():
+            R.add_nodes_from(tree.nodes(data=True))
+            R.add_edges_from(tree.edges(keys=True, data=True))
+            R.graph.update(tree.graph)
+        else:
+            R.update(tree)
 
     # Finally, join the subtrees at the root. We know first_label is unused by
     # the way we relabeled the subtrees.

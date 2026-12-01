@@ -1,4 +1,7 @@
+import decimal
 import math
+from decimal import Decimal
+from fractions import Fraction
 from functools import partial
 
 import pytest
@@ -60,6 +63,11 @@ class TestResourceAllocationIndex:
         G.add_edges_from([(0, 1), (0, 2), (2, 3)])
         self.test(G, None, [(0, 3, 0.5), (1, 2, 0.5), (1, 3, 0)])
 
+    def test_self_loop_neighbor_cardinality(self):
+        G = nx.Graph([(0, 1), (1, 2), (1, 1)])
+        self.test(G, [(0, 2)], [(0, 2, 1 / 3)])
+        self.test(G, [(0, 0)], [(0, 0, 1 / 3)])
+
 
 class TestJaccardCoefficient:
     @classmethod
@@ -101,6 +109,16 @@ class TestJaccardCoefficient:
         G = nx.Graph()
         G.add_edges_from([(0, 1), (0, 2), (2, 3)])
         self.test(G, None, [(0, 3, 0.5), (1, 2, 0.5), (1, 3, 0)])
+
+    def test_self_loops(self):
+        self.test(nx.Graph([(0, 0), (0, 1)]), [(0, 0)], [(0, 0, 1.0)])
+        self.test(nx.Graph([(0, 0)]), [(0, 0)], [(0, 0, 0)])
+        self.test(nx.Graph([(0, 0), (1, 2)]), [(0, 1)], [(0, 1, 0)])
+        self.test(nx.Graph([(0, 0), (0, 2), (1, 2)]), [(0, 1)], [(0, 1, 1.0)])
+        self.test(nx.Graph([(0, 0), (1, 1)]), [(0, 1)], [(0, 1, 0)])
+        G_k5_loop = nx.complete_graph(5)
+        G_k5_loop.add_edge(0, 0)
+        self.test(G_k5_loop, [(0, 1)], [(0, 1, 0.6)])
 
 
 class TestAdamicAdarIndex:
@@ -148,6 +166,13 @@ class TestAdamicAdarIndex:
         self.test(
             G, None, [(0, 3, 1 / math.log(2)), (1, 2, 1 / math.log(2)), (1, 3, 0)]
         )
+
+    def test_self_loop_neighbor_cardinality(self):
+        G = nx.Graph([(0, 1), (1, 2), (1, 1)])
+        self.test(G, [(0, 2)], [(0, 2, 1 / math.log(3))])
+        self.test(nx.Graph([(0, 1), (1, 1)]), [(0, 0)], [(0, 0, 1 / math.log(2))])
+        with pytest.raises(ZeroDivisionError):
+            list(self.func(nx.Graph([(0, 1)]), [(0, 0)]))
 
 
 class TestCommonNeighborCentrality:
@@ -240,6 +265,68 @@ class TestCommonNeighborCentrality:
         assert res_frac == [(0, 2, Fraction(0, 1))]
         assert isinstance(res_frac[0][2], Fraction)
 
+    def test_alpha_one_preserves_exact_types(self):
+        G = nx.complete_graph(5)
+        G_disc = nx.Graph([(0, 1), (2, 3)])
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            res_dec = list(self.func(G, [(0, 1)], alpha=Decimal("1")))
+            assert res_dec == [(0, 1, Decimal("3"))]
+            assert isinstance(res_dec[0][2], Decimal)
+
+            res_dec_disc = list(self.func(G_disc, [(0, 2)], alpha=Decimal("1")))
+            assert res_dec_disc == [(0, 2, Decimal("0"))]
+            assert isinstance(res_dec_disc[0][2], Decimal)
+
+            res_dec_half = list(self.func(G, [(0, 1)], alpha=Decimal("0.5")))
+            assert res_dec_half == [(0, 1, Decimal("4.0"))]
+            assert isinstance(res_dec_half[0][2], Decimal)
+
+        res_frac = list(self.func(G, [(0, 1)], alpha=Fraction(1, 1)))
+        assert res_frac == [(0, 1, Fraction(3, 1))]
+        assert isinstance(res_frac[0][2], Fraction)
+
+        res_frac_half = list(self.func(G, [(0, 1)], alpha=Fraction(1, 2)))
+        assert res_frac_half == [(0, 1, Fraction(4, 1))]
+        assert isinstance(res_frac_half[0][2], Fraction)
+
+        res_float = list(self.func(G, [(0, 1)], alpha=1.0))
+        assert res_float == [(0, 1, 3.0)]
+        assert type(res_float[0][2]) is float
+
+        res_int = list(self.func(G, [(0, 1)], alpha=1))
+        assert res_int == [(0, 1, 3)]
+        assert type(res_int[0][2]) is int
+
+    def test_narrow_numpy_alpha(self):
+        np = pytest.importorskip("numpy")
+        G = nx.path_graph(200)
+
+        res_int8 = list(self.func(G, [(0, 2)], alpha=np.int8(0)))
+        assert res_int8 == [(0, 2, 100.0)]
+        assert type(res_int8[0][2]) is float
+
+        res_int8_arr = list(self.func(G, [(0, 2)], alpha=np.array(0, dtype=np.int8)))
+        assert res_int8_arr == [(0, 2, 100.0)]
+        assert type(res_int8_arr[0][2]) is float
+
+        res_int8_one = list(self.func(G, [(0, 2)], alpha=np.int8(1)))
+        assert res_int8_one == [(0, 2, 1)]
+        assert type(res_int8_one[0][2]) is int
+
+        res_f16 = list(self.func(G, [(0, 2)], alpha=np.float16(0.5)))
+        assert res_f16 == [(0, 2, 50.5)]
+        assert type(res_f16[0][2]) is float
+
+        res_f16_one = list(self.func(G, [(0, 2)], alpha=np.float16(1.0)))
+        assert res_f16_one == [(0, 2, 1.0)]
+        assert type(res_f16_one[0][2]) is float
+
+        res_ld = list(self.func(G, [(0, 2)], alpha=np.longdouble(0.5)))
+        assert res_ld == [(0, 2, 50.5)]
+        assert type(res_ld[0][2]) is float
+
 
 class TestPreferentialAttachment:
     @classmethod
@@ -280,6 +367,11 @@ class TestPreferentialAttachment:
         G = nx.Graph()
         G.add_edges_from([(0, 1), (0, 2), (2, 3)])
         self.test(G, None, [(0, 3, 2), (1, 2, 2), (1, 3, 1)])
+
+    def test_self_loop_neighbor_cardinality(self):
+        self.test(nx.Graph([(0, 0)]), [(0, 0)], [(0, 0, 1)])
+        G = nx.Graph([(0, 1), (1, 2), (1, 1)])
+        self.test(G, [(0, 1), (1, 1)], [(0, 1, 3), (1, 1, 9)])
 
 
 class TestCNSoundarajanHopcroft:
@@ -511,6 +603,11 @@ class TestRAIndexSoundarajanHopcroft:
         G.nodes[3]["community"] = 0
         self.test(G, None, [(0, 3, 0.5), (1, 2, 0), (1, 3, 0)])
 
+    def test_self_loop_neighbor_cardinality(self):
+        G = nx.Graph([(0, 1), (1, 2), (1, 1)])
+        G.add_nodes_from([0, 1, 2], community=0)
+        self.test(G, [(0, 2)], [(0, 2, 1 / 3)])
+
 
 class TestWithinInterCluster:
     @classmethod
@@ -648,6 +745,64 @@ class TestWithinInterCluster:
         G.nodes[2]["community"] = 0
         G.nodes[3]["community"] = 0
         self.test(G, None, [(0, 3, 1 / self.delta), (1, 2, 0), (1, 3, 0)])
+
+    def test_narrow_numpy_and_exact_delta(self):
+        np = pytest.importorskip("numpy")
+
+        # 70 within-cluster common neighbors: 70 / float16(0.001) overflows float16.
+        G_within = nx.Graph()
+        G_within.add_nodes_from(range(72), community=0)
+        for w in range(2, 72):
+            G_within.add_edge(0, w)
+            G_within.add_edge(1, w)
+        f16_delta = np.float16(0.001)
+        res_f16 = list(self.func(G_within, [(0, 1)], delta=f16_delta))
+        assert math.isfinite(res_f16[0][2])
+        assert type(res_f16[0][2]) is float
+        assert res_f16[0][2] == pytest.approx(70 / float(f16_delta))
+
+        res_f16_arr = list(
+            self.func(G_within, [(0, 1)], delta=np.array(0.001, dtype=np.float16))
+        )
+        assert math.isfinite(res_f16_arr[0][2])
+        assert type(res_f16_arr[0][2]) is float
+
+        # 199 inter-cluster common neighbors: 199 + int8(1) overflows int8.
+        G_inter = nx.Graph()
+        G_inter.add_nodes_from([0, 1, 2], community=0)
+        G_inter.add_nodes_from(range(3, 202), community=1)
+        for w in range(2, 202):
+            G_inter.add_edge(0, w)
+            G_inter.add_edge(1, w)
+        res_int8 = list(self.func(G_inter, [(0, 1)], delta=np.int8(1)))
+        assert res_int8 == [(0, 1, 1 / 200)]
+        assert type(res_int8[0][2]) is float
+
+        res_ld = list(self.func(G_inter, [(0, 1)], delta=np.longdouble(1.0)))
+        assert res_ld == [(0, 1, 1 / 200)]
+        assert type(res_ld[0][2]) is float
+
+        for bad_delta in (
+            np.float16(float("nan")),
+            np.int8(0),
+            np.int8(-1),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("0"),
+            Decimal("-0.5"),
+        ):
+            with pytest.raises(nx.NetworkXAlgorithmError):
+                self.func(G_inter, [(0, 1)], delta=bad_delta)
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            res_dec = list(self.func(G_inter, [(0, 1)], delta=Decimal("1")))
+            assert res_dec == [(0, 1, Decimal("0.005"))]
+            assert isinstance(res_dec[0][2], Decimal)
+
+        res_frac = list(self.func(G_inter, [(0, 1)], delta=Fraction(1, 1)))
+        assert res_frac == [(0, 1, Fraction(1, 200))]
+        assert isinstance(res_frac[0][2], Fraction)
 
 
 @pytest.mark.parametrize(

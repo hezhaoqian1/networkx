@@ -2,7 +2,10 @@
 Link prediction algorithms.
 """
 
+from decimal import Decimal
+from fractions import Fraction
 from math import log
+from numbers import Real
 
 import networkx as nx
 from networkx.utils import not_implemented_for
@@ -17,6 +20,22 @@ __all__ = [
     "within_inter_cluster",
     "common_neighbor_centrality",
 ]
+
+
+def _unwrap_scalar(x):
+    """Unwrap 0-d scalar wrappers (such as NumPy scalars) to Python built-ins."""
+    if type(x) is int or type(x) is float:
+        return x
+    if getattr(x, "ndim", None) == 0:
+        item = getattr(x, "item", None)
+        if callable(item):
+            val = item()
+            if type(val) in (int, float, bool):
+                return val
+            if isinstance(val, Real) and not isinstance(val, (Decimal, Fraction)):
+                return float(val)
+            return val
+    return x
 
 
 def _validate_ebunch(G, ebunch):
@@ -111,7 +130,7 @@ def resource_allocation_index(G, ebunch=None):
     """
 
     def predict(u, v):
-        return sum(1 / G.degree(w) for w in nx.common_neighbors(G, u, v))
+        return sum(1 / len(G[w]) for w in nx.common_neighbors(G, u, v))
 
     return _apply_prediction(G, predict, ebunch)
 
@@ -173,7 +192,7 @@ def jaccard_coefficient(G, ebunch=None):
     """
 
     def predict(u, v):
-        union_size = len(set(G[u]) | set(G[v]))
+        union_size = len((set(G[u]) - {u}) | (set(G[v]) - {v}))
         if union_size == 0:
             return 0
         return len(nx.common_neighbors(G, u, v)) / union_size
@@ -240,7 +259,7 @@ def adamic_adar_index(G, ebunch=None):
     """
 
     def predict(u, v):
-        return sum(1 / log(G.degree(w)) for w in nx.common_neighbors(G, u, v))
+        return sum(1 / log(len(G[w])) for w in nx.common_neighbors(G, u, v))
 
     return _apply_prediction(G, predict, ebunch)
 
@@ -329,6 +348,8 @@ def common_neighbor_centrality(G, ebunch=None, alpha=0.8):
            https://doi.org/10.1038/s41598-019-57304-y
     """
 
+    alpha = _unwrap_scalar(alpha)
+
     if ebunch is None:
         ebunch = nx.non_edges(G)
     else:
@@ -337,13 +358,13 @@ def common_neighbor_centrality(G, ebunch=None, alpha=0.8):
             return (x for x in ())
 
     # When alpha == 1, the CCPA score simplifies to the number of common neighbors.
-    if alpha == 1:
+    if not (isinstance(alpha, Decimal) and alpha.is_nan()) and alpha == 1:
 
         def predict(u, v):
             if u == v:
                 raise nx.NetworkXAlgorithmError("Self loops are not supported")
 
-            return len(nx.common_neighbors(G, u, v))
+            return alpha * len(nx.common_neighbors(G, u, v))
 
     else:
         spl = dict(nx.shortest_path_length(G))
@@ -417,7 +438,7 @@ def preferential_attachment(G, ebunch=None):
     """
 
     def predict(u, v):
-        return G.degree(u) * G.degree(v)
+        return len(G[u]) * len(G[v])
 
     return _apply_prediction(G, predict, ebunch)
 
@@ -590,7 +611,7 @@ def ra_index_soundarajan_hopcroft(G, ebunch=None, community="community"):
         if Cu != Cv:
             return 0
         cnbors = nx.common_neighbors(G, u, v)
-        return sum(1 / G.degree(w) for w in cnbors if _community(G, w, community) == Cu)
+        return sum(1 / len(G[w]) for w in cnbors if _community(G, w, community) == Cu)
 
     return _apply_prediction(G, predict, ebunch)
 
@@ -675,7 +696,8 @@ def within_inter_cluster(G, ebunch=None, delta=0.001, community="community"):
        Artificial Intelligence (SBIA'12)
        https://doi.org/10.1007/978-3-642-34459-6_10
     """
-    if not (delta > 0):
+    delta = _unwrap_scalar(delta)
+    if (isinstance(delta, Decimal) and delta.is_nan()) or not (delta > 0):
         raise nx.NetworkXAlgorithmError("Delta must be greater than zero")
 
     def predict(u, v):
