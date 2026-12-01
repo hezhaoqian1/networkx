@@ -4,7 +4,7 @@ from itertools import combinations
 
 import pytest
 
-from networkx import DiGraph
+from networkx import DiGraph, NodeNotFound
 from networkx.algorithms.tournament import (
     hamiltonian_path,
     index_satisfying,
@@ -178,3 +178,58 @@ def test_not_strongly_connected():
     """Tests for a tournament that is not strongly connected."""
     G = DiGraph([(0, 1), (0, 2), (1, 2)])
     assert not is_strongly_connected(G)
+
+
+def test_hamiltonian_path_strongly_connected_always_cycle():
+    """Strongly connected tournaments must always yield a Hamiltonian cycle."""
+    # Minimal 4-node counterexample where naive insertion yields a non-cycle path.
+    G = DiGraph([(0, 1), (1, 2), (2, 3), (2, 0), (3, 1), (0, 3)])
+    assert is_tournament(G)
+    assert is_strongly_connected(G)
+    path = hamiltonian_path(G)
+    assert len(path) == 4
+    assert set(path) == set(G)
+    assert all(v in G[u] for u, v in zip(path, path[1:]))
+    assert path[0] in G[path[-1]]
+
+    # Verify across diverse random tournaments (both strongly connected and not).
+    for n in range(4, 9):
+        for seed in range(25):
+            T = random_tournament(n, seed=100 * n + seed)
+            p = hamiltonian_path(T)
+            assert len(p) == n
+            assert set(p) == set(T)
+            assert all(v in T[u] for u, v in zip(p, p[1:]))
+            if is_strongly_connected(T):
+                assert p[0] in T[p[-1]]
+
+
+def test_hamiltonian_path_large_tournament_no_recursion_error():
+    """Iterative hamiltonian_path must handle n=1000 without RecursionError."""
+    n = 1000
+    G = random_tournament(n, seed=42)
+    path = hamiltonian_path(G)
+    assert len(path) == n
+    assert set(path) == set(G)
+    assert all(v in G[u] for u, v in zip(path, path[1:]))
+    # Large random tournament is strongly connected; must close into a cycle.
+    assert path[0] in G[path[-1]]
+
+
+def test_is_reachable_missing_node_raises():
+    """is_reachable must raise NodeNotFound when source or target is absent."""
+    empty = DiGraph()
+    with pytest.raises(NodeNotFound):
+        is_reachable(empty, 0, 1)
+    with pytest.raises(NodeNotFound):
+        is_reachable(empty, 0, 0)
+    # Empty digraph remains vacuously strongly connected.
+    assert is_strongly_connected(empty)
+
+    G = DiGraph([(0, 1), (1, 2), (2, 0)])
+    with pytest.raises(NodeNotFound):
+        is_reachable(G, 99, 0)
+    with pytest.raises(NodeNotFound):
+        is_reachable(G, 0, 99)
+    with pytest.raises(NodeNotFound):
+        is_reachable(G, 99, 100)

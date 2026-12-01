@@ -802,6 +802,126 @@ class TestAverageShortestPathLength:
         assert isinstance(ans_frac, Fraction)
         assert ans_frac == Fraction(5, 9)
 
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_huge_int_and_exact_weights_no_overflow_error(self, method):
+        # 10**400 on P_3 must return +inf rather than raising OverflowError.
+        G = nx.path_graph(3)
+        for u, v in G.edges():
+            G[u][v]["weight"] = 10**400
+        assert nx.average_shortest_path_length(G, weight="weight", method=method) == (
+            math.inf
+        )
+
+        # Representable huge int ratio (10**308 on P_3 -> 4/3 * 1e308).
+        G_rep = nx.path_graph(3)
+        for u, v in G_rep.edges():
+            G_rep[u][v]["weight"] = 10**308
+        assert nx.average_shortest_path_length(
+            G_rep, weight="weight", method=method
+        ) == pytest.approx((4 / 3) * 1e308, rel=1e-15)
+
+        # Exact Decimal and Fraction huge weights stay exact.
+        G_dec = nx.path_graph(3)
+        for u, v in G_dec.edges():
+            G_dec[u][v]["weight"] = Decimal("1e400")
+        ans_dec = nx.average_shortest_path_length(G_dec, weight="weight", method=method)
+        assert isinstance(ans_dec, Decimal)
+        assert ans_dec == Decimal("8e400") / 6
+
+        G_frac = nx.path_graph(3)
+        for u, v in G_frac.edges():
+            G_frac[u][v]["weight"] = Fraction(10**400, 1)
+        ans_frac = nx.average_shortest_path_length(
+            G_frac, weight="weight", method=method
+        )
+        assert isinstance(ans_frac, Fraction)
+        assert ans_frac == Fraction(4 * 10**400, 3)
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    def test_mixed_extreme_1e308_and_1e_minus308_weights(self, method):
+        # Star/tree where power-of-2 rescaling is skipped due to 1e-308 underflow,
+        # and 0-1-2 path sum (2e308) overflows float64, yet exact average is 1.0e308.
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+                (1, 3, {"weight": 1e-308}),
+            ]
+        )
+        ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+        assert ans == pytest.approx(1.0e308, rel=1e-15)
+
+        # Negative cycle hidden by float64 cancellation must still be caught.
+        G_neg = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": -1e308}),
+                (2, 0, {"weight": -1e-308}),
+            ]
+        )
+        expected_exc = ValueError if method == "dijkstra" else nx.NetworkXUnbounded
+        with pytest.raises(expected_exc):
+            nx.average_shortest_path_length(G_neg, weight="weight", method=method)
+
+    def test_average_values_mixed_huge_int_fraction_and_float(self):
+        from networkx.algorithms.shortest_paths.generic import _average_values
+
+        assert _average_values([1e308, 2 * 10**308, 10**308], 4) == pytest.approx(
+            1.0e308, rel=1e-15
+        )
+        assert _average_values([2 * 10**308, 1.0, 10**308, 10**308], 4) == (
+            pytest.approx(1.0e308, rel=1e-15)
+        )
+        assert _average_values([1.0, 2 * 10**308, 10**308, 10**308], 4) == (
+            pytest.approx(1.0e308, rel=1e-15)
+        )
+        assert _average_values([10**308, 1.0, 10**308, 10**308], 4) == pytest.approx(
+            0.75e308, rel=1e-15
+        )
+        assert _average_values([1.0, 10**308, 10**308, 10**308], 4) == pytest.approx(
+            0.75e308, rel=1e-15
+        )
+        assert _average_values(
+            [1e308, Fraction(2 * 10**308, 1), Fraction(10**308, 1)], 4
+        ) == pytest.approx(1.0e308, rel=1e-15)
+        assert _average_values([10**400, 1.0], 2) == math.inf
+        assert _average_values([1.0, 10**400], 2) == math.inf
+        assert _average_values([-(10**400), 1.0], 2) == -math.inf
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    @pytest.mark.parametrize("nodes", [[0, 1, 2, 3], [3, 1, 0, 2]])
+    def test_mixed_huge_int_and_float_weights(self, method, nodes):
+        G = nx.Graph()
+        G.add_nodes_from(nodes)
+        G.add_weighted_edges_from([(0, 1, 10**308), (1, 2, 10**308), (1, 3, 1.0)])
+        assert nx.average_shortest_path_length(
+            G, weight="weight", method=method
+        ) == pytest.approx(1.0e308, rel=1e-15)
+
+        G2 = nx.Graph()
+        G2.add_nodes_from(nodes)
+        G2.add_weighted_edges_from([(0, 1, 10**400), (1, 2, 10**400), (1, 3, 1.0)])
+        assert (
+            nx.average_shortest_path_length(G2, weight="weight", method=method)
+            == math.inf
+        )
+
+    @pytest.mark.parametrize("method", ["dijkstra", "bellman-ford", "floyd-warshall"])
+    @pytest.mark.parametrize("extra_weight", [10**20, Fraction(1, 10**308)])
+    def test_mixed_extreme_float_with_large_int_or_fraction_weights(
+        self, method, extra_weight
+    ):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+                (1, 3, {"weight": extra_weight}),
+            ]
+        )
+        assert nx.average_shortest_path_length(
+            G, weight="weight", method=method
+        ) == pytest.approx(1.0e308, rel=1e-15)
+
 
 class TestAverageShortestPathLengthNumpy:
     @classmethod
@@ -961,6 +1081,130 @@ class TestAverageShortestPathLengthNumpy:
         )
         assert math.isfinite(ans_k5)
         assert ans_k5 == pytest.approx((18 / 20) * 8e307, rel=1e-14)
+
+    def test_floyd_warshall_numpy_huge_cancelling_and_mixed_extreme_weights(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Cancelling +/-10**400 must return exact 0.0 (no RuntimeWarning or NaN).
+            G_cancel = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 10**400}),
+                    (1, 2, {"weight": -(10**400)}),
+                    (2, 0, {"weight": 0}),
+                ]
+            )
+            assert (
+                nx.average_shortest_path_length(
+                    G_cancel, weight="weight", method="floyd-warshall-numpy"
+                )
+                == 0.0
+            )
+
+            # Cancelling +/-10**400 with nonzero residue (+6 -> exact avg 3.0).
+            G_res = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 10**400}),
+                    (1, 2, {"weight": -(10**400) + 6}),
+                    (2, 0, {"weight": 0}),
+                ]
+            )
+            assert (
+                nx.average_shortest_path_length(
+                    G_res, weight="weight", method="floyd-warshall-numpy"
+                )
+                == 3.0
+            )
+
+            # Positive 10**400 on P_3 returns +inf without RuntimeWarning.
+            G_inf = nx.path_graph(3)
+            for u, v in G_inf.edges():
+                G_inf[u][v]["weight"] = 10**400
+            assert (
+                nx.average_shortest_path_length(
+                    G_inf, weight="weight", method="floyd-warshall-numpy"
+                )
+                == math.inf
+            )
+
+            # Finite 10**308, Decimal("1e308"), Fraction(10**308) on P_3 -> exact 4/3 * 1e308.
+            for w in (10**308, Decimal("1e308"), Fraction(10**308, 1)):
+                G_p3 = nx.path_graph(3)
+                for u, v in G_p3.edges():
+                    G_p3[u][v]["weight"] = w
+                ans = nx.average_shortest_path_length(
+                    G_p3, weight="weight", method="floyd-warshall-numpy"
+                )
+                assert isinstance(ans, float)
+                assert math.isfinite(ans)
+                assert ans == pytest.approx((4 / 3) * 1e308, rel=1e-15)
+
+            # Mixed 1e308 + 1e-308 star/tree -> exact 1.0e308.
+            G_mix = nx.Graph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": 1e308}),
+                    (1, 3, {"weight": 1e-308}),
+                ]
+            )
+            assert nx.average_shortest_path_length(
+                G_mix, weight="weight", method="floyd-warshall-numpy"
+            ) == pytest.approx(1.0e308, rel=1e-15)
+
+            # Hidden negative cycle with mixed 1e308 + 1e-308 raises NetworkXUnbounded.
+            G_neg = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e308}),
+                    (1, 2, {"weight": -1e308}),
+                    (2, 0, {"weight": -1e-308}),
+                ]
+            )
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.average_shortest_path_length(
+                    G_neg, weight="weight", method="floyd-warshall-numpy"
+                )
+
+    def test_floyd_warshall_numpy_mixed_huge_int_and_extreme_float_weights(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            for nodes in ([0, 1, 2, 3], [3, 1, 0, 2]):
+                G = nx.Graph()
+                G.add_nodes_from(nodes)
+                G.add_weighted_edges_from(
+                    [(0, 1, 10**308), (1, 2, 10**308), (1, 3, 1.0)]
+                )
+                assert nx.average_shortest_path_length(
+                    G, weight="weight", method="floyd-warshall-numpy"
+                ) == pytest.approx(1.0e308, rel=1e-15)
+
+                G2 = nx.Graph()
+                G2.add_nodes_from(nodes)
+                G2.add_weighted_edges_from(
+                    [(0, 1, 10**400), (1, 2, 10**400), (1, 3, 1.0)]
+                )
+                assert (
+                    nx.average_shortest_path_length(
+                        G2, weight="weight", method="floyd-warshall-numpy"
+                    )
+                    == math.inf
+                )
+
+            for extra_weight in (10**20, Fraction(1, 10**308)):
+                G_mix = nx.Graph(
+                    [
+                        (0, 1, {"weight": 1e308}),
+                        (1, 2, {"weight": 1e308}),
+                        (1, 3, {"weight": extra_weight}),
+                    ]
+                )
+                assert nx.average_shortest_path_length(
+                    G_mix, weight="weight", method="floyd-warshall-numpy"
+                ) == pytest.approx(1.0e308, rel=1e-15)
 
 
 @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])

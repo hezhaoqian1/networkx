@@ -2371,3 +2371,107 @@ def test_floyd_warshall_multidigraph_negative_mixed_narrow_numpy_weights(floyd_f
             for w in ws:
                 G.add_edge(0, 1, weight=w)
             assert _dist(floyd_fn(G), 0, 1) == expected
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+@pytest.mark.parametrize("nan_val", [float("nan"), Decimal("NaN")])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.DiGraph, nx.Graph, nx.MultiDiGraph, nx.MultiGraph]
+)
+def test_floyd_warshall_direct_nan_edge_beaten_by_finite_detour(
+    floyd_fn, nan_val, graph_cls
+):
+    from itertools import permutations
+
+    if floyd_fn is nx.floyd_warshall_numpy:
+        np = pytest.importorskip("numpy")
+
+    def _dist(res, nodes, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return float(res[nodes.index(u), nodes.index(v)])
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    # Direct NaN edge (0, 1) beaten by finite detour 0 -> 2 -> 1 across all node orders.
+    for order in permutations([0, 1, 2]):
+        G = graph_cls()
+        G.add_nodes_from(order)
+        G.add_edge(0, 1, weight=nan_val)
+        G.add_edge(0, 2, weight=1.0)
+        G.add_edge(2, 1, weight=2.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            res = (
+                floyd_fn(G, nodelist=list(order))
+                if floyd_fn is nx.floyd_warshall_numpy
+                else floyd_fn(G)
+            )
+        assert _dist(res, list(order), 0, 1) == 3.0
+        if floyd_fn in floyd_fns:
+            assert nx.reconstruct_path(0, 1, res[0]) == [0, 2, 1]
+
+    # Downstream reachability 0 -> 2 -> 1 -> 3 must not be poisoned by direct (0, 1) NaN.
+    for order in ([0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0]):
+        G2 = graph_cls()
+        G2.add_nodes_from(order)
+        G2.add_edge(0, 1, weight=nan_val)
+        G2.add_edge(0, 2, weight=1.0)
+        G2.add_edge(2, 1, weight=2.0)
+        G2.add_edge(1, 3, weight=1.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            res2 = (
+                floyd_fn(G2, nodelist=order)
+                if floyd_fn is nx.floyd_warshall_numpy
+                else floyd_fn(G2)
+            )
+        assert _dist(res2, order, 0, 1) == 3.0
+        assert _dist(res2, order, 0, 3) == 4.0
+
+    # Isolated direct NaN edge (no finite detour) stays NaN, even with unrelated negative edge.
+    G_iso = nx.DiGraph(
+        [
+            (0, 1, {"weight": nan_val}),
+            (2, 3, {"weight": -1.0}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_iso = (
+            floyd_fn(G_iso, nodelist=[0, 1, 2, 3])
+            if floyd_fn is nx.floyd_warshall_numpy
+            else floyd_fn(G_iso)
+        )
+    d01 = _dist(res_iso, [0, 1, 2, 3], 0, 1)
+    assert math.isnan(d01) if not isinstance(d01, Decimal) else d01.is_nan()
+    assert _dist(res_iso, [0, 1, 2, 3], 2, 3) == -1.0
+    if floyd_fn in floyd_fns:
+        assert res_iso[0][0][1] == 0
+
+    # Overflowing finite detour 0 -> 2 (1e308) -> 1 (1e308) beats direct NaN edge -> +inf.
+    G_ovf = nx.DiGraph(
+        [
+            (0, 1, {"weight": nan_val}),
+            (0, 2, {"weight": 1e308}),
+            (2, 1, {"weight": 1e308}),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_ovf = (
+            floyd_fn(G_ovf, nodelist=[0, 1, 2])
+            if floyd_fn is nx.floyd_warshall_numpy
+            else floyd_fn(G_ovf)
+        )
+    assert _dist(res_ovf, [0, 1, 2], 0, 1) == math.inf
+    if floyd_fn in floyd_fns:
+        assert nx.reconstruct_path(0, 1, res_ovf[0]) == [0, 2, 1]

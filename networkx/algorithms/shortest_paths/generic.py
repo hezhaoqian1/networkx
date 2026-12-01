@@ -8,6 +8,8 @@ These algorithms work with undirected and directed graphs.
 import math
 import sys
 from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 
@@ -49,25 +51,129 @@ def _average_values(values, denom):
     """Return ``sum(values) / denom`` without float sum overflow."""
     threshold = sys.float_info.max / (2 * denom)
     shift = denom.bit_length() + 2
+    scale_denom = 1 << shift
+
+    def _ldexp_scaled(x):
+        tx = type(x)
+        if tx is float:
+            return math.ldexp(x, -shift) if math.isfinite(x) else x
+        if tx is int:
+            try:
+                return x / scale_denom
+            except OverflowError:
+                return -math.inf if x < 0 else math.inf
+        if isinstance(x, Integral):
+            ix = int(x)
+            try:
+                return ix / scale_denom
+            except OverflowError:
+                return -math.inf if ix < 0 else math.inf
+        if isinstance(x, Fraction):
+            try:
+                return float(x / scale_denom)
+            except OverflowError:
+                return -math.inf if x < 0 else math.inf
+        try:
+            fx = float(x)
+        except OverflowError:
+            return -math.inf if x < 0 else math.inf
+        return math.ldexp(fx, -shift) if math.isfinite(fx) else fx
+
     total = 0
     scaled = False
     for v in values:
         v = _unwrap_scalar(v)
         if scaled:
-            fv = float(v)
-            total += math.ldexp(fv, -shift) if math.isfinite(fv) else fv
-        elif type(v) is float and math.isfinite(v) and abs(v) > threshold:
+            total += _ldexp_scaled(v)
+        elif (
+            type(v) is float
+            and math.isfinite(v)
+            and (
+                abs(v) > threshold
+                or (
+                    type(total) is not float
+                    and (type(total) is int or isinstance(total, (Integral, Fraction)))
+                    and abs(total) > threshold
+                )
+            )
+        ) or (
+            type(total) is float
+            and math.isfinite(total)
+            and (type(v) is int or isinstance(v, (Integral, Fraction)))
+            and abs(v) > threshold
+        ):
             scaled = True
-            total = math.ldexp(float(total), -shift) + math.ldexp(v, -shift)
+            total = _ldexp_scaled(total) + _ldexp_scaled(v)
         else:
-            total += v
-    avg = total / denom
+            try:
+                total += v
+            except OverflowError:
+                scaled = True
+                total = _ldexp_scaled(total) + _ldexp_scaled(v)
+    try:
+        avg = total / denom
+    except OverflowError:
+        return -math.inf if total < 0 else math.inf
     if scaled:
         try:
             return math.ldexp(avg, shift)
         except OverflowError:
             return math.copysign(math.inf, avg)
     return avg
+
+
+def _average_shortest_path_length_exact_fraction(
+    G, weight, denom, method, scale_shift=0
+):
+    """Compute average shortest path length via exact Fraction arithmetic."""
+    from networkx.algorithms.shortest_paths.weighted import (
+        _FRAC_ZERO,
+        _fraction_to_float,
+        _to_fraction,
+    )
+
+    if G.is_directed() or callable(weight):
+        H = nx.DiGraph()
+        H.add_nodes_from(G)
+        for u, nbrs in G._adj.items():
+            for v, data in nbrs.items():
+                w = _effective_edge_weight(G, u, v, data, weight)
+                if w is not None:
+                    H.add_edge(u, v, weight=_to_fraction(w))
+    else:
+        H = nx.Graph()
+        H.add_nodes_from(G)
+        seen = set()
+        for u, nbrs in G._adj.items():
+            for v, data in nbrs.items():
+                if v in seen:
+                    continue
+                w = _effective_edge_weight(G, u, v, data, weight)
+                if w is not None:
+                    H.add_edge(u, v, weight=_to_fraction(w))
+            seen.add(u)
+
+    if method == "dijkstra":
+        total = sum(
+            (
+                d
+                for u in H
+                for d in nx.single_source_dijkstra_path_length(
+                    H, u, weight="weight"
+                ).values()
+            ),
+            _FRAC_ZERO,
+        )
+    else:
+        all_pairs = nx.floyd_warshall(H, weight="weight")
+        total = sum(
+            (d for t in all_pairs.values() for d in t.values()),
+            _FRAC_ZERO,
+        )
+    avg_frac = total / denom
+    if scale_shift:
+        avg_frac *= 1 << scale_shift
+    return _fraction_to_float(avg_frac)
 
 
 def _effective_edge_weight(G, u, v, data, weight):
@@ -94,20 +200,36 @@ def _effective_edge_weight(G, u, v, data, weight):
 
 def _has_special_weight(G, weight):
     """Return True if any edge in G has weight None, NaN, +inf, a 0-d scalar,
-    or a finite float large enough to overflow path/all-pairs sums."""
+    a finite float large enough to overflow path/all-pairs sums, or a float
+    mixed with a huge exact integer/Fraction weight."""
     n = len(G)
     max_safe_float = (
         sys.float_info.max / (2 * n * n * n) if n > 0 else sys.float_info.max
     )
+    max_safe_int = (
+        int(sys.float_info.max) // (2 * n) if n > 0 else int(sys.float_info.max)
+    )
+    has_float = False
+    has_huge_exact = False
     if G.is_multigraph():
         for nbrs in G._adj.values():
             for keydict in nbrs.values():
                 for attr in keydict.values():
                     w = attr.get(weight, 1)
                     if type(w) is int:
+                        if abs(w) > max_safe_int:
+                            has_huge_exact = True
+                            if has_float:
+                                return True
                         continue
                     if type(w) is float:
-                        if w != w or w == float("inf") or abs(w) > max_safe_float:
+                        has_float = True
+                        if (
+                            has_huge_exact
+                            or w != w
+                            or w == float("inf")
+                            or abs(w) > max_safe_float
+                        ):
                             return True
                         continue
                     if (
@@ -120,14 +242,30 @@ def _has_special_weight(G, weight):
                         or w == float("inf")
                     ):
                         return True
+                    if (isinstance(w, Integral) and abs(int(w)) > max_safe_int) or (
+                        isinstance(w, Fraction) and abs(w) > max_safe_int
+                    ):
+                        has_huge_exact = True
+                        if has_float:
+                            return True
         return False
     for nbrs in G._adj.values():
         for attr in nbrs.values():
             w = attr.get(weight, 1)
             if type(w) is int:
+                if abs(w) > max_safe_int:
+                    has_huge_exact = True
+                    if has_float:
+                        return True
                 continue
             if type(w) is float:
-                if w != w or w == float("inf") or abs(w) > max_safe_float:
+                has_float = True
+                if (
+                    has_huge_exact
+                    or w != w
+                    or w == float("inf")
+                    or abs(w) > max_safe_float
+                ):
                     return True
                 continue
             if (
@@ -139,6 +277,12 @@ def _has_special_weight(G, weight):
                 or w == float("inf")
             ):
                 return True
+            if (isinstance(w, Integral) and abs(int(w)) > max_safe_int) or (
+                isinstance(w, Fraction) and abs(w) > max_safe_int
+            ):
+                has_huge_exact = True
+                if has_float:
+                    return True
     return False
 
 
@@ -600,26 +744,44 @@ def average_shortest_path_length(G, weight=None, method=None):
         # Scale extreme finite float weights by an exact power of 2 so neither
         # intermediate path relaxations nor all-pairs summation overflow float64.
         max_safe_float = sys.float_info.max / (2 * n * n * n)
-        max_abs = 0.0
+        max_safe_int = int(sys.float_info.max) // (2 * n)
+        max_float_abs = 0.0
+        has_float = False
+        has_huge_exact = False
         all_real_scalars = True
+        all_exact_convertible = True
         for _, _, w in G.edges(data="weight"):
             tw = type(w)
             if tw is float:
                 if not math.isfinite(w):
                     all_real_scalars = False
+                    all_exact_convertible = False
                     break
+                has_float = True
                 aw = abs(w)
-                if aw > max_abs:
-                    max_abs = aw
+                if aw > max_float_abs:
+                    max_float_abs = aw
             elif tw is int:
-                if abs(w) > (1 << 53):
+                aw = abs(w)
+                if aw > (1 << 53):
                     all_real_scalars = False
-                    break
+                    if aw > max_safe_int:
+                        has_huge_exact = True
+            elif isinstance(w, Integral):
+                aw = abs(int(w))
+                if aw > (1 << 53):
+                    all_real_scalars = False
+                    if aw > max_safe_int:
+                        has_huge_exact = True
+            elif isinstance(w, Fraction):
+                all_real_scalars = False
+                if abs(w) > max_safe_int:
+                    has_huge_exact = True
             else:
                 all_real_scalars = False
-                break
-        if all_real_scalars and max_abs > max_safe_float:
-            _, max_exp = math.frexp(max_abs)
+                all_exact_convertible = False
+        if all_real_scalars and max_float_abs > max_safe_float:
+            _, max_exp = math.frexp(max_float_abs)
             shift = max(0, max_exp - (1022 - (2 * n * n * n).bit_length()))
             if shift > 0 and all(
                 w == 0 or abs(math.ldexp(float(w), -shift)) >= sys.float_info.min
@@ -628,6 +790,18 @@ def average_shortest_path_length(G, weight=None, method=None):
                 for _, _, data in G.edges(data=True):
                     data["weight"] = math.ldexp(float(data["weight"]), -shift)
                 scale_shift = shift
+            elif max_float_abs > sys.float_info.max / (2 * n):
+                return _average_shortest_path_length_exact_fraction(
+                    G, weight, denom, method
+                )
+        elif (
+            has_float
+            and all_exact_convertible
+            and (max_float_abs > sys.float_info.max / (2 * n) or has_huge_exact)
+        ):
+            return _average_shortest_path_length_exact_fraction(
+                G, weight, denom, method
+            )
 
     # Compute all-pairs shortest paths.
     def path_length(v):
@@ -644,7 +818,13 @@ def average_shortest_path_length(G, weight=None, method=None):
             (l for t in all_pairs.values() for l in t.values()), denom
         )
     else:  # method == "floyd-warshall-numpy"
+        import numpy as np
+
         A = nx.floyd_warshall_numpy(G, weight=weight)
+        if not np.all(np.isfinite(A)):
+            return _average_shortest_path_length_exact_fraction(
+                G, weight, denom, method, scale_shift=scale_shift
+            )
         if max(abs(float(A.min())), abs(float(A.max()))) > sys.float_info.max / (
             2 * denom
         ):

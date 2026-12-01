@@ -1,4 +1,6 @@
 import random
+from decimal import Decimal
+from fractions import Fraction
 from itertools import chain, islice, tee
 from math import inf
 
@@ -785,6 +787,56 @@ class TestCycleEnumeration:
             with pytest.raises(ValueError):
                 list(alg(G, length_bound=bad_bound))
 
+    @pytest.mark.parametrize("alg", [nx.simple_cycles, nx.chordless_cycles])
+    def test_cycles_fraction_and_decimal_length_bounds(self, alg):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        G = nx.DiGraph([(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)])
+        all_cycles = list(alg(G))
+        bound2_cycles = list(alg(G, length_bound=2))
+
+        assert len(list(alg(G, length_bound=Fraction(5, 2)))) == len(bound2_cycles)
+        assert len(list(alg(G, length_bound=Fraction(10**400, 1)))) == len(all_cycles)
+        assert len(list(alg(G, length_bound=Decimal("2.5")))) == len(bound2_cycles)
+        assert len(list(alg(G, length_bound=Decimal("Infinity")))) == len(all_cycles)
+        assert len(list(alg(G, length_bound=Decimal("1e400")))) == len(all_cycles)
+
+        for bad_bound in (
+            Fraction(-(10**400), 1),
+            Fraction(-1, 2),
+            Decimal("-0.5"),
+            Decimal("-Infinity"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+        ):
+            with pytest.raises(ValueError, match="length bound must be non-negative"):
+                list(alg(G, length_bound=bad_bound))
+
+    @pytest.mark.parametrize("alg", [nx.simple_cycles, nx.chordless_cycles])
+    def test_cycles_huge_decimal_and_fraction_length_bounds_fast(self, alg):
+        from time import perf_counter
+
+        from networkx.algorithms.cycles import _normalize_length_bound
+
+        # Huge Fraction and Decimal bounds must short-circuit to None (unbounded)
+        # without materializing a multi-million-digit integer via math.floor().
+        assert _normalize_length_bound(Fraction(10**400, 1)) is None
+        assert _normalize_length_bound(Decimal("1e400")) is None
+        t0 = perf_counter()
+        assert _normalize_length_bound(Decimal("1e10000000")) is None
+        assert perf_counter() - t0 < 0.1
+
+        G = nx.DiGraph([(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)])
+        all_cycles = list(alg(G))
+
+        t0 = perf_counter()
+        got_dec = list(alg(G, length_bound=Decimal("1e10000000")))
+        got_frac = list(alg(G, length_bound=Fraction(10**400, 1)))
+        assert perf_counter() - t0 < 0.1
+        assert len(got_dec) == len(all_cycles)
+        assert len(got_frac) == len(all_cycles)
+
     def test_chordless_cycles_clique(self):
         g_family = [self.K(n) for n in range(2, 15)]
         expected = [0, 1, 4, 10, 20, 35, 56, 84, 120, 165, 220, 286, 364]
@@ -1065,6 +1117,150 @@ class TestMinimumCycleBasis:
         G[1][2][None] = float("nan")
         mcb_nan = nx.minimum_cycle_basis(G, weight=None)
         assert sum(len(c) for c in mcb_nan) == 6
+
+    @pytest.mark.parametrize("bridge_weight", [float("nan"), None])
+    def test_pendant_bridge_nan_or_none_weight_ignored(self, bridge_weight):
+        # A pendant bridge (or cut-edge) belongs to no cycle; NaN/None weight on it
+        # must not crash or leak internal lifted-graph tuple nodes.
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+                (2, 3, {"weight": bridge_weight}),
+            ]
+        )
+        mcb = nx.minimum_cycle_basis(G, weight="weight")
+        assert len(mcb) == 1
+        assert set(mcb[0]) == {0, 1, 2}
+
+        # Two cycles joined by a NaN/None bridge
+        G2 = nx.Graph(
+            [
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+                (2, 3, {"weight": bridge_weight}),
+                (3, 4, {"weight": 2}),
+                (4, 5, {"weight": 2}),
+                (5, 3, {"weight": 2}),
+            ]
+        )
+        mcb2 = nx.minimum_cycle_basis(G2, weight="weight")
+        assert len(mcb2) == 2
+        assert {frozenset(c) for c in mcb2} == {
+            frozenset({0, 1, 2}),
+            frozenset({3, 4, 5}),
+        }
+
+    def test_self_loops_and_negative_self_loop_weight(self):
+        # Self-loops on isolated node and attached to a cycle
+        G_iso = nx.Graph([(0, 0, {"weight": 5})])
+        assert nx.minimum_cycle_basis(G_iso) == [[0]]
+        assert nx.minimum_cycle_basis(G_iso, weight="weight") == [[0]]
+
+        G_mix = nx.Graph(
+            [
+                (0, 0, {"weight": 2}),
+                (0, 1, {"weight": 1}),
+                (1, 2, {"weight": 1}),
+                (2, 0, {"weight": 1}),
+                (2, 3, {"weight": float("nan")}),
+            ]
+        )
+        mcb = nx.minimum_cycle_basis(G_mix, weight="weight")
+        assert len(mcb) == 2
+        assert {frozenset(c) for c in mcb} == {frozenset({0}), frozenset({0, 1, 2})}
+
+        # Negative-weight self-loop raises ValueError when weight is used
+        G_neg = nx.Graph([(0, 0, {"weight": -1})])
+        with pytest.raises(ValueError):
+            nx.minimum_cycle_basis(G_neg, weight="weight")
+        assert nx.minimum_cycle_basis(G_neg) == [[0]]
+
+    def test_extreme_float_weights_no_overflow_suboptimality(self):
+        from fractions import Fraction
+
+        # Cycle weights all exceed float64 max (~1.8e308), so naive float64
+        # Dijkstra suffers inf == inf ties and returns suboptimal cycle bases.
+        scale = 1e308
+        base_edges = [
+            (0, 1, 1.0),
+            (1, 2, 1.0),
+            (2, 3, 1.0),
+            (3, 0, 1.0),
+            (0, 2, 1.5),
+            (1, 3, 0.9),
+        ]
+        G_ref = nx.Graph((u, v, {"weight": w}) for u, v, w in base_edges)
+        G_big = nx.Graph((u, v, {"weight": w * scale}) for u, v, w in base_edges)
+
+        def exact_basis_weight(G, basis):
+            total = Fraction(0)
+            for cyc in basis:
+                for u, v in nx.utils.pairwise(cyc, cyclic=True):
+                    total += Fraction(G[u][v]["weight"])
+            return total
+
+        mcb_ref = nx.minimum_cycle_basis(G_ref, weight="weight")
+        mcb_big = nx.minimum_cycle_basis(G_big, weight="weight")
+        assert len(mcb_big) == len(mcb_ref)
+        check_independent(mcb_big)
+        ref_scaled_total = sum(
+            (
+                Fraction(G_big[u][v]["weight"])
+                for cyc in mcb_ref
+                for u, v in nx.utils.pairwise(cyc, cyclic=True)
+            ),
+            Fraction(0),
+        )
+        assert exact_basis_weight(G_big, mcb_big) == ref_scaled_total
+
+    @pytest.mark.parametrize("inf_weight", [float("inf"), Decimal("Infinity")])
+    def test_extreme_float_weights_with_positive_infinite_chord(self, inf_weight):
+        G_ref = nx.Graph(
+            [
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 3, {"weight": 1.0}),
+                (3, 0, {"weight": 1.0}),
+                (0, 2, {"weight": float("inf")}),
+            ]
+        )
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+                (2, 3, {"weight": 1e308}),
+                (3, 0, {"weight": 1e308}),
+                (0, 2, {"weight": inf_weight}),
+            ]
+        )
+        mcb_ref = nx.minimum_cycle_basis(G_ref, weight="weight")
+        mcb = nx.minimum_cycle_basis(G, weight="weight")
+        assert len(mcb) == len(mcb_ref) == 2
+        check_independent(mcb)
+        for c in mcb:
+            assert all(G.has_edge(u, v) for u, v in nx.utils.pairwise(c, cyclic=True))
+        assert sorted(len(c) for c in mcb) == [3, 4]
+        assert frozenset({0, 1, 2, 3}) in {frozenset(c) for c in mcb}
+
+    @pytest.mark.parametrize("neg_inf_weight", [float("-inf"), Decimal("-Infinity")])
+    def test_extreme_float_weights_with_negative_infinite_chord_raises(
+        self, neg_inf_weight
+    ):
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": 1e308}),
+                (1, 2, {"weight": 1e308}),
+                (2, 3, {"weight": 1e308}),
+                (3, 4, {"weight": 1e308}),
+                (4, 0, {"weight": 1e308}),
+                (2, 4, {"weight": neg_inf_weight}),
+            ]
+        )
+        with pytest.raises(ValueError, match="Contradictory paths found"):
+            nx.minimum_cycle_basis(G, weight="weight")
 
 
 class TestGirth:

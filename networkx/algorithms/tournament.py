@@ -24,7 +24,7 @@ To access the functions in this module, you must access them through the
 from itertools import combinations
 
 import networkx as nx
-from networkx.utils import arbitrary_element, not_implemented_for, py_random_state
+from networkx.utils import not_implemented_for, py_random_state
 
 __all__ = [
     "hamiltonian_path",
@@ -133,22 +133,61 @@ def hamiltonian_path(G):
 
     Notes
     -----
-    This is a recursive implementation with an asymptotic running time
-    of $O(n^2)$, ignoring multiplicative polylogarithmic factors, where
-    $n$ is the number of nodes in the graph.
+    This is an iterative implementation with an asymptotic running time
+    of $O(n^2)$, where $n$ is the number of nodes in the graph.
 
     """
-    if len(G) == 0:
-        return []
-    if len(G) == 1:
-        return [arbitrary_element(G)]
-    v = arbitrary_element(G)
-    hampath = hamiltonian_path(G.subgraph(set(G) - {v}))
-    # Get the index of the first node in the path that does *not* have
-    # an edge to `v`, then insert `v` before that node.
-    index = index_satisfying(hampath, lambda u: v not in G[u])
-    hampath.insert(index, v)
-    return hampath
+    adj = G._adj
+    path = []
+    for v in G:
+        for i, u in enumerate(path):
+            if v not in adj[u]:
+                path.insert(i, v)
+                break
+        else:
+            path.append(v)
+
+    n = len(path)
+    if n < 3 or path[0] in adj[path[-1]]:
+        return path
+
+    # Camion's iterative cycle upgrade: if the tournament is strongly
+    # connected, grow a directed cycle from the prefix until it covers
+    # all nodes.
+    head = path[0]
+    cycle_end = -1
+    for i in range(n - 2, 1, -1):
+        if head in adj[path[i]]:
+            cycle_end = i
+            break
+    if cycle_end < 0:
+        return path
+
+    cycle = path[: cycle_end + 1]
+    pos = cycle_end + 1
+    while pos < n:
+        v = path[pos]
+        v_adj = adj[v]
+        for j in range(len(cycle)):
+            if v in adj[cycle[j - 1]] and cycle[j] in v_adj:
+                cycle.insert(j, v)
+                pos += 1
+                break
+        else:
+            found = False
+            for p in range(pos + 1, n):
+                p_adj = adj[path[p]]
+                for j in range(len(cycle)):
+                    if v in adj[cycle[j - 1]] and cycle[j] in p_adj:
+                        cycle[j:j] = path[pos : p + 1]
+                        pos = p + 1
+                        found = True
+                        break
+                if found:
+                    break
+            if not found:
+                return path
+    return cycle
 
 
 @py_random_state(1)
@@ -292,6 +331,11 @@ def is_reachable(G, s, t):
     bool
         Whether there is a path from `s` to `t` in `G`.
 
+    Raises
+    ------
+    NodeNotFound
+        If `s` or `t` is not in `G`.
+
     Examples
     --------
     >>> G = nx.DiGraph([(1, 0), (1, 3), (1, 2), (2, 3), (2, 0), (3, 0)])
@@ -319,6 +363,11 @@ def is_reachable(G, s, t):
            *Electronic Colloquium on Computational Complexity*. 2001.
            <http://eccc.hpi-web.de/report/2001/092/>
     """
+
+    if s not in G:
+        raise nx.NodeNotFound(f"Source node {s} is not in G")
+    if t not in G:
+        raise nx.NodeNotFound(f"Target node {t} is not in G")
 
     def two_neighborhood(G, v):
         """Returns the set of nodes at distance at most two from `v`.

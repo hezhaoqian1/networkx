@@ -610,6 +610,7 @@ def _init_pred_dist(G, weight):
     n = max(len(G), 1)
     max_safe_float_int = int(sys.float_info.max) // (2 * n)
     max_safe_frac = sys.float_info.max / (2 * n)
+    nan_edges = {}
     for u, unbr in G._adj.items():
         du = dist[u]
         for v, e_attr in unbr.items():
@@ -619,6 +620,9 @@ def _init_pred_dist(G, weight):
                     item = getattr(cost, "item", None)
                     if callable(item):
                         cost = item()
+                if u != v and _is_nan(cost):
+                    nan_edges[(u, v)] = cost
+                    continue
                 du[v] = cost
                 pred[u][v] = u
                 tc = type(cost)
@@ -701,12 +705,15 @@ def _init_pred_dist(G, weight):
         if (has_inexact and has_neg) or has_decimal or has_huge_exact or has_huge_float
         else None
     )
+    if edge_w is not None:
+        for (u, v), w in nan_edges.items():
+            edge_w[u][v] = w
     for u in G:
         dist[u][u] = 0
     force_exact = edge_w is not None and (
         has_large_int or has_decimal or has_fraction or has_huge_exact or has_huge_float
     )
-    return pred, dist, edge_w, force_exact
+    return pred, dist, edge_w, force_exact, nan_edges
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -827,14 +834,16 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             if not G.is_directed() or np.any(A + A.T < 0):
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
     np.fill_diagonal(A, 0)  # diagonal elements should be zero
+    nan_mask = None
     if has_nan:
-        has_nan = bool(np.any(np.isnan(A)))
+        mask = np.isnan(A)
+        if np.any(mask):
+            nan_mask = mask
+            A[nan_mask] = np.inf
     if has_neg:
         max_safe_float = sys.float_info.max / (2 * max(n, 1))
-        if (
-            has_nan
-            or np.any(A <= -max_safe_float)
-            or np.any(np.isfinite(A) & (A >= max_safe_float))
+        if np.any(A <= -max_safe_float) or np.any(
+            np.isfinite(A) & (A >= max_safe_float)
         ):
             with np.errstate(invalid="ignore", over="ignore"):
                 for i in range(n):
@@ -848,16 +857,12 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                     break
                 # The second term has the same shape as A due to broadcasting
                 A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
-    elif has_nan:
-        with np.errstate(invalid="ignore", over="ignore"):
-            for i in range(n):
-                cand = A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis]
-                A = np.minimum(A, np.where(np.isnan(cand), np.inf, cand))
     else:
         with np.errstate(over="ignore"):
             for i in range(n):
                 # The second term has the same shape as A due to broadcasting
                 A = np.minimum(A, A[i, :][np.newaxis, :] + A[:, i][:, np.newaxis])
+    exact_replaced = False
     if np.any(np.diag(A) < 0):
         if _has_inexact_or_large_int_weight(G, weight):
             weight_fn = _floyd_numpy_weight(G, weight)
@@ -869,6 +874,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                 [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
                 dtype=A.dtype,
             )
+            exact_replaced = True
         else:
             raise nx.NetworkXUnbounded("Negative cycle detected.")
     elif (has_neg or has_neg_zero) and _has_inexact_or_large_int_weight(G, weight):
@@ -880,6 +886,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                 [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
                 dtype=A.dtype,
             )
+            exact_replaced = True
         else:
             h_arr = (
                 np.where(np.isnan(A), np.inf, A).min(axis=0)
@@ -890,6 +897,17 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             if _verify_johnson_potential(G._adj, weight_fn, h):
                 if nx.negative_edge_cycle(G, weight=weight_fn):
                     raise nx.NetworkXUnbounded("Negative cycle detected.")
+    if nan_mask is not None and not exact_replaced:
+        if _has_overflowing_finite_weight(G, weight):
+            nodes = list(G) if nodelist is None else nodelist
+            weight_fn = _floyd_numpy_weight(G, weight)
+            _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
+            A = np.array(
+                [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
+                dtype=A.dtype,
+            )
+        else:
+            A[nan_mask & np.isposinf(A)] = np.nan
     return A
 
 
@@ -986,7 +1004,7 @@ def floyd_warshall_tree(G, weight="weight"):
        https://doi.org/10.26493/1855-3974.2467.497
     """
     inf = float("inf")
-    pred, dist, edge_w, force_exact = _init_pred_dist(G, weight)
+    pred, dist, edge_w, force_exact, nan_edges = _init_pred_dist(G, weight)
     if force_exact:
         return _floyd_warshall_exact(G, edge_w)
 
@@ -1048,10 +1066,16 @@ def floyd_warshall_tree(G, weight="weight"):
                     v = skip_dict.get(v, None)
 
     if edge_w is not None:
-        return _verify_or_fallback(G, pred, dist, edge_w, force_exact=tree_cycle)
-    if any(dist[u][u] < 0 for u in G):
-        raise nx.NetworkXUnbounded("Negative cycle detected.")
-    return dict(pred), dict(dist)
+        pred, dist = _verify_or_fallback(G, pred, dist, edge_w, force_exact=tree_cycle)
+    else:
+        if any(dist[u][u] < 0 for u in G):
+            raise nx.NetworkXUnbounded("Negative cycle detected.")
+        pred, dist = dict(pred), dict(dist)
+    for (u, v), w in nan_edges.items():
+        if v not in pred.get(u, ()):
+            dist[u][v] = w
+            pred.setdefault(u, {})[v] = u
+    return pred, dist
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -1124,7 +1148,7 @@ def floyd_warshall_predecessor_and_distance(G, weight="weight"):
     all_pairs_shortest_path
     all_pairs_shortest_path_length
     """
-    pred, dist, edge_w, force_exact = _init_pred_dist(G, weight)
+    pred, dist, edge_w, force_exact, nan_edges = _init_pred_dist(G, weight)
     if force_exact:
         return _floyd_warshall_exact(G, edge_w)
     for w in G:
@@ -1142,10 +1166,16 @@ def floyd_warshall_predecessor_and_distance(G, weight="weight"):
                     dist_u[v] = d
                     pred[u][v] = pred[w][v]
     if edge_w is not None:
-        return _verify_or_fallback(G, pred, dist, edge_w)
-    if any(dist[u][u] < 0 for u in G):
-        raise nx.NetworkXUnbounded("Negative cycle detected.")
-    return dict(pred), dict(dist)
+        pred, dist = _verify_or_fallback(G, pred, dist, edge_w)
+    else:
+        if any(dist[u][u] < 0 for u in G):
+            raise nx.NetworkXUnbounded("Negative cycle detected.")
+        pred, dist = dict(pred), dict(dist)
+    for (u, v), w in nan_edges.items():
+        if v not in pred.get(u, ()):
+            dist[u][v] = w
+            pred.setdefault(u, {})[v] = u
+    return pred, dist
 
 
 @nx._dispatchable(graphs=None)

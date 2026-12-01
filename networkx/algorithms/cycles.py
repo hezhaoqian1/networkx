@@ -4,9 +4,13 @@ Cycle finding algorithms
 ========================
 """
 
+import sys
 from collections import defaultdict
+from decimal import Decimal
+from fractions import Fraction
 from itertools import combinations, product
-from math import floor, inf, isinf, isnan
+from math import floor, inf, isfinite, isinf, isnan
+from numbers import Integral
 
 import networkx as nx
 from networkx.utils import not_implemented_for, pairwise
@@ -102,13 +106,34 @@ def cycle_basis(G, root=None):
     return cycles
 
 
+def _is_nan_weight(w):
+    if type(w) is int:
+        return False
+    if isinstance(w, Decimal):
+        return w.is_nan()
+    return bool(w != w)
+
+
 def _normalize_length_bound(length_bound):
     if length_bound is None:
         return None
-    if isinstance(length_bound, int):
+    if isinstance(length_bound, Integral):
+        bound = int(length_bound)
+        if bound < 0:
+            raise ValueError("length bound must be non-negative")
+        return bound
+    if isinstance(length_bound, Fraction):
         if length_bound < 0:
             raise ValueError("length bound must be non-negative")
-        return length_bound
+        if length_bound >= sys.maxsize:
+            return None
+        return floor(length_bound)
+    if isinstance(length_bound, Decimal):
+        if length_bound.is_nan() or length_bound < 0:
+            raise ValueError("length bound must be non-negative")
+        if length_bound.is_infinite() or length_bound >= sys.maxsize:
+            return None
+        return floor(length_bound)
     if isnan(length_bound) or length_bound < 0:
         raise ValueError("length bound must be non-negative")
     if isinf(length_bound):
@@ -1094,11 +1119,29 @@ def minimum_cycle_basis(G, weight=None):
     --------
     simple_cycles, cycle_basis
     """
-    # We first split the graph in connected subgraphs
-    return sum(
-        (_min_cycle_basis(G.subgraph(c), weight) for c in nx.connected_components(G)),
-        [],
-    )
+    cb = []
+    selfloops = [u for u in G if u in G._adj[u]]
+    if selfloops:
+        if weight is not None:
+            for u in selfloops:
+                w = G._adj[u][u].get(weight, 1)
+                if type(w) not in (int, float):
+                    item = getattr(w, "item", None)
+                    if callable(item):
+                        w = item()
+                if w is not None and not _is_nan_weight(w) and w < 0:
+                    raise ValueError("Contradictory paths found:", "negative weights?")
+        cb.extend([u] for u in selfloops)
+        G_work = nx.restricted_view(G, (), ((u, u) for u in selfloops))
+    else:
+        G_work = G
+
+    # Decompose the loop-free graph into biconnected components; only
+    # components with at least 3 nodes can contain simple cycles.
+    for c in nx.biconnected_components(G_work):
+        if len(c) >= 3:
+            cb.extend(_min_cycle_basis(G_work.subgraph(c), weight))
+    return cb
 
 
 def _min_cycle_basis(G, weight):
@@ -1109,12 +1152,42 @@ def _min_cycle_basis(G, weight):
     tree_edges = list(nx.minimum_spanning_edges(G, weight=None, data=False))
     chords = G.edges - tree_edges - {(v, u) for u, v in tree_edges}
 
+    use_fraction = False
+    if weight is not None and chords:
+        max_safe_float = sys.float_info.max / (2 * len(G))
+        max_safe_int = int(sys.float_info.max) // (2 * len(G))
+        has_float = False
+        has_huge_int = False
+        for _, _, wt in G.edges(data=weight, default=1):
+            tw = type(wt)
+            if tw is float:
+                has_float = True
+                if isfinite(wt) and abs(wt) > max_safe_float:
+                    use_fraction = True
+                    break
+            elif tw is int:
+                if abs(wt) > max_safe_int:
+                    has_huge_int = True
+            else:
+                item = getattr(wt, "item", None)
+                if callable(item):
+                    wt = item()
+                if isinstance(wt, float):
+                    has_float = True
+                    if isfinite(wt) and abs(wt) > max_safe_float:
+                        use_fraction = True
+                        break
+                elif isinstance(wt, Integral) and abs(int(wt)) > max_safe_int:
+                    has_huge_int = True
+        if has_float and has_huge_int:
+            use_fraction = True
+
     # We maintain a set of vectors orthogonal to sofar found cycles
     set_orth = [{edge} for edge in chords]
     while set_orth:
         base = set_orth.pop()
         # kth cycle is "parallel" to kth vector in set_orth
-        cycle_edges = _min_cycle(G, base, weight)
+        cycle_edges = _min_cycle(G, base, weight, use_fraction=use_fraction)
         cb.append([v for u, v in cycle_edges])
 
         # now update set_orth so that k+1,k+2... th elements are
@@ -1131,7 +1204,7 @@ def _min_cycle_basis(G, weight):
     return cb
 
 
-def _min_cycle(G, orth, weight):
+def _min_cycle(G, orth, weight, use_fraction=False):
     """
     Computes the minimum weight cycle in G,
     orthogonal to the vector orth as per [p. 338, 1]
@@ -1141,12 +1214,60 @@ def _min_cycle(G, orth, weight):
 
     # Add 2 copies of each edge in G to Gi.
     # If edge is in orth, add cross edge; otherwise in-plane edge
-    edges = (
+    raw_edges = (
         ((u, v, 1) for u, v in G.edges())
         if weight is None
         else G.edges(data=weight, default=1)
     )
-    for u, v, wt in edges:
+    if use_fraction:
+        pos_inf = object()
+        converted = []
+        has_pos_inf = False
+        for u, v, wt in raw_edges:
+            if type(wt) not in (int, float):
+                item = getattr(wt, "item", None)
+                if callable(item):
+                    wt = item()
+            if wt is not None and not _is_nan_weight(wt):
+                if isinstance(wt, Decimal):
+                    if wt.is_infinite():
+                        if wt < 0:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        wt = pos_inf
+                        has_pos_inf = True
+                    else:
+                        wt = Fraction(wt)
+                elif isinstance(wt, (int, Fraction)):
+                    wt = wt if type(wt) is Fraction else Fraction(wt)
+                elif isinstance(wt, Integral):
+                    wt = Fraction(int(wt))
+                elif isinstance(wt, float):
+                    if isinf(wt):
+                        if wt < 0:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        wt = pos_inf
+                        has_pos_inf = True
+                    else:
+                        wt = Fraction(wt)
+            converted.append((u, v, wt))
+        if has_pos_inf:
+            finite_sum = sum(
+                (abs(wt) for _, _, wt in converted if isinstance(wt, Fraction)),
+                Fraction(0),
+            )
+            inf_frac = 2 * finite_sum + 1
+            edge_iter = (
+                (u, v, inf_frac if wt is pos_inf else wt) for u, v, wt in converted
+            )
+        else:
+            edge_iter = iter(converted)
+    else:
+        edge_iter = iter(raw_edges)
+    for u, v, wt in edge_iter:
         if (u, v) in orth or (v, u) in orth:
             Gi.add_edges_from([((0, u), (1, v)), ((1, u), (0, v))], Gi_weight=wt)
         else:
