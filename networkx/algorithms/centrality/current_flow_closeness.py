@@ -1,16 +1,32 @@
 """Current-flow closeness centrality measures."""
 
+import math
+
 import networkx as nx
 from networkx.algorithms.centrality.flow_matrix import (
     CGInverseLaplacian,
     FullInverseLaplacian,
     SuperLUInverseLaplacian,
     _check_weighted_connected,
-    _laplacian_matrix,
+    _scaled_laplacian_and_weights,
 )
 from networkx.utils import not_implemented_for, reverse_cuthill_mckee_ordering
 
 __all__ = ["current_flow_closeness_centrality", "information_centrality"]
+
+
+def _unscale_inverse(value, shift):
+    if shift == 0:
+        return 1 / value
+    if not math.isfinite(value):
+        return 1.0 / value
+    if value == 0.0:
+        return float("inf")
+    m, e = math.frexp(value)
+    try:
+        return math.ldexp(1.0 / m, -e - shift)
+    except OverflowError:
+        return math.copysign(float("inf"), m)
 
 
 @not_implemented_for("directed")
@@ -87,15 +103,19 @@ def current_flow_closeness_centrality(G, weight=None, dtype=float, solver="lu"):
     H = nx.relabel_nodes(G, dict(zip(ordering, range(N))))
     H.remove_edges_from(list(nx.selfloop_edges(H)))
     betweenness = dict.fromkeys(H, 0.0)  # b[n]=0 for n in H
-    L = _laplacian_matrix(H, nodelist=range(N), weight=weight)
-    L = L.astype(dtype)
+    L, _, shift = _scaled_laplacian_and_weights(
+        H, nodelist=range(N), weight=weight, dtype=dtype
+    )
     C2 = solvername[solver](L, width=1, dtype=dtype)  # initialize solver
     for v in H:
         col = C2.get_row(v)
         for w in H:
             betweenness[v] += col.item(v) - 2 * col.item(w)
             betweenness[w] += col.item(v)
-    return {ordering[node]: 1 / value for node, value in betweenness.items()}
+    return {
+        ordering[node]: _unscale_inverse(value, shift)
+        for node, value in betweenness.items()
+    }
 
 
 information_centrality = current_flow_closeness_centrality

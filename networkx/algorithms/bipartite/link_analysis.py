@@ -1,9 +1,305 @@
+import heapq
 import itertools
 import math
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_FLOOR, Context, Decimal, localcontext
+from fractions import Fraction
 
 import networkx as nx
 
 __all__ = ["birank"]
+
+_LOG10_2 = math.log10(2.0)
+
+
+def _weight_to_frexp(val):
+    """Return ``(mantissa, exp2)`` for finite numeric ``val``."""
+    t = type(val)
+    if t is float:
+        if not math.isfinite(val):
+            raise ValueError("non-finite weight")
+        return math.frexp(val)
+    if t is int or t is bool:
+        iv = int(val)
+        if iv == 0:
+            return 0.0, 0
+        b = iv.bit_length()
+        if b <= 53:
+            return math.frexp(float(iv))
+        m, dm = math.frexp(iv / (1 << b))
+        return m, b + dm
+    if isinstance(val, Fraction):
+        if val == 0:
+            return 0.0, 0
+        p, q = val.numerator, val.denominator
+        shift = p.bit_length() - q.bit_length()
+        ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+        m, dm = math.frexp(ratio)
+        return m, shift + dm
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError("non-finite weight")
+        if val == 0:
+            return 0.0, 0
+        adj = val.adjusted()
+        if -10000 <= adj <= 10000:
+            f = Fraction(val)
+            p, q = f.numerator, f.denominator
+            shift = p.bit_length() - q.bit_length()
+            ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+            m, dm = math.frexp(ratio)
+            return m, shift + dm
+        _, digits, _ = val.as_tuple()
+        lead = digits[:50]
+        mant_dec = Decimal((0, lead, -(len(lead) - 1)))
+        sign = -1.0 if val.is_signed() else 1.0
+        prec = max(50, len(str(abs(adj))) + 30)
+        with localcontext(Context(prec=prec)):
+            total_log2 = adj * (Decimal(10).ln() / Decimal(2).ln())
+            exp_int = int(total_log2.to_integral_value(rounding=ROUND_FLOOR))
+            ratio = float(mant_dec * (Decimal(2) ** (total_log2 - exp_int)))
+        m, dm = math.frexp(ratio)
+        return math.copysign(m, sign), exp_int + dm
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError("non-finite weight")
+    return math.frexp(fv)
+
+
+def _exact_approx_adj(val):
+    if isinstance(val, Decimal):
+        return val.adjusted()
+    if isinstance(val, Fraction):
+        p, q = abs(val.numerator), val.denominator
+        return math.floor((p.bit_length() - q.bit_length()) * _LOG10_2)
+    return Decimal(int(val)).adjusted()
+
+
+def _sum_exact_cluster(cluster):
+    if any(isinstance(v, Fraction) for v in cluster):
+        return sum((Fraction(v) for v in cluster), Fraction(0))
+    decs = [v if isinstance(v, Decimal) else Decimal(int(v)) for v in cluster]
+    max_adj = max(d.adjusted() for d in decs)
+    min_exp = min(exp for d in decs if isinstance(exp := d.as_tuple().exponent, int))
+    prec = max(50, (max_adj - min_exp) + len(str(len(decs))) + 20)
+    with localcontext(Context(prec=prec, Emax=MAX_EMAX, Emin=MIN_EMIN)):
+        acc = Decimal(0)
+        for d in decs:
+            acc += d
+    return acc
+
+
+def _sum_exact_to_frexp(raw_vals):
+    """Return ``(mantissa, exp2)`` for the order-independent exact sum of finite
+    nonzero ``int`` / ``Decimal`` / ``Fraction`` values."""
+    if all(isinstance(v, int) for v in raw_vals):
+        return _weight_to_frexp(sum(raw_vals))
+    if not any(isinstance(v, Decimal) for v in raw_vals):
+        return _weight_to_frexp(sum((Fraction(v) for v in raw_vals), Fraction(0)))
+    if all(
+        not isinstance(v, Decimal) or -10000 <= v.adjusted() <= 10000 for v in raw_vals
+    ):
+        return _weight_to_frexp(sum((Fraction(v) for v in raw_vals), Fraction(0)))
+
+    heap = [(-_exact_approx_adj(v), i, v) for i, v in enumerate(raw_vals)]
+    heapq.heapify(heap)
+    counter = len(raw_vals)
+
+    while heap:
+        neg_adj, _, first = heapq.heappop(heap)
+        leader_adj = -neg_adj
+        cluster = [first]
+        while heap and leader_adj - (-heap[0][0]) <= 10000:
+            cluster.append(heapq.heappop(heap)[2])
+
+        if len(cluster) == 1:
+            return _weight_to_frexp(first)
+
+        acc = _sum_exact_cluster(cluster)
+        if acc != 0:
+            acc_adj = _exact_approx_adj(acc)
+            if not heap or acc_adj - (-heap[0][0]) > 10000:
+                return _weight_to_frexp(acc)
+            heapq.heappush(heap, (-acc_adj, counter, acc))
+            counter += 1
+
+    return 0.0, 0
+
+
+def _normalized_biadjacency(G, bottom, top, weight):
+    """Build degree-normalized biadjacency matrix ``S = D_u^{-1/2} W D_p^{-1/2}``
+    without intermediate overflow/underflow on extreme float or exact weights."""
+    import numpy as np
+    import scipy as sp
+
+    bottom_count = len(bottom)
+    top_count = len(top)
+
+    if weight is None:
+        W = nx.bipartite.biadjacency_matrix(G, bottom, top, weight=None, dtype=float)
+        p_degrees = W.sum(axis=0, dtype=float)
+        p_degrees[p_degrees == 0] = 1.0
+        D_p = sp.sparse.dia_array(
+            ([1.0 / np.sqrt(p_degrees)], [0]),
+            shape=(top_count, top_count),
+            dtype=float,
+        )
+        u_degrees = W.sum(axis=1, dtype=float)
+        u_degrees[u_degrees == 0] = 1.0
+        D_u = sp.sparse.dia_array(
+            ([1.0 / np.sqrt(u_degrees)], [0]),
+            shape=(bottom_count, bottom_count),
+            dtype=float,
+        )
+        return D_u.tocsr() @ W @ D_p.tocsr()
+
+    if G.number_of_edges() == 0:
+        return sp.sparse.csr_array((bottom_count, top_count), dtype=float)
+
+    row_index = dict(zip(bottom, itertools.count()))
+    col_index = dict(zip(top, itertools.count()))
+    is_multigraph = G.is_multigraph()
+    hi_limit = 1e140 if is_multigraph else 1e150
+
+    fast_ok = True
+    raw_entries = []
+    for u, v, d in G.edges(bottom, data=True):
+        if u in row_index and v in col_index:
+            r = row_index[u]
+            c = col_index[v]
+            w = d.get(weight, 1)
+            raw_entries.append((r, c, w))
+            if fast_ok:
+                tw = type(w)
+                if tw is float:
+                    if not (
+                        math.isfinite(w)
+                        and 0.0 <= w <= hi_limit
+                        and (w == 0.0 or w >= 1e-150)
+                    ):
+                        fast_ok = False
+                elif tw is int or tw is bool:
+                    if not (0 <= w <= hi_limit):
+                        fast_ok = False
+                else:
+                    fast_ok = False
+
+    if not raw_entries:
+        return sp.sparse.csr_array((bottom_count, top_count), dtype=float)
+
+    if fast_ok:
+        rows, cols, data = zip(*raw_entries)
+        W = sp.sparse.coo_array(
+            (data, (rows, cols)), shape=(bottom_count, top_count), dtype=float
+        ).tocsr()
+        p_degrees = W.sum(axis=0, dtype=float)
+        p_degrees[p_degrees == 0] = 1.0
+        D_p = sp.sparse.dia_array(
+            ([1.0 / np.sqrt(p_degrees)], [0]),
+            shape=(top_count, top_count),
+            dtype=float,
+        )
+        u_degrees = W.sum(axis=1, dtype=float)
+        u_degrees[u_degrees == 0] = 1.0
+        D_u = sp.sparse.dia_array(
+            ([1.0 / np.sqrt(u_degrees)], [0]),
+            shape=(bottom_count, bottom_count),
+            dtype=float,
+        )
+        return D_u.tocsr() @ W @ D_p.tocsr()
+
+    entries = []
+    if is_multigraph:
+        grouped = {}
+        for r, c, w in raw_entries:
+            try:
+                m, e = _weight_to_frexp(w)
+            except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+                raise nx.NetworkXAlgorithmError(
+                    "Edge weights must be finite and non-negative."
+                ) from err
+            if m != 0.0:
+                grouped.setdefault((r, c), []).append((m, e, w))
+        for (r, c), items in grouped.items():
+            has_neg = any(m < 0.0 for m, _, _ in items)
+            has_pos = any(m > 0.0 for m, _, _ in items)
+            if has_neg and has_pos:
+                m_ij, e_ij = _sum_exact_to_frexp(
+                    [
+                        w
+                        if isinstance(w, (int, Decimal, Fraction))
+                        else Fraction(float(w))
+                        for _, _, w in items
+                    ]
+                )
+            else:
+                e_max = max(e for _, e, _ in items)
+                total_m = math.fsum(math.ldexp(m, e - e_max) for m, e, _ in items)
+                if total_m == 0.0:
+                    m_ij, e_ij = 0.0, 0
+                else:
+                    m_ij, dm = math.frexp(total_m)
+                    e_ij = e_max + dm
+            if m_ij < 0.0:
+                raise nx.NetworkXAlgorithmError(
+                    "Edge weights must be finite and non-negative."
+                )
+            if m_ij > 0.0:
+                entries.append((r, c, m_ij, e_ij))
+    else:
+        for r, c, w in raw_entries:
+            try:
+                m, e = _weight_to_frexp(w)
+            except (TypeError, ValueError, OverflowError, ArithmeticError) as err:
+                raise nx.NetworkXAlgorithmError(
+                    "Edge weights must be finite and non-negative."
+                ) from err
+            if m < 0.0:
+                raise nx.NetworkXAlgorithmError(
+                    "Edge weights must be finite and non-negative."
+                )
+            if m > 0.0:
+                entries.append((r, c, m, e))
+
+    if not entries:
+        return sp.sparse.csr_array((bottom_count, top_count), dtype=float)
+
+    row_max_e = [None] * bottom_count
+    col_max_e = [None] * top_count
+    for r, c, _, e in entries:
+        re = row_max_e[r]
+        if re is None or e > re:
+            row_max_e[r] = e
+        ce = col_max_e[c]
+        if ce is None or e > ce:
+            col_max_e[c] = e
+
+    # Choose even per-row (2*k_i) and per-col (2*l_j) binary exponents so that
+    # e_ij <= 2*k_i and e_ij <= 2*l_j, guaranteeing e_ij - (k_i + l_j) <= 0.
+    k_row = [0 if e is None else (e + 1) // 2 for e in row_max_e]
+    l_col = [0 if e is None else (e + 1) // 2 for e in col_max_e]
+
+    u_deg = [0.0] * bottom_count
+    p_deg = [0.0] * top_count
+    for r, c, m, e in entries:
+        u_deg[r] += math.ldexp(m, e - 2 * k_row[r])
+        p_deg[c] += math.ldexp(m, e - 2 * l_col[c])
+
+    u_inv_sqrt = [0.0 if d == 0.0 else 1.0 / math.sqrt(d) for d in u_deg]
+    p_inv_sqrt = [0.0 if d == 0.0 else 1.0 / math.sqrt(d) for d in p_deg]
+
+    s_rows = []
+    s_cols = []
+    s_data = []
+    for r, c, m, e in entries:
+        s_rows.append(r)
+        s_cols.append(c)
+        s_data.append(
+            math.ldexp(m, e - k_row[r] - l_col[c]) * u_inv_sqrt[r] * p_inv_sqrt[c]
+        )
+
+    return sp.sparse.coo_array(
+        (s_data, (s_rows, s_cols)), shape=(bottom_count, top_count), dtype=float
+    ).tocsr()
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -218,11 +514,11 @@ def birank(
 
     """
     import numpy as np
-    import scipy as sp
 
     # Initialize the sets of top and bottom nodes
-    top = set(nodes)
-    bottom = set(G) - top
+    top_set = set(nodes)
+    top = list(top_set)
+    bottom = list(set(G) - top_set)
     top_count = len(top)
     bottom_count = len(bottom)
 
@@ -252,25 +548,7 @@ def birank(
     u0 = np.array([bottom_personalization.get(n, 0) for n in bottom], dtype=float)
 
     # Construct degree normalized biadjacency matrix `S` and its transpose
-    W = nx.bipartite.biadjacency_matrix(G, bottom, top, weight=weight, dtype=float)
-    if len(W.data) and (not np.all(np.isfinite(W.data)) or np.any(W.data < 0)):
-        raise nx.NetworkXAlgorithmError("Edge weights must be finite and non-negative.")
-    p_degrees = W.sum(axis=0, dtype=float)
-    # Handle case where the node is disconnected - avoids warning
-    p_degrees[p_degrees == 0] = 1.0
-    D_p = sp.sparse.dia_array(
-        ([1.0 / np.sqrt(p_degrees)], [0]),
-        shape=(top_count, top_count),
-        dtype=float,
-    )
-    u_degrees = W.sum(axis=1, dtype=float)
-    u_degrees[u_degrees == 0] = 1.0
-    D_u = sp.sparse.dia_array(
-        ([1.0 / np.sqrt(u_degrees)], [0]),
-        shape=(bottom_count, bottom_count),
-        dtype=float,
-    )
-    S = D_u.tocsr() @ W @ D_p.tocsr()
+    S = _normalized_biadjacency(G, bottom, top, weight)
     S_T = S.T
 
     # Initialize birank vectors for iteration
@@ -318,8 +596,16 @@ def _clean_personalization_dict(personalization):
     handle case where None is passed, ensure values are finite and non-negative."""
     if personalization is None:
         return {}
-    if any(not math.isfinite(value) or value < 0 for value in personalization.values()):
-        raise nx.NetworkXAlgorithmError(
-            "Personalization values must be finite and non-negative."
-        )
+    for value in personalization.values():
+        try:
+            if isinstance(value, Decimal):
+                valid = value.is_finite() and math.isfinite(float(value)) and value >= 0
+            else:
+                valid = math.isfinite(value) and value >= 0
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise nx.NetworkXAlgorithmError(
+                "Personalization values must be finite and non-negative."
+            )
     return {node: value for node, value in personalization.items() if value != 0}

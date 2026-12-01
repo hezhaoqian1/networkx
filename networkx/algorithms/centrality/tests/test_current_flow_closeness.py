@@ -218,6 +218,18 @@ class TestFlowClosenessCentrality:
                                 G, weight="weight", solver=solver
                             )
 
+            MG_inf_cancel = nx.MultiGraph(
+                [
+                    (0, 1, {"weight": float("inf")}),
+                    (0, 1, {"weight": float("-inf")}),
+                    (1, 2, {"weight": 1.0}),
+                ]
+            )
+            with pytest.raises(
+                nx.NetworkXError, match="Edge weights must be finite numbers"
+            ):
+                nx.current_flow_closeness_centrality(MG_inf_cancel, weight="weight")
+
             MG_overflow = nx.MultiGraph(
                 [
                     (0, 1, {"weight": 1e308}),
@@ -225,10 +237,10 @@ class TestFlowClosenessCentrality:
                     (1, 2, {"weight": 1.0}),
                 ]
             )
-            with pytest.raises(
-                nx.NetworkXError, match="Edge weights must be finite numbers"
-            ):
-                nx.current_flow_closeness_centrality(MG_overflow, weight="weight")
+            for solver in ("full", "lu", "cg"):
+                assert nx.current_flow_closeness_centrality(
+                    MG_overflow, weight="weight", solver=solver
+                ) == pytest.approx({0: 1.0, 1: 1.0, 2: 0.5}, rel=1e-7, abs=1e-7)
 
             for G in [
                 nx.Graph([(0, 1, {"weight": -1.0}), (1, 2, {"weight": 1.0})]),
@@ -287,6 +299,167 @@ class TestFlowClosenessCentrality:
                 assert nx.current_flow_closeness_centrality(
                     G_loop, weight="weight"
                 ) == pytest.approx(exp_base, abs=1e-7)
+
+    def test_cfc_extreme_and_exact_weights_homogeneity(self):
+        import math
+        import warnings
+        from decimal import Decimal
+        from fractions import Fraction
+
+        G_k3 = nx.complete_graph(3)
+        exp_k3 = nx.current_flow_closeness_centrality(G_k3)  # {0: 0.75, ...}
+
+        G_ref = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 2.0}), (2, 0, {"w": 3.0})])
+        exp_ref = nx.current_flow_closeness_centrality(G_ref, weight="w")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Uniform 1e308 and 1e-308: strict degree +1 homogeneity, finite results
+            for scale in (1e308, 1e-308):
+                G = nx.Graph(
+                    [(0, 1, {"w": scale}), (1, 2, {"w": scale}), (2, 0, {"w": scale})]
+                )
+                expected = {u: v * scale for u, v in exp_k3.items()}
+                for solver in ("full", "lu", "cg"):
+                    got = nx.current_flow_closeness_centrality(
+                        G, weight="w", solver=solver
+                    )
+                    assert got == pytest.approx(expected, rel=1e-7, abs=0.0)
+
+            # Non-uniform (1, 2, 3) * scale at 1e307 and 1e-307
+            for scale in (1e307, 1e-307):
+                G = nx.Graph(
+                    [
+                        (0, 1, {"w": 1.0 * scale}),
+                        (1, 2, {"w": 2.0 * scale}),
+                        (2, 0, {"w": 3.0 * scale}),
+                    ]
+                )
+                expected = {u: v * scale for u, v in exp_ref.items()}
+                for solver in ("full", "lu", "cg"):
+                    got = nx.current_flow_closeness_centrality(
+                        G, weight="w", solver=solver
+                    )
+                    assert got == pytest.approx(expected, rel=1e-7, abs=0.0)
+
+            # MultiGraph parallel 5e307 + 5e307 == 1e308 on K3
+            MG = nx.MultiGraph(
+                [
+                    (0, 1, {"w": 5e307}),
+                    (0, 1, {"w": 5e307}),
+                    (1, 2, {"w": 5e307}),
+                    (1, 2, {"w": 5e307}),
+                    (2, 0, {"w": 5e307}),
+                    (2, 0, {"w": 5e307}),
+                ]
+            )
+            expected_1e308 = {u: v * 1e308 for u, v in exp_k3.items()}
+            for solver in ("full", "lu", "cg"):
+                assert nx.current_flow_closeness_centrality(
+                    MG, weight="w", solver=solver
+                ) == pytest.approx(expected_1e308, rel=1e-7, abs=0.0)
+
+            # Exact Decimal / Fraction normal scale
+            for w in (Decimal("1.5"), Fraction(3, 2)):
+                G = nx.Graph([(0, 1, {"w": w}), (1, 2, {"w": w}), (2, 0, {"w": w})])
+                assert nx.current_flow_closeness_centrality(
+                    G, weight="w"
+                ) == pytest.approx({u: v * 1.5 for u, v in exp_k3.items()}, rel=1e-7)
+
+            # True mathematical closeness > DBL_MAX returns float('inf') cleanly
+            for huge_w in (10**400, Decimal("1e400"), Fraction(10**400, 1)):
+                G_huge = nx.Graph([(0, 1, {"w": huge_w})])
+                for solver in ("full", "lu", "cg"):
+                    got = nx.current_flow_closeness_centrality(
+                        G_huge, weight="w", solver=solver
+                    )
+                    assert got == {0: float("inf"), 1: float("inf")}
+
+            MG_2e308 = nx.MultiGraph([(0, 1, {"w": 1e308}), (0, 1, {"w": 1e308})])
+            assert nx.current_flow_closeness_centrality(MG_2e308, weight="w") == {
+                0: float("inf"),
+                1: float("inf"),
+            }
+
+            # True mathematical closeness < 5e-324 underflows cleanly to 0.0
+            for tiny_w in (Decimal("1e-400"), Fraction(1, 10**400)):
+                G_tiny = nx.Graph([(0, 1, {"w": tiny_w})])
+                for solver in ("full", "lu", "cg"):
+                    got = nx.current_flow_closeness_centrality(
+                        G_tiny, weight="w", solver=solver
+                    )
+                    assert got == {0: 0.0, 1: 0.0}
+                    assert all(math.isfinite(v) for v in got.values())
+
+    def test_cfc_extreme_decimal_strict_context_and_exact_cancellation(self):
+        import warnings
+        from decimal import (
+            Context,
+            Decimal,
+            Inexact,
+            InvalidOperation,
+            Overflow,
+            localcontext,
+        )
+
+        G_ref = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 2.0}), (2, 0, {"w": 3.0})])
+        exp_ref = nx.current_flow_closeness_centrality(G_ref, weight="w")
+
+        strict = Context(
+            prec=10,
+            Emax=50,
+            Emin=-50,
+            traps=[Inexact, Overflow, InvalidOperation],
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Extreme Decimals beyond default Emax/Emin inside strict caller context
+            G_huge = nx.Graph([(0, 1, {"w": Decimal("1e1000000")})])
+            G_tiny = nx.Graph([(0, 1, {"w": Decimal("1e-1000100")})])
+            with localcontext(strict):
+                assert nx.current_flow_closeness_centrality(G_huge, weight="w") == {
+                    0: float("inf"),
+                    1: float("inf"),
+                }
+                assert nx.current_flow_closeness_centrality(G_tiny, weight="w") == {
+                    0: 0.0,
+                    1: 0.0,
+                }
+
+            # Order-independent multigraph exact cancellation
+            for bundle in (
+                [Decimal("1"), Decimal("1e20000"), Decimal("-1e20000")],
+                [Decimal("1e20000"), Decimal("-1e20000"), Decimal("1")],
+                [1, 10**400, -(10**400)],
+                [10**400, -(10**400), 1],
+            ):
+                MG = nx.MultiGraph()
+                for w in bundle:
+                    MG.add_edge(0, 1, w=w)
+                MG.add_edge(1, 2, w=2)
+                MG.add_edge(2, 0, w=3)
+                with localcontext(strict):
+                    assert nx.current_flow_closeness_centrality(
+                        MG, weight="w"
+                    ) == pytest.approx(exp_ref, rel=1e-7, abs=1e-7)
+
+            for bundle in (
+                [Decimal("-1"), Decimal("1e20000"), Decimal("-1e20000")],
+                [10**400, -(10**400), -1],
+            ):
+                MG_neg = nx.MultiGraph()
+                for w in bundle:
+                    MG_neg.add_edge(0, 1, w=w)
+                MG_neg.add_edge(1, 2, w=2)
+                MG_neg.add_edge(2, 0, w=3)
+                with localcontext(strict):
+                    with pytest.raises(
+                        nx.NetworkXError, match="Edge weights must be non-negative"
+                    ):
+                        nx.current_flow_closeness_centrality(MG_neg, weight="w")
 
 
 class TestWeightedFlowClosenessCentrality:

@@ -7,7 +7,7 @@ from networkx.algorithms.centrality.flow_matrix import (
     SuperLUInverseLaplacian,
     _check_weighted_connected,
     _edge_weight,
-    _laplacian_matrix,
+    _scaled_laplacian_and_weights,
     flow_matrix_row,
 )
 from networkx.utils import (
@@ -146,8 +146,9 @@ def approximate_current_flow_betweenness_centrality(
     # this could be done without a copy if we really wanted to
     H = nx.relabel_nodes(G, dict(zip(ordering, range(n))))
     H.remove_edges_from(list(nx.selfloop_edges(H)))
-    L = _laplacian_matrix(H, nodelist=range(n), weight=weight)
-    L = L.astype(dtype)
+    L, scaled_weights, _ = _scaled_laplacian_and_weights(
+        H, nodelist=range(n), weight=weight, dtype=dtype
+    )
     C = solvername[solver](L, dtype=dtype)  # initialize solver
     betweenness = dict.fromkeys(H, 0.0)
     cstar2k = cstar / (2 * k)
@@ -164,8 +165,12 @@ def approximate_current_flow_betweenness_centrality(
             for nbr, ed in H[v].items():
                 if nbr == v:
                     continue
-                w = _edge_weight(ed, weight, is_multigraph)
-                betweenness[v] += float(w * np.abs(p[v] - p[nbr]) * cstar2k)
+                w = (
+                    _edge_weight(ed, None, is_multigraph)
+                    if scaled_weights is None
+                    else scaled_weights.get((v, nbr) if v < nbr else (nbr, v), 0.0)
+                )
+                betweenness[v] += float(w) * float(abs(p[v] - p[nbr])) * cstar2k
     if normalized:
         factor = 1.0
     else:

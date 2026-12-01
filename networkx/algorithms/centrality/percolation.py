@@ -1,6 +1,8 @@
 """Percolation centrality measures."""
 
 import math
+from decimal import ROUND_FLOOR, Context, Decimal, localcontext
+from fractions import Fraction
 
 import networkx as nx
 from networkx.algorithms.centrality.betweenness import (
@@ -11,6 +13,89 @@ from networkx.algorithms.centrality.betweenness import (
 )
 
 __all__ = ["percolation_centrality"]
+
+
+def _state_to_frexp(val):
+    """Return ``(mantissa, exp2)`` for finite numeric ``val``, or ``(nonfinite, None)``."""
+    t = type(val)
+    if t is float:
+        if not math.isfinite(val):
+            return val, None
+        return math.frexp(val)
+    if t is int or t is bool:
+        iv = int(val)
+        if iv == 0:
+            return 0.0, 0
+        b = iv.bit_length()
+        if b <= 53:
+            return math.frexp(float(iv))
+        m, dm = math.frexp(iv / (1 << b))
+        return m, b + dm
+    if isinstance(val, Fraction):
+        if val == 0:
+            return 0.0, 0
+        p, q = val.numerator, val.denominator
+        shift = p.bit_length() - q.bit_length()
+        ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+        m, dm = math.frexp(ratio)
+        return m, shift + dm
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            if val.is_nan():
+                return float("nan"), None
+            return float("-inf") if val.is_signed() else float("inf"), None
+        if val == 0:
+            return 0.0, 0
+        adj = val.adjusted()
+        if -10000 <= adj <= 10000:
+            f = Fraction(val)
+            p, q = f.numerator, f.denominator
+            shift = p.bit_length() - q.bit_length()
+            ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+            m, dm = math.frexp(ratio)
+            return m, shift + dm
+        _, digits, _ = val.as_tuple()
+        lead = digits[:50]
+        mant_dec = Decimal((0, lead, -(len(lead) - 1)))
+        sign = -1.0 if val.is_signed() else 1.0
+        prec = max(50, len(str(abs(adj))) + 30)
+        with localcontext(Context(prec=prec)):
+            total_log2 = adj * (Decimal(10).ln() / Decimal(2).ln())
+            exp_int = int(total_log2.to_integral_value(rounding=ROUND_FLOOR))
+            ratio = float(mant_dec * (Decimal(2) ** (total_log2 - exp_int)))
+        m, dm = math.frexp(ratio)
+        return math.copysign(m, sign), exp_int + dm
+    fv = float(val)
+    if not math.isfinite(fv):
+        return fv, None
+    return math.frexp(fv)
+
+
+def _normalize_states(G, raw_states):
+    """Convert and scale percolation states without premature float overflow/underflow."""
+    parsed = {u: _state_to_frexp(raw_states[u]) for u in G}
+    if not parsed:
+        return {}
+    if any(e is None for _, e in parsed.values()):
+        out = {}
+        for u, (m, e) in parsed.items():
+            if e is None:
+                out[u] = m
+            else:
+                try:
+                    out[u] = math.ldexp(m, e)
+                except OverflowError:
+                    out[u] = math.copysign(float("inf"), m)
+        return out
+    nonzero_exps = [e for m, e in parsed.values() if m != 0.0 and e is not None]
+    if not nonzero_exps:
+        return dict.fromkeys(parsed, 0.0)
+    max_exp = max(nonzero_exps)
+    shift = -max_exp if (max_exp > 500 or max_exp < -500) else 0
+    return {
+        u: (0.0 if m == 0.0 or e is None else math.ldexp(m, e + shift))
+        for u, (m, e) in parsed.items()
+    }
 
 
 @nx._dispatchable(node_attrs="attribute", edge_attrs="weight")
@@ -95,12 +180,7 @@ def percolation_centrality(G, attribute="percolation", states=None, weight=None)
         else:
             states = nx.get_node_attributes(nodes, attribute, default=1)
 
-    states = {u: float(states[u]) for u in G}
-    if states:
-        max_abs = max(abs(v) for v in states.values())
-        if math.isfinite(max_abs) and (max_abs > 1e150 or 0.0 < max_abs < 1e-150):
-            _, max_exp = math.frexp(max_abs)
-            states = {u: math.ldexp(v, -max_exp) for u, v in states.items()}
+    states = _normalize_states(G, states)
 
     # sum of percolation states for nodes in G
     p_sigma_x_t = sum(states.values())

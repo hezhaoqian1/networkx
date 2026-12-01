@@ -172,3 +172,122 @@ def test_extreme_finite_float_states_scale_invariance():
             G, states={0: 1.0 * scale, 1: 2.0 * scale, 2: 1.0 * scale, 3: 3.0 * scale}
         )
         assert got == pytest.approx(expected_weighted)
+
+
+def test_exact_extreme_states_scale_invariance():
+    from fractions import Fraction
+
+    G = nx.cycle_graph(4)
+    for u, v in G.edges():
+        G[u][v]["w"] = float(u + v + 1)
+
+    base_states = {i: i + 1 for i in range(4)}
+    expected_unweighted = nx.percolation_centrality(G, states=base_states)
+    expected_weighted = nx.percolation_centrality(G, states=base_states, weight="w")
+
+    def weight_fn(u, v, d):
+        return d.get("w", 1.0)
+
+    expected_callable = nx.percolation_centrality(
+        G, states=base_states, weight=weight_fn
+    )
+
+    state_variants = [
+        {i: Decimal(i + 1) * Decimal("1e400") for i in range(4)},
+        {i: Decimal(i + 1) * Decimal("1e-400") for i in range(4)},
+        {i: (i + 1) * 10**400 for i in range(4)},
+        {i: Fraction((i + 1) * 10**400, 1) for i in range(4)},
+        {i: Fraction(i + 1, 10**400) for i in range(4)},
+        {
+            0: Decimal("1e400"),
+            1: 2 * 10**400,
+            2: Fraction(3 * 10**400, 1),
+            3: Decimal("4e400"),
+        },
+    ]
+
+    for states in state_variants:
+        assert nx.percolation_centrality(G, states=states) == pytest.approx(
+            expected_unweighted
+        )
+        assert nx.percolation_centrality(G, states=states, weight="w") == pytest.approx(
+            expected_weighted
+        )
+        assert nx.percolation_centrality(
+            G, states=states, weight=weight_fn
+        ) == pytest.approx(expected_callable)
+
+        H = G.copy()
+        nx.set_node_attributes(H, states, "percolation")
+        assert nx.percolation_centrality(H) == pytest.approx(expected_unweighted)
+
+    # Mixed float + huge exact states: float becomes negligible compared to 1e400
+    expected_zero3 = nx.percolation_centrality(G, states={0: 1, 1: 2, 2: 3, 3: 0})
+    mixed_states = {
+        0: Decimal("1e400"),
+        1: 2 * 10**400,
+        2: Fraction(3 * 10**400, 1),
+        3: 4.0,
+    }
+    assert nx.percolation_centrality(G, states=mixed_states) == pytest.approx(
+        expected_zero3
+    )
+
+    # Non-finite Decimal states (NaN, sNaN, +/-Infinity) must not crash
+    for bad_val in (
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
+        res = nx.percolation_centrality(
+            G, states={0: bad_val, 1: Decimal("1"), 2: Decimal("2"), 3: Decimal("3")}
+        )
+        assert set(res) == set(G)
+        assert any(math.isnan(v) for v in res.values())
+
+
+def test_extreme_decimal_beyond_default_emax_and_strict_context():
+    from decimal import (
+        Context,
+        Inexact,
+        InvalidOperation,
+        Overflow,
+        localcontext,
+    )
+
+    from networkx.algorithms.centrality.percolation import _state_to_frexp
+
+    strict = Context(
+        prec=10,
+        Emax=50,
+        Emin=-50,
+        traps=[Inexact, Overflow, InvalidOperation],
+    )
+    # Default context: 1e-1000100 and 1e1000000 exceed default Emax/Emin
+    for exp_str in ("-1000100", "1000000", "20000"):
+        m1, e1 = _state_to_frexp(Decimal(f"1e{exp_str}"))
+        m2, e2 = _state_to_frexp(Decimal(f"2e{exp_str}"))
+        mn, en = _state_to_frexp(Decimal(f"-1e{exp_str}"))
+        assert m1 > 0.0
+        assert mn == -m1 and en == e1
+        assert math.ldexp(m2, e2 - e1) / m1 == pytest.approx(2.0, rel=1e-12)
+
+    with localcontext(strict):
+        assert _state_to_frexp(Decimal("0")) == (0.0, 0)
+        assert _state_to_frexp(Decimal("-0")) == (0.0, 0)
+        for exp_str in ("-1000100", "1000000", "20000"):
+            m1, e1 = _state_to_frexp(Decimal(f"1e{exp_str}"))
+            m2, e2 = _state_to_frexp(Decimal(f"2e{exp_str}"))
+            mn, en = _state_to_frexp(Decimal(f"-1e{exp_str}"))
+            assert m1 > 0.0
+            assert mn == -m1 and en == e1
+            assert math.ldexp(m2, e2 - e1) / m1 == pytest.approx(2.0, rel=1e-12)
+
+    G = nx.cycle_graph(4)
+    expected = nx.percolation_centrality(G, states={0: 1, 1: 2, 2: 3, 3: 4})
+    for exp_str in ("-1000100", "1000000", "20000"):
+        states = {i: Decimal(f"{i + 1}e{exp_str}") for i in range(4)}
+        with localcontext(strict):
+            got = nx.percolation_centrality(G, states=states)
+        assert got == pytest.approx(expected)

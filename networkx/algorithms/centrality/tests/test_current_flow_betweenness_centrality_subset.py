@@ -660,3 +660,162 @@ def test_subset_invalid_and_negative_weights():
             assert nx.current_flow_betweenness_centrality_subset(
                 G_loop, [0], [3], weight="weight"
             ) == pytest.approx(exp_base, abs=1e-7)
+
+
+def test_subset_extreme_and_exact_weights_scale_invariance():
+    from decimal import Decimal
+    from fractions import Fraction
+
+    G_ref = nx.Graph(
+        [
+            (0, 1, {"w": 1.0}),
+            (1, 2, {"w": 2.0}),
+            (2, 3, {"w": 3.0}),
+            (3, 0, {"w": 1.0}),
+        ]
+    )
+    exp_node = nx.current_flow_betweenness_centrality_subset(
+        G_ref, [0], [2], normalized=False, weight="w"
+    )
+    exp_edge = edge_current_flow_subset(G_ref, [0], [2], normalized=False, weight="w")
+
+    G_unit = nx.cycle_graph(4)
+    exp_unit_node = nx.current_flow_betweenness_centrality_subset(
+        G_unit, [0], [2], normalized=False
+    )
+    exp_unit_edge = edge_current_flow_subset(G_unit, [0], [2], normalized=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Uniform 1e308 / 1e-308 / 5e-324
+        for w in (1e308, 1e-308, 5e-324):
+            G = nx.Graph([(u, v, {"w": w}) for u, v in G_unit.edges()])
+            for solver in ("full", "lu", "cg"):
+                assert nx.current_flow_betweenness_centrality_subset(
+                    G, [0], [2], normalized=False, weight="w", solver=solver
+                ) == pytest.approx(exp_unit_node, abs=1e-7)
+                got_e = edge_current_flow_subset(
+                    G, [0], [2], normalized=False, weight="w", solver=solver
+                )
+                for (u, v), val in exp_unit_edge.items():
+                    assert got_e.get((u, v), got_e.get((v, u))) == pytest.approx(
+                        val, abs=1e-7
+                    )
+
+        # Non-uniform scaled by extreme floats and exact big/tiny types
+        for scale in (
+            1e307,
+            1e-307,
+            10**400,
+            Decimal("1e400"),
+            Decimal("1e-400"),
+            Fraction(10**400, 1),
+            Fraction(1, 10**400),
+        ):
+            G = nx.Graph(
+                [
+                    (0, 1, {"w": 1 * scale}),
+                    (1, 2, {"w": 2 * scale}),
+                    (2, 3, {"w": 3 * scale}),
+                    (3, 0, {"w": 1 * scale}),
+                ]
+            )
+            for solver in ("full", "lu", "cg"):
+                assert nx.current_flow_betweenness_centrality_subset(
+                    G, [0], [2], normalized=False, weight="w", solver=solver
+                ) == pytest.approx(exp_node, abs=1e-7)
+                got_e = edge_current_flow_subset(
+                    G, [0], [2], normalized=False, weight="w", solver=solver
+                )
+                for (u, v), val in exp_edge.items():
+                    assert got_e.get((u, v), got_e.get((v, u))) == pytest.approx(
+                        val, abs=1e-7
+                    )
+
+        # MultiGraph parallel 1e308 + 1e308
+        MG = nx.MultiGraph(
+            [
+                (0, 1, {"w": 1e308}),
+                (1, 2, {"w": 1e308}),
+                (1, 2, {"w": 1e308}),
+                (2, 3, {"w": 1e308}),
+                (2, 3, {"w": 1e308}),
+                (2, 3, {"w": 1e308}),
+                (3, 0, {"w": 1e308}),
+            ]
+        )
+        for solver in ("full", "lu", "cg"):
+            assert nx.current_flow_betweenness_centrality_subset(
+                MG, [0], [2], normalized=False, weight="w", solver=solver
+            ) == pytest.approx(exp_node, abs=1e-7)
+            got_e = edge_current_flow_subset(
+                MG, [0], [2], normalized=False, weight="w", solver=solver
+            )
+            for (u, v), val in exp_edge.items():
+                assert got_e.get((u, v), got_e.get((v, u))) == pytest.approx(
+                    val, abs=1e-7
+                )
+
+
+def test_subset_extreme_decimal_strict_context_and_exact_cancellation():
+    from decimal import (
+        Context,
+        Decimal,
+        Inexact,
+        InvalidOperation,
+        Overflow,
+        localcontext,
+    )
+
+    G_ref = nx.Graph(
+        [
+            (0, 1, {"w": 1.0}),
+            (1, 2, {"w": 2.0}),
+            (2, 3, {"w": 3.0}),
+            (3, 0, {"w": 1.0}),
+        ]
+    )
+    exp_node = nx.current_flow_betweenness_centrality_subset(
+        G_ref, [0], [2], normalized=False, weight="w"
+    )
+
+    strict = Context(
+        prec=10,
+        Emax=50,
+        Emin=-50,
+        traps=[Inexact, Overflow, InvalidOperation],
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for exp_str in ("-1000100", "1000000", "20000"):
+            G = nx.Graph(
+                [
+                    (0, 1, {"w": Decimal(f"1e{exp_str}")}),
+                    (1, 2, {"w": Decimal(f"2e{exp_str}")}),
+                    (2, 3, {"w": Decimal(f"3e{exp_str}")}),
+                    (3, 0, {"w": Decimal(f"1e{exp_str}")}),
+                ]
+            )
+            with localcontext(strict):
+                assert nx.current_flow_betweenness_centrality_subset(
+                    G, [0], [2], normalized=False, weight="w"
+                ) == pytest.approx(exp_node, abs=1e-7)
+
+        for bundle in (
+            [Decimal("1"), Decimal("1e20000"), Decimal("-1e20000")],
+            [Decimal("1e20000"), Decimal("-1e20000"), Decimal("1")],
+            [10**400, -(10**400), 1],
+        ):
+            MG = nx.MultiGraph()
+            for w in bundle:
+                MG.add_edge(0, 1, w=w)
+            MG.add_edge(1, 2, w=2)
+            MG.add_edge(2, 3, w=3)
+            MG.add_edge(3, 0, w=1)
+            with localcontext(strict):
+                assert nx.current_flow_betweenness_centrality_subset(
+                    MG, [0], [2], normalized=False, weight="w"
+                ) == pytest.approx(exp_node, abs=1e-7)
