@@ -1,6 +1,7 @@
 """Graph diameter, radius, eccentricity and other properties."""
 
 import math
+import sys
 from collections.abc import Mapping
 
 import networkx as nx
@@ -19,6 +20,20 @@ __all__ = [
     "kemeny_constant",
     "effective_graph_resistance",
 ]
+
+
+def _float_epsilon(x):
+    """Return machine epsilon for inexact float scalars, or None for exact types."""
+    if type(x) is int:
+        return None
+    if type(x) is float or isinstance(x, float):
+        return sys.float_info.epsilon
+    dtype = getattr(x, "dtype", None)
+    if dtype is not None and getattr(dtype, "kind", None) == "f":
+        import numpy as np
+
+        return float(np.finfo(dtype).eps)
+    return None
 
 
 def _extrema_bounding(G, compute="diameter", weight=None):
@@ -107,14 +122,18 @@ def _extrema_bounding(G, compute="diameter", weight=None):
     high = False
     # status variables
     ecc_lower = dict.fromkeys(G, 0)
-    ecc_upper = dict.fromkeys(G, math.inf)
+    ecc_upper = dict.fromkeys(G, None)
     candidates = set(G)
 
     # (re)set bound extremes
-    minlower = math.inf
-    maxlower = 0
-    minupper = math.inf
-    maxupper = 0
+    minlower = None
+    maxlower = None
+    minupper = None
+    maxupper = None
+
+    float_eps = None
+    lower_factor = 1.0
+    upper_factor = 1.0
 
     # repeat the following until there are no more candidates
     while candidates:
@@ -132,11 +151,42 @@ def _extrema_bounding(G, compute="diameter", weight=None):
             raise nx.NetworkXError(msg)
         current_ecc = max(dist.values())
 
-        # print status update
-        #        print ("ecc of " + str(current) + " (" + str(ecc_lower[current]) + "/"
-        #        + str(ecc_upper[current]) + ", deg: " + str(dist[current]) + ") is "
-        #        + str(current_ecc))
-        #        print(ecc_upper)
+        if weight is not None:
+            prev_eps = float_eps
+            if float_eps is None:
+                for val in dist.values():
+                    eps = _float_epsilon(val)
+                    if eps is not None and (float_eps is None or eps > float_eps):
+                        float_eps = eps
+            else:
+                eps = _float_epsilon(current_ecc)
+                if eps is not None and eps > float_eps:
+                    float_eps = eps
+            if float_eps is not None and float_eps != prev_eps:
+                # Account for up to N-2 path additions plus triangle-bound rounding
+                lower_factor = (1.0 - float_eps) ** (N + 1)
+                try:
+                    upper_factor = (1.0 + 2.0 * float_eps) ** (N + 1)
+                except OverflowError:
+                    upper_factor = math.inf
+                if minlower is not None:
+                    for i in candidates:
+                        if ecc_lower[i] > 0:
+                            ecc_lower[i] = max(
+                                0.0,
+                                math.nextafter(
+                                    float(ecc_lower[i]) * lower_factor, -math.inf
+                                ),
+                            )
+                        if ecc_upper[i] is not None and ecc_upper[i] > 0:
+                            scaled_upp = float(ecc_upper[i]) * upper_factor
+                            if math.isfinite(scaled_upp):
+                                scaled_upp = math.nextafter(scaled_upp, math.inf)
+                            ecc_upper[i] = scaled_upp
+                    minlower = min(ecc_lower.values())
+                    maxlower = max(ecc_lower.values())
+                    minupper = min(ecc_upper.values())
+                    maxupper = max(ecc_upper.values())
 
         # (re)set bound extremes
         maxuppernode = None
@@ -147,22 +197,66 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         old_upp = ecc_upper[current]
         ecc_lower[current] = current_ecc
         ecc_upper[current] = current_ecc
-        for i in candidates:
-            if i != current:
-                # update eccentricity bounds
-                d = dist[i]
-                ecc_lower[i] = max(ecc_lower[i], max(d, (current_ecc - d)))
-                ecc_upper[i] = min(ecc_upper[i], current_ecc + d)
+        if float_eps is None:
+            for i in candidates:
+                if i != current:
+                    # update eccentricity bounds
+                    d = dist[i]
+                    ecc_lower[i] = max(ecc_lower[i], d, current_ecc - d)
+                    new_upp = current_ecc + d
+                    if ecc_upper[i] is None or new_upp < ecc_upper[i]:
+                        ecc_upper[i] = new_upp
 
-            # update min/max values of lower and upper bounds
-            minlower = min(ecc_lower[i], minlower)
-            maxlower = max(ecc_lower[i], maxlower)
-            minupper = min(ecc_upper[i], minupper)
-            maxupper = max(ecc_upper[i], maxupper)
+                # update min/max values of lower and upper bounds
+                if minlower is None or ecc_lower[i] < minlower:
+                    minlower = ecc_lower[i]
+                if maxlower is None or ecc_lower[i] > maxlower:
+                    maxlower = ecc_lower[i]
+                if minupper is None or ecc_upper[i] < minupper:
+                    minupper = ecc_upper[i]
+                if maxupper is None or ecc_upper[i] > maxupper:
+                    maxupper = ecc_upper[i]
+        else:
+            ce_f = float(current_ecc)
+            ce_scaled = ce_f * lower_factor
+            ce_finite = math.isfinite(ce_f)
+            for i in candidates:
+                if i != current:
+                    d_f = float(dist[i])
+                    if ce_finite and math.isfinite(d_f):
+                        low_d = d_f * lower_factor
+                        if low_d > 0.0:
+                            low_d = max(0.0, math.nextafter(low_d, -math.inf))
+                        low_diff = ce_scaled - d_f
+                        if low_diff > 0.0:
+                            low_diff = max(0.0, math.nextafter(low_diff, -math.inf))
+                        else:
+                            low_diff = 0.0
+                        cand_low = low_d if low_d >= low_diff else low_diff
+                        if cand_low > ecc_lower[i]:
+                            ecc_lower[i] = cand_low
+
+                        new_upp = (ce_f + d_f) * upper_factor
+                        if new_upp > 0.0 and math.isfinite(new_upp):
+                            new_upp = math.nextafter(new_upp, math.inf)
+                    else:
+                        new_upp = math.inf
+                    if ecc_upper[i] is None or new_upp < ecc_upper[i]:
+                        ecc_upper[i] = new_upp
+
+                # update min/max values of lower and upper bounds
+                if minlower is None or ecc_lower[i] < minlower:
+                    minlower = ecc_lower[i]
+                if maxlower is None or ecc_lower[i] > maxlower:
+                    maxlower = ecc_lower[i]
+                if minupper is None or ecc_upper[i] < minupper:
+                    minupper = ecc_upper[i]
+                if maxupper is None or ecc_upper[i] > maxupper:
+                    maxupper = ecc_upper[i]
 
         if old_low > current_ecc:
             maxlower = max(ecc_lower.values())
-        if old_upp < current_ecc:
+        if old_upp is not None and old_upp < current_ecc:
             minupper = min(ecc_upper.values())
 
         # update candidate set
@@ -200,7 +294,8 @@ def _extrema_bounding(G, compute="diameter", weight=None):
             msg = "compute must be one of 'diameter', 'radius', 'periphery', 'center', 'eccentricities'"
             raise ValueError(msg)
 
-        ruled_out.update(i for i in candidates if ecc_lower[i] == ecc_upper[i])
+        if float_eps is None:
+            ruled_out.update(i for i in candidates if ecc_lower[i] == ecc_upper[i])
         ruled_out.add(current)
         candidates -= ruled_out
 
@@ -490,25 +585,69 @@ def harmonic_diameter(G, sp=None, *, weight=None):
     """
     order = G.order()
 
-    sum_invd = 0
+    scaled_sum = 0
+    scale_exp = 0
     for n in G:
         if sp is None:
             length = nx.single_source_dijkstra_path_length(G, n, weight=weight)
         else:
             try:
                 length = sp[n]
-                L = len(length)
+                len(length)
             except TypeError as err:
                 raise nx.NetworkXError('Format of "sp" is invalid.') from err
 
         for d in length.values():
             # Note that this will skip the zero distance from n to itself,
             # as it should be, but also zero-weight paths in weighted graphs.
-            if d != 0:
-                sum_invd += 1 / d
+            if d == 0:
+                continue
+            is_inexact = type(d) is float or (
+                type(d) is not int
+                and (
+                    isinstance(d, float)
+                    or getattr(getattr(d, "dtype", None), "kind", None) == "f"
+                )
+            )
+            if not is_inexact and scale_exp == 0:
+                scaled_sum += 1 / d
+                continue
+            df = float(d)
+            if not math.isfinite(df):
+                if math.isnan(df):
+                    scaled_sum = math.nan
+                continue
+            if (
+                scale_exp == 0
+                and 1e-100 <= abs(df) <= 1e100
+                and abs(scaled_sum) < 1e150
+            ):
+                scaled_sum += 1.0 / df
+                continue
+            m, e = math.frexp(df)
+            if scaled_sum == 0:
+                scale_exp = e
+                scaled_sum = 1.0 / m
+            else:
+                if math.isnan(scaled_sum):
+                    continue
+                if scale_exp - e > 500:
+                    scaled_sum = math.ldexp(float(scaled_sum), e - scale_exp)
+                    scale_exp = e
+                    scaled_sum += 1.0 / m
+                else:
+                    scaled_sum = float(scaled_sum) + math.ldexp(1.0 / m, scale_exp - e)
+                if abs(scaled_sum) > 1e150:
+                    scaled_sum = math.ldexp(scaled_sum, -500)
+                    scale_exp -= 500
 
-    if sum_invd != 0:
-        return order * (order - 1) / sum_invd
+    if scaled_sum != 0:
+        if scale_exp == 0:
+            return order * (order - 1) / scaled_sum
+        try:
+            return math.ldexp(order * (order - 1) / scaled_sum, scale_exp)
+        except OverflowError:
+            return math.copysign(math.inf, scaled_sum)
     if order > 1:
         return math.inf
     return math.nan
@@ -814,7 +953,7 @@ def centroid(G, weight=None, attr=None, sp=None):
         if not isinstance(sp, Mapping):
             raise nx.NetworkXError('Format of "sp" is invalid.')
         sp_iter = ((v, sp.get(v, {})) for v in G)
-    smallest, centroid_vertices, n = float("inf"), [], len(G)
+    smallest, centroid_vertices, n = None, [], len(G)
     barycentricities = {} if attr is not None else None
     for v, dists in sp_iter:
         if not isinstance(dists, Mapping):
@@ -827,7 +966,7 @@ def centroid(G, weight=None, attr=None, sp=None):
         barycentricity = sum(dists.values())
         if barycentricities is not None:
             barycentricities[v] = barycentricity
-        if barycentricity < smallest:
+        if smallest is None or barycentricity < smallest:
             smallest = barycentricity
             centroid_vertices = [v]
         elif barycentricity == smallest:
@@ -906,25 +1045,34 @@ def _householder_deflate_laplacian(L_dense):
     return 0.5 * (Lred + Lred.T)
 
 
-def _psd_star_mesh_ldlt(A_csr):
+def _psd_star_mesh_ldlt_factors(A_csr):
     """Subtraction-free Kron/star-mesh LDL^T factorization of a connected positive-
-    conductance Laplacian, returning ``(inv_sqrt_d, M_T)`` such that
-    ``R(i, j) = sum_k ((M_T[i, k] - M_T[j, k]) * inv_sqrt_d[k]) ** 2``.
+    conductance Laplacian, returning ``(d_mant, d_exp, M_T)`` where each pivot is
+    ``d_k = d_mant[k] * 2**d_exp[k]`` and
+    ``R(i, j) = sum_k (M_T[i, k] - M_T[j, k]) ** 2 / d_k``.
     """
     import numpy as np
 
     n = A_csr.shape[0]
     W = A_csr.toarray().astype(float, copy=True)
     np.fill_diagonal(W, 0.0)
-    d_exp = np.empty(n - 1, dtype=np.int32)
+    d_exp = np.empty(n - 1, dtype=np.int64)
     d_mant = np.empty(n - 1, dtype=float)
     P = np.zeros((n - 1, n), dtype=float)
     order = np.arange(n)
     w_shift = 0
     big_thresh = 8e307
+    small_thresh = 2.0**-500
 
     for k in range(n - 1):
         rem = W[k:, k:]
+        rem_max = float(np.max(rem))
+        if 0.0 < rem_max < small_thresh:
+            _, e_rem = math.frexp(rem_max)
+            W[k:, k:] = np.ldexp(rem, -e_rem)
+            w_shift += e_rem
+            rem = W[k:, k:]
+
         piv_rel = int(np.argmax(rem.max(axis=1)))
         if piv_rel != 0:
             piv = k + piv_rel
@@ -977,10 +1125,24 @@ def _psd_star_mesh_ldlt(A_csr):
             M_T[c, c + 1 :] = anchor + (p_row @ diffs)
 
     M_T = M_T[np.argsort(order)]
+    return d_mant, d_exp, M_T
+
+
+def _psd_star_mesh_ldlt(A_csr):
+    """Subtraction-free Kron/star-mesh LDL^T factorization of a connected positive-
+    conductance Laplacian, returning ``(inv_sqrt_d, M_T)`` such that
+    ``R(i, j) = sum_k ((M_T[i, k] - M_T[j, k]) * inv_sqrt_d[k]) ** 2``.
+    """
+    import numpy as np
+
+    d_mant, d_exp, M_T = _psd_star_mesh_ldlt_factors(A_csr)
     half_exp = d_exp // 2
-    rem_exp = d_exp - 2 * half_exp
+    rem_exp = (d_exp - 2 * half_exp).astype(np.int32)
     d_rem = np.ldexp(d_mant, rem_exp)
-    inv_sqrt_d = np.ldexp(1.0 / np.sqrt(d_rem), -half_exp)
+    with np.errstate(over="ignore", under="ignore"):
+        inv_sqrt_d = np.ldexp(
+            1.0 / np.sqrt(d_rem), np.clip(-half_exp, -1100, 1100).astype(np.int32)
+        )
     return inv_sqrt_d, M_T
 
 
@@ -1404,5 +1566,43 @@ def kemeny_constant(G, *, weight=None):
     # Compute eigenvalues of H
     eig = np.sort(sp.linalg.eigvalsh(H))
 
-    # Compute the Kemeny constant
-    return float(np.sum(1 / (1 - eig[:-1])))
+    # Fast spectral path when the spectral gap 1 - eig[-2] is well-conditioned
+    if eig[-2] <= 1.0 - 1e-4:
+        return float(np.sum(1 / (1 - eig[:-1])))
+
+    # Subtraction-free commute-time fallback when 1 - eig[-2] suffers cancellation:
+    #   K(G) = (1 / (2V)) * sum_{i,j} deg_i deg_j R(i, j)
+    #        = sum_k (sum_i deg_i (M_T[i, k] - mu_k)^2) / d_k
+    # where deg_i = sum_j A[i, j] includes self-loops and L = D - A excludes them.
+    deg_m, deg_e_delta = np.frexp(d_tilde)
+    deg_exp = exps + deg_e_delta
+    v_shift = int(np.max(deg_exp))
+    with np.errstate(under="ignore"):
+        v_scaled = float(
+            np.sum(
+                np.ldexp(deg_m, np.maximum(deg_exp - v_shift, -1100).astype(np.int32))
+            )
+        )
+    v_m, v_e_delta = math.frexp(v_scaled)
+    v_exp = v_shift + v_e_delta
+    with np.errstate(under="ignore"):
+        pi = np.ldexp(deg_m / v_m, np.maximum(deg_exp - v_exp, -1100).astype(np.int32))
+
+    d_mant, d_exp, M_T = _psd_star_mesh_ldlt_factors(A)
+    max_e = int(np.max(deg_exp))
+    cand = np.flatnonzero(deg_exp == max_e)
+    i_max = int(cand[int(np.argmax(deg_m[cand]))])
+
+    # Anchor column shifts at the highest-degree node to avoid 1 - mu cancellation
+    Z = M_T - M_T[i_max : i_max + 1, :]
+    mu_z = pi @ Z
+    diff = Z - mu_z[None, :]
+    row_idx, col_idx = np.nonzero(diff)
+    if row_idx.size == 0:
+        return 0.0
+    dm, de = np.frexp(diff[row_idx, col_idx])
+    exp_nz = deg_exp[row_idx] - d_exp[col_idx] + 2 * de.astype(np.int64)
+    mant_nz = (deg_m[row_idx] / d_mant[col_idx]) * (dm * dm)
+    with np.errstate(over="ignore", under="ignore"):
+        terms = np.ldexp(mant_nz, np.clip(exp_nz, -1100, 1100).astype(np.int32))
+        return float(np.sum(terms))

@@ -108,7 +108,7 @@ def random_reference(G, niter=1, connectivity=True, seed=None):
     nnodes = len(G)
     nedges = nx.number_of_edges(G)
     niter = niter * nedges
-    ntries = int(nnodes * nedges / (nnodes * (nnodes - 1) / 2))
+    ntries = max(1, int(nnodes * nedges / (nnodes * (nnodes - 1) / 2)))
     swapcount = 0
 
     for i in range(niter):
@@ -225,10 +225,25 @@ def lattice_reference(G, niter=5, D=None, connectivity=True, seed=None):
         for v in range(int(np.ceil(nnodes / 2))):
             D[nnodes - v - 1, :] = np.append(u[v + 1 :], u[: v + 1])
             D[v, :] = D[nnodes - v - 1, :][::-1]
+    else:
+        D = np.asarray(D)
+        if D.dtype.kind in ("b", "i", "u"):
+            if D.dtype.kind == "u" and D.dtype.itemsize >= 8:
+                if D.size and int(D.max()) >= (1 << 62):
+                    D = D.astype(object)
+                else:
+                    D = D.astype(np.int64)
+            elif D.dtype.kind == "i" and D.dtype.itemsize >= 8:
+                if D.size and (int(D.min()) < -(1 << 62) or int(D.max()) >= (1 << 62)):
+                    D = D.astype(object)
+            else:
+                D = D.astype(np.int64)
+        elif D.dtype.kind == "f" and D.dtype.itemsize < 8:
+            D = D.astype(np.float64)
 
     niter = niter * nedges
     # maximal number of rewiring attempts per 'niter'
-    max_attempts = int(nnodes * nedges / (nnodes * (nnodes - 1) / 2))
+    max_attempts = max(1, int(nnodes * nedges / (nnodes * (nnodes - 1) / 2)))
 
     for _ in range(niter):
         n = 0

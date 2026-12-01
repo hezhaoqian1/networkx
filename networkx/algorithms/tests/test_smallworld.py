@@ -1,3 +1,5 @@
+import warnings
+
 import pytest
 
 pytest.importorskip("numpy")
@@ -284,3 +286,99 @@ def test_random_reference_seeded_parity_and_swap_budget():
         (6, 8),
         (8, 9),
     ]
+
+
+def test_lattice_reference_narrow_and_extreme_D_dtypes():
+    import numpy as np
+
+    H = nx.path_graph(4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # uint8 wraparound: 200 + 100 wraps to 44 <= 50 if not widened
+        D_u8 = np.array(
+            [
+                [0, 25, 200, 0],
+                [25, 0, 0, 100],
+                [200, 0, 0, 25],
+                [0, 100, 25, 0],
+            ],
+            dtype=np.uint8,
+        )
+        D_u8_orig = D_u8.copy()
+        Hl = lattice_reference(H, niter=5, D=D_u8, connectivity=True, seed=0)
+        assert sum(int(D_u8[u, v]) for u, v in Hl.edges()) <= sum(
+            int(D_u8[u, v]) for u, v in H.edges()
+        )
+        assert np.array_equal(D_u8, D_u8_orig)
+
+        # Narrow signed/unsigned integers, huge int64/uint64, bool, and float16/float32
+        cases = [
+            (np.int8, 10, 100, 100),
+            (np.int16, 1000, 25000, 25000),
+            (np.uint16, 1000, 50000, 50000),
+            (np.int32, 1000, 2_000_000_000, 2_000_000_000),
+            (np.uint32, 1000, 3_000_000_000, 3_000_000_000),
+            (np.int64, 1000, (1 << 62) + 10, (1 << 62) + 10),
+            (np.uint64, 1000, (1 << 63) + 10, (1 << 63) + 10),
+            (np.float16, 100.0, 40000.0, 40000.0),
+            (np.float32, 1.0, 3e38, 3e38),
+        ]
+        for dtype, lo, hi1, hi2 in cases:
+            D = np.array(
+                [
+                    [0, lo, hi1, 0],
+                    [lo, 0, 0, hi2],
+                    [hi1, 0, 0, lo],
+                    [0, hi2, lo, 0],
+                ],
+                dtype=dtype,
+            )
+            Hl = lattice_reference(H, niter=5, D=D, connectivity=True, seed=0)
+            to_exact = float if np.issubdtype(dtype, np.floating) else lambda x: int(x)
+            assert sum(to_exact(D[u, v]) for u, v in Hl.edges()) <= sum(
+                to_exact(D[u, v]) for u, v in H.edges()
+            )
+
+        # Boolean D: True + True must equal 2, not True (1)
+        D_bool = np.array(
+            [
+                [False, False, True, False],
+                [False, False, False, True],
+                [True, False, False, True],
+                [False, True, True, False],
+            ],
+            dtype=bool,
+        )
+        Hl_bool = lattice_reference(H, niter=5, D=D_bool, connectivity=True, seed=0)
+        assert sum(int(D_bool[u, v]) for u, v in Hl_bool.edges()) <= sum(
+            int(D_bool[u, v]) for u, v in H.edges()
+        )
+
+
+def test_sparse_disconnected_rewires_when_connectivity_false():
+    # nnodes=7, nedges=2 -> nnodes * nedges / (nnodes*(nnodes-1)/2) = 2/3 < 1
+    G = nx.Graph([(0, 1), (2, 3)])
+    G.add_nodes_from([4, 5, 6])
+    orig_edges = {tuple(sorted(e)) for e in G.edges()}
+
+    # With connectivity=False, both random_reference and lattice_reference must
+    # attempt swaps rather than truncating ntries/max_attempts to 0.
+    Gr = random_reference(G, niter=20, connectivity=False, seed=42)
+    assert dict(Gr.degree()) == dict(G.degree())
+    assert {tuple(sorted(e)) for e in Gr.edges()} != orig_edges
+
+    import numpy as np
+
+    D_favor = np.ones((7, 7), dtype=float)
+    D_favor[0, 1] = D_favor[1, 0] = 10.0
+    D_favor[2, 3] = D_favor[3, 2] = 10.0
+    Gl = lattice_reference(G, niter=20, D=D_favor, connectivity=False, seed=42)
+    assert dict(Gl.degree()) == dict(G.degree())
+    assert {tuple(sorted(e)) for e in Gl.edges()} != orig_edges
+
+    # With connectivity=True, both still terminate cleanly without error
+    Gr_conn = random_reference(G, niter=5, connectivity=True, seed=42)
+    Gl_conn = lattice_reference(G, niter=5, connectivity=True, seed=42)
+    assert dict(Gr_conn.degree()) == dict(G.degree())
+    assert dict(Gl_conn.degree()) == dict(G.degree())

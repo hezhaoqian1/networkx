@@ -1,8 +1,10 @@
+import decimal
 import itertools
 import math
 import time
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from random import Random
 
 import pytest
@@ -112,6 +114,64 @@ class TestDistance:
         # check impact of weights and alternate weight name
         G.add_weighted_edges_from([(*e, i) for i, e in enumerate(G.edges)], "dist")
         assert nx.harmonic_diameter(G, weight="dist") == pytest.approx(1.8)
+
+    def test_harmonic_diameter_extreme_weights_and_exact_types(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Tiny positive weights must not overflow sum(1 / d) to inf -> 0.0
+            for tiny_w in (1e-308, 5e-324):
+                G2 = nx.Graph([(0, 1, {"w": tiny_w})])
+                assert nx.harmonic_diameter(G2, weight="w") == pytest.approx(
+                    tiny_w, rel=1e-12, abs=0
+                )
+
+            K50 = nx.complete_graph(50)
+            for u, v in K50.edges():
+                K50[u][v]["w"] = 1e-306
+            assert nx.harmonic_diameter(K50, weight="w") == pytest.approx(
+                1e-306, rel=1e-12, abs=0
+            )
+
+            # Mixed tiny and unit weights
+            G_mix = nx.Graph([(0, 1, {"w": 1e-308}), (1, 2, {"w": 1.0})])
+            assert nx.harmonic_diameter(G_mix, weight="w") == pytest.approx(
+                3e-308, rel=1e-12, abs=0
+            )
+
+            # Large finite weights preserve precision and overflow to inf cleanly
+            G_big = nx.Graph([(0, 1, {"w": 1.7e308})])
+            assert nx.harmonic_diameter(G_big, weight="w") == pytest.approx(
+                1.7e308, rel=1e-12, abs=0
+            )
+            G_big_iso = nx.Graph([(0, 1, {"w": 1.7e308})])
+            G_big_iso.add_nodes_from(range(2, 10))
+            assert math.isinf(nx.harmonic_diameter(G_big_iso, weight="w"))
+
+            # Narrow NumPy float16 weights must not overflow intermediate reciprocals
+            np = pytest.importorskip("numpy")
+            K6 = nx.complete_graph(6)
+            w16 = np.float16(1e-4)
+            for u, v in K6.edges():
+                K6[u][v]["w"] = w16
+            assert nx.harmonic_diameter(K6, weight="w") == pytest.approx(
+                float(w16), rel=1e-6, abs=0
+            )
+
+        # Exact Fraction and Decimal (under FloatOperation trap) preserve exact types
+        G_frac = nx.Graph(
+            [(0, 1, {"w": Fraction(1, 3)}), (1, 2, {"w": Fraction(1, 6)})]
+        )
+        hd_frac = nx.harmonic_diameter(G_frac, weight="w")
+        assert isinstance(hd_frac, Fraction)
+        assert hd_frac == Fraction(3, 11)
+
+        G_dec = nx.Graph([(0, 1, {"w": Decimal("0.5")}), (1, 2, {"w": Decimal("0.5")})])
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            hd_dec = nx.harmonic_diameter(G_dec, weight="w")
+            assert isinstance(hd_dec, Decimal)
+            assert hd_dec == Decimal("0.6")
 
     def test_radius(self):
         assert nx.radius(self.G) == 4
@@ -464,7 +524,7 @@ class TestWeightedDistance:
 
         for weights, exp_diam, exp_rad, exp_center, exp_periph in [
             ([0.1, 0.1, 0.1, 0.2], 0.5, 0.3, {2, 3}, {0, 4}),
-            ([0.1, 0.1, 0.1, 0.3], 0.6, 0.3, {3}, {0, 4}),
+            ([0.1, 0.1, 0.1, 0.3], 0.6, 0.3, {3}, {0}),
         ]:
             G = nx.Graph([(i, i + 1, {"w": w}) for i, w in enumerate(weights)])
             diam = nx.diameter(G, usebounds=True, weight="w")
@@ -475,6 +535,10 @@ class TestWeightedDistance:
 
             assert math.isclose(diam, exp_diam, rel_tol=0, abs_tol=1e-12)
             assert math.isclose(rad, exp_rad, rel_tol=0, abs_tol=1e-12)
+            assert diam == nx.diameter(G, weight="w")
+            assert rad == nx.radius(G, weight="w")
+            assert ctr == nx.center(G, weight="w")
+            assert per == nx.periphery(G, weight="w")
             assert set(ctr) == exp_center
             assert set(per) == exp_periph
             for v in per:
@@ -492,6 +556,113 @@ class TestWeightedDistance:
         )
         assert set(nx.center(MG, usebounds=True, weight="w")) == {2}
         assert set(nx.periphery(MG, usebounds=True, weight="w")) == {0, 4}
+
+    def test_bound_float_parity_and_non_associativity(self):
+        # 1-ULP upward rounding in current_ecc - d must not prune true centers
+        G_center = nx.Graph(
+            [
+                (0, 2, {"w": 0.7}),
+                (0, 4, {"w": 0.1}),
+                (1, 3, {"w": 0.2}),
+                (2, 3, {"w": 0.6}),
+                (2, 4, {"w": 0.6}),
+                (3, 4, {"w": 0.1}),
+            ]
+        )
+        for metric in (nx.center, nx.periphery, nx.diameter, nx.radius):
+            assert metric(G_center, usebounds=True, weight="w") == metric(
+                G_center, usebounds=False, weight="w"
+            )
+        assert _extrema_bounding(
+            G_center, compute="eccentricities", weight="w"
+        ) == nx.eccentricity(G_center, weight="w")
+
+        # Multi-hop float non-associativity: d_hat(0, 21) > d_hat(21, 0) by >1 ULP
+        G_nonassoc = nx.Graph()
+        for i in range(20):
+            G_nonassoc.add_edge(i, i + 1, w=1e-16)
+        G_nonassoc.add_edge(20, 21, w=1.0)
+        G_nonassoc.add_edge(20, 22, w=1.0)
+        for metric in (nx.center, nx.periphery, nx.diameter, nx.radius):
+            assert metric(G_nonassoc, usebounds=True, weight="w") == metric(
+                G_nonassoc, usebounds=False, weight="w"
+            )
+
+        # Randomized differential fuzz across float, int, Decimal, and Fraction
+        rng = Random(2026)
+        metrics = (nx.center, nx.periphery, nx.diameter, nx.radius)
+        float_palette = [0.1, 0.2, 0.3, 0.4, 0.6, 0.7]
+        for trial in range(60):
+            n = rng.randint(4, 12)
+            G = nx.compose(
+                nx.random_labeled_tree(n, seed=rng),
+                nx.erdos_renyi_graph(n, 0.25, seed=rng),
+            )
+            for u, v in G.edges():
+                G[u][v]["w"] = (
+                    rng.choice(float_palette) if trial < 40 else rng.uniform(0.05, 1.5)
+                )
+            for metric in metrics:
+                assert metric(G, usebounds=True, weight="w") == metric(
+                    G, usebounds=False, weight="w"
+                )
+
+        # Exact int, Decimal, and Fraction parity
+        for make_w in (
+            lambda k: k,
+            lambda k: Decimal(k) / Decimal(10),
+            lambda k: Fraction(k, 10),
+        ):
+            for trial in range(15):
+                n = rng.randint(4, 10)
+                G = nx.compose(
+                    nx.random_labeled_tree(n, seed=rng),
+                    nx.erdos_renyi_graph(n, 0.25, seed=rng),
+                )
+                for u, v in G.edges():
+                    G[u][v]["w"] = make_w(rng.randint(1, 7))
+                for metric in metrics:
+                    assert metric(G, usebounds=True, weight="w") == metric(
+                        G, usebounds=False, weight="w"
+                    )
+
+    def test_bound_and_centroid_decimal_float_operation_trap(self):
+        G = nx.Graph(
+            [
+                (0, 1, {"w": Decimal("0.1")}),
+                (1, 2, {"w": Decimal("0.3")}),
+                (2, 3, {"w": Decimal("0.2")}),
+                (0, 3, {"w": Decimal("0.5")}),
+            ]
+        )
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            diam = nx.diameter(G, usebounds=True, weight="w")
+            rad = nx.radius(G, usebounds=True, weight="w")
+            ctr = nx.center(G, usebounds=True, weight="w")
+            per = nx.periphery(G, usebounds=True, weight="w")
+            ecc = _extrema_bounding(G, compute="eccentricities", weight="w")
+            cen = nx.centroid(G, weight="w")
+            cen_attr = nx.centroid(G, weight="w", attr="bary")
+
+            assert isinstance(diam, Decimal)
+            assert isinstance(rad, Decimal)
+            assert diam == nx.diameter(G, usebounds=False, weight="w")
+            assert rad == nx.radius(G, usebounds=False, weight="w")
+            assert ctr == nx.center(G, usebounds=False, weight="w")
+            assert per == nx.periphery(G, usebounds=False, weight="w")
+            assert ecc == nx.eccentricity(G, weight="w")
+            assert all(isinstance(v, Decimal) for v in ecc.values())
+            assert cen == cen_attr
+            assert all(isinstance(G.nodes[v]["bary"], Decimal) for v in G)
+
+        # Zero-weight Decimal graph must also avoid FloatOperation and keep Decimal
+        G_zero = nx.Graph([(0, 1, {"w": Decimal("0")}), (1, 2, {"w": Decimal("0")})])
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            assert nx.diameter(G_zero, usebounds=True, weight="w") == 0
+            assert nx.radius(G_zero, usebounds=True, weight="w") == 0
+            assert nx.centroid(G_zero, weight="w") == [0, 1, 2]
 
 
 class TestResistanceDistance:
@@ -1479,3 +1650,136 @@ class TestKemenyConstant:
                     G_bad = graph_cls([(0, 1, {"w": bad_w}), (1, 2, {"w": 1.0})])
                     with pytest.raises(nx.NetworkXError, match="finite"):
                         nx.kemeny_constant(G_bad, weight="w")
+
+    def test_kemeny_constant_weak_bridges_and_dominant_selfloops(self):
+        def exact_kemeny_fraction(G, weight="w"):
+            """Exact rational Kemeny constant via Gaussian elimination on L."""
+            nodes = list(G)
+            n = len(nodes)
+            idx = {u: i for i, u in enumerate(nodes)}
+            A = [[Fraction(0) for _ in range(n)] for _ in range(n)]
+            for u, v, data in G.edges(data=True):
+                w = Fraction(1) if weight is None else Fraction(data.get(weight, 1))
+                i, j = idx[u], idx[v]
+                A[i][j] += w
+                if i != j:
+                    A[j][i] += w
+            deg = [sum(row) for row in A]
+            vol = sum(deg)
+            # Ground last vertex (index n-1) and invert reduced Laplacian L_red
+            m = n - 1
+            L_red = [[Fraction(0) for _ in range(m)] for _ in range(m)]
+            for i in range(m):
+                L_red[i][i] = deg[i] - A[i][i]
+                for j in range(m):
+                    if i != j:
+                        L_red[i][j] = -A[i][j]
+            # Augmented matrix [L_red | I]
+            aug = [
+                L_red[i][:] + [Fraction(1 if i == j else 0) for j in range(m)]
+                for i in range(m)
+            ]
+            for col in range(m):
+                piv = next(r for r in range(col, m) if aug[r][col] != 0)
+                aug[col], aug[piv] = aug[piv], aug[col]
+                scale = aug[col][col]
+                aug[col] = [x / scale for x in aug[col]]
+                for r in range(m):
+                    if r != col and aug[r][col] != 0:
+                        factor = aug[r][col]
+                        aug[r] = [
+                            aug[r][c] - factor * aug[col][c] for c in range(2 * m)
+                        ]
+            G_inv = [row[m:] for row in aug]
+            # K = (1 / (2V)) * sum_{i,j} d_i d_j R(i,j)
+            total = Fraction(0)
+            for i in range(n):
+                for j in range(i + 1, n):
+                    gii = G_inv[i][i] if i < m else Fraction(0)
+                    gjj = G_inv[j][j] if j < m else Fraction(0)
+                    gij = G_inv[i][j] if (i < m and j < m) else Fraction(0)
+                    r_ij = gii + gjj - 2 * gij
+                    total += deg[i] * deg[j] * r_ij
+            return float(total / vol)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Dominant self-loops with tiny bridge
+            for eps in (1e-14, 1e-15, 1e-16, 1e-50, 1e-100):
+                G_sl = nx.Graph(
+                    [(0, 0, {"w": 1.0}), (1, 1, {"w": 1.0}), (0, 1, {"w": eps})]
+                )
+                expected = (1.0 + eps) / (2.0 * eps)
+                assert nx.kemeny_constant(G_sl, weight="w") == pytest.approx(
+                    expected, rel=1e-12, abs=0
+                )
+
+                G_asym = nx.Graph(
+                    [(0, 0, {"w": 2.0}), (1, 1, {"w": 5.0}), (0, 1, {"w": eps})]
+                )
+                expected_asym = (2.0 + eps) * (5.0 + eps) / (eps * (7.0 + 2.0 * eps))
+                assert nx.kemeny_constant(G_asym, weight="w") == pytest.approx(
+                    expected_asym, rel=1e-12, abs=0
+                )
+
+            # Weak-bridge barbell graphs (exact rational oracle)
+            for eps in (1e-14, 1e-15, 1e-16, 1e-50, 1e-100):
+                Gb = nx.barbell_graph(3, 0)
+                for u, v in Gb.edges():
+                    Gb[u][v]["w"] = 1.0
+                Gb[2][3]["w"] = eps
+                expected_b = exact_kemeny_fraction(Gb, weight="w")
+                assert nx.kemeny_constant(Gb, weight="w") == pytest.approx(
+                    expected_b, rel=1e-12, abs=0
+                )
+
+            # MultiGraph with parallel edges, parallel self-loops, and weak bridge
+            MG = nx.MultiGraph(
+                [
+                    (0, 0, {"w": 1.0}),
+                    (0, 0, {"w": 2.0}),
+                    (0, 1, {"w": 0.5}),
+                    (0, 1, {"w": 1.5}),
+                    (1, 2, {"w": 1e-20}),
+                    (1, 2, {"w": 3e-20}),
+                    (2, 3, {"w": 2.0}),
+                    (3, 3, {"w": 4.0}),
+                ]
+            )
+            assert nx.kemeny_constant(MG, weight="w") == pytest.approx(
+                exact_kemeny_fraction(MG, weight="w"), rel=1e-12, abs=0
+            )
+
+            # Extreme mixed scales inside fallback where pi_4 underflows float64
+            G_ext = nx.Graph(
+                [
+                    (0, 1, {"w": 1e200}),
+                    (1, 2, {"w": 1e190}),
+                    (2, 3, {"w": 1e200}),
+                    (3, 4, {"w": 1e-200}),
+                ]
+            )
+            assert nx.kemeny_constant(G_ext, weight="w") == pytest.approx(
+                exact_kemeny_fraction(G_ext, weight="w"), rel=1e-12, abs=0
+            )
+
+            # Subnormal edges with tiny dominant self-loops (0 RuntimeWarning)
+            G_sub = nx.Graph(
+                [(0, 0, {"w": 1e-308}), (1, 1, {"w": 1e-308}), (0, 1, {"w": 1e-323})]
+            )
+            assert nx.kemeny_constant(G_sub, weight="w") == pytest.approx(
+                1e-308 / (2.0 * 1e-323), rel=1e-12, abs=0
+            )
+
+            # Legitimate overflow to +inf with 0 RuntimeWarning
+            G_over = nx.Graph(
+                [(0, 0, {"w": 1e308}), (1, 1, {"w": 1e308}), (0, 1, {"w": 1e-16})]
+            )
+            assert math.isinf(nx.kemeny_constant(G_over, weight="w"))
+
+            # Unweighted path graph entering fallback (1 - cos(pi/200) < 1e-4 for n=250)
+            n = 250
+            assert nx.kemeny_constant(nx.path_graph(n)) == pytest.approx(
+                n**2 / 3 - 2 * n / 3 + 0.5, rel=1e-11, abs=0
+            )

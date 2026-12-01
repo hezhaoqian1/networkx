@@ -1,5 +1,10 @@
 """Unit tests for the :mod:`networkx.algorithms.cuts` module."""
 
+import decimal
+import warnings
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import networkx as nx
@@ -213,6 +218,46 @@ class TestNormalizedCutSize:
         assert expected == size
         # Test with no input T
         assert expected == nx.normalized_cut_size(G, S)
+
+    def test_extreme_tiny_weights_zero_cut_and_exact_types(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Tiny positive weights must not overflow 1/vol_S + 1/vol_T to inf
+            for w in (1e-308, 5e-324):
+                G = nx.Graph([(0, 1, {"w": w})])
+                assert nx.normalized_cut_size(G, {0}, {1}, weight="w") == pytest.approx(
+                    2.0, rel=1e-12, abs=0
+                )
+
+            # Disconnected tiny weights must return 0.0, not 0 * inf = nan
+            G_disc = nx.Graph([(0, 1, {"w": 1e-309}), (2, 3, {"w": 1e-309})])
+            assert nx.normalized_cut_size(G_disc, {0, 1}, {2, 3}, weight="w") == 0.0
+
+        # ZeroDivisionError preserved when either side has zero volume
+        G_iso = nx.Graph([(0, 1)])
+        G_iso.add_node(2)
+        with pytest.raises(ZeroDivisionError):
+            nx.normalized_cut_size(G_iso, {0, 1}, {2})
+
+        # Exact Fraction and Decimal (under FloatOperation trap) preserve exact types
+        G_frac = nx.Graph(
+            [
+                (0, 1, {"w": Fraction(1, 3)}),
+                (1, 2, {"w": Fraction(2, 3)}),
+                (2, 3, {"w": Fraction(1, 3)}),
+            ]
+        )
+        res_frac = nx.normalized_cut_size(G_frac, {0, 1}, {2, 3}, weight="w")
+        assert isinstance(res_frac, Fraction)
+        assert res_frac == Fraction(1, 1)
+
+        G_dec = nx.Graph([(0, 1, {"w": Decimal("0.25")})])
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            res_dec = nx.normalized_cut_size(G_dec, {0}, {1}, weight="w")
+            assert isinstance(res_dec, Decimal)
+            assert res_dec == Decimal("2")
 
 
 class TestConductance:

@@ -212,7 +212,7 @@ def normalized_cut_size(G, S, T=None, weight=None):
     num_cut_edges = cut_size(G, S, T=T, weight=weight)
     volume_S = volume(G, S, weight=weight)
     volume_T = volume(G, T, weight=weight)
-    return num_cut_edges * ((1 / volume_S) + (1 / volume_T))
+    return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
 
 
 @nx._dispatchable(edge_attrs="weight")
