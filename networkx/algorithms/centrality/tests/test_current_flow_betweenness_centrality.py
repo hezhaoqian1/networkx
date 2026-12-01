@@ -1288,3 +1288,159 @@ def test_cfbc_multigraph_float_and_mixed_cancellation():
                 assert nx.current_flow_betweenness_centrality(
                     MG_tri, weight="w"
                 ) == pytest.approx(exp_node, abs=1e-7)
+
+
+def test_cfbc_multigraph_numpy_int64_uint64_and_wide_float_cancellation():
+    import warnings
+    from fractions import Fraction
+
+    class _WideFloat:
+        """Finite extended-precision scalar exposing as_integer_ratio()."""
+
+        def __init__(self, value):
+            self._frac = Fraction(value)
+
+        def as_integer_ratio(self):
+            return self._frac.as_integer_ratio()
+
+        def __float__(self):
+            return float(self._frac)
+
+    G_ref_p3 = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0})])
+    exp_p3_node = nx.current_flow_betweenness_centrality(G_ref_p3, weight="w")
+    exp_p3_edge = edge_current_flow(G_ref_p3, weight="w")
+    exp_p3_sub = nx.current_flow_betweenness_centrality_subset(
+        G_ref_p3, [0], [2], weight="w"
+    )
+    exp_p3_esub = nx.edge_current_flow_betweenness_centrality_subset(
+        G_ref_p3, [0], [2], weight="w"
+    )
+    exp_p3_close = nx.current_flow_closeness_centrality(G_ref_p3, weight="w")
+
+    G_ref_k3 = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 2.0}), (2, 0, {"w": 3.0})])
+    exp_k3_node = nx.current_flow_betweenness_centrality(G_ref_k3, weight="w")
+    exp_k3_close = nx.current_flow_closeness_centrality(G_ref_k3, weight="w")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Positive +1 parallel bundles above 2**53 must stay connected with exact scores
+        pos_bundles = [
+            [np.int64(2**60 + 1), np.int64(-(2**60))],
+            [np.int64(-(2**60)), np.int64(2**60 + 1)],
+            [np.uint64(2**63 + 1), -(2**63)],
+            [-(2**63), np.uint64(2**63 + 1)],
+            [np.int64(-(2**63)), np.uint64(2**63 + 1)],
+            [_WideFloat(2**60 + 1), _WideFloat(-(2**60))],
+            [_WideFloat(-(2**60)), _WideFloat(2**60 + 1)],
+            [_WideFloat(10**400), _WideFloat(-(10**400)), _WideFloat(1)],
+        ]
+        if np.finfo(np.longdouble).nmant >= 63:
+            pos_bundles.append([np.longdouble(2**60 + 1), np.longdouble(-(2**60))])
+
+        for bundle in pos_bundles:
+            MG_bridge = nx.MultiGraph()
+            for w in bundle:
+                MG_bridge.add_edge(0, 1, w=w)
+            MG_bridge.add_edge(1, 2, w=np.int64(1))
+            assert nx.current_flow_betweenness_centrality(
+                MG_bridge, weight="w"
+            ) == pytest.approx(exp_p3_node, abs=1e-7)
+            got_e = edge_current_flow(MG_bridge, weight="w")
+            for (u, v), val in exp_p3_edge.items():
+                assert got_e.get((u, v), got_e.get((v, u))) == pytest.approx(
+                    val, abs=1e-7
+                )
+            assert nx.current_flow_betweenness_centrality_subset(
+                MG_bridge, [0], [2], weight="w"
+            ) == pytest.approx(exp_p3_sub, abs=1e-7)
+            got_es = nx.edge_current_flow_betweenness_centrality_subset(
+                MG_bridge, [0], [2], weight="w"
+            )
+            for (u, v), val in exp_p3_esub.items():
+                assert got_es.get((u, v), got_es.get((v, u))) == pytest.approx(
+                    val, abs=1e-7
+                )
+            assert nx.current_flow_closeness_centrality(
+                MG_bridge, weight="w"
+            ) == pytest.approx(exp_p3_close, abs=1e-7)
+            got_approx = approximate_cfbc(MG_bridge, weight="w", seed=42)
+            assert all(np.isfinite(v) for v in got_approx.values())
+
+            MG_tri = nx.MultiGraph()
+            for w in bundle:
+                MG_tri.add_edge(0, 1, w=w)
+            MG_tri.add_edge(1, 2, w=np.int64(2))
+            MG_tri.add_edge(2, 0, w=np.int64(3))
+            assert nx.current_flow_betweenness_centrality(
+                MG_tri, weight="w"
+            ) == pytest.approx(exp_k3_node, abs=1e-7)
+            assert nx.current_flow_closeness_centrality(
+                MG_tri, weight="w"
+            ) == pytest.approx(exp_k3_close, abs=1e-7)
+
+        # Self-loops with np.int64 weights do not disrupt exact bridge cancellation
+        MG_selfloop = nx.MultiGraph(
+            [
+                (0, 1, {"w": np.int64(2**60 + 1)}),
+                (0, 1, {"w": np.int64(-(2**60))}),
+                (1, 2, {"w": np.int64(1)}),
+                (1, 1, {"w": np.int64(2**60)}),
+                (1, 1, {"w": np.int64(-(2**60 + 1))}),
+            ]
+        )
+        assert nx.current_flow_betweenness_centrality(
+            MG_selfloop, weight="w"
+        ) == pytest.approx(exp_p3_node, abs=1e-7)
+
+        # Negative -1 parallel bundles above 2**53 must raise non-negative error
+        neg_bundles = [
+            [np.int64(2**60), np.int64(-(2**60 + 1))],
+            [np.int64(-(2**60 + 1)), np.int64(2**60)],
+            [np.uint64(2**63), -(2**63 + 1)],
+            [-(2**63 + 1), np.uint64(2**63)],
+            [np.int64(-(2**63)), np.uint64(2**63 - 1)],
+            [_WideFloat(2**60), _WideFloat(-(2**60 + 1))],
+            [_WideFloat(-(2**60 + 1)), _WideFloat(2**60)],
+            [_WideFloat(10**400), _WideFloat(-(10**400)), _WideFloat(-1)],
+        ]
+        if np.finfo(np.longdouble).nmant >= 63:
+            neg_bundles.append([np.longdouble(2**60), np.longdouble(-(2**60 + 1))])
+
+        for bundle in neg_bundles:
+            MG_neg = nx.MultiGraph()
+            for w in bundle:
+                MG_neg.add_edge(0, 1, w=w)
+            MG_neg.add_edge(1, 2, w=np.int64(2))
+            MG_neg.add_edge(2, 0, w=np.int64(3))
+            for fn in (
+                lambda G: nx.current_flow_betweenness_centrality(G, weight="w"),
+                lambda G: edge_current_flow(G, weight="w"),
+                lambda G: nx.current_flow_closeness_centrality(G, weight="w"),
+            ):
+                with pytest.raises(
+                    nx.NetworkXError, match="Edge weights must be non-negative"
+                ):
+                    fn(MG_neg)
+
+        # Exact 0 cancellation on bridge and structurally disconnected graph both raise
+        for bundle in (
+            [np.int64(2**60 + 1), np.int64(-(2**60 + 1))],
+            [np.uint64(2**63 + 1), -(2**63 + 1)],
+        ):
+            MG_zero = nx.MultiGraph()
+            for w in bundle:
+                MG_zero.add_edge(0, 1, w=w)
+            MG_zero.add_edge(1, 2, w=np.int64(1))
+            with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+                nx.current_flow_betweenness_centrality(MG_zero, weight="w")
+
+        MG_disc = nx.MultiGraph(
+            [
+                (0, 1, {"w": np.int64(2**60 + 1)}),
+                (0, 1, {"w": np.int64(-(2**60))}),
+            ]
+        )
+        MG_disc.add_node(2)
+        with pytest.raises(nx.NetworkXError, match="Graph not connected"):
+            nx.current_flow_betweenness_centrality(MG_disc, weight="w")

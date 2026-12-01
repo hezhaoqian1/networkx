@@ -14,6 +14,25 @@ __all__ = [
     "greedy_node_swap_bipartition",
 ]
 
+_DEC_HIGH_SCALE = Decimal("1e150")
+_DEC_LOW_SCALE = Decimal("1e-150")
+
+
+def _gt_magnitude(a, b):
+    """Compare non-negative magnitudes without triggering ``decimal.FloatOperation``."""
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a > Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) > b
+    return a > b
+
+
+def _is_extreme_scale(val):
+    """Return True if positive magnitude ``val`` exceeds float64-safe scale bounds."""
+    if isinstance(val, Decimal):
+        return val > _DEC_HIGH_SCALE or (0 < val < _DEC_LOW_SCALE)
+    return val > 1e150 or 0 < val < 1e-150
+
 
 def _to_finite_weight(w):
     t = type(w)
@@ -281,11 +300,11 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
             elif isinstance(wt, Fraction):
                 has_fraction = True
             aw = abs(wt)
-            if aw > max_abs:
+            if _gt_magnitude(aw, max_abs):
                 max_abs = aw
 
     if has_decimal and (has_float or has_fraction):
-        if max_abs > 1e150 or 0 < max_abs < 1e-150:
+        if _is_extreme_scale(max_abs):
             for info_u in edge_info.values():
                 for v, wt in info_u.items():
                     info_u[v] = _div_to_float(wt, max_abs)
@@ -293,7 +312,7 @@ def kernighan_lin_bisection(G, partition=None, max_iter=10, weight="weight", see
             for info_u in edge_info.values():
                 for v, wt in info_u.items():
                     info_u[v] = float(wt)
-    elif has_float and (max_abs > 1e150 or 0 < max_abs < 1e-150):
+    elif has_float and _is_extreme_scale(max_abs):
         if type(max_abs) is float:
             shift = -math.frexp(max_abs)[1]
             for info_u in edge_info.values():

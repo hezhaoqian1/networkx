@@ -804,3 +804,145 @@ class TestBipartiteLinkAnalysis:
                     assert bipartite.birank(
                         MG, [0, 1], weight="weight"
                     ) == pytest.approx(expected, rel=1e-5, abs=1e-6)
+
+    def test_birank_multigraph_numpy_int64_uint64_and_wide_float_cancellation(self):
+        import warnings
+        from fractions import Fraction
+
+        np = pytest.importorskip("numpy")
+
+        class _WideFloat:
+            """Finite extended-precision scalar exposing as_integer_ratio()."""
+
+            def __init__(self, value):
+                self._frac = Fraction(value)
+
+            def as_integer_ratio(self):
+                return self._frac.as_integer_ratio()
+
+            def __float__(self):
+                return float(self._frac)
+
+        B_ref = nx.Graph(
+            [
+                (0, "x", {"weight": 1.0}),
+                (0, "y", {"weight": 2.0}),
+                (1, "y", {"weight": 3.0}),
+            ]
+        )
+        expected = bipartite.birank(B_ref, [0, 1], weight="weight")
+
+        B_zero = nx.Graph([(0, "y", {"weight": 2.0}), (1, "y", {"weight": 3.0})])
+        B_zero.add_node("x")
+        expected_zero = bipartite.birank(B_zero, [0, 1], weight="weight")
+
+        B_disc_ref = B_ref.copy()
+        B_disc_ref.add_nodes_from([2, "z"])
+        expected_disc = bipartite.birank(B_disc_ref, [0, 1, 2], weight="weight")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Net -1 via np.int64 / np.uint64 / wide float (> 2**53) must raise
+            neg_bundles = [
+                [np.int64(2**60), np.int64(-(2**60 + 1))],
+                [np.int64(-(2**60 + 1)), np.int64(2**60)],
+                [np.uint64(2**63), -(2**63 + 1)],
+                [-(2**63 + 1), np.uint64(2**63)],
+                [np.int64(-(2**63)), np.uint64(2**63 - 1)],
+                [_WideFloat(2**60), _WideFloat(-(2**60 + 1))],
+                [_WideFloat(-(2**60 + 1)), _WideFloat(2**60)],
+                [_WideFloat(10**400), _WideFloat(-(10**400)), _WideFloat(-1)],
+            ]
+            if np.finfo(np.longdouble).nmant >= 63:
+                neg_bundles.append([np.longdouble(2**60), np.longdouble(-(2**60 + 1))])
+            for bundle in neg_bundles:
+                MG_neg = nx.MultiGraph()
+                for w in bundle:
+                    MG_neg.add_edge(0, "x", weight=w)
+                MG_neg.add_edge(0, "y", weight=np.int64(2))
+                MG_neg.add_edge(1, "y", weight=np.int64(3))
+                with pytest.raises(nx.NetworkXAlgorithmError):
+                    bipartite.birank(MG_neg, [0, 1], weight="weight")
+
+            # Net +1 via np.int64 / np.uint64 / wide float (> 2**53) must preserve +1
+            pos_bundles = [
+                [np.int64(2**60 + 1), np.int64(-(2**60))],
+                [np.int64(-(2**60)), np.int64(2**60 + 1)],
+                [np.uint64(2**63 + 1), -(2**63)],
+                [-(2**63), np.uint64(2**63 + 1)],
+                [np.int64(-(2**63)), np.uint64(2**63 + 1)],
+                [_WideFloat(2**60 + 1), _WideFloat(-(2**60))],
+                [_WideFloat(-(2**60)), _WideFloat(2**60 + 1)],
+                [_WideFloat(10**400), _WideFloat(-(10**400)), _WideFloat(1)],
+            ]
+            if np.finfo(np.longdouble).nmant >= 63:
+                pos_bundles.append([np.longdouble(2**60 + 1), np.longdouble(-(2**60))])
+            for bundle in pos_bundles:
+                MG_pos = nx.MultiGraph()
+                for w in bundle:
+                    MG_pos.add_edge(0, "x", weight=w)
+                MG_pos.add_edge(0, "y", weight=np.int64(2))
+                MG_pos.add_edge(1, "y", weight=np.int64(3))
+                got = bipartite.birank(MG_pos, [0, 1], weight="weight")
+                assert got == pytest.approx(expected, rel=1e-5, abs=1e-6)
+                assert got["x"] > 0.0
+
+            # Exact 0 cancellation drops edge cleanly
+            for bundle in (
+                [np.int64(2**60 + 1), np.int64(-(2**60 + 1))],
+                [np.uint64(2**63 + 1), -(2**63 + 1)],
+            ):
+                MG0 = nx.MultiGraph()
+                for w in bundle:
+                    MG0.add_edge(0, "x", weight=w)
+                MG0.add_edge(0, "y", weight=np.int64(2))
+                MG0.add_edge(1, "y", weight=np.int64(3))
+                assert bipartite.birank(MG0, [0, 1], weight="weight") == pytest.approx(
+                    expected_zero, rel=1e-5, abs=1e-6
+                )
+
+            # Disconnected bipartite MultiGraph with np.int64 cancellation
+            MG_disc = nx.MultiGraph(
+                [
+                    (0, "x", {"weight": np.int64(2**60 + 1)}),
+                    (0, "x", {"weight": np.int64(-(2**60))}),
+                    (0, "y", {"weight": np.int64(2)}),
+                    (1, "y", {"weight": np.int64(3)}),
+                ]
+            )
+            MG_disc.add_nodes_from([2, "z"])
+            assert bipartite.birank(
+                MG_disc, [0, 1, 2], weight="weight"
+            ) == pytest.approx(expected_disc, rel=1e-5, abs=1e-6)
+
+            # MultiDiGraph (edges directed bottom -> top) with np.int64 cancellation
+            DG_ref = nx.DiGraph(
+                [
+                    ("x", 0, {"weight": 1.0}),
+                    ("y", 0, {"weight": 2.0}),
+                    ("y", 1, {"weight": 3.0}),
+                ]
+            )
+            expected_di = bipartite.birank(DG_ref, [0, 1], weight="weight")
+            MDG_pos = nx.MultiDiGraph(
+                [
+                    ("x", 0, {"weight": np.int64(2**60 + 1)}),
+                    ("x", 0, {"weight": np.int64(-(2**60))}),
+                    ("y", 0, {"weight": np.int64(2)}),
+                    ("y", 1, {"weight": np.int64(3)}),
+                ]
+            )
+            assert bipartite.birank(MDG_pos, [0, 1], weight="weight") == pytest.approx(
+                expected_di, rel=1e-5, abs=1e-6
+            )
+            MDG_neg = nx.MultiDiGraph(
+                [
+                    ("x", 0, {"weight": np.int64(2**60)}),
+                    ("x", 0, {"weight": np.int64(-(2**60 + 1))}),
+                    ("y", 0, {"weight": np.int64(2)}),
+                    ("y", 1, {"weight": np.int64(3)}),
+                ]
+            )
+            with pytest.raises(nx.NetworkXAlgorithmError):
+                bipartite.birank(MDG_neg, [0, 1], weight="weight")

@@ -121,6 +121,26 @@ def _sum_exact_compatible(values):
         return sum(Fraction(v) for v in vals)
 
 
+_DEC_HIGH_SCALE = Decimal("1e100")
+_DEC_LOW_SCALE = Decimal("1e-100")
+
+
+def _gt_magnitude(a, b):
+    """Compare non-negative magnitudes without triggering ``decimal.FloatOperation``."""
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a > Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) > b
+    return a > b
+
+
+def _is_extreme_scale(val):
+    """Return True if positive magnitude ``val`` exceeds float64-safe scale bounds."""
+    if isinstance(val, Decimal):
+        return val > _DEC_HIGH_SCALE or (0 < val < _DEC_LOW_SCALE)
+    return val > 1e100 or 0 < val < 1e-100
+
+
 def _weight_scale(G, weight):
     """Return max absolute edge weight when extreme scaling is needed, else None."""
     max_abs = 0
@@ -129,9 +149,9 @@ def _weight_scale(G, weight):
         if type(w) is float and not isfinite(w):
             return None
         aw = abs(w)
-        if aw > max_abs:
+        if _gt_magnitude(aw, max_abs):
             max_abs = aw
-    if max_abs > 1e100 or 0 < max_abs < 1e-100:
+    if _is_extreme_scale(max_abs):
         return max_abs
     return None
 

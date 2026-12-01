@@ -3,6 +3,7 @@
 import math
 from decimal import ROUND_FLOOR, Context, Decimal, localcontext
 from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.centrality.betweenness import (
@@ -22,7 +23,7 @@ def _state_to_frexp(val):
         if not math.isfinite(val):
             return val, None
         return math.frexp(val)
-    if t is int or t is bool:
+    if t is int or t is bool or isinstance(val, Integral):
         iv = int(val)
         if iv == 0:
             return 0.0, 0
@@ -65,6 +66,21 @@ def _state_to_frexp(val):
             ratio = float(mant_dec * (Decimal(2) ** (total_log2 - exp_int)))
         m, dm = math.frexp(ratio)
         return math.copysign(m, sign), exp_int + dm
+    as_ratio = getattr(val, "as_integer_ratio", None)
+    if callable(as_ratio):
+        try:
+            p, q = as_ratio()
+        except (OverflowError, ValueError):
+            fv = float(val)
+            if not math.isfinite(fv):
+                return fv, None
+            return math.frexp(fv)
+        if p == 0:
+            return 0.0, 0
+        shift = p.bit_length() - q.bit_length()
+        ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+        m, dm = math.frexp(ratio)
+        return m, shift + dm
     fv = float(val)
     if not math.isfinite(fv):
         return fv, None

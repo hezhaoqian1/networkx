@@ -528,3 +528,118 @@ class TestAttributeMixingCorrelation(BaseTestAttributeMixing):
 
         assert math.isnan(res)
         assert peak < 5 * 1024 * 1024
+
+    def test_decimal_float_operation_trap(self):
+        import decimal
+
+        # Minimal reproducer with ordinary Decimal weights
+        G_min = nx.Graph([(0, 1, {"w": Decimal("2")}), (1, 2, {"w": Decimal("3")})])
+        G_min_ref = nx.Graph([(0, 1, {"w": 2.0}), (1, 2, {"w": 3.0})])
+        exp_min_da = nx.degree_assortativity_coefficient(G_min_ref, weight="w")
+        exp_min_dp = nx.degree_pearson_correlation_coefficient(G_min_ref, weight="w")
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            got_da = nx.degree_assortativity_coefficient(G_min, weight="w")
+            got_dp = nx.degree_pearson_correlation_coefficient(G_min, weight="w")
+        if math.isnan(exp_min_da):
+            assert math.isnan(got_da)
+        else:
+            assert got_da == pytest.approx(exp_min_da)
+        if math.isnan(exp_min_dp):
+            assert math.isnan(got_dp)
+        else:
+            assert got_dp == pytest.approx(exp_min_dp)
+
+        # Ordinary and extreme Decimal scales across Graph/DiGraph/MultiGraph/MultiDiGraph
+        # with self-loops and disconnected (isolated) nodes
+        base_edges = [(0, 1, 1), (1, 2, 2), (2, 3, 1), (0, 2, 3), (0, 0, 1)]
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            G_ref = graph_cls()
+            G_ref.add_node(99)
+            for u, v, w in base_edges:
+                G_ref.add_edge(u, v, w=float(w))
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                G_ref.add_edge(1, 2, w=1.0)
+            exp_da = nx.degree_assortativity_coefficient(G_ref, weight="w")
+            exp_dp = nx.degree_pearson_correlation_coefficient(G_ref, weight="w")
+
+            for scale in (Decimal("1"), Decimal("1e200"), Decimal("1e-200")):
+                G_dec = graph_cls()
+                G_dec.add_node(99)
+                for u, v, w in base_edges:
+                    G_dec.add_edge(u, v, w=scale * w)
+                if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                    G_dec.add_edge(1, 2, w=scale)
+                with decimal.localcontext() as ctx:
+                    ctx.traps[decimal.FloatOperation] = True
+                    assert nx.degree_assortativity_coefficient(
+                        G_dec, weight="w"
+                    ) == pytest.approx(exp_da)
+                    assert nx.degree_pearson_correlation_coefficient(
+                        G_dec, weight="w"
+                    ) == pytest.approx(exp_dp)
+
+        # Mixed Decimal + int / Fraction / float edge weights (both edge orderings)
+        for other_cls in (int, Fraction, float):
+            for flip in (False, True):
+                G_mix = nx.Graph()
+                G_ref_m = nx.Graph()
+                for idx, (u, v, w) in enumerate(base_edges):
+                    use_dec = (idx % 2 == 0) ^ flip
+                    G_mix.add_edge(u, v, w=Decimal(w) if use_dec else other_cls(w))
+                    G_ref_m.add_edge(u, v, w=float(w))
+                exp_m = nx.degree_assortativity_coefficient(G_ref_m, weight="w")
+                with decimal.localcontext() as ctx:
+                    ctx.traps[decimal.FloatOperation] = True
+                    assert nx.degree_assortativity_coefficient(
+                        G_mix, weight="w"
+                    ) == pytest.approx(exp_m)
+
+        # numeric_assortativity_coefficient: ordinary, extreme, and mixed Decimal attributes
+        G_num = nx.Graph([(0, 1), (2, 3), (0, 0)])
+        G_num.add_node(4)
+        for attrs in (
+            {
+                0: Decimal("2"),
+                1: Decimal("2"),
+                2: Decimal("3"),
+                3: Decimal("3"),
+                4: Decimal("5"),
+            },
+            {
+                0: Decimal("1e200"),
+                1: Decimal("1e200"),
+                2: Decimal("2e200"),
+                3: Decimal("2e200"),
+                4: Decimal("3e200"),
+            },
+            {
+                0: Decimal("1e-200"),
+                1: Decimal("1e-200"),
+                2: Decimal("2e-200"),
+                3: Decimal("2e-200"),
+                4: Decimal("3e-200"),
+            },
+            {
+                0: Decimal("2"),
+                1: Decimal("2"),
+                2: Fraction(3, 1),
+                3: Fraction(3, 1),
+                4: Fraction(5, 1),
+            },
+            {
+                0: Decimal("1e200"),
+                1: Decimal("1e200"),
+                2: Fraction(2 * 10**200, 1),
+                3: Fraction(2 * 10**200, 1),
+                4: Decimal("3e200"),
+            },
+            {0: Decimal("2"), 1: 2.0, 2: 3.0, 3: Decimal("3"), 4: 5.0},
+            {0: 2.0, 1: Decimal("2"), 2: Decimal("3"), 3: 3.0, 4: Decimal("5")},
+        ):
+            nx.set_node_attributes(G_num, attrs, "v")
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                assert nx.numeric_assortativity_coefficient(
+                    G_num, "v"
+                ) == pytest.approx(1.0)

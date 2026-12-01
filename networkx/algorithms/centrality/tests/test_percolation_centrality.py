@@ -291,3 +291,151 @@ def test_extreme_decimal_beyond_default_emax_and_strict_context():
         with localcontext(strict):
             got = nx.percolation_centrality(G, states=states)
         assert got == pytest.approx(expected)
+
+
+def test_percolation_integral_and_wide_float_states():
+    from fractions import Fraction
+    from numbers import Integral
+
+    class _HugeIntegral(Integral):
+        def __init__(self, v):
+            self._v = int(v)
+
+        def __int__(self):
+            return self._v
+
+        def __abs__(self):
+            return _HugeIntegral(abs(self._v))
+
+        def __add__(self, other):
+            return self._v + other
+
+        def __radd__(self, other):
+            return other + self._v
+
+        def __neg__(self):
+            return _HugeIntegral(-self._v)
+
+        def __pos__(self):
+            return self
+
+        def __mul__(self, other):
+            return self._v * other
+
+        def __rmul__(self, other):
+            return other * self._v
+
+        def __truediv__(self, other):
+            return self._v / other
+
+        def __rtruediv__(self, other):
+            return other / self._v
+
+        def __pow__(self, exponent, modulus=None):
+            return pow(self._v, exponent, modulus)
+
+        def __rpow__(self, base):
+            return base**self._v
+
+        def __trunc__(self):
+            return self._v
+
+        def __floor__(self):
+            return self._v
+
+        def __ceil__(self):
+            return self._v
+
+        def __round__(self, ndigits=None):
+            return round(self._v, ndigits)
+
+        def __floordiv__(self, other):
+            return self._v // other
+
+        def __rfloordiv__(self, other):
+            return other // self._v
+
+        def __mod__(self, other):
+            return self._v % other
+
+        def __rmod__(self, other):
+            return other % self._v
+
+        def __lt__(self, other):
+            return self._v < other
+
+        def __le__(self, other):
+            return self._v <= other
+
+        def __eq__(self, other):
+            return self._v == other
+
+        def __lshift__(self, other):
+            return self._v << other
+
+        def __rlshift__(self, other):
+            return other << self._v
+
+        def __rshift__(self, other):
+            return self._v >> other
+
+        def __rrshift__(self, other):
+            return other >> self._v
+
+        def __and__(self, other):
+            return self._v & other
+
+        def __rand__(self, other):
+            return other & self._v
+
+        def __xor__(self, other):
+            return self._v ^ other
+
+        def __rxor__(self, other):
+            return other ^ self._v
+
+        def __or__(self, other):
+            return self._v | other
+
+        def __ror__(self, other):
+            return other | self._v
+
+        def __invert__(self):
+            return ~self._v
+
+    class _WideFloat:
+        def __init__(self, v):
+            self._frac = Fraction(v)
+
+        def as_integer_ratio(self):
+            return self._frac.as_integer_ratio()
+
+        def __float__(self):
+            return float(self._frac)
+
+    G = nx.cycle_graph(4)
+    expected = nx.percolation_centrality(G, states={0: 1, 1: 2, 2: 3, 3: 4})
+
+    huge_integral_states = {i: _HugeIntegral((i + 1) * 10**400) for i in range(4)}
+    assert nx.percolation_centrality(G, states=huge_integral_states) == pytest.approx(
+        expected
+    )
+
+    wide_float_states = {i: _WideFloat((i + 1) * 10**400) for i in range(4)}
+    assert nx.percolation_centrality(G, states=wide_float_states) == pytest.approx(
+        expected
+    )
+
+    np = pytest.importorskip("numpy")
+    np_int_states = {
+        0: np.int64(1),
+        1: np.uint64(2),
+        2: np.int64(3),
+        3: np.uint64(4),
+    }
+    assert nx.percolation_centrality(G, states=np_int_states) == pytest.approx(expected)
+    for bad in (np.float64("nan"), np.float64("inf"), np.float64("-inf")):
+        res = nx.percolation_centrality(
+            G, states={0: bad, 1: np.int64(1), 2: np.int64(2), 3: np.int64(3)}
+        )
+        assert any(math.isnan(v) for v in res.values())

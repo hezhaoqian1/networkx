@@ -4,10 +4,28 @@ import heapq
 import math
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_FLOOR, Context, Decimal, localcontext
 from fractions import Fraction
+from numbers import Integral
 
 import networkx as nx
 
 _LOG10_2 = math.log10(2.0)
+
+
+def _to_exact_value(w):
+    """Convert finite numeric ``w`` to an exact ``int``, ``Decimal``, or ``Fraction``."""
+    t = type(w)
+    if t is int:
+        return w
+    if t is float:
+        return Fraction(w)
+    if isinstance(w, (Decimal, Fraction)):
+        return w
+    if isinstance(w, Integral):
+        return int(w)
+    as_ratio = getattr(w, "as_integer_ratio", None)
+    if callable(as_ratio):
+        return Fraction(*as_ratio())
+    return Fraction(float(w))
 
 
 def _edge_weight(ed, weight, is_multigraph):
@@ -25,7 +43,7 @@ def _weight_to_frexp(val):
         if not math.isfinite(val):
             raise nx.NetworkXError("Edge weights must be finite numbers.")
         return math.frexp(val)
-    if t is int or t is bool:
+    if t is int or t is bool or isinstance(val, Integral):
         iv = int(val)
         if iv == 0:
             return 0.0, 0
@@ -66,6 +84,18 @@ def _weight_to_frexp(val):
             ratio = float(mant_dec * (Decimal(2) ** (total_log2 - exp_int)))
         m, dm = math.frexp(ratio)
         return math.copysign(m, sign), exp_int + dm
+    as_ratio = getattr(val, "as_integer_ratio", None)
+    if callable(as_ratio):
+        try:
+            p, q = as_ratio()
+        except (TypeError, ValueError, OverflowError) as err:
+            raise nx.NetworkXError("Edge weights must be finite numbers.") from err
+        if p == 0:
+            return 0.0, 0
+        shift = p.bit_length() - q.bit_length()
+        ratio = p / (q << shift) if shift >= 0 else (p << -shift) / q
+        m, dm = math.frexp(ratio)
+        return m, shift + dm
     try:
         w = float(val)
     except (TypeError, ValueError, OverflowError) as err:
@@ -154,12 +184,7 @@ def _validated_edge_weight_frexp(ed, weight, is_multigraph):
         if not terms:
             return 0.0, 0
         if has_neg and has_pos:
-            return _sum_exact_to_frexp(
-                [
-                    w if isinstance(w, (int, Decimal, Fraction)) else Fraction(float(w))
-                    for w in raw_vals
-                ]
-            )
+            return _sum_exact_to_frexp([_to_exact_value(w) for w in raw_vals])
         e_max = max(e for _, e in terms)
         total_m = math.fsum(math.ldexp(m, e - e_max) for m, e in terms)
         if total_m == 0.0:

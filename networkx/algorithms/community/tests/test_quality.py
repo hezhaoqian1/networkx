@@ -1115,3 +1115,90 @@ def test_quality_mixed_exact_and_nonfinite_float():
         for res in (float("nan"), Decimal("sNaN")):
             assert math.isnan(constant_potts_model(G, C, resolution=res))
         assert constant_potts_model(G, C, resolution=float("inf")) == float("-inf")
+
+
+def test_quality_decimal_float_operation_trap():
+    import decimal
+    from fractions import Fraction
+
+    # Minimal reproducer with ordinary Decimal weights
+    G_min = nx.Graph([(0, 1, {"w": Decimal("2")}), (1, 2, {"w": Decimal("3")})])
+    G_min_ref = nx.Graph([(0, 1, {"w": 2.0}), (1, 2, {"w": 3.0})])
+    C_min = [{0, 1}, {2}]
+    cover_min = [{0, 1}, {1, 2}]
+    exp_mod = modularity(G_min_ref, C_min, weight="w")
+    exp_ov = overlapping_modularity(G_min_ref, cover_min, weight="w")
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert modularity(G_min, C_min, weight="w") == pytest.approx(exp_mod)
+        assert overlapping_modularity(G_min, cover_min, weight="w") == pytest.approx(
+            exp_ov
+        )
+        assert float(
+            constant_potts_model(G_min, C_min, weight="w", node_weight=None)
+        ) == pytest.approx(
+            constant_potts_model(G_min_ref, C_min, weight="w", node_weight=None)
+        )
+
+    # Ordinary and extreme Decimal scales across Graph/DiGraph/MultiGraph/MultiDiGraph
+    # with self-loops and disconnected (isolated) node
+    C = [{0, 1, 2}, {3, 4, 5}, {6}]
+    cover = [{0, 1, 2, 3}, {2, 3, 4, 5}, {6}]
+    base_edges = [
+        (0, 1, 2),
+        (1, 2, 3),
+        (2, 0, 1),
+        (3, 4, 2),
+        (4, 5, 3),
+        (5, 3, 1),
+        (2, 3, 1),
+        (0, 0, 2),
+    ]
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ref.add_node(6)
+        for u, v, w in base_edges:
+            G_ref.add_edge(u, v, w=float(w))
+        if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+            G_ref.add_edge(0, 1, w=1.0)
+        ref_mod = modularity(G_ref, C, weight="w")
+        ref_ov = (
+            None
+            if G_ref.is_directed()
+            else overlapping_modularity(G_ref, cover, weight="w")
+        )
+
+        for scale in (Decimal("1"), Decimal("1e200"), Decimal("1e-200")):
+            G_dec = graph_cls()
+            G_dec.add_node(6)
+            for u, v, w in base_edges:
+                G_dec.add_edge(u, v, w=scale * w)
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                G_dec.add_edge(0, 1, w=scale)
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                assert modularity(G_dec, C, weight="w") == pytest.approx(ref_mod)
+                if not G_dec.is_directed():
+                    assert overlapping_modularity(
+                        G_dec, cover, weight="w"
+                    ) == pytest.approx(ref_ov)
+
+    # Mixed Decimal + int / Fraction / float edge weights (both orderings)
+    for other_cls in (int, Fraction, float):
+        for flip in (False, True):
+            G_mix = nx.Graph()
+            G_mix.add_node(6)
+            G_ref_m = nx.Graph()
+            G_ref_m.add_node(6)
+            for idx, (u, v, w) in enumerate(base_edges):
+                use_dec = (idx % 2 == 0) ^ flip
+                G_mix.add_edge(u, v, w=Decimal(w) if use_dec else other_cls(w))
+                G_ref_m.add_edge(u, v, w=float(w))
+            exp_m = modularity(G_ref_m, C, weight="w")
+            exp_ov_m = overlapping_modularity(G_ref_m, cover, weight="w")
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                assert modularity(G_mix, C, weight="w") == pytest.approx(exp_m)
+                assert overlapping_modularity(
+                    G_mix, cover, weight="w"
+                ) == pytest.approx(exp_ov_m)

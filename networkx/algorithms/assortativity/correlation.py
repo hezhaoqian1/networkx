@@ -23,6 +23,24 @@ __all__ = [
 
 
 _NAN = float("nan")
+_DEC_HIGH_SCALE = Decimal("1e150")
+_DEC_LOW_SCALE = Decimal("1e-150")
+
+
+def _gt_magnitude(a, b):
+    """Compare non-negative magnitudes without triggering ``decimal.FloatOperation``."""
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a > Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) > b
+    return a > b
+
+
+def _is_extreme_scale(val):
+    """Return True if positive magnitude ``val`` exceeds float64-safe scale bounds."""
+    if isinstance(val, Decimal):
+        return val > _DEC_HIGH_SCALE or (0 < val < _DEC_LOW_SCALE)
+    return val > 1e150 or 0 < val < 1e-150
 
 
 def _to_exact_or_float(w):
@@ -119,12 +137,12 @@ def _weighted_degree_xy(G, x, y, weight, nodes):
                             aw = abs(w)
                             if not math.isfinite(aw):
                                 has_nonfinite = True
-                            elif not has_nonfinite and aw > max_abs:
+                            elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
                         else:
                             has_exact = True
                             aw = abs(w)
-                            if not has_nonfinite and aw > max_abs:
+                            if not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
             else:
                 for dd in adj[u].values():
@@ -133,12 +151,12 @@ def _weighted_degree_xy(G, x, y, weight, nodes):
                         aw = abs(w)
                         if not math.isfinite(aw):
                             has_nonfinite = True
-                        elif not has_nonfinite and aw > max_abs:
+                        elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                             max_abs = aw
                     else:
                         has_exact = True
                         aw = abs(w)
-                        if not has_nonfinite and aw > max_abs:
+                        if not has_nonfinite and _gt_magnitude(aw, max_abs):
                             max_abs = aw
 
         exact_scale = None
@@ -146,7 +164,7 @@ def _weighted_degree_xy(G, x, y, weight, nodes):
         if not has_nonfinite and max_abs > 0:
             if not has_exact:
                 shift = -math.frexp(max_abs)[1]
-            elif max_abs > 1e150 or max_abs < 1e-150:
+            elif _is_extreme_scale(max_abs):
                 exact_scale = max_abs
             else:
                 shift = -math.frexp(float(max_abs))[1]
@@ -502,12 +520,12 @@ def _scale_numeric_axis(vals, np):
             aw = abs(v)
             if not math.isfinite(aw):
                 return None
-            if aw > max_abs:
+            if _gt_magnitude(aw, max_abs):
                 max_abs = aw
         else:
             has_exact = True
             aw = abs(v)
-            if aw > max_abs:
+            if _gt_magnitude(aw, max_abs):
                 max_abs = aw
 
     v0 = vals[0]
@@ -525,7 +543,7 @@ def _scale_numeric_axis(vals, np):
         max_s = max(abs(s) for s in shifted)
         if max_s == 0:
             return None
-        if max_s > 1e150 or max_s < 1e-150:
+        if _is_extreme_scale(max_s):
             return np.asarray(
                 [_div_to_float(s, max_s) for s in shifted], dtype=np.float64
             )
@@ -540,14 +558,14 @@ def _scale_numeric_axis(vals, np):
         else:
             if max_sd == 0:
                 return None
-            if max_sd > 1e150 or max_sd < 1e-150:
+            if _is_extreme_scale(max_sd):
                 return np.asarray(
                     [_div_to_float(s, max_sd) for s in shifted_dec], dtype=np.float64
                 )
             arr = np.asarray([float(s) for s in shifted_dec], dtype=np.float64)
             return np.ldexp(arr, -math.frexp(float(max_sd))[1])
 
-    if max_abs > 1e150 or max_abs < 1e-150:
+    if _is_extreme_scale(max_abs):
         return np.asarray([_div_to_float(v, max_abs) for v in vals], dtype=np.float64)
     arr = np.asarray([float(v) for v in vals], dtype=np.float64)
     if max_abs > 0:

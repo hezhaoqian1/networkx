@@ -642,3 +642,89 @@ def test_kernighan_lin_all_zero_mixed_decimal_weights():
     )
     split_m2 = kernighan_lin_bisection(M2, partition=({0, 2}, {1, 3}))
     assert nx.community.is_partition(M2, split_m2)
+
+
+def test_bipartitions_decimal_float_operation_trap():
+    import decimal
+    from decimal import Decimal
+    from fractions import Fraction
+
+    # Pure Decimal (ordinary, 1e200, 1e-200) and mixed Decimal + int / Fraction / float
+    # on Graph and MultiGraph with self-loops and disconnected nodes
+    weight_cases = [
+        (Decimal("10"), Decimal("1")),
+        (Decimal("1e200"), Decimal("1e199")),
+        (Decimal("1e-200"), Decimal("1e-201")),
+        (Decimal("10"), 1),
+        (Decimal("10"), Fraction(1, 2)),
+        (Decimal("1e200"), Fraction(1, 2)),
+        (Decimal("1e-200"), Fraction(1, 10**201)),
+        (Decimal("10"), 1.5),
+        (1.5, Decimal("10")),
+        (Decimal("1e200"), 1.0),
+        (1.0, Decimal("1e200")),
+        (Decimal("1e-200"), 1e-201),
+    ]
+    for w_heavy, w_light in weight_cases:
+        if w_heavy == 1.5 or w_heavy == 1.0:
+            # Swapped order still keeps heavy edges inside {0, 1} and {2, 3}
+            edges = [
+                (0, 2, {"w": w_heavy}),
+                (0, 1, {"w": w_light}),
+                (2, 3, {"w": w_light}),
+                (0, 0, {"w": w_light}),
+            ]
+        else:
+            edges = [
+                (0, 1, {"w": w_heavy}),
+                (2, 3, {"w": w_heavy}),
+                (0, 2, {"w": w_light}),
+                (0, 0, {"w": w_heavy}),
+            ]
+        for graph_cls in (nx.Graph, nx.MultiGraph):
+            G = graph_cls(edges)
+            if graph_cls is nx.MultiGraph:
+                G.add_edge(
+                    0, 1, w=w_light if (w_heavy == 1.5 or w_heavy == 1.0) else w_heavy
+                )
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                split = kernighan_lin_bisection(
+                    G, partition=({0, 2}, {1, 3}), weight="w"
+                )
+            assert_partition_equal(split, [{0, 1}, {2, 3}])
+
+    # Disconnected MultiGraph with parallel mixed Decimal + Fraction edge
+    M_disc = nx.MultiGraph(
+        [
+            (0, 1, {"w": Decimal("10")}),
+            (0, 1, {"w": Fraction(1, 2)}),
+            (2, 3, {"w": Decimal("10")}),
+            (2, 3, {"w": Fraction(1, 2)}),
+            (0, 2, {"w": Decimal("1")}),
+        ]
+    )
+    M_disc.add_nodes_from([4, 5])
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        split_d = kernighan_lin_bisection(
+            M_disc, partition=({0, 2, 4}, {1, 3, 5}), weight="w"
+        )
+    assert nx.community.is_partition(M_disc, split_d)
+
+    # greedy_node_swap_bipartition and spectral_modularity_bipartition with Decimal + Fraction attrs
+    G_barbell = nx.barbell_graph(3, 0)
+    for idx, (u, v) in enumerate(G_barbell.edges()):
+        G_barbell[u][v]["weight"] = Decimal("2") if idx % 2 == 0 else Fraction(3, 2)
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        split_g = greedy_node_swap_bipartition(
+            G_barbell, init_split=({0, 1, 3}, {2, 4, 5})
+        )
+    assert_partition_equal(split_g, [{0, 1, 2}, {3, 4, 5}])
+
+    pytest.importorskip("scipy")
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        split_s = spectral_modularity_bipartition(G_barbell)
+    assert_partition_equal(split_s, [{0, 1, 2}, {3, 4, 5}])

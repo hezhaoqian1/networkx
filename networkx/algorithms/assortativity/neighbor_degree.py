@@ -7,6 +7,25 @@ import networkx as nx
 
 __all__ = ["average_neighbor_degree"]
 
+_DEC_HIGH_SCALE = Decimal("1e150")
+_DEC_LOW_SCALE = Decimal("1e-150")
+
+
+def _gt_magnitude(a, b):
+    """Compare non-negative magnitudes without triggering ``decimal.FloatOperation``."""
+    if isinstance(a, Decimal) and isinstance(b, float):
+        return a > Decimal.from_float(b)
+    if isinstance(a, float) and isinstance(b, Decimal):
+        return Decimal.from_float(a) > b
+    return a > b
+
+
+def _is_extreme_scale(val):
+    """Return True if positive magnitude ``val`` exceeds float64-safe scale bounds."""
+    if isinstance(val, Decimal):
+        return val > _DEC_HIGH_SCALE or (0 < val < _DEC_LOW_SCALE)
+    return val > 1e150 or 0 < val < 1e-150
+
 
 def _to_exact_or_float(w):
     """Preserve exact int/Decimal/Fraction; convert other scalars to float."""
@@ -228,12 +247,12 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
                                 aw = abs(w)
                                 if not math.isfinite(aw):
                                     has_nonfinite = True
-                                elif not has_nonfinite and aw > max_abs:
+                                elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                                     max_abs = aw
                             else:
                                 has_exact = True
                                 aw = abs(w)
-                                if not has_nonfinite and aw > max_abs:
+                                if not has_nonfinite and _gt_magnitude(aw, max_abs):
                                     max_abs = aw
                             terms.append((w, factor, k_nbr))
                     else:
@@ -242,12 +261,12 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
                             aw = abs(w)
                             if not math.isfinite(aw):
                                 has_nonfinite = True
-                            elif not has_nonfinite and aw > max_abs:
+                            elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
                         else:
                             has_exact = True
                             aw = abs(w)
-                            if not has_nonfinite and aw > max_abs:
+                            if not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
                         terms.append((w, factor, k_nbr))
             if G_P is not None:
@@ -260,12 +279,12 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
                                 aw = abs(w)
                                 if not math.isfinite(aw):
                                     has_nonfinite = True
-                                elif not has_nonfinite and aw > max_abs:
+                                elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                                     max_abs = aw
                             else:
                                 has_exact = True
                                 aw = abs(w)
-                                if not has_nonfinite and aw > max_abs:
+                                if not has_nonfinite and _gt_magnitude(aw, max_abs):
                                     max_abs = aw
                             terms.append((w, 1, k_nbr))
                     else:
@@ -274,12 +293,12 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
                             aw = abs(w)
                             if not math.isfinite(aw):
                                 has_nonfinite = True
-                            elif not has_nonfinite and aw > max_abs:
+                            elif not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
                         else:
                             has_exact = True
                             aw = abs(w)
-                            if not has_nonfinite and aw > max_abs:
+                            if not has_nonfinite and _gt_magnitude(aw, max_abs):
                                 max_abs = aw
                         terms.append((w, 1, k_nbr))
 
@@ -292,7 +311,7 @@ def average_neighbor_degree(G, source="out", target="out", nodes=None, weight=No
                 if not has_exact:
                     if max_abs > 1e150 or max_abs < 1e-150:
                         shift = -math.frexp(max_abs)[1]
-                elif max_abs > 1e150 or max_abs < 1e-150:
+                elif _is_extreme_scale(max_abs):
                     exact_scale = max_abs
             num_f = 0.0
             deg_f = 0.0

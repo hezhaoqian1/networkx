@@ -439,3 +439,86 @@ def test_louvain_mixed_exact_and_nonfinite_float():
                     warnings.simplefilter("error", RuntimeWarning)
                     P = nx.community.louvain_communities(G, seed=42)
                 assert {frozenset(c) for c in P} == expected
+
+
+def test_louvain_decimal_float_operation_trap():
+    import decimal
+    from fractions import Fraction
+
+    # Minimal reproducer with ordinary Decimal weights
+    G_min = nx.Graph([(0, 1, {"w": Decimal("2")}), (1, 2, {"w": Decimal("3")})])
+    G_min_ref = nx.Graph([(0, 1, {"w": 2.0}), (1, 2, {"w": 3.0})])
+    exp_comm = {
+        frozenset(c)
+        for c in nx.community.louvain_communities(G_min_ref, weight="w", seed=42)
+    }
+    exp_parts = [
+        {frozenset(c) for c in level}
+        for level in nx.community.louvain_partitions(G_min_ref, weight="w", seed=42)
+    ]
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        got_comm = {
+            frozenset(c)
+            for c in nx.community.louvain_communities(G_min, weight="w", seed=42)
+        }
+        got_parts = [
+            {frozenset(c) for c in level}
+            for level in nx.community.louvain_partitions(G_min, weight="w", seed=42)
+        ]
+    assert got_comm == exp_comm
+    assert got_parts == exp_parts
+
+    # Ordinary and extreme Decimal scales across Graph/DiGraph/MultiGraph/MultiDiGraph
+    # with self-loops and disconnected (isolated) node
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        G_ref = graph_cls()
+        G_ref.add_node(6)
+        for u, v in nx.barbell_graph(3, 0).edges():
+            w = 1 if {u, v} == {2, 3} else 10
+            G_ref.add_edge(u, v, w=float(w))
+            if graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+                G_ref.add_edge(v, u, w=float(w))
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph) and {u, v} != {2, 3}:
+                G_ref.add_edge(u, v, w=float(w))
+        G_ref.add_edge(0, 0, w=1.0)
+        exp_ref = {
+            frozenset(c)
+            for c in nx.community.louvain_communities(G_ref, weight="w", seed=42)
+        }
+
+        for scale in (Decimal("1"), Decimal("1e200"), Decimal("1e-200")):
+            G_dec = graph_cls()
+            G_dec.add_node(6)
+            for u, v in nx.barbell_graph(3, 0).edges():
+                w = 1 if {u, v} == {2, 3} else 10
+                G_dec.add_edge(u, v, w=scale * w)
+                if graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+                    G_dec.add_edge(v, u, w=scale * w)
+                if graph_cls in (nx.MultiGraph, nx.MultiDiGraph) and {u, v} != {2, 3}:
+                    G_dec.add_edge(u, v, w=scale * w)
+            G_dec.add_edge(0, 0, w=scale)
+
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                got = {
+                    frozenset(c)
+                    for c in nx.community.louvain_communities(
+                        G_dec, weight="w", seed=42
+                    )
+                }
+            assert got == exp_ref
+
+    # Mixed Decimal + int / Fraction / float edge weights
+    for other_cls in (int, Fraction, float):
+        G_mix = nx.Graph()
+        for idx, (u, v) in enumerate(nx.barbell_graph(3, 0).edges()):
+            w = 1 if {u, v} == {2, 3} else 10
+            G_mix.add_edge(u, v, w=Decimal(w) if idx % 2 == 0 else other_cls(w))
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            got_m = {
+                frozenset(c)
+                for c in nx.community.louvain_communities(G_mix, weight="w", seed=42)
+            }
+        assert got_m == {frozenset({0, 1, 2}), frozenset({3, 4, 5})}

@@ -314,3 +314,70 @@ class TestAverageNeighbor:
         assert math.isnan(nd[0])
         assert math.isnan(nd[1])
         assert nd[2] == 2.0
+
+    def test_decimal_float_operation_trap(self):
+        import decimal
+
+        # Minimal reproducer with ordinary Decimal weights
+        G_min = nx.Graph([(0, 1, {"w": Decimal("2")}), (1, 2, {"w": Decimal("3")})])
+        G_min_ref = nx.Graph([(0, 1, {"w": 2.0}), (1, 2, {"w": 3.0})])
+        exp_min = nx.average_neighbor_degree(G_min_ref, weight="w")
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            assert nx.average_neighbor_degree(G_min, weight="w") == pytest.approx(
+                exp_min
+            )
+
+        # Ordinary and extreme Decimal scales across Graph/DiGraph/MultiGraph/MultiDiGraph
+        # with self-loops and disconnected (isolated) nodes
+        base_edges = [(0, 1, 2), (1, 2, 3), (2, 3, 1), (0, 0, 2)]
+        for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            G_ref = graph_cls()
+            G_ref.add_node(99)
+            for u, v, w in base_edges:
+                G_ref.add_edge(u, v, w=float(w))
+            if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                G_ref.add_edge(0, 1, w=4.0)
+
+            for scale in (Decimal("1"), Decimal("1e200"), Decimal("1e-200")):
+                G_dec = graph_cls()
+                G_dec.add_node(99)
+                for u, v, w in base_edges:
+                    G_dec.add_edge(u, v, w=scale * w)
+                if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+                    G_dec.add_edge(0, 1, w=scale * 4)
+
+                with decimal.localcontext() as ctx:
+                    ctx.traps[decimal.FloatOperation] = True
+                    if G_dec.is_directed():
+                        for src in ("in", "out", "in+out"):
+                            for tgt in ("in", "out", "in+out"):
+                                assert nx.average_neighbor_degree(
+                                    G_dec, source=src, target=tgt, weight="w"
+                                ) == pytest.approx(
+                                    nx.average_neighbor_degree(
+                                        G_ref, source=src, target=tgt, weight="w"
+                                    )
+                                )
+                    else:
+                        assert nx.average_neighbor_degree(
+                            G_dec, weight="w"
+                        ) == pytest.approx(
+                            nx.average_neighbor_degree(G_ref, weight="w")
+                        )
+
+        # Mixed Decimal + int / Fraction / float edge weights (both orderings)
+        for other_cls in (int, Fraction, float):
+            for flip in (False, True):
+                G_mix = nx.Graph()
+                G_ref_m = nx.Graph()
+                for idx, (u, v, w) in enumerate(base_edges):
+                    use_dec = (idx % 2 == 0) ^ flip
+                    G_mix.add_edge(u, v, w=Decimal(w) if use_dec else other_cls(w))
+                    G_ref_m.add_edge(u, v, w=float(w))
+                exp_m = nx.average_neighbor_degree(G_ref_m, weight="w")
+                with decimal.localcontext() as ctx:
+                    ctx.traps[decimal.FloatOperation] = True
+                    assert nx.average_neighbor_degree(
+                        G_mix, weight="w"
+                    ) == pytest.approx(exp_m)
