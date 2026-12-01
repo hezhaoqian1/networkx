@@ -1,23 +1,17 @@
-from decimal import Decimal
 from itertools import chain
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.weighted import _unwrap_check_cost
 from networkx.utils import not_implemented_for, pairwise
 
 __all__ = ["metric_closure", "steiner_tree"]
 
 
-def _is_nan(x):
-    if isinstance(x, Decimal):
-        return x.is_nan()
-    return bool(x != x)
-
-
 def _edge_weight_for_min_key(data, weight):
     if weight is None:
         return (0, 1)
-    w = data.get(weight, 1)
-    return (1, 0) if w is None or _is_nan(w) else (0, w)
+    w = _unwrap_check_cost(data.get(weight, 1))
+    return (1, 0) if w is None else (0, w)
 
 
 def _min_edge_weight(G, u, v, weight):
@@ -28,12 +22,11 @@ def _min_edge_weight(G, u, v, weight):
             (
                 w
                 for d in G[u][v].values()
-                if (w := d.get(weight, 1)) is not None and not _is_nan(w)
+                if (w := _unwrap_check_cost(d.get(weight, 1))) is not None
             ),
             default=None,
         )
-    w = G[u][v].get(weight, 1)
-    return None if w is None or _is_nan(w) else w
+    return _unwrap_check_cost(G[u][v].get(weight, 1))
 
 
 @not_implemented_for("directed")
@@ -120,8 +113,8 @@ def _mehlhorn_steiner_tree(G, terminal_nodes, weight):
     for u, v, data in G.edges(data=True):
         if u not in s or v not in s:
             continue
-        w = 1 if weight is None else data.get(weight, 1)
-        if w is None or _is_nan(w):
+        w = 1 if weight is None else _unwrap_check_cost(data.get(weight, 1))
+        if w is None:
             continue
         su, sv = s[u], s[v]
         weight_here = d_1[(u, su)] + w + d_1[(v, sv)]

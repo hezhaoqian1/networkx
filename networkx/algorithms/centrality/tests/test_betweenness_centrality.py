@@ -1348,3 +1348,133 @@ class TestHiddenNanNoneWeights:
         MG.add_edge(1, 2)
         eb = nx.edge_betweenness_centrality(MG, weight=None, normalized=False)
         assert eb == pytest.approx({(0, 1, 0): 1.0, (0, 1, 1): 1.0, (1, 2, 0): 2.0})
+
+
+class TestNarrowNumPyWeights:
+    @pytest.mark.parametrize(
+        ("dtype_name", "w_leg", "w_direct"),
+        [
+            ("uint8", 200, 250),
+            ("int8", 100, 120),
+            ("uint16", 40000, 50000),
+            ("int16", 20000, 25000),
+            ("float16", 40000.0, 50000.0),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_narrow_numpy_weights_no_overflow(
+        self, dtype_name, w_leg, w_direct, graph_cls
+    ):
+        import warnings
+
+        np = pytest.importorskip("numpy")
+        dtype = getattr(np, dtype_name)
+
+        G = graph_cls()
+        G_ref = graph_cls()
+        edges = [(0, 1, w_leg), (1, 2, w_leg), (0, 2, w_direct)]
+        if G.is_directed():
+            edges += [(1, 0, w_leg), (2, 1, w_leg), (2, 0, w_direct)]
+        for u, v, w in edges:
+            G.add_edge(u, v, weight=dtype(w))
+            G_ref.add_edge(u, v, weight=dtype(w).item())
+        if G.is_multigraph():
+            # Include a parallel NaN edge alongside a finite narrow NumPy edge.
+            G.add_edge(0, 2, weight=np.float16("nan"))
+            G_ref.add_edge(0, 2, weight=float("nan"))
+
+        def wf(u, v, d):
+            if G.is_multigraph():
+                vals = [
+                    attr["weight"]
+                    for attr in d.values()
+                    if attr["weight"] == attr["weight"]
+                ]
+                return min(vals) if vals else None
+            return d["weight"]
+
+        def wf_ref(u, v, d):
+            if G_ref.is_multigraph():
+                vals = [
+                    attr["weight"]
+                    for attr in d.values()
+                    if attr["weight"] == attr["weight"]
+                ]
+                return min(vals) if vals else None
+            return d["weight"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Node betweenness: flat path (k=None), fallback (k=1), and callable
+            exp_bc = nx.betweenness_centrality(G_ref, weight="weight", normalized=False)
+            assert exp_bc == pytest.approx({0: 0.0, 1: 0.0, 2: 0.0})
+            assert nx.betweenness_centrality(
+                G, weight="weight", normalized=False
+            ) == pytest.approx(exp_bc)
+            assert nx.betweenness_centrality(
+                G, weight=wf, normalized=False
+            ) == pytest.approx(exp_bc)
+            assert nx.betweenness_centrality(
+                G, k=1, seed=1, weight="weight", normalized=False
+            ) == pytest.approx(
+                nx.betweenness_centrality(
+                    G_ref, k=1, seed=1, weight="weight", normalized=False
+                ),
+                nan_ok=True,
+            )
+
+            # Edge betweenness: flat path (k=None), fallback (k=2), and callable
+            exp_eb = nx.edge_betweenness_centrality(
+                G_ref, weight="weight", normalized=False
+            )
+            assert nx.edge_betweenness_centrality(
+                G, weight="weight", normalized=False
+            ) == pytest.approx(exp_eb)
+            assert nx.edge_betweenness_centrality(
+                G, weight=wf, normalized=False
+            ) == pytest.approx(
+                nx.edge_betweenness_centrality(G_ref, weight=wf_ref, normalized=False)
+            )
+            assert nx.edge_betweenness_centrality(
+                G, k=2, seed=1, weight="weight", normalized=False
+            ) == pytest.approx(
+                nx.edge_betweenness_centrality(
+                    G_ref, k=2, seed=1, weight="weight", normalized=False
+                )
+            )
+
+            # Subset betweenness & percolation (all use _single_source_dijkstra_path_basic)
+            assert nx.betweenness_centrality_subset(
+                G, [0], [2], weight="weight"
+            ) == pytest.approx(
+                nx.betweenness_centrality_subset(G_ref, [0], [2], weight="weight")
+            )
+            assert nx.edge_betweenness_centrality_subset(
+                G, [0], [2], weight="weight"
+            ) == pytest.approx(
+                nx.edge_betweenness_centrality_subset(G_ref, [0], [2], weight="weight")
+            )
+            assert nx.percolation_centrality(G, weight="weight") == pytest.approx(
+                nx.percolation_centrality(G_ref, weight="weight")
+            )
+
+    def test_exact_decimal_and_fraction_weights_preserved(self):
+        from fractions import Fraction
+
+        for num_cls in (Decimal, Fraction):
+            G = nx.Graph()
+            G.add_edge(0, 1, weight=num_cls(1))
+            G.add_edge(1, 2, weight=num_cls(1))
+            G.add_edge(0, 2, weight=num_cls(3))
+            assert nx.betweenness_centrality(
+                G, weight="weight", normalized=False
+            ) == pytest.approx({0: 0.0, 1: 1.0, 2: 0.0})
+            assert nx.betweenness_centrality(
+                G, weight=lambda u, v, d: d["weight"], normalized=False
+            ) == pytest.approx({0: 0.0, 1: 1.0, 2: 0.0})
+            assert nx.edge_betweenness_centrality(
+                G, weight="weight", normalized=False
+            ) == pytest.approx({(0, 1): 2.0, (1, 2): 2.0, (0, 2): 0.0})

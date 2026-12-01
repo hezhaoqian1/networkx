@@ -1040,3 +1040,121 @@ def test_prominent_group_track_extra_exact_oracle():
             normalized=False,
             endpoints=False,
         )
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "w_leg", "w_direct"),
+    [
+        ("uint8", 200, 250),
+        ("int8", 100, 120),
+        ("uint16", 40000, 50000),
+        ("int16", 20000, 25000),
+        ("float16", 40000.0, 50000.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_group_centrality_narrow_numpy_weights(dtype_name, w_leg, w_direct, graph_cls):
+    import warnings
+
+    np = pytest.importorskip("numpy")
+    dtype = getattr(np, dtype_name)
+
+    # 4-node graph where 0-1-2 has leg sum 2*w_leg > w_direct (would wrap below w_direct
+    # on narrow NumPy dtypes), plus node 3 attached to 2 via w_leg.
+    G = graph_cls()
+    G_ref = graph_cls()
+    edges = [
+        (0, 1, w_leg),
+        (1, 2, w_leg),
+        (0, 2, w_direct),
+        (2, 3, w_leg),
+    ]
+    if G.is_directed():
+        edges += [
+            (1, 0, w_leg),
+            (2, 1, w_leg),
+            (2, 0, w_direct),
+            (3, 2, w_leg),
+        ]
+    for u, v, w in edges:
+        G.add_edge(u, v, weight=dtype(w))
+        G_ref.add_edge(u, v, weight=dtype(w).item())
+
+    def wf(u, v, d):
+        if G.is_multigraph():
+            return min(attr["weight"] for attr in d.values())
+        return d["weight"]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for endpoints in (False, True):
+            for normalized in (False, True):
+                for group in ([1], [2], [[1], [1, 2]]):
+                    exp = nx.group_betweenness_centrality(
+                        G_ref,
+                        group,
+                        normalized=normalized,
+                        weight="weight",
+                        endpoints=endpoints,
+                    )
+                    assert nx.group_betweenness_centrality(
+                        G,
+                        group,
+                        normalized=normalized,
+                        weight="weight",
+                        endpoints=endpoints,
+                    ) == pytest.approx(exp)
+                    assert nx.group_betweenness_centrality(
+                        G,
+                        group,
+                        normalized=normalized,
+                        weight=wf,
+                        endpoints=endpoints,
+                    ) == pytest.approx(exp)
+
+        for endpoints in (False, True):
+            for greedy in (False, True):
+                exp_b, _ = nx.prominent_group(
+                    G_ref,
+                    1,
+                    weight="weight",
+                    endpoints=endpoints,
+                    normalized=True,
+                    greedy=greedy,
+                )
+                got_b, got_g = nx.prominent_group(
+                    G,
+                    1,
+                    weight="weight",
+                    endpoints=endpoints,
+                    normalized=True,
+                    greedy=greedy,
+                )
+                assert got_b == pytest.approx(exp_b)
+                assert nx.group_betweenness_centrality(
+                    G_ref, got_g, weight="weight", endpoints=endpoints, normalized=True
+                ) == pytest.approx(exp_b)
+
+                got_bc, got_gc = nx.prominent_group(
+                    G,
+                    1,
+                    weight=wf,
+                    endpoints=endpoints,
+                    normalized=True,
+                    greedy=greedy,
+                )
+                assert got_bc == pytest.approx(exp_b)
+                assert nx.group_betweenness_centrality(
+                    G_ref, got_gc, weight="weight", endpoints=endpoints, normalized=True
+                ) == pytest.approx(exp_b)
+
+        exp_gcc = nx.group_closeness_centrality(G_ref, [0], weight="weight")
+        assert nx.group_closeness_centrality(G, [0], weight="weight") == pytest.approx(
+            exp_gcc
+        )
+        assert nx.group_closeness_centrality(G, [0], weight=wf) == pytest.approx(
+            exp_gcc
+        )

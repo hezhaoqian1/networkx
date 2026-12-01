@@ -534,3 +534,77 @@ def test_steiner_tree_mehlhorn_component_without_terminal_still_raises_keyerror(
     G.add_edge(2, 3, weight=1)
     with pytest.raises(KeyError):
         steiner_tree(G, [0, 1], method="mehlhorn")
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "w_leg", "w_direct"),
+    [
+        ("uint8", 200, 250),
+        ("int8", 100, 120),
+        ("uint16", 40000, 50000),
+        ("int16", 20000, 25000),
+        ("float16", 40000.0, 50000.0),
+    ],
+)
+def test_steiner_tree_narrow_numpy_weights(method, dtype_name, w_leg, w_direct):
+    import warnings
+
+    np = pytest.importorskip("numpy")
+    dtype = getattr(np, dtype_name)
+
+    # Path 0-1-2-3-4 (4 * w_leg) vs direct shortcut 0-4 (w_direct):
+    # Exercises both scalar-add wraparound (w_leg + w_leg) and NEP 50 OverflowError
+    # when multi-hop Python int distance d_1 > dtype max is added to narrow scalar w.
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=dtype(w_leg))
+    G.add_edge(1, 2, weight=dtype(w_leg))
+    G.add_edge(2, 3, weight=dtype(w_leg))
+    G.add_edge(3, 4, weight=dtype(w_leg))
+    G.add_edge(0, 4, weight=dtype(w_direct))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        S = steiner_tree(G, [0, 4], weight="weight", method=method)
+        assert edges_equal(S.edges(), [(0, 4)])
+
+        # MultiGraph with parallel narrow NumPy weights + float16 NaN edge
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key=0, weight=dtype(w_leg))
+        MG.add_edge(1, 2, key=0, weight=dtype(w_leg))
+        MG.add_edge(2, 3, key=0, weight=dtype(w_leg))
+        MG.add_edge(0, 3, key=0, weight=np.float16("nan"))
+        MG.add_edge(0, 3, key=1, weight=dtype(w_direct))
+        SM = steiner_tree(MG, [0, 3], weight="weight", method=method)
+        assert edges_equal(SM.edges(keys=True), [(0, 3, 1)])
+
+
+def test_steiner_tree_mehlhorn_multicomp_narrow_numpy():
+    import warnings
+
+    np = pytest.importorskip("numpy")
+
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=np.uint8(200))
+    G.add_edge(1, 2, weight=np.uint8(200))
+    G.add_edge(2, 3, weight=np.uint8(200))
+    G.add_edge(0, 3, weight=np.uint8(250))
+    G.add_node(4)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        S = steiner_tree(G, [0, 3, 4], weight="weight", method="mehlhorn")
+    assert set(S.nodes) == {0, 3, 4}
+    assert edges_equal(S.edges(), [(0, 3)])
+
+
+def test_steiner_tree_decimal_and_fraction_weights(method):
+    from fractions import Fraction
+
+    for num_cls in (Decimal, Fraction):
+        G = nx.Graph()
+        G.add_edge(0, 1, weight=num_cls(2))
+        G.add_edge(1, 2, weight=num_cls(2))
+        G.add_edge(0, 2, weight=num_cls(3))
+        S = steiner_tree(G, [0, 2], weight="weight", method=method)
+        assert edges_equal(S.edges(), [(0, 2)])

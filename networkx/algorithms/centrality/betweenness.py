@@ -4,7 +4,10 @@ import math
 from heapq import heappop, heappush
 
 import networkx as nx
-from networkx.algorithms.shortest_paths.weighted import _is_nan, _weight_function
+from networkx.algorithms.shortest_paths.weighted import (
+    _unwrap_check_cost,
+    _weight_function,
+)
 from networkx.utils import py_random_state
 from networkx.utils.decorators import not_implemented_for
 
@@ -461,8 +464,12 @@ def _build_weighted_adj_row(G_adj_v, node_to_idx, weight, is_multigraph):
                 elif t is float:
                     if w_val != w_val:
                         continue
-                elif w_val is None or _is_nan(w_val):
-                    continue
+                else:
+                    if w_val is None:
+                        continue
+                    w_val = _unwrap_check_cost(w_val)
+                    if w_val is None:
+                        continue
                 if not has_best or w_val < best:
                     best = w_val
                     has_best = True
@@ -477,8 +484,10 @@ def _build_weighted_adj_row(G_adj_v, node_to_idx, weight, is_multigraph):
         elif t is float:
             if wt == wt:
                 row_append((node_to_idx[w], wt))
-        elif wt is not None and not _is_nan(wt):
-            row_append((node_to_idx[w], wt))
+        elif wt is not None:
+            wt = _unwrap_check_cost(wt)
+            if wt is not None:
+                row_append((node_to_idx[w], wt))
     return row
 
 
@@ -926,8 +935,12 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                 elif t is float:
                     if wt != wt:
                         continue
-                elif wt is None or _is_nan(wt):
-                    continue
+                else:
+                    if wt is None:
+                        continue
+                    wt = _unwrap_check_cost(wt)
+                    if wt is None:
+                        continue
                 vw_dist = dist + wt
                 seen_w = seen_get(w)
                 if seen_w is None:
@@ -957,8 +970,12 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     elif t is float:
                         if w_val != w_val:
                             continue
-                    elif w_val is None or _is_nan(w_val):
-                        continue
+                    else:
+                        if w_val is None:
+                            continue
+                        w_val = _unwrap_check_cost(w_val)
+                        if w_val is None:
+                            continue
                     if not has_best or w_val < best:
                         best = w_val
                         has_best = True
@@ -990,8 +1007,12 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                 elif t is float:
                     if wt != wt:
                         continue
-                elif wt is None or _is_nan(wt):
-                    continue
+                else:
+                    if wt is None:
+                        continue
+                    wt = _unwrap_check_cost(wt)
+                    if wt is None:
+                        continue
                 vw_dist = dist + wt
                 seen_w = seen_get(w)
                 if seen_w is None:
@@ -1148,13 +1169,13 @@ def _add_edge_keys(G, betweenness, weight=None):
     _weight = _weight_function(G, weight)
     for u, v in betweenness:
         d = G[u][v]
-        wt = _weight(u, v, d)
-        if wt is None or _is_nan(wt):
+        wt = _unwrap_check_cost(_weight(u, v, d))
+        if wt is None:
             continue
         keys = []
         for k, attr in d.items():
-            kw = _weight(u, v, {k: attr})
-            if kw is not None and not _is_nan(kw) and kw == wt:
+            kw = _unwrap_check_cost(_weight(u, v, {k: attr}))
+            if kw is not None and kw == wt:
                 keys.append(k)
         if not keys:
             continue

@@ -15,6 +15,9 @@ References
        https://hrcak.srce.hr/132323
 """
 
+import math
+from fractions import Fraction
+
 import networkx as nx
 from networkx.algorithms.shortest_paths.weighted import _weight_function
 
@@ -41,6 +44,57 @@ def _unwrap_weight(G, weight):
     if not callable(weight):
         setattr(_wrapped, "_nx_internal_weight", True)
     return _wrapped
+
+
+def _add_undirected_term(total, float_small, float_half, val):
+    if type(val) is float:
+        if math.isfinite(val) and abs(val) >= 1.0:
+            half_val = math.ldexp(val, -1)
+            return (
+                total,
+                float_small,
+                half_val if float_half is None else float_half + half_val,
+            )
+        return (
+            total,
+            val if float_small is None else float_small + val,
+            float_half,
+        )
+    return total + val, float_small, float_half
+
+
+def _finalize_undirected_total(
+    total, float_small=None, float_half=None, *, halved=False
+):
+    if not halved:
+        if type(total) is int:
+            try:
+                base_total = float(total)
+            except OverflowError:
+                base_total = total
+        else:
+            base_total = total
+    elif type(total) is int:
+        try:
+            base_total = total / 2
+        except OverflowError:
+            base_total = total // 2 if total % 2 == 0 else Fraction(total, 2)
+    else:
+        base_total = total / 2
+    if float_small is None and float_half is None:
+        return base_total
+    if float_small is None:
+        float_total = float_half
+    elif float_half is None:
+        float_total = float_small / 2 if halved else float_small
+    else:
+        float_total = float_half + (float_small / 2 if halved else float_small)
+    try:
+        return float_total + base_total
+    except OverflowError:
+        if not math.isfinite(float_total):
+            return float_total
+        return float("inf") if base_total > 0 else float("-inf")
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -110,12 +164,40 @@ def wiener_index(G, weight=None):
     n = len(G)
     total = 0
     spl_weight = _unwrap_weight(G, weight)
+    if G.is_directed():
+        for _, nbrs in nx.shortest_path_length(G, weight=spl_weight):
+            if len(nbrs) < n:
+                return float("inf")
+            total += sum(map(_unwrap_scalar, nbrs.values()))
+        return total
+
+    # Sum each unordered pair once for symmetric weights to avoid factor-of-2
+    # float overflow when the true Wiener index is finite (<= DBL_MAX).
+    if not callable(weight):
+        seen = set()
+        float_total = None
+        for u, nbrs in nx.shortest_path_length(G, weight=spl_weight):
+            if len(nbrs) < n:
+                return float("inf")
+            for v in seen:
+                val = _unwrap_scalar(nbrs[v])
+                if type(val) is float:
+                    float_total = val if float_total is None else float_total + val
+                else:
+                    total += val
+            seen.add(u)
+        return _finalize_undirected_total(total, float_half=float_total)
+
+    float_small = None
+    float_half = None
     for _, nbrs in nx.shortest_path_length(G, weight=spl_weight):
         if len(nbrs) < n:
             return float("inf")
-        total += sum(map(_unwrap_scalar, nbrs.values()))
-    # Need to account for double counting pairs of nodes in undirected graphs.
-    return total if G.is_directed() else total / 2
+        for dist in map(_unwrap_scalar, nbrs.values()):
+            total, float_small, float_half = _add_undirected_term(
+                total, float_small, float_half, dist
+            )
+    return _finalize_undirected_total(total, float_small, float_half, halved=True)
 
 
 @nx.utils.not_implemented_for("directed")
@@ -185,12 +267,33 @@ def schultz_index(G, weight=None):
     d = dict(G.degree)
     total = 0
     spl_weight = _unwrap_weight(G, weight)
+    if not callable(weight):
+        seen = set()
+        float_total = None
+        for u, info in nx.shortest_path_length(G, weight=spl_weight):
+            if len(info) < n:
+                return float("inf")
+            du = d[u]
+            for v in seen:
+                val = _unwrap_scalar(info[v]) * (du + d[v])
+                if type(val) is float:
+                    float_total = val if float_total is None else float_total + val
+                else:
+                    total += val
+            seen.add(u)
+        return _finalize_undirected_total(total, float_half=float_total)
+
+    float_small = None
+    float_half = None
     for u, info in nx.shortest_path_length(G, weight=spl_weight):
         if len(info) < n:
             return float("inf")
         du = d[u]
-        total += sum(_unwrap_scalar(dist) * (du + d[v]) for v, dist in info.items())
-    return total / 2
+        for v, dist in info.items():
+            total, float_small, float_half = _add_undirected_term(
+                total, float_small, float_half, _unwrap_scalar(dist) * (du + d[v])
+            )
+    return _finalize_undirected_total(total, float_small, float_half, halved=True)
 
 
 @nx.utils.not_implemented_for("directed")
@@ -258,12 +361,33 @@ def gutman_index(G, weight=None):
     d = dict(G.degree)
     total = 0
     spl_weight = _unwrap_weight(G, weight)
+    if not callable(weight):
+        seen = set()
+        float_total = None
+        for u, vinfo in nx.shortest_path_length(G, weight=spl_weight):
+            if len(vinfo) < n:
+                return float("inf")
+            du = d[u]
+            for v in seen:
+                val = _unwrap_scalar(vinfo[v]) * (du * d[v])
+                if type(val) is float:
+                    float_total = val if float_total is None else float_total + val
+                else:
+                    total += val
+            seen.add(u)
+        return _finalize_undirected_total(total, float_half=float_total)
+
+    float_small = None
+    float_half = None
     for u, vinfo in nx.shortest_path_length(G, weight=spl_weight):
         if len(vinfo) < n:
             return float("inf")
         du = d[u]
-        total += sum(_unwrap_scalar(dist) * du * d[v] for v, dist in vinfo.items())
-    return total / 2
+        for v, dist in vinfo.items():
+            total, float_small, float_half = _add_undirected_term(
+                total, float_small, float_half, _unwrap_scalar(dist) * (du * d[v])
+            )
+    return _finalize_undirected_total(total, float_small, float_half, halved=True)
 
 
 @nx.utils.not_implemented_for("directed")
@@ -316,8 +440,29 @@ def hyper_wiener_index(G, weight=None):
     n = len(G)
     total = 0
     spl_weight = _unwrap_weight(G, weight)
+    if not callable(weight):
+        seen = set()
+        float_total = None
+        for u, lengths in nx.shortest_path_length(G, weight=spl_weight):
+            if len(lengths) < n:
+                return float("inf")
+            for v in seen:
+                dist = _unwrap_scalar(lengths[v])
+                val = dist + dist * dist
+                if type(val) is float:
+                    float_total = val if float_total is None else float_total + val
+                else:
+                    total += val
+            seen.add(u)
+        return _finalize_undirected_total(total, float_half=float_total)
+
+    float_small = None
+    float_half = None
     for _, lengths in nx.shortest_path_length(G, weight=spl_weight):
         if len(lengths) < n:
             return float("inf")
-        total += sum(dist + dist**2 for dist in map(_unwrap_scalar, lengths.values()))
-    return total / 2
+        for dist in map(_unwrap_scalar, lengths.values()):
+            total, float_small, float_half = _add_undirected_term(
+                total, float_small, float_half, dist + dist * dist
+            )
+    return _finalize_undirected_total(total, float_small, float_half, halved=True)
