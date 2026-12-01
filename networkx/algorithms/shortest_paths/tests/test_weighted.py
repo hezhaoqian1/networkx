@@ -1,3 +1,4 @@
+import decimal
 import math
 import warnings
 from decimal import Decimal
@@ -2881,3 +2882,620 @@ class TestWeightedEdgeCasesAndFallback:
                 assert nx.bellman_ford_path_length(G, 0, 1) == expected
                 assert nx.goldberg_radzik(G, 0)[1][1] == expected
                 assert nx.johnson(G)[0][1] == [0, 1]
+
+
+class TestWeightedBatch50ARegressions:
+    """Regression tests for narrow NumPy overflow, float64 overflow, Johnson
+    reweighting cancellation/clamping, mixed huge-int Dijkstra overflow,
+    Decimal FloatOperation trap, and zero-weight self-loop predecessors.
+    """
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_narrow_numpy_no_wrap_or_overflow_bf_gr_johnson(
+        self, graph_cls, weight_mode, use_view
+    ):
+        np = pytest.importorskip("numpy")
+
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # 1. uint8 wraparound: 200 + 200 == 400 (must not wrap to 144).
+            G_u8 = graph_cls()
+            G_u8.add_edge(0, 1, weight=np.uint8(200))
+            G_u8.add_edge(1, 2, weight=np.uint8(200))
+            G_u8.add_edge(0, 2, weight=np.uint8(250))
+            G_u8.add_node(99)  # disconnected
+            H_u8 = _wrap(G_u8)
+            w_u8 = _make_weight(H_u8)
+
+            pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                H_u8, 0, weight=w_u8
+            )
+            assert dist_bf == {0: 0, 1: 200, 2: 250}
+            assert pred_bf[2] == [0]
+            assert 99 not in dist_bf
+            _, dist_gr = nx.goldberg_radzik(H_u8, 0, weight=w_u8)
+            assert dist_gr == {0: 0, 1: 200, 2: 250}
+            assert not nx.negative_edge_cycle(H_u8, weight=w_u8)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(H_u8, 0, weight=w_u8)
+            assert nx.johnson(H_u8, weight=w_u8)[0][2] == [0, 2]
+
+            # 2. float16 overflow: 40000 + 40000 == 80000.0 (must not drop node 2).
+            G_f16 = graph_cls()
+            G_f16.add_edge(0, 1, weight=np.float16(40000))
+            G_f16.add_edge(1, 2, weight=np.float16(40000))
+            G_f16.add_node(99)
+            H_f16 = _wrap(G_f16)
+            w_f16 = _make_weight(H_f16)
+
+            _, dist_bf16 = nx.bellman_ford_predecessor_and_distance(
+                H_f16, 0, weight=w_f16
+            )
+            assert dist_bf16 == {0: 0, 1: 40000.0, 2: 80000.0}
+            assert type(dist_bf16[2]) is float
+            _, dist_gr16 = nx.goldberg_radzik(H_f16, 0, weight=w_f16)
+            assert dist_gr16 == {0: 0, 1: 40000.0, 2: 80000.0}
+            assert type(dist_gr16[2]) is float
+            assert not nx.negative_edge_cycle(H_f16, weight=w_f16)
+            assert nx.johnson(H_f16, weight=w_f16)[0][2] == [0, 1, 2]
+
+            # 3. float32 overflow: 3e38 + 3e38 == 6e38 (fits in float64).
+            G_f32 = graph_cls()
+            w32 = np.float32(3e38)
+            G_f32.add_edge(0, 1, weight=w32)
+            G_f32.add_edge(1, 2, weight=w32)
+            H_f32 = _wrap(G_f32)
+            w_f32 = _make_weight(H_f32)
+            expected_f32_sum = w32.item() + w32.item()
+            _, dist_bf32 = nx.bellman_ford_predecessor_and_distance(
+                H_f32, 0, weight=w_f32
+            )
+            assert dist_bf32[2] == expected_f32_sum
+            assert type(dist_bf32[2]) is float
+            _, dist_gr32 = nx.goldberg_radzik(H_f32, 0, weight=w_f32)
+            assert dist_gr32[2] == expected_f32_sum
+            assert nx.johnson(H_f32, weight=w_f32)[0][2] == [0, 1, 2]
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_narrow_numpy_positive_int8_cycle_not_negative_and_exact_fallback_f16(
+        self, graph_cls, weight_mode
+    ):
+        np = pytest.importorskip("numpy")
+
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # All-positive int8 cycle: 100 + 100 wraps to -56 in int8!
+            G_pos = graph_cls()
+            G_pos.add_edge(0, 1, weight=np.int8(100))
+            G_pos.add_edge(1, 2, weight=np.int8(100))
+            G_pos.add_edge(2, 0, weight=np.int8(10))
+            w_pos = _make_weight(G_pos)
+
+            assert not nx.negative_edge_cycle(G_pos, weight=w_pos, heuristic=True)
+            assert not nx.negative_edge_cycle(G_pos, weight=w_pos, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G_pos, 0, weight=w_pos)
+            _, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                G_pos, 0, weight=w_pos
+            )
+            assert dist_bf == {0: 0, 1: 100, 2: 200}
+            assert type(dist_bf[2]) is int
+            _, dist_gr = nx.goldberg_radzik(G_pos, 0, weight=w_pos)
+            assert dist_gr == {0: 0, 1: 100, 2: 200}
+            assert nx.johnson(G_pos, weight=w_pos)[0][2] == [0, 1, 2]
+
+            # Exact fallback triggered on float16 graph must return finite Python
+            # float 80000.0 rather than casting to np.float16(inf).
+            G_ex = graph_cls()
+            G_ex.add_edge(0, 1, weight=np.float16(40000))
+            G_ex.add_edge(1, 2, weight=np.float16(40000))
+            G_ex.add_edge(0, 3, weight=1e-16)
+            G_ex.add_edge(3, 4, weight=1.0)
+            G_ex.add_edge(4, 3, weight=-1.0)
+            w_ex = _make_weight(G_ex)
+
+            _, dist_ex_bf = nx.bellman_ford_predecessor_and_distance(
+                G_ex, 0, weight=w_ex
+            )
+            assert dist_ex_bf[2] == 80000.0 and type(dist_ex_bf[2]) is float
+            _, dist_ex_gr = nx.goldberg_radzik(G_ex, 0, weight=w_ex)
+            assert dist_ex_gr[2] == 80000.0 and type(dist_ex_gr[2]) is float
+            assert nx.johnson(G_ex, weight=w_ex)[0][2] == [0, 1, 2]
+
+            # 1-node self-loop with callable returning 0-d numpy array / None.
+            G_one = graph_cls()
+            G_one.add_edge(0, 0, w=np.array(None, dtype=object))
+            wf_one = (
+                (lambda u, v, d: next(iter(d.values()))["w"])
+                if G_one.is_multigraph()
+                else (lambda u, v, d: d["w"])
+            )
+            assert nx.bellman_ford_predecessor_and_distance(
+                G_one, 0, weight=wf_one
+            ) == ({0: []}, {0: 0})
+            assert nx.goldberg_radzik(G_one, 0, weight=wf_one) == ({0: None}, {0: 0})
+
+            G_one_neg = graph_cls()
+            G_one_neg.add_edge(0, 0, w=np.array(np.int8(-1)))
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(G_one_neg, 0, weight=wf_one)
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.goldberg_radzik(G_one_neg, 0, weight=wf_one)
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_float64_overflow_reachability_cancellation_and_negative_cycle(
+        self, graph_cls, weight_mode
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        # 1. Positive overflow chain drops node 2 without exact fallback;
+        # also verify optimal path selection among two overflowing paths.
+        G_pos = graph_cls()
+        G_pos.add_edge(0, 1, weight=1.0e308)
+        G_pos.add_edge(1, 2, weight=1.0e308)
+        G_pos.add_edge(0, 3, weight=1.1e308)
+        G_pos.add_edge(3, 2, weight=1.1e308)
+        G_pos.add_edge(0, 4, weight=math.inf)  # explicit +inf still skipped
+        w_pos = _make_weight(G_pos)
+
+        for heuristic in (True, False):
+            pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                G_pos, 0, weight=w_pos, heuristic=heuristic
+            )
+            assert dist_bf[2] == math.inf
+            assert pred_bf[2] == [1]
+            assert 4 not in dist_bf
+        assert nx.bellman_ford_path(G_pos, 0, 2, weight=w_pos) == [0, 1, 2]
+        assert nx.bellman_ford_path_length(G_pos, 0, 2, weight=w_pos) == math.inf
+        pred_gr, dist_gr = nx.goldberg_radzik(G_pos, 0, weight=w_pos)
+        assert dist_gr[2] == math.inf
+        assert pred_gr[2] == 1
+        assert 4 not in dist_gr
+
+        # 2. Downstream finite cancellation: +1e308 + 1e308 - 1e308 == 1e308.
+        G_cancel = graph_cls()
+        G_cancel.add_edge(0, 1, weight=1e308)
+        G_cancel.add_edge(1, 2, weight=1e308)
+        G_cancel.add_edge(2, 3, weight=-1e308)
+        w_c = _make_weight(G_cancel)
+
+        _, dist_c_bf = nx.bellman_ford_predecessor_and_distance(G_cancel, 0, weight=w_c)
+        assert dist_c_bf == {0: 0, 1: 1e308, 2: math.inf, 3: 1e308}
+        _, dist_c_gr = nx.goldberg_radzik(G_cancel, 0, weight=w_c)
+        assert dist_c_gr == {0: 0, 1: 1e308, 2: math.inf, 3: 1e308}
+        assert not nx.negative_edge_cycle(G_cancel, weight=w_c)
+        assert nx.johnson(G_cancel, weight=w_c)[0][3] == [0, 1, 2, 3]
+
+        # 3. Negative overflow with positive cancellation: -1e308 - 1e308 + 1e308 == -1e308,
+        # plus positive cycle sum (-1e308 - 1e308 + 1.5e308 + 1.5e308 == +1e308 > 0).
+        G_neg_cancel = graph_cls()
+        G_neg_cancel.add_edge(0, 1, weight=-1e308)
+        G_neg_cancel.add_edge(1, 2, weight=-1e308)
+        G_neg_cancel.add_edge(2, 3, weight=1.5e308)
+        G_neg_cancel.add_edge(3, 0, weight=1.5e308)
+        w_nc = _make_weight(G_neg_cancel)
+
+        assert not nx.negative_edge_cycle(G_neg_cancel, weight=w_nc, heuristic=True)
+        assert not nx.negative_edge_cycle(G_neg_cancel, weight=w_nc, heuristic=False)
+        _, dist_nc_bf = nx.bellman_ford_predecessor_and_distance(
+            G_neg_cancel, 0, weight=w_nc
+        )
+        assert dist_nc_bf == {0: 0, 1: -1e308, 2: -math.inf, 3: -0.5e308}
+        _, dist_nc_gr = nx.goldberg_radzik(G_neg_cancel, 0, weight=w_nc)
+        assert dist_nc_gr == {0: 0, 1: -1e308, 2: -math.inf, 3: -0.5e308}
+
+        # 4. Reachable negative cycle hidden behind +1e308 + 1e308 overflow.
+        G_neg_cyc = graph_cls()
+        G_neg_cyc.add_edge(0, 1, weight=1e308)
+        G_neg_cyc.add_edge(1, 2, weight=1e308)
+        G_neg_cyc.add_edge(2, 3, weight=-1.5e308)
+        G_neg_cyc.add_edge(3, 0, weight=-1.5e308)
+        w_neg = _make_weight(G_neg_cyc)
+
+        assert nx.negative_edge_cycle(G_neg_cyc, weight=w_neg, heuristic=True)
+        assert nx.negative_edge_cycle(G_neg_cyc, weight=w_neg, heuristic=False)
+        cyc = nx.find_negative_cycle(G_neg_cyc, 0, weight=w_neg)
+        assert set(cyc) == {0, 1, 2, 3} and cyc[0] == cyc[-1]
+        for heuristic in (True, False):
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.bellman_ford_predecessor_and_distance(
+                    G_neg_cyc, 0, weight=w_neg, heuristic=heuristic
+                )
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.goldberg_radzik(G_neg_cyc, 0, weight=w_neg)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.johnson(G_neg_cyc, weight=w_neg)
+
+    def test_float64_numpy_overflow_no_runtime_warning(self):
+        np = pytest.importorskip("numpy")
+        G = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.float64(1e308)}),
+                (1, 2, {"weight": np.float64(1e308)}),
+                (2, 3, {"weight": np.float64(-1e308)}),
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            _, dist_bf = nx.bellman_ford_predecessor_and_distance(G, 0)
+            assert dist_bf == {0: 0, 1: 1e308, 2: math.inf, 3: 1e308}
+            _, dist_gr = nx.goldberg_radzik(G, 0)
+            assert dist_gr == {0: 0, 1: 1e308, 2: math.inf, 3: 1e308}
+
+    @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_johnson_potential_cancellation_and_no_negative_clamping(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Float64 left-to-right absorption (cost 100 vs cost 2).
+        G1 = graph_cls()
+        G1.add_edge(9, 0, weight=-1e20)
+        G1.add_edge(0, 1, weight=1.0)
+        G1.add_edge(1, 2, weight=1.0)
+        G1.add_edge(0, 2, weight=100.0)
+        H1 = _wrap(G1)
+        assert nx.johnson(H1, weight=_make_weight(H1))[0][2] == [0, 1, 2]
+
+        # 2. Float64 asymmetric absorption (h[0]=0, h[2]=-1e20).
+        G1b = graph_cls()
+        G1b.add_edge(9, 2, weight=-1e20)
+        G1b.add_edge(0, 1, weight=1.0)
+        G1b.add_edge(1, 2, weight=1.0)
+        G1b.add_edge(0, 2, weight=100.0)
+        H1b = _wrap(G1b)
+        assert nx.johnson(H1b, weight=_make_weight(H1b))[0][2] == [0, 1, 2]
+
+        # 3. Float64 infeasible potential: clamping w < 0 -> 0 picks cost 3.8 vs 3.5.
+        G2 = graph_cls()
+        G2.add_edge(9, 0, weight=-1e16)
+        G2.add_edge(0, 1, weight=-0.5)
+        G2.add_edge(1, 2, weight=4.0)
+        G2.add_edge(0, 2, weight=3.8)
+        H2 = _wrap(G2)
+        assert nx.johnson(H2, weight=_make_weight(H2))[0][2] == [0, 1, 2]
+
+        # 4. Decimal cancellation & clamping under FloatOperation trap.
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            G3 = graph_cls()
+            G3.add_edge(9, 0, weight=Decimal("-1e30"))
+            G3.add_edge(0, 1, weight=Decimal("1"))
+            G3.add_edge(1, 2, weight=Decimal("1"))
+            G3.add_edge(0, 2, weight=Decimal("100"))
+            H3 = _wrap(G3)
+            assert nx.johnson(H3, weight=_make_weight(H3))[0][2] == [0, 1, 2]
+
+            G4 = graph_cls()
+            G4.add_edge(9, 0, weight=Decimal("-1e30"))
+            G4.add_edge(0, 1, weight=Decimal("-0.5"))
+            G4.add_edge(1, 2, weight=Decimal("4.0"))
+            G4.add_edge(0, 2, weight=Decimal("3.8"))
+            H4 = _wrap(G4)
+            assert nx.johnson(H4, weight=_make_weight(H4))[0][2] == [0, 1, 2]
+
+        # 5. Mixed int (> 2**53) and float in johnson must preserve exact precision.
+        G5 = graph_cls()
+        G5.add_edge(9, 0, weight=-float(2**53))
+        G5.add_edge(0, 1, weight=2**53 + 2)
+        G5.add_edge(0, 2, weight=2**53 + 1)
+        G5.add_edge(2, 1, weight=0)
+        H5 = _wrap(G5)
+        assert nx.johnson(H5, weight=_make_weight(H5))[0][1] == [0, 2, 1]
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("huge", [10**400, Fraction(10**400, 1)])
+    @pytest.mark.parametrize("huge_first", [True, False])
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_dijkstra_and_bidirectional_mixed_huge_int_fraction_float_overflow(
+        self, graph_cls, huge, huge_first, weight_mode
+    ):
+        G = graph_cls()
+        w01, w12 = (huge, 1.0) if huge_first else (1.0, huge)
+        G.add_edge(0, 1, weight=w01)
+        G.add_edge(1, 2, weight=w12)
+        if G.is_multigraph():
+            G.add_edge(0, 1, weight=w01)
+
+        if weight_mode == "attr":
+            w_arg = "weight"
+        elif G.is_multigraph():
+
+            def w_arg(u, v, d):
+                return min(a["weight"] for a in d.values())
+
+        else:
+
+            def w_arg(u, v, d):
+                return d["weight"]
+
+        assert nx.dijkstra_path_length(G, 0, 2, weight=w_arg) == math.inf
+        assert nx.dijkstra_path(G, 0, 2, weight=w_arg) == [0, 1, 2]
+        assert nx.single_source_dijkstra_path_length(G, 0, weight=w_arg)[2] == math.inf
+        dist, paths = nx.single_source_dijkstra(G, 0, weight=w_arg)
+        assert dist[2] == math.inf and paths[2] == [0, 1, 2]
+        pred, pdist = nx.dijkstra_predecessor_and_distance(G, 0, weight=w_arg)
+        assert pdist[2] == math.inf and pred[2] == [1]
+        assert (
+            nx.single_source_dijkstra_path_length(G, 0, cutoff=math.inf, weight=w_arg)[
+                2
+            ]
+            == math.inf
+        )
+        assert (
+            nx.dijkstra_predecessor_and_distance(G, 0, cutoff=math.inf, weight=w_arg)[
+                1
+            ][2]
+            == math.inf
+        )
+        assert nx.bidirectional_dijkstra(G, 0, 2, weight=w_arg) == (
+            math.inf,
+            [0, 1, 2],
+        )
+        assert nx.bellman_ford_path_length(G, 0, 2, weight=w_arg) == math.inf
+        assert nx.goldberg_radzik(G, 0, weight=w_arg)[1][2] == math.inf
+
+        # Shorter finite alternative beats overflowing path.
+        G.add_edge(0, 3, weight=1.0)
+        G.add_edge(3, 2, weight=2.0)
+        assert nx.dijkstra_path_length(G, 0, 2, weight=w_arg) == 3.0
+        assert nx.bidirectional_dijkstra(G, 0, 2, weight=w_arg) == (3.0, [0, 3, 2])
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    def test_decimal_float_operation_trap_bf_gr_find_neg_cycle_avg_spl(
+        self, graph_cls, weight_mode
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            # Strongly connected positive Decimal graph + disconnected node for BF/GR.
+            G = graph_cls()
+            G.add_edge(0, 1, weight=Decimal("1.5"))
+            G.add_edge(1, 2, weight=Decimal("2.25"))
+            G.add_edge(2, 0, weight=Decimal("0.75"))
+            if G.is_multigraph():
+                G.add_edge(0, 1, weight=Decimal("5.0"))
+            w = _make_weight(G)
+
+            expected_avg = (
+                Decimal("13.5") / Decimal("6")
+                if G.is_directed()
+                else Decimal("9.0") / Decimal("6")
+            )
+            avg_bf = nx.average_shortest_path_length(G, weight=w, method="bellman-ford")
+            assert avg_bf == expected_avg
+
+            G.add_node(99)  # disconnected
+            G.add_edge(0, 3, weight=Decimal("Infinity"))
+            G.add_edge(0, 4, weight=Decimal("sNaN"))
+            if G.is_multigraph() and weight_mode == "callable":
+                # Keep callable NaN-safe on multigraph
+                def w_safe(u, v, d):
+                    vals = [a["weight"] for a in d.values() if not a["weight"].is_nan()]
+                    return min(vals) if vals else Decimal("NaN")
+
+                w = w_safe
+
+            pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(G, 0, weight=w)
+            assert dist_bf[0] == 0
+            assert dist_bf[1] == Decimal("1.5")
+            assert 99 not in dist_bf and 3 not in dist_bf and 4 not in dist_bf
+            assert pred_bf[0] == []
+            pred_gr, dist_gr = nx.goldberg_radzik(G, 0, weight=w)
+            assert dist_gr[1] == Decimal("1.5")
+            assert 99 not in dist_gr and 3 not in dist_gr and 4 not in dist_gr
+            assert pred_gr[0] is None
+            assert not nx.negative_edge_cycle(G, weight=w, heuristic=True)
+            assert not nx.negative_edge_cycle(G, weight=w, heuristic=False)
+            with pytest.raises(nx.NetworkXError):
+                nx.find_negative_cycle(G, 0, weight=w)
+            j_paths = nx.johnson(G, weight=w)
+            assert j_paths[0][1] == [0, 1]
+
+            # Directed negative-edge (acyclic) & negative-cycle cases under trap.
+            if G.is_directed():
+                G_neg_dag = graph_cls()
+                G_neg_dag.add_edge(0, 1, weight=Decimal("2.0"))
+                G_neg_dag.add_edge(1, 2, weight=Decimal("-1.5"))
+                G_neg_dag.add_edge(0, 2, weight=Decimal("1.0"))
+                w_dag = _make_weight(G_neg_dag)
+                _, dist_dag_bf = nx.bellman_ford_predecessor_and_distance(
+                    G_neg_dag, 0, weight=w_dag
+                )
+                assert dist_dag_bf == {0: 0, 1: Decimal("2.0"), 2: Decimal("0.5")}
+                _, dist_dag_gr = nx.goldberg_radzik(G_neg_dag, 0, weight=w_dag)
+                assert dist_dag_gr == {0: 0, 1: Decimal("2.0"), 2: Decimal("0.5")}
+                assert nx.johnson(G_neg_dag, weight=w_dag)[0][2] == [0, 1, 2]
+
+                G_neg_cyc = graph_cls()
+                G_neg_cyc.add_edge(0, 1, weight=Decimal("1.0"))
+                G_neg_cyc.add_edge(1, 2, weight=Decimal("-2.5"))
+                G_neg_cyc.add_edge(2, 0, weight=Decimal("1.0"))
+                w_cyc = _make_weight(G_neg_cyc)
+                assert nx.negative_edge_cycle(G_neg_cyc, weight=w_cyc, heuristic=True)
+                assert nx.negative_edge_cycle(G_neg_cyc, weight=w_cyc, heuristic=False)
+                cyc = nx.find_negative_cycle(G_neg_cyc, 0, weight=w_cyc)
+                assert set(cyc) == {0, 1, 2} and cyc[0] == cyc[-1]
+                with pytest.raises(nx.NetworkXUnbounded):
+                    nx.bellman_ford_predecessor_and_distance(G_neg_cyc, 0, weight=w_cyc)
+                with pytest.raises(nx.NetworkXUnbounded):
+                    nx.goldberg_radzik(G_neg_cyc, 0, weight=w_cyc)
+
+                # 1-node negative Decimal self-loop under trap.
+                G_one = graph_cls()
+                G_one.add_edge(0, 0, weight=Decimal("-1"))
+                w_one = _make_weight(G_one)
+                assert nx.find_negative_cycle(G_one, 0, weight=w_one) == [0, 0]
+                with pytest.raises(nx.NetworkXUnbounded):
+                    nx.bellman_ford_predecessor_and_distance(G_one, 0, weight=w_one)
+                with pytest.raises(nx.NetworkXUnbounded):
+                    nx.goldberg_radzik(G_one, 0, weight=w_one)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("weight_mode", ["attr", "callable"])
+    @pytest.mark.parametrize("use_view", [False, True])
+    def test_zero_weight_selfloop_not_appended_to_pred(
+        self, graph_cls, weight_mode, use_view
+    ):
+        def _make_weight(G):
+            if weight_mode == "attr":
+                return "weight"
+            if G.is_multigraph():
+                return lambda u, v, d: min(a["weight"] for a in d.values())
+            return lambda u, v, d: d["weight"]
+
+        def _wrap(G):
+            return nx.subgraph_view(G) if use_view else G
+
+        # 1. Singleton 0-weight self-loop: 1-node invariance.
+        G1 = graph_cls()
+        G1.add_edge(0, 0, weight=0)
+        if G1.is_multigraph():
+            G1.add_edge(0, 0, weight=5)
+        H1 = _wrap(G1)
+        w1 = _make_weight(H1)
+
+        assert nx.dijkstra_predecessor_and_distance(H1, 0, weight=w1) == (
+            {0: []},
+            {0: 0},
+        )
+        assert nx.dijkstra_predecessor_and_distance(H1, 0, cutoff=10, weight=w1) == (
+            {0: []},
+            {0: 0},
+        )
+        for heuristic in (True, False):
+            assert nx.bellman_ford_predecessor_and_distance(
+                H1, 0, weight=w1, heuristic=heuristic
+            ) == ({0: []}, {0: 0})
+
+        # 2. Multi-node graph with 0-weight self-loops + equal-distance diamond.
+        G = graph_cls()
+        G.add_edge(0, 0, weight=0)
+        G.add_edge(0, 1, weight=1)
+        G.add_edge(0, 2, weight=1)
+        G.add_edge(1, 1, weight=0)
+        G.add_edge(1, 3, weight=1)
+        G.add_edge(2, 3, weight=1)
+        G.add_edge(3, 3, weight=0)
+        if G.is_multigraph():
+            G.add_edge(0, 0, weight=3)
+            G.add_edge(3, 3, weight=7)
+        H = _wrap(G)
+        w = _make_weight(H)
+
+        for cutoff in (None, 5):
+            pred_d, dist_d = nx.dijkstra_predecessor_and_distance(
+                H, 0, cutoff=cutoff, weight=w
+            )
+            assert dist_d == {0: 0, 1: 1, 2: 1, 3: 2}
+            assert pred_d[0] == []
+            assert pred_d[1] == [0]
+            assert pred_d[2] == [0]
+            assert set(pred_d[3]) == {1, 2} and len(pred_d[3]) == 2
+            for u, ps in pred_d.items():
+                assert u not in ps
+
+        for heuristic in (True, False):
+            pred_bf, dist_bf = nx.bellman_ford_predecessor_and_distance(
+                H, 0, weight=w, heuristic=heuristic
+            )
+            assert dist_bf == {0: 0, 1: 1, 2: 1, 3: 2}
+            assert pred_bf[0] == []
+            assert pred_bf[1] == [0]
+            assert pred_bf[2] == [0]
+            assert set(pred_bf[3]) == {1, 2} and len(pred_bf[3]) == 2
+            for u, ps in pred_bf.items():
+                assert u not in ps
+
+        # 3. Exact Bellman-Ford fallback path with 0-weight self-loops (directed).
+        if G.is_directed():
+            G_ex = graph_cls()
+            G_ex.add_edge(0, 0, weight=0.0)
+            G_ex.add_edge(0, 1, weight=1e-16)
+            G_ex.add_edge(1, 1, weight=0.0)
+            G_ex.add_edge(1, 2, weight=1.0)
+            G_ex.add_edge(2, 1, weight=-1.0)
+            G_ex.add_edge(2, 2, weight=0.0)
+            H_ex = _wrap(G_ex)
+            w_ex = _make_weight(H_ex)
+            pred_ex, dist_ex = nx.bellman_ford_predecessor_and_distance(
+                H_ex, 0, weight=w_ex
+            )
+            assert dist_ex == {0: 0, 1: 1e-16, 2: 1.0}
+            assert pred_ex[0] == []
+            for u, ps in pred_ex.items():
+                assert u not in ps
+
+            # Non-self-loop 0-weight cycle still records non-self equal-distance pred.
+            G_zcyc = graph_cls()
+            G_zcyc.add_edge(0, 1, weight=0)
+            G_zcyc.add_edge(1, 0, weight=0)
+            G_zcyc.add_edge(1, 2, weight=1)
+            H_zcyc = _wrap(G_zcyc)
+            w_zcyc = _make_weight(H_zcyc)
+            pred_z_d, dist_z_d = nx.dijkstra_predecessor_and_distance(
+                H_zcyc, 0, weight=w_zcyc
+            )
+            assert dist_z_d == {0: 0, 1: 0, 2: 1}
+            assert pred_z_d[0] == [1]
+            assert pred_z_d[1] == [0]
+            pred_z_bf, dist_z_bf = nx.bellman_ford_predecessor_and_distance(
+                H_zcyc, 0, weight=w_zcyc
+            )
+            assert dist_z_bf == {0: 0, 1: 0, 2: 1}
+            assert pred_z_bf[0] == [1]
+            assert pred_z_bf[1] == [0]

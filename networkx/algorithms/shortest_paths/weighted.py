@@ -84,7 +84,13 @@ def _weight_function(G, weight):
                 attr = d.get(0)
                 if attr is None:
                     attr = next(iter(d.values()))
-                return attr.get(weight, 1)
+                w = attr.get(weight, 1)
+                tw = type(w)
+                if tw is not int and tw is not float:
+                    item_fn = getattr(w, "item", None)
+                    if callable(item_fn):
+                        w = item_fn()
+                return w
             best = None
             nan_val = None
             for attr in d.values():
@@ -117,7 +123,13 @@ def _weight_function(G, weight):
         return multigraph_weight
 
     def attr_weight(u, v, data):
-        return data.get(weight, 1)
+        w = data.get(weight, 1)
+        tw = type(w)
+        if tw is not int and tw is not float:
+            item_fn = getattr(w, "item", None)
+            if callable(item_fn):
+                w = item_fn()
+        return w
 
     setattr(attr_weight, "_nx_internal_weight", True)
     setattr(attr_weight, "_nx_weight_attr", weight)
@@ -161,8 +173,24 @@ def _normalize_cutoff(cutoff):
     return cutoff
 
 
+def _overflow_add_inf(a, b):
+    """Return +/-math.inf when mixed huge int/Fraction + float overflows."""
+    if a == math.inf or b == math.inf:
+        return math.inf
+    if a == -math.inf or b == -math.inf:
+        return -math.inf
+    if isinstance(a, float):
+        return -math.inf if b < 0 else math.inf
+    return -math.inf if a < 0 else math.inf
+
+
 def _to_fraction(w):
     """Convert a finite numeric weight to an exact Fraction."""
+    tw = type(w)
+    if tw is not int and tw is not float:
+        item_fn = getattr(w, "item", None)
+        if callable(item_fn):
+            w = item_fn()
     if isinstance(w, (int, Fraction, Decimal)):
         return Fraction(w)
     if isinstance(w, Integral):
@@ -183,7 +211,14 @@ def _exact_cycle_is_negative(weights):
     has_pos_inf = False
     has_neg_inf = False
     use_fraction = False
+    unwrapped = []
     for w in weights:
+        tw = type(w)
+        if tw is not int and tw is not float:
+            item_fn = getattr(w, "item", None)
+            if callable(item_fn):
+                w = item_fn()
+        unwrapped.append(w)
         if isinstance(w, Decimal):
             if w.is_nan():
                 return False
@@ -211,11 +246,11 @@ def _exact_cycle_is_negative(weights):
     if has_pos_inf or has_neg_inf:
         return has_neg_inf and not has_pos_inf
     if use_fraction:
-        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
+        return sum((_to_fraction(w) for w in unwrapped), _FRAC_ZERO) < 0
     try:
-        return math.fsum(weights) < 0
+        return math.fsum(unwrapped) < 0
     except (OverflowError, TypeError):
-        return sum((_to_fraction(w) for w in weights), _FRAC_ZERO) < 0
+        return sum((_to_fraction(w) for w in unwrapped), _FRAC_ZERO) < 0
 
 
 def _cycle_is_negative(G_succ, weight, cycle):
@@ -270,27 +305,49 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
         u_slacks = [] if (cache_all or max_neg_err) else None
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
-            if type(w_e) is float:
+            tw = type(w_e)
+            if tw is float:
                 if w_e != w_e or w_e == inf:
                     continue
                 w = w_e
-            elif type(w_e) is int:
+            elif tw is int:
                 if w_e > _MAX_EXACT_FLOAT_INT or w_e < -_MAX_EXACT_FLOAT_INT:
                     return True
                 w = float(w_e)
-            elif isinstance(w_e, float):
-                w = float(w_e)
-                if w != w or w == inf:
-                    continue
-            elif isinstance(w_e, Integral):
-                w_int = int(w_e)
-                if w_int > _MAX_EXACT_FLOAT_INT or w_int < -_MAX_EXACT_FLOAT_INT:
-                    return True
-                w = float(w_int)
             else:
-                if w_e is None or _is_nan(w_e) or w_e == inf:
+                if w_e is None:
                     continue
-                return True
+                item_fn = getattr(w_e, "item", None)
+                if callable(item_fn):
+                    w_e = item_fn()
+                    if w_e is None:
+                        continue
+                    tw = type(w_e)
+                if tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    w = w_e
+                elif tw is int:
+                    if w_e > _MAX_EXACT_FLOAT_INT or w_e < -_MAX_EXACT_FLOAT_INT:
+                        return True
+                    w = float(w_e)
+                elif isinstance(w_e, float):
+                    w = float(w_e)
+                    if w != w or w == inf:
+                        continue
+                elif isinstance(w_e, Integral):
+                    w_int = int(w_e)
+                    if w_int > _MAX_EXACT_FLOAT_INT or w_int < -_MAX_EXACT_FLOAT_INT:
+                        return True
+                    w = float(w_int)
+                elif isinstance(w_e, Decimal):
+                    if w_e.is_nan() or (w_e.is_infinite() and w_e > 0):
+                        continue
+                    return True
+                else:
+                    if _is_nan(w_e) or w_e == inf:
+                        continue
+                    return True
             if not isfinite(w):
                 return True
             if u == v and w < 0.0:
@@ -410,22 +467,42 @@ def _needs_exact_float_fallback(G_succ, weight, dist, reached):
                 if v == u or v not in reached:
                     continue
                 w_e = weight(u, v, e)
-                if type(w_e) is float:
+                tw = type(w_e)
+                if tw is float:
                     if w_e != w_e or w_e == inf:
                         continue
                     w = w_e
-                elif type(w_e) is int:
+                elif tw is int:
                     w = float(w_e)
-                elif isinstance(w_e, float):
-                    w = float(w_e)
-                    if w != w or w == inf:
-                        continue
-                elif isinstance(w_e, Integral):
-                    w = float(int(w_e))
                 else:
-                    if w_e is None or _is_nan(w_e) or w_e == inf:
+                    if w_e is None:
                         continue
-                    w = float(w_e)
+                    item_fn = getattr(w_e, "item", None)
+                    if callable(item_fn):
+                        w_e = item_fn()
+                        if w_e is None:
+                            continue
+                        tw = type(w_e)
+                    if tw is float:
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        w = w_e
+                    elif tw is int:
+                        w = float(w_e)
+                    elif isinstance(w_e, float):
+                        w = float(w_e)
+                        if w != w or w == inf:
+                            continue
+                    elif isinstance(w_e, Integral):
+                        w = float(int(w_e))
+                    elif isinstance(w_e, Decimal):
+                        if w_e.is_nan() or (w_e.is_infinite() and w_e > 0):
+                            continue
+                        return True
+                    else:
+                        if _is_nan(w_e) or w_e == inf:
+                            continue
+                        w = float(w_e)
                 s = du + w
                 if s - _as_float(dist[v]) > bound:
                     continue
@@ -1273,7 +1350,10 @@ def _dijkstra_multisource(
                             cost = _unwrap_check_cost(cost)
                             if cost is None:
                                 continue
-                        vu_dist = dist_v + cost
+                        try:
+                            vu_dist = dist_v + cost
+                        except OverflowError:
+                            vu_dist = _overflow_add_inf(dist_v, cost)
                         seen_u = seen_get(u)
                         if seen_u is None:
                             seen[u] = vu_dist
@@ -1308,7 +1388,10 @@ def _dijkstra_multisource(
                             cost = _unwrap_check_cost(cost)
                             if cost is None:
                                 continue
-                        vu_dist = dist_v + cost
+                        try:
+                            vu_dist = dist_v + cost
+                        except OverflowError:
+                            vu_dist = _overflow_add_inf(dist_v, cost)
                         seen_u = seen_get(u)
                         if seen_u is None:
                             seen[u] = vu_dist
@@ -1345,7 +1428,10 @@ def _dijkstra_multisource(
                         cost = _unwrap_check_cost(cost)
                         if cost is None:
                             continue
-                    vu_dist = dist_v + cost
+                    try:
+                        vu_dist = dist_v + cost
+                    except OverflowError:
+                        vu_dist = _overflow_add_inf(dist_v, cost)
                     seen_u = seen_get(u)
                     if seen_u is None:
                         seen[u] = vu_dist
@@ -1361,7 +1447,7 @@ def _dijkstra_multisource(
                         c += 1
                         push(fringe, (vu_dist, c, u))
                         pred[u] = [v]
-                    elif vu_dist == seen_u:
+                    elif vu_dist == seen_u and u != v:
                         pred[u].append(v)
     elif not use_callable and is_multigraph and cutoff is None and pred is None:
         while fringe:
@@ -1406,7 +1492,10 @@ def _dijkstra_multisource(
                             cost = w
                     if cost is None:
                         continue
-                vu_dist = dist_v + cost
+                try:
+                    vu_dist = dist_v + cost
+                except OverflowError:
+                    vu_dist = _overflow_add_inf(dist_v, cost)
                 seen_u = seen_get(u)
                 if seen_u is None:
                     seen[u] = vu_dist
@@ -1445,7 +1534,10 @@ def _dijkstra_multisource(
                     cost = _unwrap_check_cost(cost)
                     if cost is None:
                         continue
-                vu_dist = dist_v + cost
+                try:
+                    vu_dist = dist_v + cost
+                except OverflowError:
+                    vu_dist = _overflow_add_inf(dist_v, cost)
                 seen_u = seen_get(u)
                 if seen_u is None:
                     seen[u] = vu_dist
@@ -1489,7 +1581,10 @@ def _dijkstra_multisource(
                         cost = _unwrap_check_cost(cost)
                         if cost is None:
                             continue
-                    vu_dist = dist_v + cost
+                    try:
+                        vu_dist = dist_v + cost
+                    except OverflowError:
+                        vu_dist = _overflow_add_inf(dist_v, cost)
                     if cutoff is not None and vu_dist > cutoff:
                         continue
                     seen_u = seen_get(u)
@@ -1513,7 +1608,7 @@ def _dijkstra_multisource(
                             pred[u] = [v]
                         elif parent is not None:
                             parent[u] = v
-                    elif pred is not None and vu_dist == seen_u:
+                    elif pred is not None and vu_dist == seen_u and u != v:
                         pred[u].append(v)
         else:
             while fringe:
@@ -1536,7 +1631,10 @@ def _dijkstra_multisource(
                         cost = _unwrap_check_cost(cost)
                         if cost is None:
                             continue
-                    vu_dist = dist_v + cost
+                    try:
+                        vu_dist = dist_v + cost
+                    except OverflowError:
+                        vu_dist = _overflow_add_inf(dist_v, cost)
                     if cutoff is not None and vu_dist > cutoff:
                         continue
                     seen_u = seen_get(u)
@@ -1560,7 +1658,7 @@ def _dijkstra_multisource(
                             pred[u] = [v]
                         elif parent is not None:
                             parent[u] = v
-                    elif pred is not None and vu_dist == seen_u:
+                    elif pred is not None and vu_dist == seen_u and u != v:
                         pred[u].append(v)
 
     if paths is not None:
@@ -1963,6 +2061,11 @@ def bellman_ford_predecessor_and_distance(
     if len(G) == 1:
         if source in G._adj[source]:
             w = weight(source, source, G._adj[source][source])
+            tw = type(w)
+            if tw is not int and tw is not float:
+                item_fn = getattr(w, "item", None)
+                if callable(item_fn):
+                    w = item_fn()
             if w is not None and not _is_nan(w) and w < 0:
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
         return pred, dist
@@ -2126,6 +2229,12 @@ def _inner_bellman_ford_exact(
         exact_pred_edge[s] = None
         recent_update[s] = nonexistent_edge
         d0 = init_dist.get(s, 0)
+        td0 = type(d0)
+        if td0 is not int and td0 is not float:
+            item_fn = getattr(d0, "item", None)
+            if callable(item_fn):
+                d0 = item_fn()
+                td0 = type(d0)
         if isinstance(d0, Decimal):
             if d0.is_nan():
                 continue
@@ -2137,14 +2246,13 @@ def _inner_bellman_ford_exact(
                 exact_dist[s] = (0, Fraction(d0))
             node_tag[s] = 3
         else:
-            if d0 != d0 or d0 == inf:
+            if d0 is None or d0 != d0 or d0 == inf:
                 continue
             if d0 == -inf:
                 exact_dist[s] = (-1, 0)
                 node_tag[s] = 2
-                node_ftype[s] = type(d0)
+                node_ftype[s] = td0 if issubclass(td0, float) else float
             else:
-                td0 = type(d0)
                 if td0 is int:
                     exact_dist[s] = (0, Fraction(d0))
                     node_tag[s] = 0
@@ -2161,7 +2269,7 @@ def _inner_bellman_ford_exact(
                 else:
                     exact_dist[s] = (0, _to_fraction(d0))
                     node_tag[s] = 2
-                    node_ftype[s] = td0
+                    node_ftype[s] = td0 if issubclass(td0, float) else float
         if s not in in_q:
             q.append(s)
             in_q.add(s)
@@ -2175,8 +2283,37 @@ def _inner_bellman_ford_exact(
         edges = []
         for v, e in G_succ[u].items():
             w_e = weight(u, v, e)
+            tw = type(w_e)
+            if tw is int:
+                edges.append((v, False, Fraction(w_e), 0, None))
+                continue
+            if tw is float:
+                if w_e != w_e or w_e == inf:
+                    continue
+                if w_e == -inf:
+                    edges.append((v, True, None, 2, float))
+                else:
+                    edges.append((v, False, Fraction(w_e), 2, float))
+                continue
             if w_e is None:
                 continue
+            item_fn = getattr(w_e, "item", None)
+            if callable(item_fn):
+                w_e = item_fn()
+                if w_e is None:
+                    continue
+                tw = type(w_e)
+                if tw is int:
+                    edges.append((v, False, Fraction(w_e), 0, None))
+                    continue
+                if tw is float:
+                    if w_e != w_e or w_e == inf:
+                        continue
+                    if w_e == -inf:
+                        edges.append((v, True, None, 2, float))
+                    else:
+                        edges.append((v, False, Fraction(w_e), 2, float))
+                    continue
             if isinstance(w_e, Decimal):
                 if w_e.is_nan():
                     continue
@@ -2186,23 +2323,18 @@ def _inner_bellman_ford_exact(
                     edges.append((v, True, None, 3, None))
                 else:
                     edges.append((v, False, Fraction(w_e), 3, None))
+            elif isinstance(w_e, Integral):
+                edges.append((v, False, Fraction(int(w_e)), 0, None))
+            elif isinstance(w_e, Fraction):
+                edges.append((v, False, Fraction(w_e), 1, None))
             else:
                 if w_e != w_e or w_e == inf:
                     continue
+                ft = tw if issubclass(tw, float) else float
                 if w_e == -inf:
-                    edges.append((v, True, None, 2, type(w_e)))
+                    edges.append((v, True, None, 2, ft))
                 else:
-                    tw = type(w_e)
-                    if tw is int:
-                        edges.append((v, False, Fraction(w_e), 0, None))
-                    elif tw is float:
-                        edges.append((v, False, Fraction(w_e), 2, float))
-                    elif isinstance(w_e, Integral):
-                        edges.append((v, False, Fraction(int(w_e)), 0, None))
-                    elif isinstance(w_e, Fraction):
-                        edges.append((v, False, Fraction(w_e), 1, None))
-                    else:
-                        edges.append((v, False, _to_fraction(w_e), 2, tw))
+                    edges.append((v, False, _to_fraction(w_e), 2, ft))
         parsed_adj[u] = edges
         return edges
 
@@ -2268,7 +2400,7 @@ def _inner_bellman_ford_exact(
                             node_ftype[v] = ft_u
                     else:
                         node_ftype[v] = w_ftype
-            elif cand == old:
+            elif cand == old and u != v:
                 s = exact_pred_sets.get(v)
                 if s is None:
                     s = set(exact_pred[v])
@@ -2500,11 +2632,15 @@ def _inner_bellman_ford(
         elif isinstance(d0, Integral):
             if not has_large_int and abs(int(d0)) > max_safe_int:
                 has_large_int = True
+        elif isinstance(d0, Decimal):
+            has_inexact = True
+            has_non_float_inexact = True
+            has_decimal = True
+            if d0.is_infinite() and d0 < 0:
+                has_neg_inf = True
         elif not isinstance(d0, Fraction):
             has_inexact = True
             has_non_float_inexact = True
-            if isinstance(d0, Decimal):
-                has_decimal = True
             if not _is_nan(d0) and d0 == -inf:
                 has_neg_inf = True
 
@@ -2523,8 +2659,12 @@ def _inner_bellman_ford(
         if all(pred_u not in in_q for pred_u in pred[u]):
             skipped.discard(u)
             dist_u = dist[u]
-            if has_inexact and (_is_nan(dist_u) or dist_u == inf):
-                continue
+            if has_inexact:
+                if isinstance(dist_u, Decimal):
+                    if dist_u.is_nan() or (dist_u.is_infinite() and dist_u > 0):
+                        continue
+                elif dist_u != dist_u or dist_u == inf:
+                    continue
             prev_dist_u = last_expanded_dist.get(u)
             last_expanded_dist[u] = dist_u
             for v, e in G_succ[u].items():
@@ -2545,29 +2685,65 @@ def _inner_bellman_ford(
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
-                elif isinstance(w_e, float):
-                    if w_e != w_e or w_e == inf:
-                        continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_neg_inf and w_e == -inf:
-                        has_neg_inf = True
-                    has_inexact = True
-                elif isinstance(w_e, Integral):
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_large_int and abs(int(w_e)) > max_safe_int:
-                        has_large_int = True
                 else:
-                    if w_e is None or _is_nan(w_e) or w_e == inf:
+                    if w_e is None:
                         continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not isinstance(w_e, Fraction):
+                    item_fn = getattr(w_e, "item", None)
+                    if callable(item_fn):
+                        w_e = item_fn()
+                        if w_e is None:
+                            continue
+                        tw = type(w_e)
+                    if tw is int:
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and (
+                            w_e > max_safe_int or w_e < -max_safe_int
+                        ):
+                            has_large_int = True
+                    elif tw is float:
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, float):
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, Integral):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and abs(int(w_e)) > max_safe_int:
+                            has_large_int = True
+                    elif isinstance(w_e, Decimal):
+                        if w_e.is_nan():
+                            continue
+                        if w_e.is_infinite():
+                            if w_e > 0:
+                                continue
+                            has_neg_inf = True
+                        if not has_neg and w_e < 0:
+                            has_neg = True
                         has_inexact = True
                         has_non_float_inexact = True
-                        if isinstance(w_e, Decimal):
-                            has_decimal = True
+                        has_decimal = True
+                    elif isinstance(w_e, Fraction):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                    else:
+                        if _is_nan(w_e) or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        has_inexact = True
+                        has_non_float_inexact = True
                         if not has_neg_inf and w_e == -inf:
                             has_neg_inf = True
 
@@ -2579,16 +2755,39 @@ def _inner_bellman_ford(
                     except OverflowError:
                         needs_exact = True
                         break
-                    if isinstance(dist_v, Decimal) and dist_v.is_nan():
-                        continue
+                    if isinstance(dist_v, Decimal):
+                        if dist_v.is_nan():
+                            continue
+                        if dist_v.is_infinite() and not (
+                            (isinstance(dist_u, Decimal) and dist_u.is_infinite())
+                            or (isinstance(w_e, Decimal) and w_e.is_infinite())
+                        ):
+                            needs_exact = True
+                            break
+                    elif (
+                        (dist_v == inf or dist_v == -inf)
+                        and dist_u != -inf
+                        and w_e != -inf
+                    ):
+                        needs_exact = True
+                        break
                 else:
                     try:
                         dist_v = dist_u + w_e
                     except OverflowError:
                         needs_exact = True
                         break
+                    if (
+                        has_inexact
+                        and (dist_v == inf or dist_v == -inf)
+                        and dist_u != -inf
+                        and w_e != -inf
+                    ):
+                        needs_exact = True
+                        break
 
-                if dist_v < dist.get(v, inf):
+                old_v = dist.get(v)
+                if old_v is None or dist_v < old_v:
                     # In this conditional branch we are updating the path with v.
                     # If it happens that some earlier update also added node v
                     # that implies the existence of a negative cycle since
@@ -2656,11 +2855,13 @@ def _inner_bellman_ford(
                     pred_sets.pop(v, None)
                     pred_edge[v] = u
 
-                elif dist.get(v) is not None and dist_v == dist.get(v):
+                elif u != v and dist_v == old_v:
                     s = pred_sets.get(v)
                     if prev_dist_u is not None:
                         try:
                             prev_same = prev_dist_u + w_e == dist_v
+                        except InvalidOperation:
+                            prev_same = False
                         except OverflowError:
                             needs_exact = True
                             break
@@ -3273,6 +3474,11 @@ def goldberg_radzik(G, source, weight="weight"):
     if len(G) == 1:
         if source in G._adj[source]:
             w = weight(source, source, G._adj[source][source])
+            tw = type(w)
+            if tw is not int and tw is not float:
+                item_fn = getattr(w, "item", None)
+                if callable(item_fn):
+                    w = item_fn()
             if w is not None and not _is_nan(w) and w < 0:
                 raise nx.NetworkXUnbounded("Negative cycle detected.")
         return {source: None}, {source: 0}
@@ -3280,8 +3486,7 @@ def goldberg_radzik(G, source, weight="weight"):
     G_succ = G._adj  # For speed-up (and works for both directed and undirected graphs)
 
     inf = float("inf")
-    d = {u: inf for u in G}
-    d[source] = 0
+    d = {source: 0}
     pred = {source: None}
 
     max_safe_int = _MAX_EXACT_FLOAT_INT
@@ -3331,29 +3536,65 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
-                elif isinstance(w_e, float):
-                    if w_e != w_e or w_e == inf:
-                        continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_neg_inf and w_e == -inf:
-                        has_neg_inf = True
-                    has_inexact = True
-                elif isinstance(w_e, Integral):
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_large_int and abs(int(w_e)) > max_safe_int:
-                        has_large_int = True
                 else:
-                    if w_e is None or _is_nan(w_e) or w_e == inf:
+                    if w_e is None:
                         continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not isinstance(w_e, Fraction):
+                    item_fn = getattr(w_e, "item", None)
+                    if callable(item_fn):
+                        w_e = item_fn()
+                        if w_e is None:
+                            continue
+                        tw = type(w_e)
+                    if tw is int:
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and (
+                            w_e > max_safe_int or w_e < -max_safe_int
+                        ):
+                            has_large_int = True
+                    elif tw is float:
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, float):
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, Integral):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and abs(int(w_e)) > max_safe_int:
+                            has_large_int = True
+                    elif isinstance(w_e, Decimal):
+                        if w_e.is_nan():
+                            continue
+                        if w_e.is_infinite():
+                            if w_e > 0:
+                                continue
+                            has_neg_inf = True
+                        if not has_neg and w_e < 0:
+                            has_neg = True
                         has_inexact = True
                         has_non_float_inexact = True
-                        if isinstance(w_e, Decimal):
-                            has_decimal = True
+                        has_decimal = True
+                    elif isinstance(w_e, Fraction):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                    else:
+                        if _is_nan(w_e) or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        has_inexact = True
+                        has_non_float_inexact = True
                         if not has_neg_inf and w_e == -inf:
                             has_neg_inf = True
                 if has_decimal:
@@ -3364,15 +3605,34 @@ def goldberg_radzik(G, source, weight="weight"):
                     except OverflowError:
                         needs_exact = True
                         return []
-                    if isinstance(t_uv, Decimal) and t_uv.is_nan():
-                        continue
+                    if isinstance(t_uv, Decimal):
+                        if t_uv.is_nan():
+                            continue
+                        if t_uv.is_infinite() and not (
+                            (isinstance(d_u, Decimal) and d_u.is_infinite())
+                            or (isinstance(w_e, Decimal) and w_e.is_infinite())
+                        ):
+                            needs_exact = True
+                            return []
+                    elif (t_uv == inf or t_uv == -inf) and d_u != -inf and w_e != -inf:
+                        needs_exact = True
+                        return []
                 else:
                     try:
                         t_uv = d_u + w_e
                     except OverflowError:
                         needs_exact = True
                         return []
-                if t_uv < d[v]:
+                    if (
+                        has_inexact
+                        and (t_uv == inf or t_uv == -inf)
+                        and d_u != -inf
+                        and w_e != -inf
+                    ):
+                        needs_exact = True
+                        return []
+                d_v = d.get(v)
+                if d_v is None or t_uv < d_v:
                     has_neg_rc = True
                     break
             if not has_neg_rc:
@@ -3409,49 +3669,104 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
-                elif isinstance(w_e, float):
-                    if w_e != w_e or w_e == inf:
-                        continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_neg_inf and w_e == -inf:
-                        has_neg_inf = True
-                    has_inexact = True
-                elif isinstance(w_e, Integral):
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_large_int and abs(int(w_e)) > max_safe_int:
-                        has_large_int = True
                 else:
-                    if w_e is None or _is_nan(w_e) or w_e == inf:
+                    if w_e is None:
                         continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not isinstance(w_e, Fraction):
-                        has_inexact = True
-                        has_non_float_inexact = True
-                        if isinstance(w_e, Decimal):
-                            has_decimal = True
+                    item_fn = getattr(w_e, "item", None)
+                    if callable(item_fn):
+                        w_e = item_fn()
+                        if w_e is None:
+                            continue
+                        tw = type(w_e)
+                    if tw is int:
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and (
+                            w_e > max_safe_int or w_e < -max_safe_int
+                        ):
+                            has_large_int = True
+                    elif tw is float:
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
                         if not has_neg_inf and w_e == -inf:
                             has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, float):
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, Integral):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and abs(int(w_e)) > max_safe_int:
+                            has_large_int = True
+                    elif isinstance(w_e, Decimal):
+                        if w_e.is_nan():
+                            continue
+                        if w_e.is_infinite():
+                            if w_e > 0:
+                                continue
+                            has_neg_inf = True
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        has_decimal = True
+                    elif isinstance(w_e, Fraction):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                    else:
+                        if _is_nan(w_e) or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        has_inexact = True
+                        has_non_float_inexact = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                d_u = d[u]
                 if has_decimal:
                     try:
-                        t = d[u] + w_e
+                        t = d_u + w_e
                     except InvalidOperation:
                         continue
                     except OverflowError:
                         needs_exact = True
                         return []
-                    if isinstance(t, Decimal) and t.is_nan():
-                        continue
+                    if isinstance(t, Decimal):
+                        if t.is_nan():
+                            continue
+                        if t.is_infinite() and not (
+                            (isinstance(d_u, Decimal) and d_u.is_infinite())
+                            or (isinstance(w_e, Decimal) and w_e.is_infinite())
+                        ):
+                            needs_exact = True
+                            return []
+                    elif (t == inf or t == -inf) and d_u != -inf and w_e != -inf:
+                        needs_exact = True
+                        return []
                 else:
                     try:
-                        t = d[u] + w_e
+                        t = d_u + w_e
                     except OverflowError:
                         needs_exact = True
                         return []
-                d_v = d[v]
-                if t < d_v:
+                    if (
+                        has_inexact
+                        and (t == inf or t == -inf)
+                        and d_u != -inf
+                        and w_e != -inf
+                    ):
+                        needs_exact = True
+                        return []
+                d_v = d.get(v)
+                if d_v is None or t < d_v:
                     d[v] = t
                     pred[v] = u
                     if v not in neg_count:
@@ -3502,29 +3817,65 @@ def goldberg_radzik(G, source, weight="weight"):
                     if not has_neg_inf and w_e == -inf:
                         has_neg_inf = True
                     has_inexact = True
-                elif isinstance(w_e, float):
-                    if w_e != w_e or w_e == inf:
-                        continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_neg_inf and w_e == -inf:
-                        has_neg_inf = True
-                    has_inexact = True
-                elif isinstance(w_e, Integral):
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not has_large_int and abs(int(w_e)) > max_safe_int:
-                        has_large_int = True
                 else:
-                    if w_e is None or _is_nan(w_e) or w_e == inf:
+                    if w_e is None:
                         continue
-                    if not has_neg and w_e < 0:
-                        has_neg = True
-                    if not isinstance(w_e, Fraction):
+                    item_fn = getattr(w_e, "item", None)
+                    if callable(item_fn):
+                        w_e = item_fn()
+                        if w_e is None:
+                            continue
+                        tw = type(w_e)
+                    if tw is int:
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and (
+                            w_e > max_safe_int or w_e < -max_safe_int
+                        ):
+                            has_large_int = True
+                    elif tw is float:
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, float):
+                        if w_e != w_e or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_neg_inf and w_e == -inf:
+                            has_neg_inf = True
+                        has_inexact = True
+                    elif isinstance(w_e, Integral):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        if not has_large_int and abs(int(w_e)) > max_safe_int:
+                            has_large_int = True
+                    elif isinstance(w_e, Decimal):
+                        if w_e.is_nan():
+                            continue
+                        if w_e.is_infinite():
+                            if w_e > 0:
+                                continue
+                            has_neg_inf = True
+                        if not has_neg and w_e < 0:
+                            has_neg = True
                         has_inexact = True
                         has_non_float_inexact = True
-                        if isinstance(w_e, Decimal):
-                            has_decimal = True
+                        has_decimal = True
+                    elif isinstance(w_e, Fraction):
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                    else:
+                        if _is_nan(w_e) or w_e == inf:
+                            continue
+                        if not has_neg and w_e < 0:
+                            has_neg = True
+                        has_inexact = True
+                        has_non_float_inexact = True
                         if not has_neg_inf and w_e == -inf:
                             has_neg_inf = True
                 if has_decimal:
@@ -3535,15 +3886,34 @@ def goldberg_radzik(G, source, weight="weight"):
                     except OverflowError:
                         needs_exact = True
                         return set()
-                    if isinstance(t, Decimal) and t.is_nan():
-                        continue
+                    if isinstance(t, Decimal):
+                        if t.is_nan():
+                            continue
+                        if t.is_infinite() and not (
+                            (isinstance(d_u, Decimal) and d_u.is_infinite())
+                            or (isinstance(w_e, Decimal) and w_e.is_infinite())
+                        ):
+                            needs_exact = True
+                            return set()
+                    elif (t == inf or t == -inf) and d_u != -inf and w_e != -inf:
+                        needs_exact = True
+                        return set()
                 else:
                     try:
                         t = d_u + w_e
                     except OverflowError:
                         needs_exact = True
                         return set()
-                if t < d[v]:
+                    if (
+                        has_inexact
+                        and (t == inf or t == -inf)
+                        and d_u != -inf
+                        and w_e != -inf
+                    ):
+                        needs_exact = True
+                        return set()
+                d_v = d.get(v)
+                if d_v is None or t < d_v:
                     d[v] = t
                     pred[v] = u
                     relabeled.add(v)
@@ -3940,7 +4310,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                     cost = _unwrap_check_cost(cost)
                     if cost is None:
                         continue
-                vw_length = dist + cost
+                try:
+                    vw_length = dist + cost
+                except OverflowError:
+                    vw_length = _overflow_add_inf(dist, cost)
                 seen_w = seen_d_get(w)
                 if seen_w is None:
                     seen_d[w] = vw_length
@@ -3949,7 +4322,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                     preds_d[w] = v
                     other_w = seen_o_get(w)
                     if other_w is not None:
-                        finaldist_w = vw_length + other_w
+                        try:
+                            finaldist_w = vw_length + other_w
+                        except OverflowError:
+                            finaldist_w = _overflow_add_inf(vw_length, other_w)
                         if finaldist is None or finaldist > finaldist_w:
                             finaldist, meetnode = finaldist_w, w
                 elif vw_length < seen_w:
@@ -3961,7 +4337,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                     preds_d[w] = v
                     other_w = seen_o_get(w)
                     if other_w is not None:
-                        finaldist_w = vw_length + other_w
+                        try:
+                            finaldist_w = vw_length + other_w
+                        except OverflowError:
+                            finaldist_w = _overflow_add_inf(vw_length, other_w)
                         if finaldist is None or finaldist > finaldist_w:
                             finaldist, meetnode = finaldist_w, w
     elif not use_callable and is_multigraph:
@@ -4015,7 +4394,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                             cost = wt
                     if cost is None:
                         continue
-                vw_length = dist + cost
+                try:
+                    vw_length = dist + cost
+                except OverflowError:
+                    vw_length = _overflow_add_inf(dist, cost)
                 seen_w = seen_d_get(w)
                 if seen_w is None:
                     seen_d[w] = vw_length
@@ -4024,7 +4406,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                     preds_d[w] = v
                     other_w = seen_o_get(w)
                     if other_w is not None:
-                        finaldist_w = vw_length + other_w
+                        try:
+                            finaldist_w = vw_length + other_w
+                        except OverflowError:
+                            finaldist_w = _overflow_add_inf(vw_length, other_w)
                         if finaldist is None or finaldist > finaldist_w:
                             finaldist, meetnode = finaldist_w, w
                 elif vw_length < seen_w:
@@ -4036,7 +4421,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                     preds_d[w] = v
                     other_w = seen_o_get(w)
                     if other_w is not None:
-                        finaldist_w = vw_length + other_w
+                        try:
+                            finaldist_w = vw_length + other_w
+                        except OverflowError:
+                            finaldist_w = _overflow_add_inf(vw_length, other_w)
                         if finaldist is None or finaldist > finaldist_w:
                             finaldist, meetnode = finaldist_w, w
     else:
@@ -4071,7 +4459,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         cost = _unwrap_check_cost(cost)
                         if cost is None:
                             continue
-                    vw_length = dist + cost
+                    try:
+                        vw_length = dist + cost
+                    except OverflowError:
+                        vw_length = _overflow_add_inf(dist, cost)
                     seen_w = seen_d_get(w)
                     if seen_w is None:
                         seen_d[w] = vw_length
@@ -4080,7 +4471,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         preds_d[w] = v
                         other_w = seen_o_get(w)
                         if other_w is not None:
-                            finaldist_w = vw_length + other_w
+                            try:
+                                finaldist_w = vw_length + other_w
+                            except OverflowError:
+                                finaldist_w = _overflow_add_inf(vw_length, other_w)
                             if finaldist is None or finaldist > finaldist_w:
                                 finaldist, meetnode = finaldist_w, w
                     elif vw_length < seen_w:
@@ -4094,7 +4488,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         preds_d[w] = v
                         other_w = seen_o_get(w)
                         if other_w is not None:
-                            finaldist_w = vw_length + other_w
+                            try:
+                                finaldist_w = vw_length + other_w
+                            except OverflowError:
+                                finaldist_w = _overflow_add_inf(vw_length, other_w)
                             if finaldist is None or finaldist > finaldist_w:
                                 finaldist, meetnode = finaldist_w, w
             else:
@@ -4110,7 +4507,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         cost = _unwrap_check_cost(cost)
                         if cost is None:
                             continue
-                    vw_length = dist + cost
+                    try:
+                        vw_length = dist + cost
+                    except OverflowError:
+                        vw_length = _overflow_add_inf(dist, cost)
                     seen_w = seen_d_get(w)
                     if seen_w is None:
                         seen_d[w] = vw_length
@@ -4119,7 +4519,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         preds_d[w] = v
                         other_w = seen_o_get(w)
                         if other_w is not None:
-                            finaldist_w = vw_length + other_w
+                            try:
+                                finaldist_w = vw_length + other_w
+                            except OverflowError:
+                                finaldist_w = _overflow_add_inf(vw_length, other_w)
                             if finaldist is None or finaldist > finaldist_w:
                                 finaldist, meetnode = finaldist_w, w
                     elif vw_length < seen_w:
@@ -4133,7 +4536,10 @@ def bidirectional_dijkstra(G, source, target, weight="weight"):
                         preds_d[w] = v
                         other_w = seen_o_get(w)
                         if other_w is not None:
-                            finaldist_w = vw_length + other_w
+                            try:
+                                finaldist_w = vw_length + other_w
+                            except OverflowError:
+                                finaldist_w = _overflow_add_inf(vw_length, other_w)
                             if finaldist is None or finaldist > finaldist_w:
                                 finaldist, meetnode = finaldist_w, w
     raise nx.NetworkXNoPath(f"No path between {source} and {target}.")
@@ -4235,34 +4641,97 @@ def johnson(G, weight="weight"):
         return result
 
     inf = float("inf")
-    if any(not _is_nan(d) and d == -inf for d in dist_bellman.values()):
-        return _all_pairs_bf_paths()
-    has_neg_potential = any(not _is_nan(d) and d < 0 for d in dist_bellman.values())
+    max_safe_int = _MAX_EXACT_FLOAT_INT
+    for d_val in dist_bellman.values():
+        if isinstance(d_val, Decimal):
+            if d_val.is_infinite() and d_val < 0:
+                return _all_pairs_bf_paths()
+        elif not _is_nan(d_val) and d_val == -inf:
+            return _all_pairs_bf_paths()
+    has_neg_potential = any(
+        not _is_nan(d_val) and d_val < 0 for d_val in dist_bellman.values()
+    )
 
     # Update the weight function to take into account the Bellman--Ford
     # relaxation distances.
     def new_weight(u, v, d):
         w_e = weight(u, v, d)
-        if w_e is None or _is_nan(w_e) or w_e == inf:
-            return None
+        tw = type(w_e)
+        if tw is float:
+            if w_e != w_e or w_e == inf:
+                return None
+        elif tw is not int:
+            if w_e is None:
+                return None
+            item_fn = getattr(w_e, "item", None)
+            if callable(item_fn):
+                w_e = item_fn()
+                if w_e is None:
+                    return None
+                tw = type(w_e)
+            if tw is float:
+                if w_e != w_e or w_e == inf:
+                    return None
+            elif isinstance(w_e, Decimal):
+                if w_e.is_nan() or (w_e.is_infinite() and w_e > 0):
+                    return None
+            elif tw is not int and (_is_nan(w_e) or w_e == inf):
+                return None
+
+        hu = dist_bellman[u]
+        hv = dist_bellman[v]
+        thu = type(hu)
+        thv = type(hv)
+        if tw is int and thu is int and thv is int:
+            w = w_e + (hu - hv)
+            if w < 0:
+                raise OverflowError
+            return w
+        if (
+            (tw is int or tw is float)
+            and (thu is int or thu is float)
+            and (thv is int or thv is float)
+        ):
+            if (
+                (tw is int and (w_e > max_safe_int or w_e < -max_safe_int))
+                or (thu is int and (hu > max_safe_int or hu < -max_safe_int))
+                or (thv is int and (hv > max_safe_int or hv < -max_safe_int))
+            ):
+                raise OverflowError
+            if (
+                (tw is float and not math.isfinite(w_e))
+                or (thu is float and not math.isfinite(hu))
+                or (thv is float and not math.isfinite(hv))
+            ):
+                raise OverflowError
+            w = math.fsum((w_e, hu, -hv))
+            if not math.isfinite(w) or w < 0 or (w_e != 0 and w == hu - hv):
+                raise OverflowError
+            return w
         try:
-            w = w_e + dist_bellman[u] - dist_bellman[v]
+            delta = hu - hv
+            w = w_e + delta
         except InvalidOperation:
             return None
+        if isinstance(w, Decimal):
+            if w.is_nan():
+                return None
+            if w.is_infinite() or w < 0 or (w_e != 0 and w == delta):
+                raise OverflowError
+            return w
         if _is_nan(w):
             return None
-        if w < 0:
-            if w == -inf:
-                raise OverflowError
-            return 0
-        if w == inf:
+        if w < 0 or w == inf or w == -inf:
             raise OverflowError
         return w
 
     def dist_path(v):
         paths = {v: [v]}
         d = _dijkstra(G, v, new_weight, paths=paths)
-        if has_neg_potential and any(val == inf for val in d.values()):
+        if has_neg_potential and any(
+            (val.is_infinite() and val > 0) if isinstance(val, Decimal) else val == inf
+            for val in d.values()
+        ):
             raise OverflowError
         return paths
 
