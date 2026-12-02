@@ -198,6 +198,124 @@ def _has_overflowing_finite_weight(G, weight):
     return False
 
 
+def _has_overflowing_or_cancelling_weight(G, weight):
+    """Return True if non-self-loop edge weights risk float64 overflow or cancellation."""
+    n = max(len(G), 1)
+    max_safe_float = sys.float_info.max / (2 * n)
+    max_safe_int = int(sys.float_info.max) // (2 * n)
+    max_exact_int = _MAX_EXACT_FLOAT_INT // n
+    has_finite_pos = False
+    has_finite_neg = False
+    has_exact_lossy = False
+    max_pos = 0.0
+    max_neg = 0.0
+    min_pos = math.inf
+
+    def _record(w):
+        nonlocal has_finite_pos, has_finite_neg, has_exact_lossy
+        nonlocal max_pos, max_neg, min_pos
+        tw = type(w)
+        if tw is not int and tw is not float:
+            if w is None:
+                return False
+            item_fn = getattr(w, "item", None)
+            if callable(item_fn):
+                w = item_fn()
+                if w is None:
+                    return False
+                tw = type(w)
+        if _is_overflowing_finite_weight(w, max_safe_float, max_safe_int):
+            return True
+        if tw is not int and tw is not float:
+            if isinstance(w, Decimal):
+                if w.is_nan() or w.is_infinite() or w == 0:
+                    return False
+                has_exact_lossy = True
+                if w > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                return False
+            if isinstance(w, Fraction):
+                if w == 0:
+                    return False
+                has_exact_lossy = True
+                if w > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                return False
+        if tw is int:
+            if w == 0:
+                return False
+            if abs(w) > max_exact_int:
+                has_exact_lossy = True
+            fw = float(w)
+        elif tw is float:
+            if not math.isfinite(w) or w == 0.0:
+                return False
+            fw = w
+        elif isinstance(w, Integral):
+            wi = int(w)
+            if wi == 0:
+                return False
+            if abs(wi) > max_exact_int:
+                has_exact_lossy = True
+            fw = float(wi)
+        elif isinstance(w, float):
+            fw = float(w)
+            if not math.isfinite(fw) or fw == 0.0:
+                return False
+        else:
+            if _is_nan(w):
+                return False
+            try:
+                fw = float(w)
+            except OverflowError:
+                return True
+            if not math.isfinite(fw) or fw == 0.0:
+                return False
+        if fw > 0.0:
+            has_finite_pos = True
+            if fw > max_pos:
+                max_pos = fw
+            if fw < min_pos:
+                min_pos = fw
+        else:
+            has_finite_neg = True
+            aw = -fw
+            if aw > max_neg:
+                max_neg = aw
+            if aw < min_pos:
+                min_pos = aw
+        return False
+
+    if G.is_multigraph():
+        for u, nbrs in G._adj.items():
+            for v, keys in nbrs.items():
+                if u == v:
+                    continue
+                w = _multigraph_min_ignore_nan(
+                    [attr.get(weight, 1) for attr in keys.values()]
+                )
+                if _record(w):
+                    return True
+    else:
+        for u, nbrs in G._adj.items():
+            for v, attr in nbrs.items():
+                if u == v:
+                    continue
+                if _record(attr.get(weight, 1)):
+                    return True
+
+    if not (has_finite_pos and has_finite_neg):
+        return False
+    if has_exact_lossy:
+        return True
+    cancel_scale = min(max_pos, max_neg)
+    return cancel_scale > 0.0 and cancel_scale / min_pos > (1 << 36) / (2 * n)
+
+
 def _has_decimal_snan_weight(G, weight):
     """Return True if any edge in `G` has a signaling NaN Decimal weight."""
     if G.is_multigraph():
@@ -459,6 +577,8 @@ def _floyd_warshall_exact(G, edge_w):
             ep_u = exact_pred[u]
             for v, d_wv in ed_w_items:
                 f2, k2, h2, t2, ft2 = d_wv
+                if (t1 == 3 and t2 == 2) or (t2 == 3 and t1 == 2):
+                    _ = Decimal(0) + 0.0
                 hops = h1 + h2
                 if f1 == 0 and f2 == 0:
                     cand_flag = 0
@@ -467,6 +587,11 @@ def _floyd_warshall_exact(G, edge_w):
                     cand_flag = -1
                     cand_key = hops
                 old = ed_u.get(v)
+                cand_tag = t1 if t1 >= t2 else t2
+                if old is not None and (
+                    (cand_tag == 3 and old[3] == 2) or (cand_tag == 2 and old[3] == 3)
+                ):
+                    _ = Decimal(0) < 0.0
                 if (
                     old is None
                     or cand_flag < old[0]
@@ -474,14 +599,13 @@ def _floyd_warshall_exact(G, edge_w):
                 ):
                     if u == v and (cand_flag < 0 or cand_key < 0):
                         raise nx.NetworkXUnbounded("Negative cycle detected.")
+                    tag = cand_tag
                     if t1 >= t2:
-                        tag = t1
                         if tag == 2:
                             ftype = ft1 if (t2 != 2 or ft1 is ft2) else float
                         else:
                             ftype = None
                     else:
-                        tag = t2
                         ftype = ft2 if tag == 2 else None
                     ed_u[v] = (cand_flag, cand_key, hops, tag, ftype)
                     ep_u[v] = ep_w[v]
@@ -603,11 +727,16 @@ def _init_pred_dist(G, weight):
     has_neg = False
     has_inexact = False
     has_large_int = False
+    has_int_gt_exact_per_n = False
     has_decimal = False
     has_fraction = False
     has_huge_exact = False
     has_huge_float = False
+    max_pos_abs = 0.0
+    max_neg_abs = 0.0
+    min_pos_abs = math.inf
     n = max(len(G), 1)
+    max_exact_int = _MAX_EXACT_FLOAT_INT // n
     max_safe_float_int = int(sys.float_info.max) // (2 * n)
     max_safe_frac = sys.float_info.max / (2 * n)
     nan_edges = {}
@@ -620,6 +749,8 @@ def _init_pred_dist(G, weight):
                     item = getattr(cost, "item", None)
                     if callable(item):
                         cost = item()
+                        if cost is None:
+                            continue
                 if u != v and _is_nan(cost):
                     nan_edges[(u, v)] = cost
                     continue
@@ -629,6 +760,12 @@ def _init_pred_dist(G, weight):
                 if tc is int:
                     if not has_neg and cost < 0:
                         has_neg = True
+                    if (
+                        u != v
+                        and not has_int_gt_exact_per_n
+                        and (cost > max_exact_int or cost < -max_exact_int)
+                    ):
+                        has_int_gt_exact_per_n = True
                     if not has_huge_exact and (
                         cost > _MAX_EXACT_FLOAT_INT or cost < -_MAX_EXACT_FLOAT_INT
                     ):
@@ -637,33 +774,67 @@ def _init_pred_dist(G, weight):
                             cost > max_safe_float_int or cost < -max_safe_float_int
                         ):
                             has_huge_exact = True
+                    if u != v and cost != 0 and not has_huge_exact:
+                        aw = float(abs(cost))
+                        if cost > 0:
+                            if aw > max_pos_abs:
+                                max_pos_abs = aw
+                        elif aw > max_neg_abs:
+                            max_neg_abs = aw
+                        if aw < min_pos_abs:
+                            min_pos_abs = aw
                 elif tc is float:
                     has_inexact = True
                     if not has_neg and cost < 0:
                         has_neg = True
-                    if (
-                        u != v
-                        and not has_huge_float
-                        and math.isfinite(cost)
-                        and (cost > max_safe_frac or cost < -max_safe_frac)
-                    ):
-                        has_huge_float = True
+                    if u != v and math.isfinite(cost):
+                        if not has_huge_float and (
+                            cost > max_safe_frac or cost < -max_safe_frac
+                        ):
+                            has_huge_float = True
+                        if cost > 0.0:
+                            if cost > max_pos_abs:
+                                max_pos_abs = cost
+                            if cost < min_pos_abs:
+                                min_pos_abs = cost
+                        elif cost < 0.0:
+                            aw = -cost
+                            if aw > max_neg_abs:
+                                max_neg_abs = aw
+                            if aw < min_pos_abs:
+                                min_pos_abs = aw
                 elif isinstance(cost, float):
                     has_inexact = True
                     if not has_neg and cost < 0:
                         has_neg = True
-                    if (
-                        u != v
-                        and not has_huge_float
-                        and math.isfinite(cost)
-                        and (cost > max_safe_frac or cost < -max_safe_frac)
-                    ):
-                        has_huge_float = True
+                    fc = float(cost)
+                    if u != v and math.isfinite(fc):
+                        if not has_huge_float and (
+                            fc > max_safe_frac or fc < -max_safe_frac
+                        ):
+                            has_huge_float = True
+                        if fc > 0.0:
+                            if fc > max_pos_abs:
+                                max_pos_abs = fc
+                            if fc < min_pos_abs:
+                                min_pos_abs = fc
+                        elif fc < 0.0:
+                            aw = -fc
+                            if aw > max_neg_abs:
+                                max_neg_abs = aw
+                            if aw < min_pos_abs:
+                                min_pos_abs = aw
                 elif isinstance(cost, Integral):
                     if not has_neg and cost < 0:
                         has_neg = True
+                    c_int = int(cost)
+                    if (
+                        u != v
+                        and not has_int_gt_exact_per_n
+                        and (c_int > max_exact_int or c_int < -max_exact_int)
+                    ):
+                        has_int_gt_exact_per_n = True
                     if not has_huge_exact:
-                        c_int = int(cost)
                         if (
                             c_int > _MAX_EXACT_FLOAT_INT
                             or c_int < -_MAX_EXACT_FLOAT_INT
@@ -674,6 +845,15 @@ def _init_pred_dist(G, weight):
                                 or c_int < -max_safe_float_int
                             ):
                                 has_huge_exact = True
+                    if u != v and c_int != 0 and not has_huge_exact:
+                        aw = float(abs(c_int))
+                        if c_int > 0:
+                            if aw > max_pos_abs:
+                                max_pos_abs = aw
+                        elif aw > max_neg_abs:
+                            max_neg_abs = aw
+                        if aw < min_pos_abs:
+                            min_pos_abs = aw
                 elif isinstance(cost, Fraction):
                     if not has_neg and cost < 0:
                         has_neg = True
@@ -710,8 +890,23 @@ def _init_pred_dist(G, weight):
             edge_w[u][v] = w
     for u in G:
         dist[u][u] = 0
+    cancel_scale = min(max_pos_abs, max_neg_abs)
+    has_cancellation_risk = (
+        has_inexact
+        and has_neg
+        and cancel_scale > 0.0
+        and (
+            cancel_scale / min_pos_abs > (1 << 36) / (2 * n)
+            or (has_int_gt_exact_per_n and cancel_scale > _MAX_EXACT_FLOAT_INT / n)
+        )
+    )
     force_exact = edge_w is not None and (
-        has_large_int or has_decimal or has_fraction or has_huge_exact or has_huge_float
+        has_large_int
+        or has_decimal
+        or has_fraction
+        or has_huge_exact
+        or has_huge_float
+        or has_cancellation_risk
     )
     return pred, dist, edge_w, force_exact, nan_edges
 
@@ -737,8 +932,18 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
        If nodelist is None then the ordering is produced by G.nodes.
        Nodelist should include all nodes in G.
 
-    weight : string, optional (default='weight')
-       Edge data key corresponding to the edge weight.
+    weight : string or function, optional (default='weight')
+       If this is a string, then edge weights will be accessed via the
+       edge attribute with this key (that is, the weight of the edge
+       joining `u` to `v` will be ``G.edges[u, v][weight]``). If no
+       such edge attribute exists, the weight of the edge is assumed to
+       be one.
+
+       If this is a function, the weight of an edge is the value
+       returned by the function. The function must accept exactly three
+       positional arguments: the two endpoints of an edge and the
+       dictionary of edge attributes for that edge. The function must
+       return a number or None to indicate a hidden edge.
 
     Returns
     -------
@@ -786,10 +991,12 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
                 "If you wanted a subgraph of G use G.subgraph(nodelist)"
             )
 
-    if weight is None and _has_none_weight_attr(G):
-        weight_fn = _floyd_numpy_weight(G, weight)
-        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
+    if callable(weight) or (weight is None and _has_none_weight_attr(G)):
         nodes = list(G) if nodelist is None else nodelist
+        if not nodes:
+            return np.empty((0, 0), dtype=float)
+        weight_fn = weight if callable(weight) else _floyd_numpy_weight(G, weight)
+        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
         return np.array(
             [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
             dtype=float,
@@ -880,7 +1087,7 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
     elif (has_neg or has_neg_zero) and _has_inexact_or_large_int_weight(G, weight):
         nodes = list(G) if nodelist is None else nodelist
         weight_fn = _floyd_numpy_weight(G, weight)
-        if _has_overflowing_finite_weight(G, weight):
+        if _has_overflowing_or_cancelling_weight(G, weight):
             _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
             A = np.array(
                 [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],

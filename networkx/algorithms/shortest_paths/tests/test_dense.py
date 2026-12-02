@@ -2475,3 +2475,604 @@ def test_floyd_warshall_direct_nan_edge_beaten_by_finite_detour(
     assert _dist(res_ovf, [0, 1, 2], 0, 1) == math.inf
     if floyd_fn in floyd_fns:
         assert nx.reconstruct_path(0, 1, res_ovf[0]) == [0, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+@pytest.mark.parametrize(
+    ("kind", "pos_w", "mid_w", "neg_w", "direct_short", "direct_long"),
+    [
+        pytest.param("float", 1e20, 1.0, -1e20, 0.5, 2.0, id="float_1e20"),
+        pytest.param("int", 10**20, 1, -(10**20), None, 2, id="int_1e20"),
+        pytest.param(
+            "decimal",
+            Decimal("1e30"),
+            Decimal("1"),
+            Decimal("-1e30"),
+            Decimal("0.5"),
+            Decimal("2"),
+            id="decimal_1e30",
+        ),
+        pytest.param(
+            "fraction",
+            Fraction(10**20, 1),
+            Fraction(1, 1),
+            Fraction(-(10**20), 1),
+            Fraction(1, 2),
+            Fraction(2, 1),
+            id="fraction_1e20",
+        ),
+        pytest.param("mixed_int_float", 2**50, 1e-6, -(2**50), 5e-7, 2e-6, id="mixed"),
+    ],
+)
+def test_floyd_warshall_catastrophic_cancellation_distances_and_paths(
+    floyd_fn, kind, pos_w, mid_w, neg_w, direct_short, direct_long
+):
+    import decimal
+
+    if floyd_fn is nx.floyd_warshall_numpy:
+        np = pytest.importorskip("numpy")
+
+    def _dist(res, nodes, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return res[nodes.index(u), nodes.index(v)]
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Case 1: direct_short beats cancelling path 0->1->2->3 (exact sum mid_w)
+            if direct_short is not None:
+                G_short = nx.DiGraph(
+                    [
+                        (0, 1, {"weight": pos_w}),
+                        (1, 2, {"weight": mid_w}),
+                        (2, 3, {"weight": neg_w}),
+                        (0, 3, {"weight": direct_short}),
+                    ]
+                )
+                res_s = floyd_fn(G_short)
+                d03 = _dist(res_s, list(G_short), 0, 3)
+                expected_s = (
+                    float(direct_short)
+                    if floyd_fn is nx.floyd_warshall_numpy
+                    else direct_short
+                )
+                assert d03 == expected_s
+                if floyd_fn in floyd_fns:
+                    assert nx.reconstruct_path(0, 3, res_s[0]) == [0, 3]
+
+            # Case 2: cancelling path 0->1->2->3 (exact sum mid_w) beats direct_long
+            G_long = nx.DiGraph(
+                [
+                    (0, 1, {"weight": pos_w}),
+                    (1, 2, {"weight": mid_w}),
+                    (2, 3, {"weight": neg_w}),
+                    (0, 3, {"weight": direct_long}),
+                ]
+            )
+            nodelist = [3, 1, 0, 2]
+            res_l = (
+                floyd_fn(G_long, nodelist=nodelist)
+                if floyd_fn is nx.floyd_warshall_numpy
+                else floyd_fn(G_long)
+            )
+            nodes_l = nodelist if floyd_fn is nx.floyd_warshall_numpy else list(G_long)
+            d03_l = _dist(res_l, nodes_l, 0, 3)
+            expected_l = float(mid_w) if floyd_fn is nx.floyd_warshall_numpy else mid_w
+            assert d03_l == expected_l
+            if floyd_fn in floyd_fns:
+                assert nx.reconstruct_path(0, 3, res_l[0]) == [0, 1, 2, 3]
+            if floyd_fn is nx.floyd_warshall_numpy:
+                assert np.all(np.diag(res_l) == 0.0)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_cancellation_graph_classes_selfloops_disconnected_and_residue(
+    floyd_fn,
+):
+    import decimal
+
+    if floyd_fn is nx.floyd_warshall_numpy:
+        pytest.importorskip("numpy")
+
+    def _dist(res, nodes, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return res[nodes.index(u), nodes.index(v)]
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # MultiDiGraph with parallel edges, positive self-loops, disconnected component
+            MG = nx.MultiDiGraph()
+            MG.add_weighted_edges_from(
+                [
+                    (0, 1, 1e20),
+                    (0, 1, 5e20),
+                    (1, 2, 1.0),
+                    (1, 2, 9.0),
+                    (2, 3, -1e20),
+                    (2, 3, 3.0),
+                    (0, 3, 0.5),
+                    (0, 0, 10.0),
+                    (1, 1, 0.0),
+                    (10, 11, 2.5),
+                    (10, 11, 7.0),
+                ]
+            )
+            res_mg = floyd_fn(MG)
+            nodes_mg = list(MG)
+            assert _dist(res_mg, nodes_mg, 0, 3) == 0.5
+            assert _dist(res_mg, nodes_mg, 10, 11) == 2.5
+            assert _dist(res_mg, nodes_mg, 0, 10) == math.inf
+            if floyd_fn in floyd_fns:
+                assert nx.reconstruct_path(0, 3, res_mg[0]) == [0, 3]
+                assert nx.reconstruct_path(10, 11, res_mg[0]) == [10, 11]
+
+            # Residue cancellation with NO small edge: 10**20 + (-(10**20) + 1) == 1
+            for w1, w2, w_dir, exp in (
+                (10**20, -(10**20) + 1, 2, 1),
+                (
+                    Fraction(10**20, 1),
+                    Fraction(-(10**20) + 1, 1),
+                    Fraction(2, 1),
+                    Fraction(1, 1),
+                ),
+                (
+                    Decimal("1000000000000000000000000000000"),
+                    Decimal("-999999999999999999999999999999"),
+                    Decimal("2"),
+                    Decimal("1"),
+                ),
+            ):
+                G_res = nx.DiGraph(
+                    [
+                        (0, 1, {"weight": w1}),
+                        (1, 2, {"weight": w2}),
+                        (0, 2, {"weight": w_dir}),
+                    ]
+                )
+                r = floyd_fn(G_res)
+                got = _dist(r, list(G_res), 0, 2)
+                assert got == (
+                    float(exp) if floyd_fn is nx.floyd_warshall_numpy else exp
+                )
+
+            # Hidden negative cycle under cancellation raises NetworkXUnbounded
+            G_neg_cyc = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e20}),
+                    (1, 2, {"weight": -1.0}),
+                    (2, 0, {"weight": -1e20}),
+                ]
+            )
+            with pytest.raises(nx.NetworkXUnbounded):
+                floyd_fn(G_neg_cyc)
+
+            # Undirected Graph and MultiGraph with cancelling negative edge -> unbounded
+            for cls in (nx.Graph, nx.MultiGraph):
+                UG = cls()
+                UG.add_edge(0, 1, weight=1e20)
+                UG.add_edge(1, 2, weight=-1e20)
+                with pytest.raises(nx.NetworkXUnbounded):
+                    floyd_fn(UG)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_floyd_warshall_numpy_callable_weight(graph_cls):
+    import decimal
+
+    np = pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Empty graph preserves (0, 0) shape and float dtype
+            G_empty = graph_cls()
+            A_empty = nx.floyd_warshall_numpy(G_empty, weight=lambda u, v, d: 1)
+            assert A_empty.shape == (0, 0)
+            assert A_empty.dtype == float
+
+            # Basic weighted graph + disconnected node + self-loop + single evaluation
+            G = graph_cls()
+            G.add_nodes_from([0, 1, 2, 3])
+            G.add_edge(0, 1, w=5)
+            G.add_edge(1, 2, w=7)
+            G.add_edge(0, 2, w=20)
+            G.add_edge(0, 0, w=3)
+            if G.is_multigraph():
+                G.add_edge(0, 1, w=100)
+
+            calls = 0
+
+            def sym_weight(u, v, d):
+                nonlocal calls
+                calls += 1
+                if G.is_multigraph():
+                    return min(attr["w"] for attr in d.values())
+                return d["w"]
+
+            nodelist = [2, 0, 3, 1]
+            A = nx.floyd_warshall_numpy(G, nodelist=nodelist, weight=sym_weight)
+            expected_calls = (
+                G.number_of_edges()
+                if G.is_directed() and not G.is_multigraph()
+                else sum(len(nbrs) for nbrs in G._adj.values())
+            )
+            assert calls == expected_calls
+
+            fw = nx.floyd_warshall(G, weight=sym_weight)
+            expected = np.array(
+                [[fw[u][v] for v in nodelist] for u in nodelist], dtype=float
+            )
+            assert np.array_equal(A, expected)
+            idx = {u: i for i, u in enumerate(nodelist)}
+            assert A[idx[0], idx[2]] == 12.0
+            assert A[idx[0], idx[3]] == np.inf
+            assert A[idx[0], idx[0]] == 0.0
+
+            # Invalid nodelist still raises NetworkXError
+            with pytest.raises(nx.NetworkXError):
+                nx.floyd_warshall_numpy(G, nodelist=[0, 1], weight=sym_weight)
+
+            # Asymmetric callable weight (including on undirected Graph/MultiGraph)
+            def asym_weight(u, v, d):
+                return 2.0 if u < v else 9.0
+
+            A_asym = nx.floyd_warshall_numpy(
+                G, nodelist=[0, 1, 2, 3], weight=asym_weight
+            )
+            fw_asym = nx.floyd_warshall(G, weight=asym_weight)
+            assert A_asym[0, 2] == 2.0
+            assert A_asym[0, 2] == fw_asym[0][2]
+            if not G.is_directed():
+                assert A_asym[2, 0] == 9.0
+                assert A_asym[2, 0] == fw_asym[2][0]
+
+            # None-hiding callable weight (hiding direct 0->2 forces 0->1->2)
+            def hide_02(u, v, d):
+                if (u, v) == (0, 2):
+                    return None
+                if G.is_multigraph():
+                    return min(attr["w"] for attr in d.values())
+                return d["w"]
+
+            A_hide = nx.floyd_warshall_numpy(G, nodelist=[0, 1, 2, 3], weight=hide_02)
+            assert A_hide[0, 2] == 12.0
+
+            # Narrow NumPy scalars, Decimal, Fraction via callable
+            for val, exp in (
+                (np.uint8(200), 400.0),
+                (np.int8(100), 200.0),
+                (np.float16(40000), 80000.0),
+                (Decimal("1.25"), 2.5),
+                (Fraction(1, 3), 2 / 3),
+            ):
+                P = graph_cls()
+                P.add_edges_from([(0, 1), (1, 2)])
+                A_p = nx.floyd_warshall_numpy(
+                    P, nodelist=[0, 1, 2], weight=lambda u, v, d, val=val: val
+                )
+                assert A_p[0, 2] == pytest.approx(exp, rel=1e-15)
+
+    # Cancelling weights via callable on DiGraph / MultiDiGraph
+    if graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            for w_map, exp in (
+                ({(0, 1): 1e20, (1, 2): 1.0, (2, 3): -1e20, (0, 3): 0.5}, 0.5),
+                ({(0, 1): 10**20, (1, 2): 1, (2, 3): -(10**20), (0, 3): 2}, 1.0),
+                (
+                    {
+                        (0, 1): Decimal("1e30"),
+                        (1, 2): Decimal("1"),
+                        (2, 3): Decimal("-1e30"),
+                        (0, 3): Decimal("2"),
+                    },
+                    1.0,
+                ),
+                (
+                    {
+                        (0, 1): Fraction(10**20, 1),
+                        (1, 2): Fraction(1, 1),
+                        (2, 3): Fraction(-(10**20), 1),
+                        (0, 3): Fraction(2, 1),
+                    },
+                    1.0,
+                ),
+            ):
+                GC = graph_cls()
+                GC.add_edges_from(w_map.keys())
+                A_c = nx.floyd_warshall_numpy(
+                    GC,
+                    nodelist=[0, 1, 2, 3],
+                    weight=lambda u, v, d, wm=w_map: wm[(u, v)],
+                )
+                assert A_c[0, 3] == exp
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_random_signed_johnson_no_exact_fallback(monkeypatch, floyd_fn):
+    if floyd_fn is nx.floyd_warshall_numpy:
+        pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    orig_exact = dense._floyd_warshall_exact
+    exact_calls = 0
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    orig_nec = nx.negative_edge_cycle
+    nec_calls = 0
+
+    def _spy_nec(*args, **kwargs):
+        nonlocal nec_calls
+        nec_calls += 1
+        return orig_nec(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "_floyd_warshall_exact", _spy_exact)
+    monkeypatch.setattr(nx, "negative_edge_cycle", _spy_nec)
+
+    rng = Random(53)
+    for _ in range(50):
+        n = rng.randint(5, 10)
+        pot = [rng.uniform(0.1, 10.0) for _ in range(n)]
+        G = nx.DiGraph()
+        G.add_nodes_from(range(n))
+        for u in range(n):
+            v_next = (u + 1) % n
+            G.add_edge(u, v_next, weight=rng.uniform(0.1, 10.0) + pot[u] - pot[v_next])
+            for v in range(n):
+                if u != v and v != v_next and rng.random() < 0.45:
+                    G.add_edge(u, v, weight=rng.uniform(0.1, 10.0) + pot[u] - pot[v])
+        floyd_fn(G)
+
+    assert exact_calls == 0
+    assert nec_calls == 0
+
+
+def test_floyd_warshall_numpy_0d_object_array_decimal_and_fraction_cancellation():
+    import decimal
+
+    np = pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            G_dec = nx.DiGraph(
+                [
+                    (
+                        0,
+                        1,
+                        {
+                            "weight": np.array(
+                                Decimal("1000000000000000000000000000000"),
+                                dtype=object,
+                            )
+                        },
+                    ),
+                    (
+                        1,
+                        2,
+                        {
+                            "weight": np.array(
+                                Decimal("-999999999999999999999999999999"),
+                                dtype=object,
+                            )
+                        },
+                    ),
+                ]
+            )
+            assert nx.floyd_warshall_numpy(G_dec, nodelist=[0, 1, 2])[0, 2] == 1.0
+
+            G_frac = nx.DiGraph(
+                [
+                    (0, 1, {"weight": np.array(Fraction(10**20, 1), dtype=object)}),
+                    (
+                        1,
+                        2,
+                        {"weight": np.array(Fraction(-(10**20) + 1, 1), dtype=object)},
+                    ),
+                ]
+            )
+            assert nx.floyd_warshall_numpy(G_frac, nodelist=[0, 1, 2])[0, 2] == 1.0
+
+            MG = nx.MultiDiGraph()
+            MG.add_edge(
+                0,
+                1,
+                weight=np.array(
+                    Decimal("1000000000000000000000000000000"), dtype=object
+                ),
+            )
+            MG.add_edge(
+                0,
+                1,
+                weight=np.array(
+                    Decimal("2000000000000000000000000000000"), dtype=object
+                ),
+            )
+            MG.add_edge(
+                1,
+                2,
+                weight=np.array(
+                    Decimal("-999999999999999999999999999999"), dtype=object
+                ),
+            )
+            assert nx.floyd_warshall_numpy(MG, nodelist=[0, 1, 2])[0, 2] == 1.0
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_cancelling_int_2_52_plus_1_with_negative_float(floyd_fn):
+    if floyd_fn is nx.floyd_warshall_numpy:
+        pytest.importorskip("numpy")
+
+    def _dist(res, nodes, u, v):
+        if floyd_fn is nx.floyd_warshall_numpy:
+            return res[nodes.index(u), nodes.index(v)]
+        if floyd_fn is nx.floyd_warshall:
+            return res[u][v]
+        return res[1][u][v]
+
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 2**52 + 1}),
+            (1, 2, {"weight": 2**52 + 1}),
+            (2, 3, {"weight": 2**52 + 1}),
+            (3, 4, {"weight": float(-(3 * 2**52 + 2))}),
+        ]
+    )
+    res = floyd_fn(G)
+    assert _dist(res, list(G), 0, 4) == 1.0
+    if floyd_fn in floyd_fns:
+        assert nx.reconstruct_path(0, 4, res[0]) == [0, 1, 2, 3, 4]
+
+    G_dir = G.copy()
+    G_dir.add_edge(0, 4, weight=1.5)
+    res_dir = floyd_fn(G_dir)
+    assert _dist(res_dir, list(G_dir), 0, 4) == 1.0
+    if floyd_fn in floyd_fns:
+        assert nx.reconstruct_path(0, 4, res_dir[0]) == [0, 1, 2, 3, 4]
+
+    # Symmetric case: negative cancelling ints + positive float
+    G_sym = nx.DiGraph(
+        [
+            (0, 1, {"weight": -(2**52 + 1)}),
+            (1, 2, {"weight": -(2**52 + 1)}),
+            (2, 3, {"weight": -(2**52 + 1)}),
+            (3, 4, {"weight": float(3 * 2**52 + 4)}),
+        ]
+    )
+    res_sym = floyd_fn(G_sym)
+    assert _dist(res_sym, list(G_sym), 0, 4) == 1.0
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ],
+)
+def test_floyd_warshall_mixed_decimal_and_float_raises_typeerror(floyd_fn):
+    import decimal
+
+    if floyd_fn is nx.floyd_warshall_numpy:
+        pytest.importorskip("numpy")
+
+    G_df = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1e30")}),
+            (1, 2, {"weight": Decimal("1")}),
+            (2, 0, {"weight": Decimal("-1e30")}),
+            (0, 2, {"weight": 1e31}),
+        ]
+    )
+    with pytest.raises(TypeError):
+        floyd_fn(G_df)
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with pytest.raises((TypeError, decimal.FloatOperation)):
+            floyd_fn(G_df)
+
+    if floyd_fn is not nx.floyd_warshall_numpy:
+        # Comparison-only Decimal vs float respects FloatOperation trap
+        G_cmp = nx.DiGraph()
+        G_cmp.add_nodes_from([1, 0, 2])
+        G_cmp.add_edge(0, 1, weight=Decimal("1"))
+        G_cmp.add_edge(1, 2, weight=Decimal("1"))
+        G_cmp.add_edge(0, 2, weight=1.5)
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            with pytest.raises(decimal.FloatOperation):
+                floyd_fn(G_cmp)
+
+
+def test_floyd_warshall_subnormal_and_extreme_ratio_cancellation():
+    pytest.importorskip("numpy")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Extreme subnormal ratio: 1e-305 + 5e-324 + (-1e-305) == 5e-324
+        G_sub = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e-305}),
+                (1, 2, {"weight": 5e-324}),
+                (2, 3, {"weight": -1e-305}),
+                (0, 3, {"weight": 1e-322}),
+            ]
+        )
+        for floyd_fn in (
+            nx.floyd_warshall,
+            nx.floyd_warshall_predecessor_and_distance,
+            nx.floyd_warshall_tree,
+            nx.floyd_warshall_numpy,
+        ):
+            res = floyd_fn(G_sub)
+            d03 = (
+                res[0, 3]
+                if floyd_fn is nx.floyd_warshall_numpy
+                else (res[0][3] if floyd_fn is nx.floyd_warshall else res[1][0][3])
+            )
+            assert d03 == 5e-324
+
+        # Large scale n=100 graph with cancel_scale=1e308, min_pos=1e298
+        G_big = nx.DiGraph()
+        G_big.add_nodes_from(range(100))
+        G_big.add_edge(0, 1, weight=1e308)
+        G_big.add_edge(1, 2, weight=1e298)
+        G_big.add_edge(2, 3, weight=-1e308)
+        G_big.add_edge(0, 3, weight=2e298)
+        assert nx.floyd_warshall(G_big)[0][3] == 1e298
+        assert nx.floyd_warshall_numpy(G_big, nodelist=list(range(100)))[0, 3] == 1e298

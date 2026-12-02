@@ -1235,3 +1235,422 @@ def test_shortest_path_target_only_undirected_asymmetric_callable_weight(
         2,
     ]
     assert nx.shortest_path_length(H, target=2, weight=asym_path, method=method)[0] == 2
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+@pytest.mark.parametrize(
+    ("kind", "w01", "w12", "w20", "expected"),
+    [
+        pytest.param("float_1e20", 1e20, 1.0, -1e20, 0.5, id="float_1e20"),
+        pytest.param("float_1e308", 1e308, 1.0, -1e308, 0.5, id="float_1e308"),
+        pytest.param("int_1e20", 10**20, 1, -(10**20), 0.5, id="int_1e20"),
+        pytest.param(
+            "decimal_1e30",
+            Decimal("1e30"),
+            Decimal("1"),
+            Decimal("-1e30"),
+            Decimal("0.5"),
+            id="decimal_1e30",
+        ),
+        pytest.param(
+            "fraction_1e20",
+            Fraction(10**20, 1),
+            Fraction(1, 1),
+            Fraction(-(10**20), 1),
+            Fraction(1, 2),
+            id="fraction_1e20",
+        ),
+    ],
+)
+def test_average_shortest_path_length_catastrophic_cancellation(
+    method, kind, w01, w12, w20, expected
+):
+    import decimal
+    import warnings
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # DiGraph and MultiDiGraph (with parallel edge + non-negative self-loop)
+            for graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+                G = graph_cls()
+                G.add_edge(0, 1, weight=w01)
+                G.add_edge(1, 2, weight=w12)
+                G.add_edge(2, 0, weight=w20)
+                if graph_cls is nx.MultiDiGraph:
+                    G.add_edge(0, 1, weight=w01 + w12 + w12)
+                    G.add_edge(0, 0, weight=w12)
+                ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+                if method == "floyd-warshall-numpy":
+                    assert isinstance(ans, float)
+                    assert ans == float(expected)
+                elif kind == "decimal_1e30":
+                    assert isinstance(ans, Decimal)
+                    assert ans == expected
+                elif kind == "fraction_1e20":
+                    assert isinstance(ans, Fraction)
+                    assert ans == expected
+                else:
+                    assert isinstance(ans, float)
+                    assert ans == expected
+
+            # Callable weight returning cancelling values
+            G_call = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
+            w_map = {(0, 1): w01, (1, 2): w12, (2, 0): w20}
+            ans_call = nx.average_shortest_path_length(
+                G_call,
+                weight=lambda u, v, d, wm=w_map: wm[(u, v)],
+                method=method,
+            )
+            if method == "floyd-warshall-numpy":
+                assert isinstance(ans_call, float)
+                assert ans_call == float(expected)
+            elif kind == "decimal_1e30":
+                assert isinstance(ans_call, Decimal)
+                assert ans_call == expected
+            elif kind == "fraction_1e20":
+                assert isinstance(ans_call, Fraction)
+                assert ans_call == expected
+            else:
+                assert isinstance(ans_call, float)
+                assert ans_call == expected
+
+
+@pytest.mark.parametrize(
+    "method", ["dijkstra", "bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_average_shortest_path_length_cancellation_edge_cases(method):
+    import decimal
+    import warnings
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Residue cancellation with NO small edge: 10**20 + (-(10**20) + 6) + 0
+            if method != "dijkstra":
+                for w1, w2, w3, exp in (
+                    (10**20, -(10**20) + 6, 0, 3.0),
+                    (
+                        Fraction(10**20, 1),
+                        Fraction(-(10**20) + 6, 1),
+                        Fraction(0, 1),
+                        Fraction(3, 1),
+                    ),
+                    (
+                        Decimal("1000000000000000000000000000000"),
+                        Decimal("-999999999999999999999999999994"),
+                        Decimal("0"),
+                        Decimal("3"),
+                    ),
+                ):
+                    G_res = nx.DiGraph(
+                        [
+                            (0, 1, {"weight": w1}),
+                            (1, 2, {"weight": w2}),
+                            (2, 0, {"weight": w3}),
+                        ]
+                    )
+                    ans = nx.average_shortest_path_length(
+                        G_res, weight="weight", method=method
+                    )
+                    if method == "floyd-warshall-numpy":
+                        assert isinstance(ans, float)
+                        assert ans == float(exp)
+                    elif isinstance(exp, Decimal):
+                        assert isinstance(ans, Decimal)
+                        assert ans == exp
+                    elif isinstance(exp, Fraction):
+                        assert isinstance(ans, Fraction)
+                        assert ans == exp
+                    else:
+                        assert ans == exp
+
+            # Hidden negative cycle under cancellation:
+            # dijkstra -> ValueError; other weighted methods -> NetworkXUnbounded
+            G_neg = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e20}),
+                    (1, 2, {"weight": -1.0}),
+                    (2, 0, {"weight": -1e20}),
+                ]
+            )
+            expected_exc = ValueError if method == "dijkstra" else nx.NetworkXUnbounded
+            with pytest.raises(expected_exc):
+                nx.average_shortest_path_length(G_neg, weight="weight", method=method)
+
+            # Undirected Graph & MultiGraph with cancelling negative edge
+            for graph_cls in (nx.Graph, nx.MultiGraph):
+                UG = graph_cls()
+                UG.add_edge(0, 1, weight=1e20)
+                UG.add_edge(1, 2, weight=-1e20)
+                UG.add_edge(2, 0, weight=1.0)
+                with pytest.raises(expected_exc):
+                    nx.average_shortest_path_length(UG, weight="weight", method=method)
+
+            # Disconnected graph with cancelling weights raises NetworkXError
+            G_disc = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 1e20}),
+                    (1, 2, {"weight": 1.0}),
+                    (2, 0, {"weight": -1e20}),
+                ]
+            )
+            G_disc.add_node(3)
+            with pytest.raises(nx.NetworkXError):
+                nx.average_shortest_path_length(G_disc, weight="weight", method=method)
+
+
+def test_average_values_cancellation_and_decimal_trap():
+    import decimal
+
+    from networkx.algorithms.shortest_paths.generic import _average_values
+
+    assert _average_values([1e20, 1.0, -1e20], 2) == 0.5
+    assert _average_values([1e308, 1e308, -1e308, 1.0], 2) == pytest.approx(
+        0.5e308, rel=1e-15
+    )
+    assert _average_values([1e308, 1.0, -1e308], 2) == 0.5
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ans = _average_values([Decimal("1e30"), Decimal("1"), Decimal("-1e30")], 2)
+        assert isinstance(ans, Decimal)
+        assert ans == Decimal("0.5")
+        ans2 = _average_values(
+            [
+                Decimal("1000000000000000000000000000000"),
+                Decimal("-999999999999999999999999999994"),
+            ],
+            2,
+        )
+        assert isinstance(ans2, Decimal)
+        assert ans2 == Decimal("3")
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_average_shortest_path_length_random_signed_johnson_no_exact_fallback(
+    monkeypatch, method
+):
+    from random import Random
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import generic
+
+    orig_exact = generic._average_shortest_path_length_exact_fraction
+    exact_calls = 0
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(
+        generic, "_average_shortest_path_length_exact_fraction", _spy_exact
+    )
+
+    rng = Random(53)
+    for _ in range(50):
+        n = rng.randint(5, 10)
+        pot = [rng.uniform(0.1, 10.0) for _ in range(n)]
+        G = nx.DiGraph()
+        G.add_nodes_from(range(n))
+        for u in range(n):
+            v_next = (u + 1) % n
+            G.add_edge(u, v_next, weight=rng.uniform(0.1, 10.0) + pot[u] - pot[v_next])
+            for v in range(n):
+                if u != v and v != v_next and rng.random() < 0.45:
+                    G.add_edge(u, v, weight=rng.uniform(0.1, 10.0) + pot[u] - pot[v])
+        nx.average_shortest_path_length(G, weight="weight", method=method)
+
+    assert exact_calls == 0
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_aspl_decimal_zero_mixed_cancelling_ints(method):
+    import decimal
+    import warnings
+
+    from networkx.algorithms.shortest_paths.generic import _average_values
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            avg_val = _average_values([10**30, Decimal("0"), 1, -(10**30)], 2)
+            assert isinstance(avg_val, Decimal)
+            assert avg_val == Decimal("0.5")
+
+            G1 = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 10**30}),
+                    (1, 2, {"weight": Decimal("0")}),
+                    (2, 3, {"weight": 1}),
+                    (3, 0, {"weight": -(10**30)}),
+                ]
+            )
+            ans1 = nx.average_shortest_path_length(G1, weight="weight", method=method)
+            if method == "floyd-warshall-numpy":
+                assert isinstance(ans1, float)
+                assert ans1 == 0.5
+            else:
+                assert isinstance(ans1, Decimal)
+                assert ans1 == Decimal("0.5")
+
+            G2 = nx.DiGraph(
+                [
+                    (0, 1, {"weight": 10**30}),
+                    (1, 2, {"weight": Decimal("0")}),
+                    (2, 0, {"weight": -(10**30) + 6}),
+                ]
+            )
+            ans2 = nx.average_shortest_path_length(G2, weight="weight", method=method)
+            if method == "floyd-warshall-numpy":
+                assert isinstance(ans2, float)
+                assert ans2 == 3.0
+            else:
+                assert isinstance(ans2, Decimal)
+                assert ans2 == Decimal("3")
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_aspl_illegal_mixed_decimal_float_and_fraction_raises(method):
+    import decimal
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    G_df = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1e30")}),
+            (1, 2, {"weight": Decimal("1")}),
+            (2, 0, {"weight": Decimal("-1e30")}),
+            (0, 2, {"weight": 1e31}),
+        ]
+    )
+    with pytest.raises(TypeError):
+        nx.average_shortest_path_length(G_df, weight="weight", method=method)
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        expected_exc = decimal.FloatOperation if method == "bellman-ford" else TypeError
+        with pytest.raises(expected_exc):
+            nx.average_shortest_path_length(G_df, weight="weight", method=method)
+
+    G_dq = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1e30")}),
+            (1, 2, {"weight": Decimal("1")}),
+            (2, 0, {"weight": Decimal("-1e30")}),
+            (0, 2, {"weight": Fraction(10**31, 1)}),
+        ]
+    )
+    if method == "floyd-warshall-numpy":
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            ans = nx.average_shortest_path_length(G_dq, weight="weight", method=method)
+            assert isinstance(ans, float)
+            assert ans == 0.5
+    else:
+        with pytest.raises(TypeError):
+            nx.average_shortest_path_length(G_dq, weight="weight", method=method)
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            with pytest.raises(TypeError):
+                nx.average_shortest_path_length(G_dq, weight="weight", method=method)
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_aspl_extreme_scale_ratio_no_inf_gt_inf(method):
+    import warnings
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # cancel_scale=1e308, min_pos=1e298, n=100 triggers inf > inf in product form
+        G = nx.DiGraph()
+        G.add_nodes_from(range(100))
+        for i in range(100):
+            G.add_edge(i, (i + 1) % 100, weight=1e298)
+        G[0][1]["weight"] = 1e308
+        G[2][3]["weight"] = -1e308
+
+        ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+        assert ans == 4.9e299
+
+        # Subnormal safety: 1e-305 + 5e-324 + (-1e-305)
+        G_sub = nx.DiGraph(
+            [
+                (0, 1, {"weight": 1e-305}),
+                (1, 2, {"weight": 5e-324}),
+                (2, 0, {"weight": -1e-305}),
+            ]
+        )
+        ans_sub = nx.average_shortest_path_length(G_sub, weight="weight", method=method)
+        assert ans_sub == 5e-324 / 2
+
+
+@pytest.mark.parametrize(
+    "method", ["bellman-ford", "floyd-warshall", "floyd-warshall-numpy"]
+)
+def test_aspl_extreme_exponent_decimal_cancellation(method):
+    import decimal
+    import warnings
+
+    if method == "floyd-warshall-numpy":
+        pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            G = nx.DiGraph(
+                [
+                    (0, 1, {"weight": Decimal("1e50000")}),
+                    (1, 2, {"weight": Decimal("1")}),
+                    (2, 0, {"weight": Decimal("-1e50000")}),
+                ]
+            )
+            ans = nx.average_shortest_path_length(G, weight="weight", method=method)
+            if method == "floyd-warshall-numpy":
+                assert isinstance(ans, float)
+                assert ans == 0.5
+            else:
+                assert isinstance(ans, Decimal)
+                assert ans == Decimal("0.5")
+
+            G_neg = nx.DiGraph(
+                [
+                    (0, 1, {"weight": Decimal("1e50000")}),
+                    (1, 2, {"weight": Decimal("-1")}),
+                    (2, 0, {"weight": Decimal("-1e50000")}),
+                ]
+            )
+            with pytest.raises(nx.NetworkXUnbounded):
+                nx.average_shortest_path_length(G_neg, weight="weight", method=method)

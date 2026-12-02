@@ -7,7 +7,7 @@ These algorithms work with undirected and directed graphs.
 
 import math
 import sys
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, getcontext, localcontext
 from fractions import Fraction
 from numbers import Integral
 
@@ -48,7 +48,165 @@ def _unwrap_scalar(x):
 
 
 def _average_values(values, denom):
-    """Return ``sum(values) / denom`` without float sum overflow."""
+    """Return ``sum(values) / denom`` without float sum overflow or cancellation."""
+    from networkx.algorithms.shortest_paths.weighted import (
+        _FRAC_ZERO,
+        _MAX_EXACT_FLOAT_INT,
+        _fraction_to_float,
+        _to_fraction,
+    )
+
+    vals = [_unwrap_scalar(v) for v in values]
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    has_other = False
+    has_nonfinite = False
+    has_pos = False
+    has_neg = False
+    has_nonzero_int = False
+    max_int_bits = 0
+    dec_max_hi = None
+    dec_min_lo = None
+    dec_max_abs_exp = 0
+
+    for v in vals:
+        tv = type(v)
+        if tv is int:
+            if v != 0:
+                has_nonzero_int = True
+                if v > 0:
+                    has_pos = True
+                else:
+                    has_neg = True
+                bl = v.bit_length()
+                if bl > max_int_bits:
+                    max_int_bits = bl
+                if v > _MAX_EXACT_FLOAT_INT or v < -_MAX_EXACT_FLOAT_INT:
+                    has_large_int = True
+        elif tv is float:
+            has_float = True
+            if not math.isfinite(v):
+                has_nonfinite = True
+            elif v > 0.0:
+                has_pos = True
+            elif v < 0.0:
+                has_neg = True
+        elif isinstance(v, Decimal):
+            has_decimal = True
+            if v.is_nan() or v.is_infinite():
+                has_nonfinite = True
+            elif v != 0:
+                if v > 0:
+                    has_pos = True
+                else:
+                    has_neg = True
+                hi = v.adjusted()
+                lo = v.as_tuple().exponent
+                if isinstance(lo, int):
+                    if dec_max_hi is None or hi > dec_max_hi:
+                        dec_max_hi = hi
+                    if dec_min_lo is None or lo < dec_min_lo:
+                        dec_min_lo = lo
+                    abs_exp = max(abs(hi), abs(lo))
+                    if abs_exp > dec_max_abs_exp:
+                        dec_max_abs_exp = abs_exp
+        elif isinstance(v, Fraction):
+            has_fraction = True
+            if v > 0:
+                has_pos = True
+            elif v < 0:
+                has_neg = True
+        elif isinstance(v, Integral):
+            iv = int(v)
+            if iv != 0:
+                has_nonzero_int = True
+                if iv > 0:
+                    has_pos = True
+                else:
+                    has_neg = True
+                bl = iv.bit_length()
+                if bl > max_int_bits:
+                    max_int_bits = bl
+                if iv > _MAX_EXACT_FLOAT_INT or iv < -_MAX_EXACT_FLOAT_INT:
+                    has_large_int = True
+        elif isinstance(v, float):
+            has_float = True
+            fv = float(v)
+            if not math.isfinite(fv):
+                has_nonfinite = True
+            elif fv > 0.0:
+                has_pos = True
+            elif fv < 0.0:
+                has_neg = True
+        else:
+            has_other = True
+
+    if (
+        has_float
+        and not has_decimal
+        and not has_fraction
+        and not has_large_int
+        and not has_other
+        and not has_nonfinite
+    ):
+        try:
+            return math.fsum(vals) / denom
+        except OverflowError:
+            if not (has_pos and has_neg):
+                shift = denom.bit_length() + 2
+                try:
+                    scaled_sum = math.fsum(math.ldexp(float(v), -shift) for v in vals)
+                except OverflowError:
+                    pass
+                else:
+                    try:
+                        return math.ldexp(scaled_sum / denom, shift)
+                    except OverflowError:
+                        return math.copysign(math.inf, scaled_sum)
+            total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
+            return _fraction_to_float(total_frac / denom)
+
+    if has_float and not has_decimal and not has_other and not has_nonfinite:
+        total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
+        return _fraction_to_float(total_frac / denom)
+
+    if (
+        has_decimal
+        and not has_float
+        and not has_fraction
+        and not has_other
+        and not has_nonfinite
+        and has_pos
+        and has_neg
+        and (dec_max_hi is not None or has_nonzero_int)
+    ):
+        if has_nonzero_int:
+            dec_min_lo = 0 if dec_min_lo is None else min(dec_min_lo, 0)
+            int_hi = int(max_int_bits * 0.30103) + 1
+            dec_max_hi = int_hi if dec_max_hi is None else max(dec_max_hi, int_hi)
+        ctx_prec = getcontext().prec
+        span = dec_max_hi - dec_min_lo + 1
+        if span + len(vals).bit_length() + 2 >= ctx_prec:
+            if dec_max_abs_exp <= 10000:
+                total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
+                return Decimal(total_frac.numerator) / Decimal(
+                    total_frac.denominator * denom
+                )
+            with localcontext() as ctx:
+                ctx.prec = min(
+                    MAX_PREC,
+                    max(ctx.prec, span + len(vals).bit_length() + ctx_prec + 10),
+                )
+                exp_limit = dec_max_abs_exp + len(vals).bit_length() + 16
+                if exp_limit > ctx.Emax:
+                    ctx.Emax = min(MAX_EMAX, exp_limit)
+                if -exp_limit < ctx.Emin:
+                    ctx.Emin = max(MIN_EMIN, -exp_limit)
+                exact_total = sum(vals, Decimal(0))
+            return exact_total / denom
+
     threshold = sys.float_info.max / (2 * denom)
     shift = denom.bit_length() + 2
     scale_denom = 1 << shift
@@ -81,8 +239,7 @@ def _average_values(values, denom):
 
     total = 0
     scaled = False
-    for v in values:
-        v = _unwrap_scalar(v)
+    for v in vals:
         if scaled:
             total += _ldexp_scaled(v)
         elif (
@@ -123,7 +280,7 @@ def _average_values(values, denom):
 
 
 def _average_shortest_path_length_exact_fraction(
-    G, weight, denom, method, scale_shift=0
+    G, weight, denom, method, scale_shift=0, return_decimal=False
 ):
     """Compute average shortest path length via exact Fraction arithmetic."""
     from networkx.algorithms.shortest_paths.weighted import (
@@ -173,7 +330,246 @@ def _average_shortest_path_length_exact_fraction(
     avg_frac = total / denom
     if scale_shift:
         avg_frac *= 1 << scale_shift
+    if return_decimal:
+        return Decimal(avg_frac.numerator) / Decimal(avg_frac.denominator)
     return _fraction_to_float(avg_frac)
+
+
+def _average_shortest_path_length_widened_decimal(
+    G, weight, denom, method, prec, max_abs_exp
+):
+    """Compute average shortest path length in a widened Decimal context."""
+    with localcontext() as ctx:
+        ctx.prec = min(MAX_PREC, max(ctx.prec, prec))
+        exp_limit = max_abs_exp + denom.bit_length() + 16
+        if exp_limit > ctx.Emax:
+            ctx.Emax = min(MAX_EMAX, exp_limit)
+        if -exp_limit < ctx.Emin:
+            ctx.Emin = max(MIN_EMIN, -exp_limit)
+        if method == "bellman-ford":
+            exact_total = sum(
+                (
+                    d
+                    for u in G
+                    for d in nx.single_source_bellman_ford_path_length(
+                        G, u, weight=weight
+                    ).values()
+                ),
+                Decimal(0),
+            )
+        else:
+            all_pairs = nx.floyd_warshall(G, weight=weight)
+            exact_total = sum(
+                (d for t in all_pairs.values() for d in t.values()),
+                Decimal(0),
+            )
+        if method == "floyd-warshall-numpy":
+            return float(exact_total / denom)
+    return exact_total / denom
+
+
+def _cancelling_weight_regime(G, weight, method):
+    """Return ``(mode, dec_prec, dec_max_abs_exp)`` for cancelling negative-weight graphs."""
+    if method == "dijkstra":
+        return "normal", 0, 0
+
+    from networkx.algorithms.shortest_paths.weighted import _MAX_EXACT_FLOAT_INT
+
+    n = len(G)
+    max_exact_int = _MAX_EXACT_FLOAT_INT // max(n, 1)
+    max_safe_float_int = int(sys.float_info.max) // (2 * max(n, 1))
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    has_other = False
+    has_nonfinite = False
+    has_finite_pos = False
+    has_finite_neg = False
+    has_nonzero_int = False
+    max_int_bits = 0
+    max_pos = 0.0
+    max_neg = 0.0
+    min_pos = math.inf
+    dec_max_hi = None
+    dec_min_lo = None
+    dec_max_abs_exp = 0
+
+    is_multi = G.is_multigraph()
+    for u, nbrs in G._adj.items():
+        for v, data in nbrs.items():
+            if u == v:
+                continue
+            w = (
+                _effective_edge_weight(G, u, v, data, weight)
+                if is_multi
+                else _unwrap_scalar(data.get(weight, 1))
+            )
+            if w is None or _is_nan(w) or w == math.inf:
+                continue
+            tw = type(w)
+            if tw is int:
+                if w == 0:
+                    continue
+                has_nonzero_int = True
+                if w > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                bl = w.bit_length()
+                if bl > max_int_bits:
+                    max_int_bits = bl
+                aw_int = abs(w)
+                if aw_int > max_exact_int:
+                    has_large_int = True
+                if aw_int <= max_safe_float_int:
+                    fw = float(aw_int)
+                    if w > 0:
+                        if fw > max_pos:
+                            max_pos = fw
+                    elif fw > max_neg:
+                        max_neg = fw
+                    if fw < min_pos:
+                        min_pos = fw
+            elif tw is float:
+                has_float = True
+                if not math.isfinite(w):
+                    has_nonfinite = True
+                    break
+                if w > 0.0:
+                    has_finite_pos = True
+                    if w > max_pos:
+                        max_pos = w
+                    if w < min_pos:
+                        min_pos = w
+                elif w < 0.0:
+                    has_finite_neg = True
+                    aw = -w
+                    if aw > max_neg:
+                        max_neg = aw
+                    if aw < min_pos:
+                        min_pos = aw
+            elif isinstance(w, Decimal):
+                has_decimal = True
+                if w.is_infinite():
+                    has_nonfinite = True
+                    break
+                if w != 0:
+                    if w > 0:
+                        has_finite_pos = True
+                    else:
+                        has_finite_neg = True
+                    hi = w.adjusted()
+                    lo = w.as_tuple().exponent
+                    if isinstance(lo, int):
+                        if dec_max_hi is None or hi > dec_max_hi:
+                            dec_max_hi = hi
+                        if dec_min_lo is None or lo < dec_min_lo:
+                            dec_min_lo = lo
+                        abs_exp = max(abs(hi), abs(lo))
+                        if abs_exp > dec_max_abs_exp:
+                            dec_max_abs_exp = abs_exp
+            elif isinstance(w, Fraction):
+                has_fraction = True
+                if w > 0:
+                    has_finite_pos = True
+                elif w < 0:
+                    has_finite_neg = True
+            elif isinstance(w, Integral):
+                wi = int(w)
+                if wi == 0:
+                    continue
+                has_nonzero_int = True
+                if wi > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                bl = wi.bit_length()
+                if bl > max_int_bits:
+                    max_int_bits = bl
+                aw_int = abs(wi)
+                if aw_int > max_exact_int:
+                    has_large_int = True
+                if aw_int <= max_safe_float_int:
+                    fw = float(aw_int)
+                    if wi > 0:
+                        if fw > max_pos:
+                            max_pos = fw
+                    elif fw > max_neg:
+                        max_neg = fw
+                    if fw < min_pos:
+                        min_pos = fw
+            elif isinstance(w, float):
+                has_float = True
+                fw = float(w)
+                if not math.isfinite(fw):
+                    has_nonfinite = True
+                    break
+                if fw > 0.0:
+                    has_finite_pos = True
+                    if fw > max_pos:
+                        max_pos = fw
+                    if fw < min_pos:
+                        min_pos = fw
+                elif fw < 0.0:
+                    has_finite_neg = True
+                    aw = -fw
+                    if aw > max_neg:
+                        max_neg = aw
+                    if aw < min_pos:
+                        min_pos = aw
+            else:
+                has_other = True
+                break
+        if has_nonfinite or has_other:
+            break
+
+    if has_nonfinite or has_other or not (has_finite_pos and has_finite_neg):
+        return "normal", 0, 0
+
+    if has_decimal and has_float:
+        return "normal", 0, 0
+    if has_decimal and has_fraction and method != "floyd-warshall-numpy":
+        if method == "floyd-warshall":
+            _ = Decimal(0) + Fraction(0)
+        return "normal", 0, 0
+
+    all_decimal_or_int = has_decimal and not has_float and not has_fraction
+    return_decimal = all_decimal_or_int and method != "floyd-warshall-numpy"
+
+    if method == "floyd-warshall-numpy" and (
+        has_large_int or has_decimal or has_fraction
+    ):
+        if not has_decimal or dec_max_abs_exp <= 10000:
+            return "fraction_float", 0, 0
+
+    if has_decimal and (dec_max_hi is not None or has_nonzero_int):
+        if has_nonzero_int:
+            dec_min_lo = 0 if dec_min_lo is None else min(dec_min_lo, 0)
+            int_hi = int(max_int_bits * 0.30103) + 1
+            dec_max_hi = int_hi if dec_max_hi is None else max(dec_max_hi, int_hi)
+        ctx_prec = getcontext().prec
+        span = dec_max_hi - dec_min_lo + 1
+        if span + n.bit_length() >= ctx_prec:
+            if dec_max_abs_exp <= 10000:
+                return (
+                    ("fraction_decimal" if return_decimal else "fraction_float"),
+                    0,
+                    0,
+                )
+            if all_decimal_or_int:
+                denom_bits = (n * (n - 1)).bit_length()
+                prec = span + n.bit_length() + denom_bits + ctx_prec + 10
+                return "decimal_context", prec, dec_max_abs_exp
+
+    if has_float:
+        if has_large_int or has_fraction:
+            return "fraction_float", 0, 0
+        cancel_scale = min(max_pos, max_neg)
+        if cancel_scale > 0.0 and cancel_scale / min_pos > (1 << 36) / (2 * n):
+            return "fraction_float", 0, 0
+
+    return "normal", 0, 0
 
 
 def _effective_edge_weight(G, u, v, data, weight):
@@ -741,6 +1137,19 @@ def average_shortest_path_length(G, weight=None, method=None):
                 raise nx.NetworkXError("Graph is not connected.")
         G = H
         weight = "weight"
+        mode, dec_prec, dec_max_exp = _cancelling_weight_regime(G, weight, method)
+        if mode != "normal":
+            if mode == "decimal_context":
+                return _average_shortest_path_length_widened_decimal(
+                    G, weight, denom, method, dec_prec, dec_max_exp
+                )
+            return _average_shortest_path_length_exact_fraction(
+                G,
+                weight,
+                denom,
+                method,
+                return_decimal=(mode == "fraction_decimal"),
+            )
         # Scale extreme finite float weights by an exact power of 2 so neither
         # intermediate path relaxations nor all-pairs summation overflow float64.
         max_safe_float = sys.float_info.max / (2 * n * n * n)
@@ -802,6 +1211,20 @@ def average_shortest_path_length(G, weight=None, method=None):
             return _average_shortest_path_length_exact_fraction(
                 G, weight, denom, method
             )
+    else:
+        mode, dec_prec, dec_max_exp = _cancelling_weight_regime(G, weight, method)
+        if mode != "normal":
+            if mode == "decimal_context":
+                return _average_shortest_path_length_widened_decimal(
+                    G, weight, denom, method, dec_prec, dec_max_exp
+                )
+            return _average_shortest_path_length_exact_fraction(
+                G,
+                weight,
+                denom,
+                method,
+                return_decimal=(mode == "fraction_decimal"),
+            )
 
     # Compute all-pairs shortest paths.
     def path_length(v):
@@ -825,14 +1248,18 @@ def average_shortest_path_length(G, weight=None, method=None):
             return _average_shortest_path_length_exact_fraction(
                 G, weight, denom, method, scale_shift=scale_shift
             )
-        if max(abs(float(A.min())), abs(float(A.max()))) > sys.float_info.max / (
-            2 * denom
-        ):
+        try:
+            total = math.fsum(A.ravel().tolist())
+        except OverflowError:
+            if float(A.min()) < 0.0 and float(A.max()) > 0.0:
+                return _average_shortest_path_length_exact_fraction(
+                    G, weight, denom, method, scale_shift=scale_shift
+                )
             shift = denom.bit_length() + 2
             avg = float((A * math.ldexp(1.0, -shift)).sum()) / denom
             scale_shift += shift
         else:
-            avg = float(A.sum()) / denom
+            avg = total / denom
     if scale_shift:
         try:
             return math.ldexp(avg, scale_shift)
