@@ -954,3 +954,117 @@ class TestAStar:
         ]
         assert sum(w_dec.values()) == 5 and max(w_dec.values()) == 1
         assert sum(h_dec.values()) == 5 and max(h_dec.values()) == 1
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("use_heuristic", [False, True])
+    def test_astar_three_edge_float_sum_cutoff_and_dijkstra_parity(
+        self, graph_cls, use_heuristic
+    ):
+        G = graph_cls(
+            [
+                (0, 1, {"weight": 0.1}),
+                (1, 2, {"weight": 0.2}),
+                (2, 3, {"weight": 0.3}),
+            ]
+        )
+        if G.is_multigraph():
+            G.add_edge(1, 2, weight=10.0)
+
+        h = (lambda u, v: 0.1 * (v - u)) if use_heuristic else None
+        expected_len = (0.1 + 0.2) + 0.3
+
+        L = nx.astar_path_length(G, 0, 3, heuristic=h)
+        assert L == expected_len
+        assert L == nx.dijkstra_path_length(G, 0, 3)
+        assert nx.astar_path(G, 0, 3, heuristic=h, cutoff=L) == [0, 1, 2, 3]
+        assert nx.astar_path_length(G, 0, 3, heuristic=h, cutoff=L) == L
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.astar_path(G, 0, 3, heuristic=h, cutoff=math.nextafter(L, 0.0))
+
+    @pytest.mark.parametrize("use_heuristic", [False, True])
+    def test_astar_random_8x8_grids_cutoff_and_dijkstra_parity(self, use_heuristic):
+        import random
+
+        h = (
+            (lambda a, b: 0.1 * (abs(a[0] - b[0]) + abs(a[1] - b[1])))
+            if use_heuristic
+            else None
+        )
+        cutoff_fails = 0
+        dijkstra_mismatches = 0
+
+        for seed in range(50):
+            rng = random.Random(seed)
+            G = nx.grid_graph([8, 8])
+            for u, v in G.edges():
+                G[u][v]["weight"] = rng.uniform(0.1, 10.0)
+
+            L = nx.astar_path_length(G, (0, 0), (7, 7), heuristic=h)
+            L_dijk = nx.dijkstra_path_length(G, (0, 0), (7, 7))
+            if L != L_dijk:
+                dijkstra_mismatches += 1
+            try:
+                p_cut = nx.astar_path(G, (0, 0), (7, 7), heuristic=h, cutoff=L)
+                L_cut = nx.astar_path_length(G, (0, 0), (7, 7), heuristic=h, cutoff=L)
+                if p_cut[0] != (0, 0) or p_cut[-1] != (7, 7) or L_cut != L:
+                    cutoff_fails += 1
+            except nx.NetworkXNoPath:
+                cutoff_fails += 1
+
+        assert cutoff_fails == 0, f"{cutoff_fails}/50 cutoff=L failures"
+        assert dijkstra_mismatches == 0, (
+            f"{dijkstra_mismatches}/50 dijkstra_path_length mismatches"
+        )
+
+    def test_astar_sum_path_weights_edge_cases(self):
+        from networkx.algorithms.shortest_paths.astar import _sum_path_weights
+
+        # Empty path and single-edge paths
+        assert _sum_path_weights([]) == 0
+        assert type(_sum_path_weights([])) is int
+        G_empty = nx.DiGraph([(0, 1, {"weight": 0.1})])
+        empty_len = nx.astar_path_length(G_empty, 0, 0)
+        assert empty_len == 0 and type(empty_len) is int
+
+        for w, expected_type in (
+            (0.0, float),
+            (0.1, float),
+            (1e308, float),
+            (math.inf, float),
+            (5, int),
+        ):
+            G_single = nx.DiGraph([(0, 1, {"weight": w})])
+            single_len = nx.astar_path_length(G_single, 0, 1)
+            assert single_len == w and type(single_len) is expected_type
+
+        # Zero weights and +/-inf weights
+        assert _sum_path_weights([0.0, 0.0]) == 0.0
+        assert _sum_path_weights([0.0, 0.1, 0.2, 0.3]) == (0.1 + 0.2) + 0.3
+        assert _sum_path_weights([math.inf, 1.0]) == math.inf
+        assert _sum_path_weights([1.0, math.inf]) == math.inf
+        assert _sum_path_weights([0.0, math.inf]) == math.inf
+        assert _sum_path_weights([-math.inf, 1.0]) == -math.inf
+        assert _sum_path_weights([10**400, math.inf]) == math.inf
+
+        # Absorption and overflow fallback still active
+        assert _sum_path_weights([1e16, 1.0]) == 1e16
+        assert _sum_path_weights([1e16, 1.0, 1.0]) == 10000000000000002.0
+        assert _sum_path_weights([1e18, 50.0, 50.0, 50.0]) == math.fsum(
+            [1e18, 50.0, 50.0, 50.0]
+        )
+        assert _sum_path_weights([1e308, 1e308]) == math.inf
+        assert _sum_path_weights([10**400, 0.0]) == math.inf
+
+        # Mixed int + float near 2**53 boundary
+        for weights, expected in (
+            ([2**53 + 1, 0.5, 0.5], float(2**53 + 2)),
+            ([0.5, 0.5, 2**53 + 1], float(2**53 + 2)),
+            ([2**52, 2**52, 1, 0.5, 0.5], float(2**53 + 2)),
+            ([2**53, 1, 1.0], float(2**53 + 2)),
+            ([2**53 + 1, 0.0], float(2**53)),
+        ):
+            G = nx.DiGraph([(i, i + 1, {"weight": w}) for i, w in enumerate(weights)])
+            res = nx.astar_path_length(G, 0, len(weights))
+            assert type(res) is float and res == expected

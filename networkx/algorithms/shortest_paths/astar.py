@@ -590,6 +590,20 @@ def _sum_path_weights(weights):
             return dec_total
 
     if has_float and not has_decimal:
+        acc = weights[0]
+        needs_exact = False
+        for w in weights[1:]:
+            try:
+                nxt = acc + w
+            except OverflowError:
+                needs_exact = True
+                break
+            if _add_lost_precision(acc, w, nxt):
+                needs_exact = True
+                break
+            acc = nxt
+        if not needs_exact:
+            return acc
         if all_float_or_int and not has_large_int:
             try:
                 return math.fsum(weights)
