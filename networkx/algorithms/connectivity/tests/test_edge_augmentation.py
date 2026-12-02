@@ -804,3 +804,184 @@ def test_invalid_k_numpy_nan():
             list(partial_k_edge_augmentation(G, k, avail=[(0, 3, 1)]))
         with pytest.raises(ValueError):
             list(greedy_k_edge_augmentation(G, k))
+
+
+def test_partial_k_edge_augmentation_existing_generator_attr_and_graph_types():
+    from networkx.algorithms.connectivity.edge_augmentation import (
+        partial_k_edge_augmentation,
+    )
+
+    # Directed and multigraph inputs must raise NetworkXNotImplemented
+    for bad_graph in (nx.DiGraph(), nx.MultiGraph(), nx.MultiDiGraph()):
+        with pytest.raises(nx.NetworkXNotImplemented):
+            partial_k_edge_augmentation(bad_graph, k=2, avail=[])
+
+    # Existing "generator" and "weight" edge attributes on G must not collide
+    G = nx.path_graph([1, 2, 3, 4, 5])
+    G.add_node(6)
+    G[1][2]["generator"] = "not-an-edge"
+    G[2][3]["generator"] = (2, 3)
+    G[2][3]["weight"] = 999
+    G[4][5]["generator"] = (4, 5)
+    G[4][5]["weight"] = 0
+
+    avail = [(1, 4, 1), (1, 3, 2), (2, 4, 2), (1, 6, 1)]
+    aug = list(partial_k_edge_augmentation(G, k=2, avail=avail))
+    aug_norm = {frozenset(e) for e in aug}
+    assert aug_norm == {frozenset((1, 4)), frozenset((1, 6))}
+    assert all(not G.has_edge(u, v) for u, v in aug)
+
+    # Also via k_edge_augmentation(..., partial=True)
+    aug_via_k = list(k_edge_augmentation(G, k=2, avail=avail, partial=True))
+    assert {frozenset(e) for e in aug_via_k} == {frozenset((1, 4)), frozenset((1, 6))}
+
+
+def test_k_edge_augmentation_iterator_avail():
+    G = nx.path_graph([1, 2, 3, 4])
+    G.add_node(5)
+    avail_list = [(1, 5, 11), (2, 5, 10), (4, 3, 1), (4, 5, 51)]
+
+    # k=1, k=2, k=3 with generator avail
+    assert sorted(k_edge_augmentation(G, k=1, avail=(e for e in avail_list))) == [
+        (2, 5)
+    ]
+    assert sorted(k_edge_augmentation(G, k=2, avail=(e for e in avail_list))) == [
+        (1, 5),
+        (2, 5),
+        (4, 5),
+    ]
+    assert sorted(weighted_bridge_augmentation(G, avail=(e for e in avail_list))) == [
+        (1, 5),
+        (2, 5),
+        (4, 5),
+    ]
+
+    # Connected G with generator avail in weighted_bridge_augmentation
+    P4 = nx.path_graph([1, 2, 3, 4])
+    avail_conn = [(1, 4, 1000), (1, 3, 1), (2, 4, 1)]
+    assert sorted(k_edge_augmentation(P4, k=2, avail=(e for e in avail_conn))) == [
+        (1, 3),
+        (2, 4),
+    ]
+    assert sorted(weighted_bridge_augmentation(P4, avail=(e for e in avail_conn))) == [
+        (1, 3),
+        (2, 4),
+    ]
+
+    # Infeasible with partial=True must still yield partial augmentation from iterator
+    avail_infeas = [(1, 4, 1), (1, 5, 1)]
+    assert sorted(
+        k_edge_augmentation(G, k=2, avail=(e for e in avail_infeas), partial=True)
+    ) == [(1, 4), (1, 5)]
+
+    # k=3 with generator avail
+    C4 = nx.cycle_graph(4)
+    aug_k3 = list(
+        k_edge_augmentation(C4, k=3, avail=(e for e in [(0, 2, 1), (1, 3, 1)]))
+    )
+    assert sorted(aug_k3) == [(0, 2), (1, 3)]
+
+    # Empty generator avail
+    K4 = nx.complete_graph(4)
+    assert list(k_edge_augmentation(K4, k=2, avail=(e for e in []))) == []
+    with pytest.raises(nx.NetworkXUnfeasible):
+        list(k_edge_augmentation(P4, k=2, avail=(e for e in [])))
+    with pytest.raises(nx.NetworkXUnfeasible):
+        list(weighted_bridge_augmentation(P4, avail=(e for e in [])))
+
+
+def test_k_edge_augmentation_mixed_decimal_float_and_huge_int_weights():
+    import decimal
+
+    P = nx.path_graph(4)
+    G_disc = nx.path_graph([1, 2, 3, 4])
+    G_disc.add_node(5)
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # k=2 connected: mixed Decimal + float triggering Edmonds cycle contraction
+        avail_dec_f = [(0, 3, Decimal("10.0")), (0, 2, Decimal("1.5")), (1, 3, 2.0)]
+        aug = sorted(k_edge_augmentation(P, k=2, avail=avail_dec_f))
+        assert aug == [(0, 2), (1, 3)]
+
+        # k=2 with competing LCA edges having mixed Decimal + float weights
+        G_star = nx.Graph([(0, 1), (1, 2), (1, 3), (1, 4)])
+        avail_star = [
+            (0, 4, Decimal("1.0")),
+            (2, 3, 1.0),
+            (2, 4, Decimal("100.0")),
+        ]
+        aug_star = list(k_edge_augmentation(G_star, k=2, avail=avail_star))
+        H_star = G_star.copy()
+        H_star.add_edges_from(aug_star)
+        assert is_k_edge_connected(H_star, 2)
+        assert {frozenset(e) for e in aug_star} == {
+            frozenset((0, 4)),
+            frozenset((2, 3)),
+        }
+
+        # k=2 disconnected + k=1 + partial + k=3 with mixed Decimal + float
+        avail_disc = [
+            (1, 5, Decimal("11")),
+            (2, 5, 10.0),
+            (4, 3, Decimal("1")),
+            (4, 5, 51.0),
+        ]
+        assert sorted(k_edge_augmentation(G_disc, k=1, avail=avail_disc)) == [(2, 5)]
+        assert sorted(k_edge_augmentation(G_disc, k=2, avail=avail_disc)) == [
+            (1, 5),
+            (2, 5),
+            (4, 5),
+        ]
+
+        # Partial with duplicate reversed mixed Decimal + float edges
+        avail_part = [
+            (1, 4, Decimal("1.5")),
+            (4, 1, 100.0),
+            (1, 5, 2.0),
+        ]
+        assert sorted(
+            k_edge_augmentation(G_disc, k=2, avail=avail_part, partial=True)
+        ) == [(1, 4), (1, 5)]
+
+        # Extreme Decimal("1e5000") + float in k=2
+        avail_huge_dec = [
+            (0, 3, Decimal("1e5000")),
+            (0, 2, Decimal("1.5")),
+            (1, 3, 2.0),
+        ]
+        assert sorted(k_edge_augmentation(P, k=2, avail=avail_huge_dec)) == [
+            (0, 2),
+            (1, 3),
+        ]
+
+        # k=3 greedy with mixed Decimal + float
+        C4 = nx.cycle_graph(4)
+        assert sorted(
+            k_edge_augmentation(C4, k=3, avail=[(0, 2, Decimal("1.5")), (1, 3, 2.0)])
+        ) == [(0, 2), (1, 3)]
+
+        # Direct _lightest_meta_edges with mixed Decimal + float under trap
+        mapping = {0: 0, 1: 0, 2: 1, 3: 1}
+        meta = list(
+            _lightest_meta_edges(
+                mapping, avail_uv=[(0, 2), (1, 3)], avail_w=[Decimal("2.5"), 1.5]
+            )
+        )
+        assert meta == [MetaEdge((0, 1), (1, 3), 1.5)]
+
+    # Mixed 10**400 + float in k=2
+    avail_big_f = [
+        (0, 3, 10**400),
+        (0, 2, 10**400),
+        (1, 3, 2.0),
+    ]
+    assert sorted(k_edge_augmentation(P, k=2, avail=avail_big_f)) == [(0, 3)]
+
+    avail_big_f2 = [
+        (0, 3, 2 * 10**400),
+        (0, 2, 10**400),
+        (1, 3, 2.0),
+    ]
+    assert sorted(k_edge_augmentation(P, k=2, avail=avail_big_f2)) == [(0, 2), (1, 3)]

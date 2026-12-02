@@ -1,5 +1,8 @@
 """Provides functions for computing minors of a graph."""
 
+import math
+from decimal import Decimal
+from fractions import Fraction
 from itertools import chain, combinations, permutations, product
 
 import networkx as nx
@@ -18,7 +21,8 @@ chaini = chain.from_iterable
 
 
 def _sum_edge_weights(edgedata, weight):
-    """Sum edge weights without narrow NumPy overflow or Decimal+float crashes."""
+    """Sum edge weights without narrow NumPy overflow, float cancellation,
+    huge-int/float overflow, or Decimal+float crashes."""
     if weight is None:
         return sum(1 for _ in edgedata)
     vals = []
@@ -32,14 +36,73 @@ def _sum_edge_weights(edgedata, weight):
         ):
             w = w.item()
         vals.append(w)
-    try:
-        return sum(vals)
-    except TypeError:
-        from decimal import Decimal
+    if not vals:
+        return 0
 
-        if any(isinstance(w, Decimal) for w in vals):
-            return sum(float(w) if isinstance(w, Decimal) else w for w in vals)
-        raise
+    has_float = False
+    has_decimal = False
+    has_large_int = False
+    all_float_or_int = True
+    all_real_exact_or_float = True
+    for w in vals:
+        tw = type(w)
+        if tw is int or tw is bool:
+            if abs(w) >= (1 << 53):
+                has_large_int = True
+        elif isinstance(w, float):
+            has_float = True
+        elif isinstance(w, Decimal):
+            has_decimal = True
+            all_float_or_int = False
+            all_real_exact_or_float = False
+        elif isinstance(w, Fraction):
+            all_float_or_int = False
+        else:
+            all_float_or_int = False
+            all_real_exact_or_float = False
+
+    if has_decimal:
+        try:
+            return sum(vals)
+        except TypeError:
+            converted = [
+                Decimal.from_float(float(w)) if isinstance(w, float) else w
+                for w in vals
+            ]
+            return sum(converted, Decimal(0))
+
+    if has_float and all_real_exact_or_float:
+        if all_float_or_int and not has_large_int:
+            try:
+                return math.fsum(vals)
+            except (OverflowError, ValueError):
+                pass
+        has_pos_inf = False
+        has_neg_inf = False
+        exact = Fraction(0)
+        for w in vals:
+            if isinstance(w, float):
+                if math.isnan(w):
+                    return math.nan
+                if math.isinf(w):
+                    if w > 0:
+                        has_pos_inf = True
+                    else:
+                        has_neg_inf = True
+                    continue
+            exact += w if type(w) is Fraction else Fraction(w)
+        if has_pos_inf and has_neg_inf:
+            return math.nan
+        if has_pos_inf:
+            return math.inf
+        if has_neg_inf:
+            return -math.inf
+        try:
+            return float(exact)
+        except OverflowError:
+            return -math.inf if exact.numerator < 0 else math.inf
+
+    return sum(vals)
 
 
 def equivalence_classes(iterable, relation):
@@ -346,6 +409,15 @@ def quotient_graph(
     # user-defined block labels, and values are block lists, tuples or sets.
     if isinstance(partition, dict):
         partition = list(partition.values())
+    else:
+        partition = list(partition)
+
+    partition = [
+        b if isinstance(b, set | frozenset | list | tuple) else list(b)
+        for b in partition
+    ]
+    if any(len(b) == 0 for b in partition):
+        raise nx.NetworkXException("`partition` must not contain empty blocks")
 
     # If the user provided partition as a collection of sets. Then we
     # need to check if partition covers all of G nodes. If the answer
@@ -651,9 +723,12 @@ def contracted_nodes(
     # Copying has significant overhead and can be disabled if needed
     H = G.copy() if copy else G
 
+    if u not in H:
+        raise KeyError(u)
+    if v not in H:
+        raise KeyError(v)
+
     if u == v:
-        if u not in H:
-            raise KeyError(u)
         if not self_loops:
             while H.has_edge(u, u):
                 H.remove_edge(u, u)
@@ -661,7 +736,13 @@ def contracted_nodes(
 
     # edge code uses G.edges(v) instead of G.adj[v] to handle multiedges
     if H.is_directed():
-        edges_to_remap = chain(G.in_edges(v, data=True), G.out_edges(v, data=True))
+        if H.is_multigraph():
+            edges_to_remap = chain(G.in_edges(v, data=True), G.out_edges(v, data=True))
+        else:
+            edges_to_remap = chain(
+                G.in_edges(v, data=True),
+                ((w, x, d) for w, x, d in G.out_edges(v, data=True) if x != v),
+            )
     else:
         edges_to_remap = G.edges(v, data=True)
 
@@ -693,6 +774,8 @@ def contracted_nodes(
         if _store_contraction:
             edge_data = d.copy() if copy else d
             if contraction in H.edges[(w, x)]:
+                if copy:
+                    H.edges[(w, x)][contraction] = H.edges[(w, x)][contraction].copy()
                 H.edges[(w, x)][contraction][(prev_w, prev_x)] = edge_data
             else:
                 H.edges[(w, x)][contraction] = {(prev_w, prev_x): edge_data}
@@ -700,6 +783,8 @@ def contracted_nodes(
     # Store information about the contracted node iff `store_contraction`
     if _store_contraction:
         if contraction in H.nodes[u]:
+            if copy:
+                H.nodes[u][contraction] = H.nodes[u][contraction].copy()
             H.nodes[u][contraction][v] = v_data
         else:
             H.nodes[u][contraction] = {v: v_data}
@@ -786,7 +871,11 @@ def contracted_edge(
 
     """
     u, v = edge[:2]
-    if not G.has_edge(u, v):
+    if G.is_multigraph() and len(edge) >= 3 and not isinstance(edge[2], dict):
+        has_edge = G.has_edge(u, v, edge[2])
+    else:
+        has_edge = G.has_edge(u, v)
+    if not has_edge:
         raise ValueError(f"Edge {edge} does not exist in graph G; cannot contract it")
     return contracted_nodes(
         G,

@@ -8,15 +8,42 @@ augmentation with minimum weight.  In general, it is not guaranteed that a
 k-edge-augmentation exists.
 """
 
+import decimal
 import itertools as it
 import math
 from collections import defaultdict, namedtuple
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from decimal import Decimal
 
 import networkx as nx
 from networkx.utils import not_implemented_for, py_random_state
 
 __all__ = ["k_edge_augmentation", "is_k_edge_connected", "is_locally_k_edge_connected"]
+
+
+def _materialize_avail(avail):
+    """Materialize single-pass iterator `avail` that may be iterated multiple times."""
+    if avail is not None and not isinstance(avail, Mapping):
+        if isinstance(avail, Iterator) or not hasattr(avail, "__len__"):
+            return list(avail)
+    return avail
+
+
+def _normalize_mixed_decimal_weights(weights):
+    """Promote floats to exact Decimal when mixed with Decimal weights."""
+    has_decimal = False
+    has_float = False
+    for w in weights:
+        if isinstance(w, Decimal):
+            has_decimal = True
+        elif isinstance(w, float):
+            has_float = True
+        if has_decimal and has_float:
+            return [
+                Decimal.from_float(float(w)) if isinstance(w, float) else w
+                for w in weights
+            ]
+    return weights
 
 
 def _check_k(k):
@@ -251,6 +278,7 @@ def k_edge_augmentation(G, k, avail=None, weight=None, partial=False):
     """
     try:
         _check_k(k)
+        avail = _materialize_avail(avail)
         if G.number_of_nodes() < k + 1:
             msg = f"impossible to {k} connect in graph with less than {k + 1} nodes"
             raise nx.NetworkXUnfeasible(msg)
@@ -288,6 +316,8 @@ def k_edge_augmentation(G, k, avail=None, weight=None, partial=False):
             raise
 
 
+@not_implemented_for("directed")
+@not_implemented_for("multigraph")
 @nx._dispatchable
 def partial_k_edge_augmentation(G, k, avail, weight=None):
     """Finds augmentation that k-edge-connects as much of the graph as possible.
@@ -354,9 +384,14 @@ def partial_k_edge_augmentation(G, k, avail, weight=None):
                 yield (u, v)
 
     avail_uv, avail_w = _unpack_available_edges(avail, weight=weight, G=G)
+    avail_w = _normalize_mixed_decimal_weights(avail_w)
 
-    # Find which parts of the graph can be k-edge-connected
-    H = G.copy()
+    # Find which parts of the graph can be k-edge-connected.
+    # Copy only G's topology so existing edge attributes (such as "generator"
+    # or "weight") cannot collide with temporary augmentation metadata.
+    H = nx.Graph()
+    H.add_nodes_from(G)
+    H.add_edges_from(G.edges())
     for (u, v), w in zip(avail_uv, avail_w):
         if not H.has_edge(u, v) or w < H[u][v]["weight"]:
             H.add_edge(u, v, weight=w, generator=(u, v))
@@ -588,8 +623,40 @@ def _lightest_meta_edges(mapping, avail_uv, avail_w, node_pos=None):
             # Choose the lightest available edge belonging to each meta-edge
             try:
                 w, u, v = min(choices_wuv)
-            except TypeError:
-                if node_pos is not None:
+            except (TypeError, decimal.FloatOperation):
+                has_dec = any(isinstance(item[0], Decimal) for item in choices_wuv)
+                has_flt = any(isinstance(item[0], float) for item in choices_wuv)
+                if has_dec and has_flt:
+
+                    def _w_key(val):
+                        return (
+                            Decimal.from_float(float(val))
+                            if isinstance(val, float)
+                            else val
+                        )
+
+                    if node_pos is not None:
+                        w, u, v = min(
+                            choices_wuv,
+                            key=lambda item: (
+                                _w_key(item[0]),
+                                node_pos[item[1]],
+                                node_pos[item[2]],
+                            ),
+                        )
+                    else:
+                        try:
+                            w, u, v = min(
+                                choices_wuv,
+                                key=lambda item: (
+                                    _w_key(item[0]),
+                                    item[1],
+                                    item[2],
+                                ),
+                            )
+                        except TypeError:
+                            w, u, v = min(choices_wuv, key=lambda item: _w_key(item[0]))
+                elif node_pos is not None:
                     w, u, v = min(
                         choices_wuv,
                         key=lambda item: (
@@ -693,6 +760,7 @@ def weighted_one_edge_augmentation(G, avail, weight=None, partial=False):
     [(1, 5), (4, 7), (6, 1), (8, 2)]
     """
     avail_uv, avail_w = _unpack_available_edges(avail, weight=weight, G=G)
+    avail_w = _normalize_mixed_decimal_weights(avail_w)
     # Collapse CCs in the original graph into nodes in a metagraph
     # Then find an MST of the metagraph instead of the original graph
     C = collapse(G, nx.connected_components(G))
@@ -947,6 +1015,8 @@ def weighted_bridge_augmentation(G, avail, weight=None):
     if weight is None:
         weight = "weight"
 
+    avail = _materialize_avail(avail)
+
     # If input G is not connected the approximation factor increases to 3
     if not nx.is_connected(G):
         H = G.copy()
@@ -961,6 +1031,7 @@ def weighted_bridge_augmentation(G, avail, weight=None):
             raise nx.NetworkXUnfeasible("no augmentation possible")
 
     avail_uv, avail_w = _unpack_available_edges(avail, weight=weight, G=H)
+    avail_w = _normalize_mixed_decimal_weights(avail_w)
 
     # Collapse input into a metagraph. Meta nodes are bridge-ccs
     bridge_ccs = nx.connectivity.bridge_components(H)
@@ -1268,6 +1339,7 @@ def greedy_k_edge_augmentation(G, k, avail=None, weight=None, seed=None):
     else:
         # Get the unique set of unweighted edges
         avail_uv, avail_w = _unpack_available_edges(avail, weight=weight, G=G)
+        avail_w = _normalize_mixed_decimal_weights(avail_w)
 
     # Greedy: order lightest edges. Use degree sum to tie-break
     tiebreaker = [sum(map(G.degree, uv)) for uv in avail_uv]

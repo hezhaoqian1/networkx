@@ -2252,3 +2252,154 @@ def test_edmonds_and_arborescence_iterator_infinite_with_finite_weights():
             {(0, 2), (2, 3), (3, 1)},
             {(0, 2), (0, 3), (3, 1)},
         ]
+
+
+def test_edmonds_and_iterator_mixed_decimal_float_and_huge_int():
+    # Mixed Decimal + float with cycle contraction under FloatOperation trap
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Cycle (1 -> 2, 2 -> 1) contracts in both min and max arborescence
+        G_mix = nx.DiGraph(
+            [
+                (0, 1, {"weight": 10.0}),
+                (0, 2, {"weight": Decimal("5.0")}),
+                (1, 2, {"weight": Decimal("1.5")}),
+                (2, 1, {"weight": 2.0}),
+            ]
+        )
+        B_min = branchings.minimum_spanning_arborescence(G_mix)
+        assert set(B_min.edges()) == {(0, 2), (2, 1)}
+        assert isinstance(B_min[0][2]["weight"], Decimal)
+        assert isinstance(B_min[2][1]["weight"], float)
+        assert branchings.branching_weight(B_min) == Decimal("7.0")
+
+        B_minimal = branchings.minimal_branching(G_mix)
+        assert set(B_minimal.edges()) == {(0, 2), (2, 1)}
+
+        B_max = branchings.maximum_spanning_arborescence(G_mix)
+        assert set(B_max.edges()) == {(0, 1), (0, 2)}
+
+        B_max_br = branchings.maximum_branching(G_mix)
+        assert set(B_max_br.edges()) == {(0, 1), (0, 2)}
+
+        arbs_min = list(branchings.ArborescenceIterator(G_mix, minimum=True))
+        assert [set(t.edges()) for t in arbs_min] == [
+            {(0, 2), (2, 1)},
+            {(0, 1), (1, 2)},
+            {(0, 1), (0, 2)},
+        ]
+        arbs_max = list(branchings.ArborescenceIterator(G_mix, minimum=False))
+        assert [set(t.edges()) for t in arbs_max] == [
+            {(0, 1), (0, 2)},
+            {(0, 1), (1, 2)},
+            {(0, 2), (2, 1)},
+        ]
+
+        # Exact binary vs decimal discrimination: 0.1 (float) > Decimal("0.1")
+        G_exact = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("10")}),
+                (0, 2, {"weight": 10.0}),
+                (1, 2, {"weight": Decimal("0.1")}),
+                (2, 1, {"weight": 0.1}),
+            ]
+        )
+        B_ex_min = branchings.minimum_spanning_arborescence(G_exact)
+        assert set(B_ex_min.edges()) == {(0, 1), (1, 2)}
+
+        # Mixed Decimal("1e500") + float (exact Fraction path)
+        G_dec500 = nx.DiGraph(
+            [
+                (0, 2, {"weight": 0.0}),
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": Decimal("1e500")}),
+                (2, 3, {"weight": 1.0}),
+                (3, 1, {"weight": Decimal("1e500")}),
+            ]
+        )
+        B_dec500 = branchings.maximum_spanning_arborescence(G_dec500)
+        assert set(B_dec500.edges()) == {(0, 1), (1, 2), (2, 3)}
+
+        # Mixed Decimal("1e5000") + float (widened dec_localctx path)
+        G_dec5000 = nx.DiGraph(
+            [
+                (0, 2, {"weight": 0.0}),
+                (0, 1, {"weight": 1.0}),
+                (1, 2, {"weight": Decimal("1e5000")}),
+                (2, 3, {"weight": 1.0}),
+                (3, 1, {"weight": Decimal("1e5000")}),
+            ]
+        )
+        B_dec5000 = branchings.maximum_spanning_arborescence(G_dec5000)
+        assert set(B_dec5000.edges()) == {(0, 1), (1, 2), (2, 3)}
+        arbs_dec5000 = list(branchings.ArborescenceIterator(G_dec5000, minimum=False))
+        assert [set(t.edges()) for t in arbs_dec5000] == [
+            {(0, 1), (1, 2), (2, 3)},
+            {(0, 2), (2, 3), (3, 1)},
+            {(0, 1), (0, 2), (2, 3)},
+        ]
+
+        # Mixed Decimal("Infinity") + float and Decimal("1e5000") + float("inf")
+        G_inf_mix1 = nx.DiGraph(
+            [
+                (1, 2, {"weight": Decimal("Infinity")}),
+                (2, 3, {"weight": math.inf}),
+                (3, 1, {"weight": 10.0}),
+                (0, 2, {"weight": Decimal("100")}),
+                (0, 3, {"weight": 200.0}),
+            ]
+        )
+        B_inf_mix1 = branchings.maximum_spanning_arborescence(G_inf_mix1)
+        assert set(B_inf_mix1.edges()) == {(0, 3), (3, 1), (1, 2)}
+
+        G_inf_mix2 = nx.DiGraph(
+            [
+                (1, 2, {"weight": math.inf}),
+                (2, 3, {"weight": Decimal("Infinity")}),
+                (3, 1, {"weight": Decimal("1e5000")}),
+                (0, 2, {"weight": Decimal("2e5000")}),
+                (0, 3, {"weight": Decimal("3e5000")}),
+            ]
+        )
+        B_inf_mix2 = branchings.maximum_spanning_arborescence(G_inf_mix2)
+        assert set(B_inf_mix2.edges()) == {(0, 3), (3, 1), (1, 2)}
+
+    # Mixed 10**400 + float for both min and max spanning arborescence + iterator
+    G_big_min = nx.DiGraph(
+        [
+            (0, 2, {"weight": 2 * 10**400}),
+            (0, 1, {"weight": 10**400}),
+            (1, 2, {"weight": 1.0}),
+            (2, 1, {"weight": 2.0}),
+        ]
+    )
+    B_big_min = branchings.minimum_spanning_arborescence(G_big_min)
+    assert set(B_big_min.edges()) == {(0, 1), (1, 2)}
+    arbs_big_min = list(branchings.ArborescenceIterator(G_big_min, minimum=True))
+    assert [set(t.edges()) for t in arbs_big_min] == [
+        {(0, 1), (1, 2)},
+        {(0, 2), (2, 1)},
+        {(0, 1), (0, 2)},
+    ]
+
+    # Ordinary homogeneous float64 graphs stay on "fast" plan (0% fallback)
+    plan = branchings._compute_precision_plan(
+        n=50,
+        edge_count=200,
+        has_float=True,
+        has_inf_float=False,
+        max_abs_float=100.0,
+        min_pos_float=0.01,
+        has_int=False,
+        max_abs_int=0,
+        min_pos_int=None,
+        has_fraction=False,
+        has_decimal=False,
+        has_inf_decimal=False,
+        dec_max_adj=None,
+        dec_min_exp=None,
+        dec_max_abs_exp=0,
+        has_other=False,
+    )
+    assert plan[0] == "fast"

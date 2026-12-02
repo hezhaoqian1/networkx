@@ -709,3 +709,238 @@ def test_contracted_nodes_non_string_edge_attr_keys(graph_cls, copy):
         edge_dict[None] = -1
         orig_dict = G[1][2][0] if G.is_multigraph() else G[1][2]
         assert orig_dict[None] == 99
+
+
+@pytest.mark.parametrize("graph_cls", (nx.Graph, nx.DiGraph))
+@pytest.mark.parametrize("store_contraction_as", ("contraction", "c"))
+def test_contracted_nodes_copy_does_not_mutate_existing_contraction_dicts(
+    graph_cls, store_contraction_as
+):
+    G = graph_cls()
+    G.add_node(0, color="r")
+    G.add_node(1, color="g")
+    G.add_node(2, color="b")
+    G.add_node(3, color="y")
+    G.add_edge(0, 3, weight=1)
+    G.add_edge(1, 3, weight=2)
+    G.add_edge(2, 3, weight=3)
+
+    H1 = nx.contracted_nodes(
+        G, 0, 1, copy=True, store_contraction_as=store_contraction_as
+    )
+    h1_node_c_before = dict(H1.nodes[0][store_contraction_as])
+    h1_edge_c_before = dict(H1.edges[(0, 3)][store_contraction_as])
+
+    H2 = nx.contracted_nodes(
+        H1, 0, 2, copy=True, store_contraction_as=store_contraction_as
+    )
+    # H1 must not be mutated by sequential copy=True contraction
+    assert H1.nodes[0][store_contraction_as] == h1_node_c_before
+    assert H1.edges[(0, 3)][store_contraction_as] == h1_edge_c_before
+    assert H2.nodes[0][store_contraction_as] == {1: {"color": "g"}, 2: {"color": "b"}}
+    assert H2.edges[(0, 3)][store_contraction_as] == {
+        (1, 3): {"weight": 2},
+        (2, 3): {"weight": 3},
+    }
+
+    # copy=False continues to mutate in-place
+    H1_node_c_ref = H1.nodes[0][store_contraction_as]
+    H1_edge_c_ref = H1.edges[(0, 3)][store_contraction_as]
+    H3 = nx.contracted_nodes(
+        H1, 0, 2, copy=False, store_contraction_as=store_contraction_as
+    )
+    assert H3 is H1
+    assert H1.nodes[0][store_contraction_as] is H1_node_c_ref
+    assert H1.edges[(0, 3)][store_contraction_as] is H1_edge_c_ref
+    assert 2 in H1.nodes[0][store_contraction_as]
+    assert (2, 3) in H1.edges[(0, 3)][store_contraction_as]
+
+
+@pytest.mark.parametrize("copy", (True, False))
+@pytest.mark.parametrize("self_loops", (True, False))
+def test_contracted_nodes_digraph_self_loop_not_double_processed(copy, self_loops):
+    # Simple DiGraph with only a self-loop on v must not synthesize a phantom contraction
+    G = nx.DiGraph([(2, 2, {"w": 5})])
+    G.add_node(1)
+    H = nx.contracted_nodes(G, 1, 2, self_loops=self_loops, copy=copy)
+    assert list(H.edges()) == [(1, 1)]
+    assert H.edges[(1, 1)] == {"w": 5}
+    assert "contraction" not in H.edges[(1, 1)]
+
+    # Simple DiGraph with (1, 2) and (2, 2) and self_loops=False
+    G2 = nx.DiGraph([(1, 2, {"w": 1}), (2, 2, {"w": 2})])
+    H2 = nx.contracted_nodes(G2, 1, 2, self_loops=False, copy=copy)
+    assert list(H2.edges()) == [(1, 1)]
+    assert H2.edges[(1, 1)] == {"w": 2}
+    assert "contraction" not in H2.edges[(1, 1)]
+
+    # Simple DiGraph with (1, 2), (2, 1), and (2, 2) with self_loops=True
+    G3 = nx.DiGraph([(1, 2, {"w": 1}), (2, 1, {"w": 3}), (2, 2, {"w": 2})])
+    H3 = nx.contracted_nodes(G3, 1, 2, self_loops=True, copy=copy)
+    assert H3.edges[(1, 1)]["w"] == 1
+    assert H3.edges[(1, 1)]["contraction"] == {(2, 2): {"w": 2}, (2, 1): {"w": 3}}
+
+    # MultiDiGraph preserves documented behavior (contraction.py doctest)
+    MDG = nx.MultiDiGraph([(1, 2), (2, 2)])
+    MH = nx.contracted_nodes(MDG, 1, 2, self_loops=self_loops, copy=copy)
+    assert len(MH.edges()) == (3 if self_loops else 2)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize("copy", (True, False))
+@pytest.mark.parametrize("store_contraction_as", ("contraction", None))
+def test_contracted_nodes_missing_u_or_v_raises_without_mutation(
+    graph_cls, copy, store_contraction_as
+):
+    G = graph_cls([(0, 1)])
+    G.add_node(2)
+    orig_nodes = set(G.nodes())
+    orig_edges = list(G.edges())
+
+    for u, v in [(99, 0), (99, 2), (0, 99), (98, 99), (99, 99)]:
+        with pytest.raises(KeyError):
+            nx.contracted_nodes(
+                G, u, v, copy=copy, store_contraction_as=store_contraction_as
+            )
+        assert set(G.nodes()) == orig_nodes
+        assert list(G.edges()) == orig_edges
+
+
+@pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+def test_contracted_edge_multigraph_key_validation(graph_cls):
+    MG = graph_cls()
+    MG.add_edge(0, 1, key="k1", weight=5)
+    MG.add_edge(1, 2, key=0, weight=7)
+
+    # Valid 2-tuple, 3-tuple with key, 3-tuple with data dict, 4-tuple with key & dict
+    for edge in [
+        (0, 1),
+        (0, 1, "k1"),
+        (0, 1, {"weight": 5}),
+        (0, 1, "k1", {"weight": 5}),
+    ]:
+        H = nx.contracted_edge(MG, edge, self_loops=False)
+        assert set(H.nodes()) == {0, 2}
+
+    # Missing edge key must raise ValueError
+    for bad_edge in [(0, 1, "missing"), (0, 1, 99), (0, 1, 99, {"weight": 5})]:
+        with pytest.raises(ValueError, match="does not exist"):
+            nx.contracted_edge(MG, bad_edge)
+
+    # Simple graphs still accept (u, v, data_dict)
+    G = nx.Graph([(0, 1, {"weight": 5}), (1, 2, {"weight": 7})])
+    HG = nx.contracted_edge(G, (0, 1, {"weight": 5}), self_loops=False)
+    assert set(HG.nodes()) == {0, 2}
+
+
+def test_quotient_graph_generator_partition_empty_blocks_and_weight_overflow():
+    import decimal
+    import math
+    from decimal import Decimal
+
+    # 1. Single-pass iterator partitions (e.g., connected_components)
+    G_disc = nx.Graph([(0, 1), (2, 3)])
+    Q_gen = nx.quotient_graph(G_disc, nx.connected_components(G_disc), relabel=True)
+    assert nodes_equal(Q_gen.nodes(), [0, 1])
+    assert edges_equal(Q_gen.edges(), [])
+
+    G_path = nx.path_graph(4)
+    gen_part = (blk for blk in [{0, 1}, {2, 3}])
+    Q_path = nx.quotient_graph(G_path, gen_part, relabel=True)
+    assert nodes_equal(Q_path.nodes(), [0, 1])
+    assert edges_equal(Q_path.edges(), [(0, 1)])
+
+    gen_of_gen = ((x for x in blk) for blk in [[0, 1], [2, 3]])
+    Q_nested = nx.quotient_graph(G_path, gen_of_gen, relabel=True)
+    assert nodes_equal(Q_nested.nodes(), [0, 1])
+    assert edges_equal(Q_nested.edges(), [(0, 1)])
+
+    # Empty partition [] and empty generator iter([]) stay valid
+    Q_empty = nx.quotient_graph(G_path, iter([]), relabel=True)
+    assert len(Q_empty) == 0
+
+    # 2. Empty blocks inside a partition must raise NetworkXException
+    for bad_part in (
+        [set()],
+        [{0, 1}, set(), {2, 3}],
+        [{0, 1}, set(), set(), {2, 3}],
+        {0: {0, 1}, 1: [], 2: {2, 3}},
+    ):
+        with pytest.raises(nx.NetworkXException):
+            nx.quotient_graph(G_path, bad_part, relabel=True)
+
+    # 3. _sum_edge_weights precision, overflow fallback, and FloatOperation-safe Decimal
+    # Float cancellation: 1e16 + 1.0 - 1e16 == 1.0
+    G_cancel = nx.Graph(
+        [
+            (0, 3, {"weight": 1e16}),
+            (1, 3, {"weight": 1.0}),
+            (2, 3, {"weight": -1e16}),
+        ]
+    )
+    Q_cancel = nx.quotient_graph(G_cancel, [{0, 1, 2}, {3}], relabel=True)
+    assert Q_cancel[0][1]["weight"] == 1.0
+
+    # Intermediate float64 overflow: 1e308 + 1e308 - 1e308 == 1e308
+    G_f308 = nx.Graph(
+        [
+            (0, 3, {"weight": 1e308}),
+            (1, 3, {"weight": 1e308}),
+            (2, 3, {"weight": -1e308}),
+        ]
+    )
+    Q_f308 = nx.quotient_graph(G_f308, [{0, 1, 2}, {3}], relabel=True)
+    assert Q_f308[0][1]["weight"] == 1e308
+
+    # +inf and -inf sum to NaN (no ValueError from math.fsum)
+    G_inf_cancel = nx.Graph(
+        [(0, 2, {"weight": math.inf}), (1, 2, {"weight": -math.inf})]
+    )
+    Q_inf_cancel = nx.quotient_graph(G_inf_cancel, [{0, 1}, {2}], relabel=True)
+    assert math.isnan(Q_inf_cancel[0][1]["weight"])
+
+    # Huge int + float: 10**400 + 1.0 -> inf (no OverflowError), cancellation -> 1.0
+    G_big_f = nx.Graph([(0, 2, {"weight": 10**400}), (1, 2, {"weight": 1.0})])
+    Q_big_f = nx.quotient_graph(G_big_f, [{0, 1}, {2}], relabel=True)
+    assert math.isinf(Q_big_f[0][1]["weight"]) and Q_big_f[0][1]["weight"] > 0
+
+    G_big_cancel = nx.Graph(
+        [
+            (0, 3, {"weight": 10**400}),
+            (1, 3, {"weight": -(10**400)}),
+            (2, 3, {"weight": 1.0}),
+        ]
+    )
+    Q_big_cancel = nx.quotient_graph(G_big_cancel, [{0, 1, 2}, {3}], relabel=True)
+    assert Q_big_cancel[0][1]["weight"] == 1.0
+
+    # Large int + float precision loss (> 2**53)
+    G_i60 = nx.Graph(
+        [
+            (0, 3, {"weight": (1 << 60) + 1}),
+            (1, 3, {"weight": -(1 << 60)}),
+            (2, 3, {"weight": 0.5}),
+        ]
+    )
+    Q_i60 = nx.quotient_graph(G_i60, [{0, 1, 2}, {3}], relabel=True)
+    assert Q_i60[0][1]["weight"] == 1.5
+
+    # Mixed Decimal("1e500") + 2.0 under FloatOperation trap must stay finite Decimal
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        G_dec_huge = nx.Graph(
+            [(0, 2, {"weight": Decimal("1e500")}), (1, 2, {"weight": 2.0})]
+        )
+        Q_dec_huge = nx.quotient_graph(G_dec_huge, [{0, 1}, {2}], relabel=True)
+        w_dh = Q_dec_huge[0][1]["weight"]
+        assert isinstance(w_dh, Decimal)
+        assert w_dh.is_finite()
+        assert w_dh == Decimal("1e500") + Decimal(2)
+
+        G_dec_small = nx.Graph(
+            [(0, 2, {"weight": Decimal("1.5")}), (1, 2, {"weight": 2.0})]
+        )
+        Q_dec_small = nx.quotient_graph(G_dec_small, [{0, 1}, {2}], relabel=True)
+        assert Q_dec_small[0][1]["weight"] == Decimal("3.5")

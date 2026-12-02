@@ -139,7 +139,9 @@ def _compute_precision_plan(
                 or (has_int and bound >= _EXACT_FLOAT_INT_LIMIT)
             ):
                 return ("fraction", 0, None, None, 0)
-    elif (has_decimal or has_inf_decimal) and not has_float and not has_inf_float:
+    elif has_decimal or has_inf_decimal:
+        has_mixed_float = has_float or has_inf_float
+        has_any_inf = has_inf_decimal or has_inf_float
         dec_ctx = decimal.getcontext()
         if has_int and max_abs_int > 0:
             int_adj = (max_abs_int.bit_length() * 30103) // 100000 + 1
@@ -149,13 +151,21 @@ def _compute_precision_plan(
                 dec_min_exp = 0
             if int_adj > dec_max_abs_exp:
                 dec_max_abs_exp = int_adj
+        if has_float and max_abs_float > 0.0:
+            if dec_max_adj is None or 308 > dec_max_adj:
+                dec_max_adj = 308
+            if dec_min_exp is None or -1074 < dec_min_exp:
+                dec_min_exp = -1074
+        if has_fraction:
+            if dec_min_exp is None or -28 < dec_min_exp:
+                dec_min_exp = -28
         dec_needs_exact = False
         dec_needed_prec = 0
         dec_extra_digits = 0
         if dec_max_adj is not None and dec_min_exp is not None:
             dec_extra_digits = (
                 2 * len(str(max(1, scale * max(1, edge_count)))) + 8
-                if has_inf_decimal
+                if has_any_inf
                 else len(str(max(1, scale))) + 4
             )
             dec_needed_prec = (dec_max_adj - dec_min_exp) + dec_extra_digits
@@ -165,10 +175,10 @@ def _compute_precision_plan(
                 or dec_min_exp - dec_extra_digits < dec_ctx.Emin
             )
         if (
-            dec_needs_exact or has_fraction or has_inf_decimal
+            dec_needs_exact or has_fraction or has_any_inf or has_mixed_float
         ) and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP:
             return ("fraction", 0, None, None, 0)
-        if dec_needs_exact or has_inf_decimal:
+        if dec_needs_exact or has_fraction or has_any_inf or has_mixed_float:
             return (
                 "dec_localctx",
                 dec_needed_prec,
@@ -220,6 +230,10 @@ def _exact_branching_key(
         total_dec = Decimal(0)
         for _, _, data in G.edges(data=True):
             w = _unwrap_weight(data.get(attr, default))
+            if isinstance(w, float):
+                w = Decimal.from_float(w)
+            elif isinstance(w, Fraction):
+                w = Decimal(w.numerator) / Decimal(w.denominator)
             if isinstance(w, Decimal) and w.is_infinite():
                 inf_balance += 1 if w > 0 else -1
             else:
@@ -265,9 +279,44 @@ def branching_weight(G, attr="weight", default=1):
     """
     if attr is None:
         return G.number_of_edges()
-    return sum(
-        _unwrap_weight(edge[2].get(attr, default)) for edge in G.edges(data=True)
-    )
+    vals = [_unwrap_weight(edge[2].get(attr, default)) for edge in G.edges(data=True)]
+    try:
+        return sum(vals)
+    except TypeError:
+        if any(isinstance(w, Decimal) for w in vals):
+            return sum(
+                (
+                    Decimal.from_float(float(w)) if isinstance(w, float) else w
+                    for w in vals
+                ),
+                Decimal(0),
+            )
+        raise
+    except OverflowError:
+        has_pos_inf = False
+        has_neg_inf = False
+        exact = Fraction(0)
+        for w in vals:
+            if isinstance(w, float):
+                if math.isnan(w):
+                    return math.nan
+                if math.isinf(w):
+                    if w > 0:
+                        has_pos_inf = True
+                    else:
+                        has_neg_inf = True
+                    continue
+            exact += w if type(w) is Fraction else Fraction(w)
+        if has_pos_inf and has_neg_inf:
+            return math.nan
+        if has_pos_inf:
+            return math.inf
+        if has_neg_inf:
+            return -math.inf
+        try:
+            return float(exact)
+        except OverflowError:
+            return -math.inf if exact.numerator < 0 else math.inf
 
 
 @py_random_state(4)
@@ -868,7 +917,14 @@ def _edmonds_branching(
                 ctx.Emin = max(
                     decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - dec_extra_digits)
                 )
-            if has_inf_decimal:
+            if has_float or has_inf_float or has_fraction:
+                for _, _, d in G_edge_index.values():
+                    w = d[work_attr]
+                    if isinstance(w, float):
+                        d[work_attr] = Decimal.from_float(w)
+                    elif isinstance(w, Fraction):
+                        d[work_attr] = Decimal(w.numerator) / Decimal(w.denominator)
+            if has_inf_decimal or has_inf_float:
                 finite_dec_sum = Decimal(0)
                 inf_dicts = []
                 for _, _, d in G_edge_index.values():
