@@ -281,3 +281,81 @@ class TestCore:
 
         G_mixed = nx.DiGraph([(1, 2), (2, 1), (2, 3), (2, 4), (3, 4), (4, 3)])
         assert sorted(nx.k_corona(G_mixed, k=2).nodes()) == [1]
+
+    def test_k_truss_numpy_narrow_and_unsigned_scalars(self):
+        np = pytest.importorskip("numpy")
+        K4 = nx.complete_graph(4)
+
+        for k in [
+            np.uint8(0),
+            np.uint8(1),
+            np.uint16(1),
+            np.uint32(1),
+            np.uint64(1),
+            np.int8(-128),
+            np.int8(-127),
+            np.int16(-32768),
+            np.int32(-(2**31)),
+            np.int64(-(2**63)),
+            np.array(0, dtype=np.uint8),
+            np.array(1, dtype=np.uint8),
+            np.array(-128, dtype=np.int8),
+            np.array(np.uint8(1), dtype=object),
+        ]:
+            assert sorted(nx.k_truss(K4, k).nodes()) == [0, 1, 2, 3]
+
+        assert sorted(nx.k_truss(K4, np.uint8(4)).nodes()) == [0, 1, 2, 3]
+        assert sorted(nx.k_truss(K4, np.uint8(5)).nodes()) == []
+
+    def test_k_crust_and_core_subgraphs_numpy_scalars(self):
+        np = pytest.importorskip("numpy")
+        E4 = nx.empty_graph(4)
+
+        for val in [
+            np.uint8(0),
+            np.uint16(0),
+            np.uint32(0),
+            np.uint64(0),
+            np.int8(-128),
+            np.int16(-32768),
+            np.array(0, dtype=np.uint8),
+        ]:
+            cn = {n: val for n in range(4)}
+            assert list(nx.k_crust(E4, core_number=cn).nodes()) == []
+
+        cn_H = {n: np.uint8(c) for n, c in nx.core_number(self.H).items()}
+        for k in [np.uint8(1), np.int8(1), np.array(1, dtype=np.uint8)]:
+            assert sorted(nx.k_core(self.H, k=k, core_number=cn_H).nodes()) == [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+            ]
+            assert sorted(nx.k_shell(self.H, k=k, core_number=cn_H).nodes()) == [1, 3]
+            assert sorted(nx.k_crust(self.H, k=k, core_number=cn_H).nodes()) == [
+                0,
+                1,
+                3,
+            ]
+            assert sorted(nx.k_corona(self.H, k=k, core_number=cn_H).nodes()) == [1]
+
+        class _NonScalarInt(int):
+            def item(self):
+                raise AssertionError("non-scalar .item() must not be called")
+
+        k_custom = _NonScalarInt(1)
+        assert sorted(nx.k_truss(nx.complete_graph(4), k_custom).nodes()) == [
+            0,
+            1,
+            2,
+            3,
+        ]
+        assert sorted(nx.k_crust(self.H, k=k_custom).nodes()) == [0, 1, 3]
+        assert sorted(nx.k_core(self.H, k=k_custom).nodes()) == [1, 2, 3, 4, 5, 6]
+        assert sorted(nx.k_shell(self.H, k=k_custom).nodes()) == [1, 3]
+        assert sorted(nx.k_corona(self.H, k=k_custom).nodes()) == [1]
+
+        with pytest.raises(ValueError):
+            nx.k_truss(nx.complete_graph(4), np.array([1, 2]))

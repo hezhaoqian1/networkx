@@ -42,6 +42,24 @@ __all__ = [
 ]
 
 
+def _unwrap_scalar(x):
+    if type(x) is int or type(x) is float:
+        return x
+    for _ in range(8):
+        if getattr(x, "ndim", None) != 0:
+            break
+        item = getattr(x, "item", None)
+        if not callable(item):
+            break
+        unwrapped = item()
+        if unwrapped is x:
+            break
+        x = unwrapped
+        if type(x) is int or type(x) is float:
+            return x
+    return x
+
+
 @nx.utils.not_implemented_for("multigraph")
 @nx._dispatchable
 def core_number(G):
@@ -145,6 +163,7 @@ def _core_subgraph(G, k_filter, k=None, core=None):
         core = core_number(G)
     if k is None:
         k = max(core.values(), default=0)
+    k = _unwrap_scalar(k)
     nodes = (v for v in core if k_filter(v, k, core))
     return G.subgraph(nodes).copy()
 
@@ -339,7 +358,9 @@ def k_crust(G, k=None, core_number=None):
     if core_number is None:
         core_number = nx.core_number(G)
     if k is None:
-        k = max(core_number.values(), default=0) - 1
+        k = _unwrap_scalar(max(core_number.values(), default=0)) - 1
+    else:
+        k = _unwrap_scalar(k)
     nodes = (v for v in core_number if core_number[v] <= k)
     return G.subgraph(nodes).copy()
 
@@ -467,6 +488,7 @@ def k_truss(G, k):
         )
         raise nx.NetworkXNotImplemented(msg)
 
+    k = _unwrap_scalar(k)
     H = G.copy()
 
     n_dropped = 1

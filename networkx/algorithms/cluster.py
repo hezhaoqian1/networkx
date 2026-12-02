@@ -414,18 +414,22 @@ def _weighted_triangles_and_degree_iter(G, nodes=None, weight="weight"):
             return 1.0
         return _cbrt_normalized_weight(G[u][v].get(weight, 1), max_weight)
 
-    for i, nbrs in nodes_nbrs:
-        inbrs = set(nbrs) - {i}
-        weighted_triangles = 0.0
+    def _triangle_weights(i, inbrs):
         seen = set()
         for j in inbrs:
             seen.add(j)
             # This avoids counting twice -- we double at the end.
             jnbrs = set(G[j]) - seen
-            # Only compute the edge weight once, before the inner inner
-            # loop.
+            # Only compute the edge weight once, before the inner loop.
             wij = wt(i, j)
-            weighted_triangles += sum(wij * wt(j, k) * wt(k, i) for k in inbrs & jnbrs)
+            for k in inbrs & jnbrs:
+                yield wij * wt(j, k) * wt(k, i)
+
+    for i, nbrs in nodes_nbrs:
+        inbrs = set(nbrs) - {i}
+        weighted_triangles = math.fsum(_triangle_weights(i, inbrs))
+        if not weighted_triangles:
+            weighted_triangles = 0.0
         yield (i, len(inbrs), 2 * weighted_triangles)
 
 
@@ -491,44 +495,40 @@ def _directed_weighted_triangles_and_degree_iter(G, nodes=None, weight="weight")
             return 1.0
         return _cbrt_normalized_weight(G[u][v].get(weight, 1), max_weight)
 
-    for i, preds, succs in nodes_nbrs:
-        ipreds = set(preds) - {i}
-        isuccs = set(succs) - {i}
-
-        directed_triangles = 0.0
+    def _directed_triangle_weights(i, ipreds, isuccs):
         for j in ipreds:
             jpreds = set(G._pred[j]) - {j}
             jsuccs = set(G._succ[j]) - {j}
             wji = wt(j, i)
-            directed_triangles += sum(
-                wji * wt(k, i) * wt(k, j) for k in ipreds & jpreds
-            )
-            directed_triangles += sum(
-                wji * wt(k, i) * wt(j, k) for k in ipreds & jsuccs
-            )
-            directed_triangles += sum(
-                wji * wt(i, k) * wt(k, j) for k in isuccs & jpreds
-            )
-            directed_triangles += sum(
-                wji * wt(i, k) * wt(j, k) for k in isuccs & jsuccs
-            )
+            for k in ipreds & jpreds:
+                yield wji * wt(k, i) * wt(k, j)
+            for k in ipreds & jsuccs:
+                yield wji * wt(k, i) * wt(j, k)
+            for k in isuccs & jpreds:
+                yield wji * wt(i, k) * wt(k, j)
+            for k in isuccs & jsuccs:
+                yield wji * wt(i, k) * wt(j, k)
 
         for j in isuccs:
             jpreds = set(G._pred[j]) - {j}
             jsuccs = set(G._succ[j]) - {j}
             wij = wt(i, j)
-            directed_triangles += sum(
-                wij * wt(k, i) * wt(k, j) for k in ipreds & jpreds
-            )
-            directed_triangles += sum(
-                wij * wt(k, i) * wt(j, k) for k in ipreds & jsuccs
-            )
-            directed_triangles += sum(
-                wij * wt(i, k) * wt(k, j) for k in isuccs & jpreds
-            )
-            directed_triangles += sum(
-                wij * wt(i, k) * wt(j, k) for k in isuccs & jsuccs
-            )
+            for k in ipreds & jpreds:
+                yield wij * wt(k, i) * wt(k, j)
+            for k in ipreds & jsuccs:
+                yield wij * wt(k, i) * wt(j, k)
+            for k in isuccs & jpreds:
+                yield wij * wt(i, k) * wt(k, j)
+            for k in isuccs & jsuccs:
+                yield wij * wt(i, k) * wt(j, k)
+
+    for i, preds, succs in nodes_nbrs:
+        ipreds = set(preds) - {i}
+        isuccs = set(succs) - {i}
+
+        directed_triangles = math.fsum(_directed_triangle_weights(i, ipreds, isuccs))
+        if not directed_triangles:
+            directed_triangles = 0.0
 
         dtotal = len(ipreds) + len(isuccs)
         dbidirectional = len(ipreds & isuccs)
@@ -659,7 +659,11 @@ def average_clustering(G, nodes=None, weight=None, count_zeros=True):
     vals = c.values() if isinstance(c, dict) else [c]
     if not count_zeros:
         vals = [v for v in vals if v != 0]
-    return sum(vals) / len(vals)
+    try:
+        total = math.fsum(vals)
+    except (TypeError, ValueError, OverflowError):
+        total = sum(vals)
+    return total / len(vals)
 
 
 @nx._dispatchable(edge_attrs="weight")

@@ -9,6 +9,24 @@ import networkx as nx
 __all__ = ["equitable_color"]
 
 
+def _unwrap_scalar(x):
+    if type(x) is int or type(x) is float:
+        return x
+    for _ in range(8):
+        if getattr(x, "ndim", None) != 0:
+            break
+        item = getattr(x, "item", None)
+        if not callable(item):
+            break
+        unwrapped = item()
+        if unwrapped is x:
+            break
+        x = unwrapped
+        if type(x) is int or type(x) is float:
+            return x
+    return x
+
+
 @nx._dispatchable
 def is_coloring(G, coloring):
     """Determine if the coloring is a valid coloring for the graph G."""
@@ -29,6 +47,7 @@ def is_equitable(G, coloring, num_colors=None):
         color_set_size[color] += 1
 
     if num_colors is not None:
+        num_colors = _unwrap_scalar(num_colors)
         for color in range(num_colors):
             if color not in color_set_size:
                 # These colors do not have any vertices attached to them.
@@ -122,6 +141,7 @@ def pad_graph(G, num_colors):
     Returns the number of nodes with each color.
     """
 
+    num_colors = _unwrap_scalar(num_colors)
     n_ = len(G)
     r = num_colors - 1
 
@@ -446,6 +466,8 @@ def equitable_color(G, num_colors):
         (2010). A fast algorithm for equitable coloring. Combinatorica, 30(2),
         217-224.
     """
+    num_colors = _unwrap_scalar(num_colors)
+
     if nx.number_of_selfloops(G) > 0:
         raise nx.NetworkXAlgorithmError(
             "Graph has self-loops, so no valid coloring exists."

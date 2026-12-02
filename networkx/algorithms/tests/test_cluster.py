@@ -1198,3 +1198,88 @@ def test_square_clustering_directed_raises(graph_cls):
         nx.square_clustering(G)
     with pytest.raises(nx.NetworkXNotImplemented):
         nx.square_clustering(graph_cls())
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+def test_weighted_clustering_signed_cancellation(graph_cls):
+    G = graph_cls()
+    triangles = [
+        ((0, 1), (1, 2), (2, 0), 1.0),
+        ((0, 3), (3, 4), (4, 0), 1e-20),
+        ((0, 5), (5, 6), (6, 0), -1.0),
+    ]
+    for e1, e2, e3, w in triangles:
+        for u, v in (e1, e2, e3):
+            G.add_edge(u, v, weight=w)
+            if graph_cls is nx.DiGraph:
+                G.add_edge(v, u, weight=w)
+
+    expected = (2 * 1e-20 / 30) if graph_cls is nx.Graph else (1e-20 / 15)
+    assert nx.clustering(G, 0, weight="weight") == pytest.approx(
+        expected, rel=1e-12, abs=0
+    )
+
+    if graph_cls is nx.DiGraph:
+        # Cancellation spanning incoming-only (ipreds) and outgoing-only (isuccs) triangles
+        DG = nx.DiGraph()
+        DG.add_weighted_edges_from(
+            [
+                (1, 0, 1.0),
+                (2, 0, 1.0),
+                (1, 2, 1.0),
+                (3, 0, 1e-20),
+                (4, 0, 1e-20),
+                (3, 4, 1e-20),
+                (0, 5, -1.0),
+                (0, 6, -1.0),
+                (5, 6, -1.0),
+            ]
+        )
+        # 2 directed triangles per motif, total_degree=6, bidirectional=0 -> denom = 60
+        assert nx.clustering(DG, 0, weight="weight") == pytest.approx(
+            2 * 1e-20 / 60, rel=1e-12, abs=0
+        )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph])
+@pytest.mark.parametrize(
+    "weights",
+    [
+        (1.0, 1e-20, 1e-40, -1.0, -1e-20),
+        (1.0, 1e-20, 1e-40, -1e-20, -1.0),
+    ],
+)
+def test_average_clustering_signed_three_scale_cancellation(graph_cls, weights):
+    G = graph_cls()
+    for idx, w in enumerate(weights):
+        a, b, c = 3 * idx, 3 * idx + 1, 3 * idx + 2
+        for u, v in ((a, b), (b, c), (c, a)):
+            G.add_edge(u, v, weight=w)
+            if graph_cls is nx.DiGraph:
+                G.add_edge(v, u, weight=w)
+
+    expected = 2e-41
+    assert nx.average_clustering(G, weight="weight") == pytest.approx(
+        expected, rel=1e-12, abs=0
+    )
+    G.add_node("isolated")
+    assert nx.average_clustering(
+        G, weight="weight", count_zeros=False
+    ) == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+def test_average_clustering_nonfinite_fallback(monkeypatch):
+    G = nx.cycle_graph(3)
+    monkeypatch.setattr(
+        nx.algorithms.cluster,
+        "clustering",
+        lambda G, nodes=None, weight=None: {0: float("inf"), 1: float("-inf")},
+    )
+    assert math.isnan(nx.average_clustering(G))
+
+    monkeypatch.setattr(
+        nx.algorithms.cluster,
+        "clustering",
+        lambda G, nodes=None, weight=None: {0: float("inf"), 1: 1.0},
+    )
+    assert math.isinf(nx.average_clustering(G)) and nx.average_clustering(G) > 0

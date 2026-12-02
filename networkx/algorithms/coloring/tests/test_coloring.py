@@ -662,6 +662,60 @@ class TestColoring:
         ):
             next(nx.coloring.strategy_saturation_largest_first(G, {0: 0, 1: 0}))
 
+    def test_equitable_color_numpy_narrow_scalars(self):
+        np = pytest.importorskip("numpy")
+        pad_graph = nx.algorithms.coloring.equitable_coloring.pad_graph
+
+        for n, k in [
+            (200, np.int8(3)),
+            (300, np.uint8(3)),
+            (200, np.array(3, dtype=np.int8)),
+            (200, np.array(np.int8(3), dtype=object)),
+        ]:
+            G = nx.empty_graph(n)
+            coloring = nx.coloring.equitable_color(G, k)
+            assert len(coloring) == n
+            assert all(type(v) is int for v in coloring.values())
+            assert is_equitable(G, coloring, num_colors=k)
+
+        P6 = nx.path_graph(6)
+        for k in [
+            np.int8(3),
+            np.uint8(3),
+            np.int16(3),
+            np.uint16(3),
+            np.array(3, dtype=np.int8),
+            np.array(np.int8(3), dtype=object),
+        ]:
+            coloring = nx.coloring.equitable_color(P6, k)
+            assert len(coloring) == 6
+            assert all(type(v) is int for v in coloring.values())
+            assert is_equitable(P6, coloring, num_colors=k)
+
+        with pytest.raises(nx.NetworkXAlgorithmError):
+            nx.coloring.equitable_color(nx.empty_graph(3), np.uint8(0))
+
+        G200 = nx.empty_graph(200)
+        s200 = pad_graph(G200, np.int8(3))
+        assert type(s200) is int and s200 == 67 and len(G200) == 201
+
+        G300 = nx.empty_graph(300)
+        s300 = pad_graph(G300, np.uint8(3))
+        assert type(s300) is int and s300 == 100 and len(G300) == 300
+
+        P6_pad = nx.path_graph(6)
+        s6 = pad_graph(P6_pad, np.int8(3))
+        assert type(s6) is int and s6 == 2
+
+        class _NonScalarInt(int):
+            def item(self):
+                raise AssertionError("non-scalar .item() must not be called")
+
+        k_custom = _NonScalarInt(3)
+        col_custom = nx.coloring.equitable_color(P6, k_custom)
+        assert is_equitable(P6, col_custom, num_colors=k_custom)
+        assert pad_graph(nx.path_graph(6), k_custom) == 2
+
 
 #  ############################  Utility functions ############################
 def verify_coloring(graph, coloring):
