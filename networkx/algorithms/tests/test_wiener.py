@@ -656,3 +656,114 @@ def test_wiener_family_undirected_string_weight_int_then_float_no_overflow_error
     ):
         with pytest.raises(TypeError):
             fn(G_dec_mix, weight="w")
+
+
+def test_wiener_index_directed_mixed_huge_int_fraction_and_float():
+    import decimal
+    import math
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+
+    import pytest
+
+    big = 10**400
+
+    for cls in (nx.DiGraph, nx.MultiDiGraph):
+        if cls is nx.MultiDiGraph:
+
+            def w_fn(u, v, d):
+                return min(e["w"] for e in d.values())
+        else:
+
+            def w_fn(u, v, d):
+                return d["w"]
+
+        # 2-cycle with huge int / Fraction and float (0.5 and 0.0)
+        for huge in (big, Fraction(big, 1)):
+            for tail in (0.5, 0.0, float("inf")):
+                DG = cls([(0, 1, {"w": huge}), (1, 0, {"w": tail})])
+                DG.add_edge(0, 0, w=1)
+                assert nx.wiener_index(DG, weight="w") == float("inf")
+                assert nx.wiener_index(DG, weight=w_fn) == float("inf")
+                assert nx.closeness_vitality(DG, weight="w") == {
+                    0: float("inf"),
+                    1: float("inf"),
+                }
+
+        # Multi-hop 1 << 1023 sum (> DBL_MAX) mixed with 0.5 / 0.0
+        for tail in (0.5, 0.0):
+            DG_tri = cls()
+            for u, v in [(0, 1), (1, 0), (1, 2), (2, 1), (0, 2), (2, 0)]:
+                DG_tri.add_edge(u, v, w=1 << 1023)
+            DG_tri.add_edge(0, 3, w=tail)
+            DG_tri.add_edge(3, 0, w=tail)
+            assert nx.wiener_index(DG_tri, weight="w") == float("inf")
+            assert nx.wiener_index(DG_tri, weight=w_fn) == float("inf")
+            # Removing node 0 disconnects node 3 -> NaN (inf - inf); removing node 3
+            # leaves finite pure-int triangle -> +inf.
+            vit = nx.closeness_vitality(DG_tri, weight="w")
+            assert math.isnan(vit[0])
+            assert vit[3] == float("inf")
+
+        # NaN edge weight is unreachable in Dijkstra -> returns inf; huge float sum
+        # overflowing float_total to inf combined with huge int returns inf cleanly
+        DG_nan = cls([(0, 1, {"w": big}), (1, 0, {"w": float("nan")})])
+        assert nx.wiener_index(DG_nan, weight="w") == float("inf")
+        DG_fin_inf = cls(
+            [
+                (0, 1, {"w": big}),
+                (1, 2, {"w": 1e308}),
+                (2, 0, {"w": 1e308}),
+                (0, 2, {"w": 1e308}),
+            ]
+        )
+        assert nx.wiener_index(DG_fin_inf, weight="w") == float("inf")
+
+        # Critical contract: pure-int directed wiener_index MUST keep returning int
+        DG_int = cls([(0, 1, {"w": 3}), (1, 0, {"w": 5})])
+        res_int = nx.wiener_index(DG_int, weight="w")
+        assert type(res_int) is int and res_int == 8
+
+        DG_big = cls([(0, 1, {"w": big}), (1, 0, {"w": big})])
+        res_big = nx.wiener_index(DG_big, weight="w")
+        assert type(res_big) is int and res_big == 2 * big
+
+        # Pure Fraction and pure Decimal (under FloatOperation trap) preserve exact types
+        DG_frac = cls([(0, 1, {"w": Fraction(1, 3)}), (1, 0, {"w": Fraction(2, 3)})])
+        res_frac = nx.wiener_index(DG_frac, weight="w")
+        assert isinstance(res_frac, Fraction) and res_frac == Fraction(1, 1)
+
+        DG_dec = cls([(0, 1, {"w": Decimal("1.5")}), (1, 0, {"w": Decimal("2.5")})])
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            res_dec = nx.wiener_index(DG_dec, weight="w")
+            assert isinstance(res_dec, Decimal) and res_dec == Decimal("4.0")
+
+        # Critical contract: Decimal mixed with float (0.5 or 0.0) MUST raise TypeError
+        for fval in (0.5, 0.0):
+            DG_dec_mix = cls([(0, 1, {"w": Decimal("1.5")}), (1, 0, {"w": fval})])
+            with pytest.raises(TypeError):
+                nx.wiener_index(DG_dec_mix, weight="w")
+            with pytest.raises(TypeError):
+                nx.wiener_index(DG_dec_mix, weight=w_fn)
+
+        # Disconnected directed graph returns inf
+        DG_disc = cls([(0, 1, {"w": big})])
+        assert nx.wiener_index(DG_disc, weight="w") == float("inf")
+
+    # Narrow NumPy weights on MultiDiGraph return exact int without RuntimeWarning
+    np = pytest.importorskip("numpy")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        MDG_np = nx.MultiDiGraph(
+            [
+                (0, 1, {"w": np.uint8(100)}),
+                (0, 1, {"w": np.uint8(200)}),
+                (1, 2, {"w": np.uint8(100)}),
+                (2, 0, {"w": np.uint8(100)}),
+            ]
+        )
+        got_mdg = nx.wiener_index(MDG_np, weight="w")
+        assert type(got_mdg) is int
+        assert got_mdg == 900

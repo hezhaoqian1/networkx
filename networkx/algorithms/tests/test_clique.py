@@ -53,6 +53,57 @@ def test_find_cliques_not_clique(G, find_clique_fn):
         list(find_clique_fn(G, [2, 6, 4, 1]))
 
 
+@pytest.mark.parametrize("graph_type", [nx.Graph, nx.MultiGraph])
+def test_find_cliques_non_list_nodes_iterables(G, find_clique_fn, graph_type):
+    H = graph_type(G)
+    H.add_edge(2, 2)  # self-loop ignored
+    H.add_node(99)  # disconnected node
+    if H.is_multigraph():
+        H.add_edge(2, 3)  # parallel edge ignored
+
+    expected_all = [[2, 6, 1, 3], [2, 6, 4], [5, 4, 7], [8, 9], [10, 11], [99]]
+    expected_23 = [[2, 6, 1, 3]]
+    expected_264 = [[2, 6, 4]]
+
+    for nodes in ((), set(), (v for v in [])):
+        cl = list(find_clique_fn(H, nodes))
+        assert all(type(c) is list for c in cl)
+        assert sorted(map(sorted, cl)) == sorted(map(sorted, expected_all))
+
+    for nodes in ((2, 3), {2, 3}, (v for v in [2, 3])):
+        cl = list(find_clique_fn(H, nodes))
+        assert all(type(c) is list for c in cl)
+        assert sorted(map(sorted, cl)) == sorted(map(sorted, expected_23))
+
+    # Already-maximal clique passed as tuple/set/generator must still yield list
+    for nodes in ((2, 6, 4), {2, 6, 4}, (v for v in [2, 6, 4])):
+        cl = list(find_clique_fn(H, nodes))
+        assert all(type(c) is list for c in cl)
+        assert sorted(map(sorted, cl)) == sorted(map(sorted, expected_264))
+
+    # Invalid non-clique iterables (non-adjacent, duplicate, missing node) raise ValueError
+    for bad_nodes in (
+        (2, 6, 4, 1),
+        {2, 6, 4, 1},
+        (v for v in [2, 6, 4, 1]),
+        (2, 2),
+        (999,),
+    ):
+        with pytest.raises(ValueError, match="do not form a clique"):
+            list(find_clique_fn(H, bad_nodes))
+
+
+@pytest.mark.parametrize("graph_type", [nx.Graph, nx.MultiGraph])
+def test_find_cliques_empty_graph_nodes(find_clique_fn, graph_type):
+    empty = graph_type()
+    for empty_nodes in (None, [], (), set(), (v for v in [])):
+        assert list(find_clique_fn(empty, empty_nodes)) == []
+
+    for nonempty_nodes in ([0], (0,), {0}, (v for v in [0])):
+        with pytest.raises(ValueError, match="do not form a clique"):
+            list(find_clique_fn(empty, nonempty_nodes))
+
+
 @pytest.mark.parametrize("graph_type", [nx.DiGraph, nx.MultiDiGraph])
 def test_find_cliques_directed(find_clique_fn, graph_type):
     DG = nx.path_graph(4, create_using=graph_type)

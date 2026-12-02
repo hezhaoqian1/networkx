@@ -165,11 +165,23 @@ def wiener_index(G, weight=None):
     total = 0
     spl_weight = _unwrap_weight(G, weight)
     if G.is_directed():
+        float_total = None
         for _, nbrs in nx.shortest_path_length(G, weight=spl_weight):
             if len(nbrs) < n:
                 return float("inf")
-            total += sum(map(_unwrap_scalar, nbrs.values()))
-        return total
+            for val in map(_unwrap_scalar, nbrs.values()):
+                if type(val) is float:
+                    float_total = val if float_total is None else float_total + val
+                else:
+                    total += val
+        if float_total is None:
+            return total
+        try:
+            return float_total + total
+        except OverflowError:
+            if not math.isfinite(float_total):
+                return float_total
+            return float("inf") if total > 0 else float("-inf")
 
     # Sum each unordered pair once for symmetric weights to avoid factor-of-2
     # float overflow when the true Wiener index is finite (<= DBL_MAX).

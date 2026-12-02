@@ -1,11 +1,53 @@
 """Functions for computing rich-club coefficients."""
 
+import decimal
+import math
+from decimal import Decimal
+from fractions import Fraction
 from itertools import accumulate
+from numbers import Integral, Real
 
 import networkx as nx
 from networkx.utils import not_implemented_for, py_random_state
 
 __all__ = ["rich_club_coefficient"]
+
+
+def _unwrap_scalar(x):
+    if type(x) in (int, float, Decimal, Fraction):
+        return x
+    for _ in range(8):
+        if getattr(x, "ndim", None) != 0:
+            break
+        item = getattr(x, "item", None)
+        if not callable(item):
+            break
+        unwrapped = item()
+        if unwrapped is x or (
+            type(unwrapped) is type(x)
+            and getattr(getattr(x, "dtype", None), "kind", None) != "O"
+        ):
+            x = unwrapped
+            break
+        x = unwrapped
+        if type(x) in (int, float, Decimal, Fraction):
+            return x
+    if isinstance(x, Integral):
+        return x if type(x) is bool else int(x)
+    if isinstance(x, Real) and not isinstance(x, (Decimal, Fraction)):
+        try:
+            return float(x)
+        except OverflowError:
+            return -math.inf if x < 0 else math.inf
+    return x
+
+
+def _is_valid_q(q):
+    if isinstance(q, Decimal):
+        return q.is_finite() and q >= 0
+    if isinstance(q, (int, Fraction)):
+        return q >= 0
+    return math.isfinite(q) and q >= 0
 
 
 @not_implemented_for("directed")
@@ -96,8 +138,15 @@ def rich_club_coefficient(G, normalized=True, Q=100, seed=None, *, n_samples=1):
         raise Exception(
             "rich_club_coefficient is not implemented for graphs with self loops."
         )
-    if normalized and n_samples < 1:
-        raise ValueError("n_samples must be >= 1 if 'normalized' = True")
+    if normalized:
+        n_samples = _unwrap_scalar(n_samples)
+        if (isinstance(n_samples, Decimal) and n_samples.is_nan()) or not (
+            n_samples >= 1
+        ):
+            raise ValueError("n_samples must be >= 1 if 'normalized' = True")
+        Q = _unwrap_scalar(Q)
+        if not _is_valid_q(Q):
+            raise ValueError("Q must be finite and >= 0 if 'normalized' = True")
 
     rc = _compute_rc(G)
     if normalized:
@@ -105,10 +154,19 @@ def rich_club_coefficient(G, normalized=True, Q=100, seed=None, *, n_samples=1):
         # and use rich_club coefficient of R to normalize
         averages = {k: 0 for k in rc}
         E = G.number_of_edges()
+        try:
+            nswap = Q * E
+            max_tries = nswap * 10
+        except (decimal.Overflow, OverflowError):
+            raise ValueError(
+                "Q * E must be finite and >= 0 if 'normalized' = True"
+            ) from None
+        if not _is_valid_q(nswap) or not _is_valid_q(max_tries):
+            raise ValueError("Q * E must be finite and >= 0 if 'normalized' = True")
 
         for _ in range(n_samples):
             R = G.copy()
-            nx.double_edge_swap(R, Q * E, max_tries=Q * E * 10, seed=seed)
+            nx.double_edge_swap(R, nswap, max_tries=max_tries, seed=seed)
             rcran = _compute_rc(R)
             for deg, coef in rcran.items():
                 averages[deg] += coef / n_samples

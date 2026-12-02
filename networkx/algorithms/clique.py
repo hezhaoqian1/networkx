@@ -248,13 +248,15 @@ def find_cliques(G, nodes=None):
        <https://doi.org/10.1016/j.tcs.2008.05.010>
 
     """
+    Q = list(nodes) if nodes is not None else []
     if len(G) == 0:
+        if Q:
+            raise ValueError(f"The given `nodes` {nodes} do not form a clique")
         return
 
     adj = {u: {v for v in G[u] if v != u} for u in G}
 
     # Initialize Q with the given nodes and subg, cand with their nbrs
-    Q = nodes[:] if nodes is not None else []
     cand = set(G)
     for node in Q:
         if node not in cand:
@@ -385,13 +387,15 @@ def find_cliques_recursive(G, nodes=None):
        <https://doi.org/10.1016/j.tcs.2008.05.010>
 
     """
+    Q = list(nodes) if nodes is not None else []
     if len(G) == 0:
+        if Q:
+            raise ValueError(f"The given `nodes` {nodes} do not form a clique")
         return iter([])
 
     adj = {u: {v for v in G[u] if v != u} for u in G}
 
     # Initialize Q with the given nodes and subg, cand with their nbrs
-    Q = nodes[:] if nodes is not None else []
     cand_init = set(G)
     for node in Q:
         if node not in cand_init:

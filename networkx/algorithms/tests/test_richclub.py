@@ -32,6 +32,234 @@ def test_rich_club_invalid_n_samples():
     nx.rich_club_coefficient(G, normalized=False, n_samples=0)
 
 
+def test_rich_club_invalid_q_and_nan_n_samples():
+    import decimal
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+
+    G = nx.Graph([(0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (4, 5)])
+    G_disc = nx.Graph([(0, 1), (0, 2), (1, 2), (3, 4), (4, 5)])
+
+    for graph in (G, G_disc):
+        for bad_q in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            1e308,
+            -1,
+            -0.5,
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            Decimal("-1"),
+            Decimal("1e999999"),
+            Fraction(-1, 2),
+        ):
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                with pytest.raises(ValueError):
+                    nx.rich_club_coefficient(graph, normalized=True, Q=bad_q, seed=42)
+
+        # Decimal overflow also raises ValueError when Overflow trap is disabled
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.Overflow] = False
+            ctx.traps[decimal.FloatOperation] = True
+            with pytest.raises(ValueError):
+                nx.rich_club_coefficient(
+                    graph, normalized=True, Q=Decimal("1e999999"), seed=42
+                )
+
+        for bad_n in (0, -1, float("nan"), Decimal("NaN"), Decimal("sNaN")):
+            with decimal.localcontext() as ctx:
+                ctx.traps[decimal.FloatOperation] = True
+                with pytest.raises(ValueError):
+                    nx.rich_club_coefficient(
+                        graph, normalized=True, Q=2, n_samples=bad_n, seed=42
+                    )
+
+    # normalized=False keeps ignoring Q and n_samples
+    expected_unnorm = {0: 12.0 / 30, 1: 8.0 / 12}
+    for ignored_q in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1,
+        Decimal("NaN"),
+        Decimal("sNaN"),
+    ):
+        assert (
+            nx.rich_club_coefficient(G, normalized=False, Q=ignored_q)
+            == expected_unnorm
+        )
+    for ignored_n in (0, -1, float("nan"), Decimal("sNaN")):
+        assert (
+            nx.rich_club_coefficient(G, normalized=False, n_samples=ignored_n)
+            == expected_unnorm
+        )
+
+    # Valid Q=0 and fractional Q (float, Decimal under FloatOperation trap, Fraction) still work
+    assert nx.rich_club_coefficient(G, normalized=True, Q=0, seed=42) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    assert nx.rich_club_coefficient(G, normalized=True, Q=0.0, seed=42) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    assert nx.rich_club_coefficient(G, normalized=True, Q=0.5, seed=42) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    assert nx.rich_club_coefficient(G, normalized=True, Q=Fraction(1, 2), seed=42) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx.rich_club_coefficient(
+            G, normalized=True, Q=Decimal("0"), seed=42
+        ) == {
+            0: 1.0,
+            1: 1.0,
+        }
+        assert nx.rich_club_coefficient(
+            G, normalized=True, Q=Decimal("0.5"), seed=42
+        ) == {0: 1.0, 1: 1.0}
+
+    # E == 0 with non-finite Q still raises ValueError
+    for empty_g in (nx.empty_graph(4), nx.empty_graph(2)):
+        for bad_empty_q in (float("inf"), float("nan"), Decimal("Infinity")):
+            with pytest.raises(ValueError):
+                nx.rich_club_coefficient(
+                    empty_g, normalized=True, Q=bad_empty_q, seed=42
+                )
+
+    # Simulated wide Real whose float() raises OverflowError
+    from numbers import Real
+
+    class _OverflowReal(Real):
+        def __float__(self):
+            raise OverflowError("too large for float")
+
+        def __trunc__(self):
+            return 10**400
+
+        def __floor__(self):
+            return 10**400
+
+        def __ceil__(self):
+            return 10**400
+
+        def __round__(self, ndigits=None):
+            return 10**400
+
+        def __abs__(self):
+            return self
+
+        def __pos__(self):
+            return self
+
+        def __neg__(self):
+            return self
+
+        def __add__(self, other):
+            return NotImplemented
+
+        def __radd__(self, other):
+            return NotImplemented
+
+        def __mul__(self, other):
+            return NotImplemented
+
+        def __rmul__(self, other):
+            return NotImplemented
+
+        def __truediv__(self, other):
+            return NotImplemented
+
+        def __rtruediv__(self, other):
+            return NotImplemented
+
+        def __floordiv__(self, other):
+            return NotImplemented
+
+        def __rfloordiv__(self, other):
+            return NotImplemented
+
+        def __mod__(self, other):
+            return NotImplemented
+
+        def __rmod__(self, other):
+            return NotImplemented
+
+        def __pow__(self, other):
+            return NotImplemented
+
+        def __rpow__(self, other):
+            return NotImplemented
+
+        def __eq__(self, other):
+            return False
+
+        def __lt__(self, other):
+            return False
+
+        def __le__(self, other):
+            return False
+
+    with pytest.raises(ValueError):
+        nx.rich_club_coefficient(G, normalized=True, Q=_OverflowReal(), seed=42)
+
+    # Narrow / non-finite NumPy Q and n_samples
+    np = pytest.importorskip("numpy")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for bad_np_q in (
+            np.float64(np.nan),
+            np.float64(np.inf),
+            np.float64(-np.inf),
+            np.float16(np.nan),
+            np.float32(-1.0),
+            np.longdouble(1e308),
+            np.longdouble(1e307),
+            np.array(np.longdouble(1e308), dtype=object),
+            np.longdouble(np.nan),
+            np.longdouble(np.inf),
+            np.longdouble(-1.0),
+            np.array(Decimal("1e999999")),
+        ):
+            with pytest.raises(ValueError):
+                nx.rich_club_coefficient(G, normalized=True, Q=bad_np_q, seed=42)
+        for bad_np_n in (
+            np.float64(np.nan),
+            np.longdouble(np.nan),
+            np.array(Decimal("sNaN")),
+            np.array(Decimal("NaN")),
+            np.array(np.int8(-1), dtype=object),
+        ):
+            with pytest.raises(ValueError):
+                nx.rich_club_coefficient(
+                    G, normalized=True, Q=2, n_samples=bad_np_n, seed=42
+                )
+        for good_np_q in (
+            np.float16(2.0),
+            np.uint8(2),
+            np.longdouble(2.0),
+            np.array(np.uint8(2), dtype=object),
+        ):
+            rc_q = nx.rich_club_coefficient(G, normalized=True, Q=good_np_q, seed=42)
+            assert rc_q == {0: 1.0, 1: 1.0}
+            assert all(type(v) is float for v in rc_q.values())
+        for good_np_n in (np.uint8(2), np.array(np.uint8(2), dtype=object)):
+            rc_n = nx.rich_club_coefficient(
+                G, normalized=True, Q=2, n_samples=good_np_n, seed=42
+            )
+            assert rc_n == {0: 1.0, 1: 1.0}
+            assert all(type(v) is float for v in rc_n.values())
+
+
 def test_richclub2():
     T = nx.balanced_tree(2, 10)
     rc = nx.richclub.rich_club_coefficient(T, normalized=False)

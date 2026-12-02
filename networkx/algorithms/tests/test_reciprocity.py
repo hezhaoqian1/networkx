@@ -61,3 +61,49 @@ class TestReciprocity:
         DG_full = nx.DiGraph([(0, 1), (1, 0), (0, 0)])
         assert nx.overall_reciprocity(DG_full) == 1.0
         assert nx.reciprocity(DG_full, [0, 1]) == {0: 1.0, 1: 1.0}
+
+    def test_reciprocity_missing_string_and_bytes_nodes(self):
+        DG_ab = nx.DiGraph([("a", "b"), ("b", "a")])
+        assert nx.reciprocity(DG_ab, "a") == 1.0
+        for missing in ("ab", "z", ""):
+            with pytest.raises(nx.NetworkXError):
+                nx.reciprocity(DG_ab, missing)
+
+        # Container queries still filter cleanly
+        assert nx.reciprocity(DG_ab, ["a", "z"]) == {"a": 1.0}
+        assert nx.reciprocity(DG_ab, ("a", "b")) == {"a": 1.0, "b": 1.0}
+        assert nx.reciprocity(DG_ab, {"a", "z"}) == {"a": 1.0}
+        assert nx.reciprocity(DG_ab, (n for n in ["a", "z"])) == {"a": 1.0}
+
+        # Existing multi-char string node (with self-loop) and isolated string node
+        DG_str = nx.DiGraph([("ab", "cd"), ("cd", "ab"), ("ab", "ab")])
+        DG_str.add_node("iso")
+        assert nx.reciprocity(DG_str, "ab") == 1.0
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_str, "iso")
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_str, "abcd")
+
+        # bytes iterates to ints (ord('a')=97, ord('b')=98); must not unpack
+        DG_97 = nx.DiGraph([(97, 98), (98, 97)])
+        for missing_b in (b"ab", b"a", b""):
+            with pytest.raises(nx.NetworkXError):
+                nx.reciprocity(DG_97, missing_b)
+
+        # Existing bytes nodes still work; missing bytes raise NetworkXError
+        DG_bytes = nx.DiGraph([(b"a", b"b"), (b"b", b"a")])
+        assert nx.reciprocity(DG_bytes, b"a") == 1.0
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_bytes, b"ab")
+        assert nx.reciprocity(DG_bytes, [b"a", b"ab"]) == {b"a": 1.0}
+
+        # Empty and disconnected DiGraphs reject missing str/bytes
+        DG_empty = nx.DiGraph()
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_empty, "a")
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_empty, b"a")
+
+        DG_disc = nx.DiGraph([("a", "b"), ("c", "d")])
+        with pytest.raises(nx.NetworkXError):
+            nx.reciprocity(DG_disc, "ac")

@@ -110,3 +110,47 @@ class TestIsEdgeCover:
         assert nx.is_edge_cover(G, {(0, 1), (1, 0)})
         assert nx.is_edge_cover(G, {(0, 1)})
         assert not nx.is_edge_cover(G, {(0, 0)})
+
+    def test_multigraph_edge_keys_and_data_ignored(self):
+        # 3-tuple (u, v, key) and 4-tuple (u, v, key, data) must only cover u and v
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, key=2, weight=3)
+        MG.add_node(2)
+        assert not nx.is_edge_cover(MG, MG.edges(keys=True))
+        assert not nx.is_edge_cover(MG, MG.edges(keys=True, data=True))
+        assert not nx.is_edge_cover(MG, (e for e in MG.edges(keys=True)))
+
+        # Valid MultiGraph edge cover with keys and data
+        MG_cov = nx.MultiGraph()
+        MG_cov.add_edge(0, 1, key="k1", weight=3)
+        MG_cov.add_edge(1, 2, key="k2", weight=4)
+        assert nx.is_edge_cover(MG_cov, MG_cov.edges(keys=True))
+        assert nx.is_edge_cover(MG_cov, MG_cov.edges(keys=True, data=True))
+        assert nx.is_edge_cover(MG_cov, {(0, 0, 99), (1, 2, 88)})
+
+        # Self-loop MultiGraph where edge key collides with uncovered node
+        MG_loop = nx.MultiGraph()
+        MG_loop.add_edge(0, 0, key=1)
+        MG_loop.add_node(1)
+        assert not nx.is_edge_cover(MG_loop, MG_loop.edges(keys=True))
+        MG_loop_ok = nx.MultiGraph()
+        MG_loop_ok.add_edge(0, 0, key=1)
+        assert nx.is_edge_cover(MG_loop_ok, MG_loop_ok.edges(keys=True))
+
+        # Simple Graph with data=True / data="weight" colliding with uncovered node
+        G = nx.Graph([(0, 1, {"weight": 2})])
+        G.add_node(2)
+        assert not nx.is_edge_cover(G, G.edges(data="weight"))
+        assert not nx.is_edge_cover(G, G.edges(data=True))
+
+        # Tuple nodes on MultiGraph where tuple key collides with uncovered node
+        MG_tup = nx.MultiGraph()
+        MG_tup.add_edge((0, 0), (0, 1), key=(1, 1))
+        MG_tup.add_node((1, 1))
+        assert not nx.is_edge_cover(MG_tup, MG_tup.edges(keys=True))
+
+        # Directed graphs still raise NetworkXNotImplemented
+        for cls in (nx.DiGraph, nx.MultiDiGraph):
+            DG = cls([(0, 1)])
+            with pytest.raises(nx.NetworkXNotImplemented):
+                nx.is_edge_cover(DG, {(0, 1)})

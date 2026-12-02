@@ -54,6 +54,9 @@ def reciprocity(G, nodes=None):
         else:
             return reciprocity
 
+    if isinstance(nodes, str | bytes):
+        raise NetworkXError(f"Node {nodes!r} is not in the graph.")
+
     # Otherwise, `nodes` represents an iterable of nodes, so return a
     # dictionary mapping node to its reciprocity.
     return dict(_reciprocity_iter(G, nodes))

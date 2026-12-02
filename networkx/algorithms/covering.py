@@ -1,7 +1,6 @@
 """Functions related to graph covers."""
 
 from functools import partial
-from itertools import chain
 
 import networkx as nx
 from networkx.utils import arbitrary_element, not_implemented_for
@@ -141,4 +140,4 @@ def is_edge_cover(G, cover):
     An edge cover of a graph is a set of edges such that every node of
     the graph is incident to at least one edge of the set.
     """
-    return set(G) <= set(chain.from_iterable(cover))
+    return set(G) <= {n for u, v, *_ in cover for n in (u, v)}

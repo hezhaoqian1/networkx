@@ -6,6 +6,7 @@ import math
 from decimal import Decimal
 from fractions import Fraction
 from functools import partial
+from numbers import Integral, Real
 
 import networkx as nx
 
@@ -23,10 +24,76 @@ def _is_finite(x):
         return True
     if isinstance(x, Decimal):
         return x.is_finite()
-    return math.isfinite(x)
+    if type(x) is float:
+        return math.isfinite(x)
+    return bool(x == x and x != math.inf and x != -math.inf)
+
+
+def _unwrap_scalar(x):
+    if type(x) in (int, float, Decimal, Fraction):
+        return x
+    for _ in range(8):
+        if getattr(x, "ndim", None) != 0:
+            break
+        item = getattr(x, "item", None)
+        if not callable(item):
+            break
+        unwrapped = item()
+        if unwrapped is x or (
+            type(unwrapped) is type(x)
+            and getattr(getattr(x, "dtype", None), "kind", None) != "O"
+        ):
+            x = unwrapped
+            break
+        x = unwrapped
+        if type(x) in (int, float, Decimal, Fraction):
+            return x
+    if isinstance(x, Integral):
+        return x if type(x) is bool else int(x)
+    dtype = getattr(x, "dtype", None)
+    if dtype is not None and getattr(dtype, "kind", None) == "f":
+        itemsize = getattr(dtype, "itemsize", None)
+        if itemsize is not None and itemsize <= 8:
+            return float(x)
+        if x != x or x == math.inf or x == -math.inf:
+            return float(x)
+        try:
+            f = float(x)
+        except OverflowError:
+            return x
+        if math.isfinite(f) and x == f:
+            return f
+        return x
+    if isinstance(x, Real) and not isinstance(x, (Decimal, Fraction)):
+        if x != x or x == math.inf or x == -math.inf:
+            return float(x)
+        try:
+            f = float(x)
+        except OverflowError:
+            return x
+        if math.isfinite(f) and (
+            not callable(getattr(x, "as_integer_ratio", None)) or x == f
+        ):
+            return f
+        return x
+    return x
+
+
+def _can_convert_to_fraction(x):
+    return isinstance(x, (int, float, Decimal, Fraction)) or callable(
+        getattr(x, "as_integer_ratio", None)
+    )
+
+
+def _to_fraction(x):
+    if isinstance(x, (int, float, Decimal, Fraction)):
+        return Fraction(x)
+    return Fraction(*x.as_integer_ratio())
 
 
 def _subtract_vitality(before, after):
+    before = _unwrap_scalar(before)
+    after = _unwrap_scalar(after)
     if _is_nan(before) or _is_nan(after):
         return math.nan
     before_fin = _is_finite(before)
@@ -47,10 +114,24 @@ def _subtract_vitality(before, after):
         return before - Fraction(after)
     if isinstance(before, float) and isinstance(after, Fraction):
         return Fraction(before) - after
+    if isinstance(before, Decimal) and isinstance(after, Fraction):
+        return Fraction(before) - after
+    if isinstance(before, Fraction) and isinstance(after, Decimal):
+        return before - Fraction(after)
+    if (
+        (
+            not isinstance(before, (int, float, Decimal, Fraction))
+            or not isinstance(after, (int, float, Decimal, Fraction))
+        )
+        and type(before) is not type(after)
+        and _can_convert_to_fraction(before)
+        and _can_convert_to_fraction(after)
+    ):
+        return _to_fraction(before) - _to_fraction(after)
     try:
         return before - after
     except OverflowError:
-        return Fraction(before) - Fraction(after)
+        return _to_fraction(before) - _to_fraction(after)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -117,6 +198,8 @@ def closeness_vitality(G, node=None, weight=None, wiener_index=None):
         return {}
     if wiener_index is None:
         wiener_index = nx.wiener_index(G, weight=weight)
+    else:
+        wiener_index = _unwrap_scalar(wiener_index)
     if node is not None:
         if len(G) == 1:
             after = 0.0
