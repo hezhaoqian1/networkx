@@ -668,3 +668,61 @@ def test_edge_connectivity_numpy_float16_cutoff_no_warning():
         assert type(res) is int
         assert res_nan == 0
         assert type(res_nan) is int
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_pairs_node_connectivity_nbunch_edge_cases(graph_cls):
+    G = graph_cls([(0, 1), (1, 2), (2, 3), (0, 2), (2, 0), (0, 0), (4, 5)])
+    if G.is_multigraph():
+        G.add_edges_from([(0, 1), (1, 2), (0, 0)])
+
+    # Missing nodes only -> empty dict (must not fabricate keys)
+    assert nx.all_pairs_node_connectivity(G, nbunch=[999]) == {}
+    assert nx.all_pairs_node_connectivity(G, nbunch=[998, 999]) == {}
+    assert nx.all_pairs_node_connectivity(G, nbunch=[]) == {}
+
+    # Mixed present + missing + duplicate nodes (including single-pass iterator)
+    expected_024 = nx.all_pairs_node_connectivity(G, nbunch=[0, 2, 4])
+    assert nx.all_pairs_node_connectivity(G, nbunch=[0, 999, 2, 4]) == expected_024
+    assert nx.all_pairs_node_connectivity(G, nbunch=[0, 0, 2, 2, 4]) == expected_024
+    assert (
+        nx.all_pairs_node_connectivity(G, nbunch=iter([0, 999, 2, 0, 4]))
+        == expected_024
+    )
+    # Disconnected node pair has 0 connectivity
+    assert expected_024[0][4] == 0
+    assert expected_024[4][0] == 0
+
+    # Single node present in G (non-iterable int, plus string and tuple nodes)
+    assert nx.all_pairs_node_connectivity(G, nbunch=0) == {0: {}}
+
+    G_str = graph_cls([("ab", "cd")])
+    assert nx.all_pairs_node_connectivity(G_str, nbunch="ab") == {"ab": {}}
+    assert nx.all_pairs_node_connectivity(G_str, nbunch=["ab", "zz"]) == {"ab": {}}
+
+    G_tup = graph_cls([((0, 0), (0, 1))])
+    assert nx.all_pairs_node_connectivity(G_tup, nbunch=(0, 0)) == {(0, 0): {}}
+
+    # Invalid scalar missing node or unhashable element in sequence -> NetworkXError
+    with pytest.raises(nx.NetworkXError):
+        nx.all_pairs_node_connectivity(G, nbunch=999)
+    with pytest.raises(nx.NetworkXError):
+        nx.all_pairs_node_connectivity(G, nbunch=[[0]])
+
+    # Graph views: nodes excluded by the view must be ignored
+    view = nx.restricted_view(G, [3, 4], [])
+    assert nx.all_pairs_node_connectivity(view, nbunch=[3, 4]) == {}
+    assert nx.all_pairs_node_connectivity(
+        view, nbunch=[0, 2, 3, 4]
+    ) == nx.all_pairs_node_connectivity(view, nbunch=[0, 2])
+    sub = G.subgraph([0, 1, 2])
+    assert nx.all_pairs_node_connectivity(
+        sub, nbunch=[0, 2, 5]
+    ) == nx.all_pairs_node_connectivity(sub, nbunch=[0, 2])
+    if G.is_directed():
+        rev = nx.reverse_view(G)
+        assert nx.all_pairs_node_connectivity(
+            rev, nbunch=[0, 3, 999]
+        ) == nx.all_pairs_node_connectivity(rev, nbunch=[0, 3])

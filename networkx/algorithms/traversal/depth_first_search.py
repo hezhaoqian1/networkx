@@ -1,6 +1,7 @@
 """Basic algorithms for depth-first searching the nodes of a graph."""
 
 from collections import defaultdict
+from decimal import Decimal
 
 import networkx as nx
 
@@ -13,6 +14,22 @@ __all__ = [
     "dfs_postorder_nodes",
     "dfs_labeled_edges",
 ]
+
+
+def _normalize_depth_limit(depth_limit, default):
+    if depth_limit is None:
+        return default
+    if type(depth_limit) is int:
+        return depth_limit
+    if type(depth_limit) not in (float, Decimal):
+        item = getattr(depth_limit, "item", None)
+        if callable(item):
+            depth_limit = item()
+    if (isinstance(depth_limit, Decimal) and depth_limit.is_nan()) or (
+        depth_limit != depth_limit
+    ):
+        return -1
+    return depth_limit
 
 
 @nx._dispatchable
@@ -79,13 +96,12 @@ def dfs_edges(G, source=None, depth_limit=None, *, sort_neighbors=None):
         # edges for all components
         nodes = G
     else:
+        if source not in G:
+            raise nx.NetworkXError(f"The node {source} is not in the graph.")
         # edges for components with source
         nodes = [source]
-    if depth_limit is None:
-        depth_limit = len(G)
-    if depth_limit <= 0:
-        if source is not None and source not in G:
-            raise nx.NetworkXError(f"The node {source} is not in the graph.")
+    depth_limit = _normalize_depth_limit(depth_limit, len(G))
+    if not (depth_limit > 0):
         return
 
     get_children = (
@@ -158,7 +174,12 @@ def dfs_tree(G, source=None, depth_limit=None, *, sort_neighbors=None):
     :func:`~networkx.algorithms.traversal.edgedfs.edge_dfs`
     :func:`~networkx.algorithms.traversal.breadth_first_search.bfs_tree`
     """
+    if source is not None and source not in G:
+        raise nx.NetworkXError(f"The node {source} is not in the graph.")
+    depth_limit = _normalize_depth_limit(depth_limit, len(G))
     T = nx.DiGraph()
+    if not (depth_limit >= 0):
+        return T
     if source is None:
         T.add_nodes_from(G)
     else:
@@ -496,9 +517,8 @@ def dfs_labeled_edges(G, source=None, depth_limit=None, *, sort_neighbors=None):
             raise nx.NetworkXError(f"The node {source} is not in the graph.")
         # edges for components with source
         nodes = [source]
-    if depth_limit is None:
-        depth_limit = len(G)
-    if depth_limit < 0:
+    depth_limit = _normalize_depth_limit(depth_limit, len(G))
+    if not (depth_limit >= 0):
         return
 
     get_children = (

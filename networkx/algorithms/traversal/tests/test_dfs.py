@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 import networkx as nx
@@ -336,3 +338,177 @@ class TestDepthLimitedSearch:
             next(nx.dfs_edges(self.G, source=999, depth_limit=depth_limit))
         with pytest.raises(nx.NetworkXError):
             next(nx.dfs_labeled_edges(self.G, source=999, depth_limit=depth_limit))
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize(
+        "depth_limit",
+        [-1, -0.5, float("-inf"), Decimal("-1"), Decimal("-Infinity")],
+    )
+    def test_dls_negative_depth_limit_tree_and_views(self, graph_cls, depth_limit):
+        G = graph_cls([(0, 1), (1, 2), (2, 3), (0, 0), (4, 5)])
+        if G.is_multigraph():
+            G.add_edges_from([(0, 1), (0, 0)])
+        views = [G, G.subgraph([0, 1, 2, 4]), nx.restricted_view(G, [3], [])]
+
+        for H in views:
+            for source in (0, None):
+                T = nx.dfs_tree(H, source=source, depth_limit=depth_limit)
+                assert list(T.nodes()) == []
+                assert list(T.edges()) == []
+                assert (
+                    list(nx.dfs_edges(H, source=source, depth_limit=depth_limit)) == []
+                )
+                assert (
+                    list(
+                        nx.dfs_labeled_edges(H, source=source, depth_limit=depth_limit)
+                    )
+                    == []
+                )
+                assert (
+                    list(
+                        nx.dfs_preorder_nodes(H, source=source, depth_limit=depth_limit)
+                    )
+                    == []
+                )
+                assert (
+                    list(
+                        nx.dfs_postorder_nodes(
+                            H, source=source, depth_limit=depth_limit
+                        )
+                    )
+                    == []
+                )
+                assert (
+                    nx.dfs_predecessors(H, source=source, depth_limit=depth_limit) == {}
+                )
+                assert (
+                    nx.dfs_successors(H, source=source, depth_limit=depth_limit) == {}
+                )
+
+    @pytest.mark.parametrize("depth_limit", [0, 0.0, Decimal("0")])
+    def test_dls_zero_depth_limit_tree_nodes(self, depth_limit):
+        for G in (
+            self.G,
+            self.D,
+            nx.MultiGraph([(0, 1), (0, 1), (0, 0), (2, 3)]),
+            nx.MultiDiGraph([(0, 1), (0, 1), (0, 0), (2, 3)]),
+        ):
+            T_src = nx.dfs_tree(G, source=0, depth_limit=depth_limit)
+            assert list(T_src.nodes()) == [0]
+            assert list(T_src.edges()) == []
+            assert list(
+                nx.dfs_preorder_nodes(G, source=0, depth_limit=depth_limit)
+            ) == [0]
+
+            T_all = nx.dfs_tree(G, source=None, depth_limit=depth_limit)
+            assert list(T_all.nodes()) == list(G)
+            assert list(T_all.edges()) == []
+            assert list(
+                nx.dfs_preorder_nodes(G, source=None, depth_limit=depth_limit)
+            ) == list(G)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize(
+        "depth_limit", [float("nan"), Decimal("NaN"), Decimal("sNaN")]
+    )
+    def test_dls_nan_depth_limit_parity(self, graph_cls, depth_limit):
+        G = graph_cls([(0, 1), (1, 2), (0, 0), (3, 4)])
+        if G.is_multigraph():
+            G.add_edges_from([(0, 1), (0, 0)])
+        views = [G, G.subgraph([0, 1, 3]), nx.restricted_view(G, [2], [])]
+
+        for H in views:
+            for source in (0, None):
+                assert (
+                    list(nx.dfs_edges(H, source=source, depth_limit=depth_limit)) == []
+                )
+                assert (
+                    list(
+                        nx.dfs_labeled_edges(H, source=source, depth_limit=depth_limit)
+                    )
+                    == []
+                )
+                assert (
+                    list(
+                        nx.dfs_preorder_nodes(H, source=source, depth_limit=depth_limit)
+                    )
+                    == []
+                )
+                assert (
+                    list(
+                        nx.dfs_postorder_nodes(
+                            H, source=source, depth_limit=depth_limit
+                        )
+                    )
+                    == []
+                )
+                assert (
+                    nx.dfs_predecessors(H, source=source, depth_limit=depth_limit) == {}
+                )
+                assert (
+                    nx.dfs_successors(H, source=source, depth_limit=depth_limit) == {}
+                )
+                T = nx.dfs_tree(H, source=source, depth_limit=depth_limit)
+                assert list(T.nodes()) == []
+                assert list(T.edges()) == []
+
+    def test_dls_decimal_and_numpy_depth_limit(self):
+        import warnings
+
+        P = nx.path_graph(4)
+        assert list(nx.dfs_edges(P, source=0, depth_limit=Decimal("2"))) == [
+            (0, 1),
+            (1, 2),
+        ]
+        assert list(nx.dfs_edges(P, source=0, depth_limit=Decimal("Infinity"))) == [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+        ]
+        T_inf = nx.dfs_tree(P, source=0, depth_limit=Decimal("Infinity"))
+        assert list(T_inf.nodes()) == [0, 1, 2, 3]
+        assert list(T_inf.edges()) == [(0, 1), (1, 2), (2, 3)]
+
+        np = pytest.importorskip("numpy")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for nan_val in (np.float16("nan"), np.float64("nan"), np.int8(-1)):
+                assert list(nx.dfs_edges(P, source=0, depth_limit=nan_val)) == []
+                assert (
+                    list(nx.dfs_preorder_nodes(P, source=0, depth_limit=nan_val)) == []
+                )
+                T_empty = nx.dfs_tree(P, source=0, depth_limit=nan_val)
+                assert list(T_empty.nodes()) == []
+                assert list(T_empty.edges()) == []
+            assert list(nx.dfs_edges(P, source=0, depth_limit=np.float16(1.0))) == [
+                (0, 1)
+            ]
+            T_zero = nx.dfs_tree(P, source=0, depth_limit=np.int8(0))
+            assert list(T_zero.nodes()) == [0]
+            assert list(T_zero.edges()) == []
+
+    @pytest.mark.parametrize(
+        "depth_limit",
+        [None, 2, 0, -1, float("nan"), Decimal("NaN"), Decimal("sNaN")],
+    )
+    def test_dls_missing_source_all_functions_and_views(self, depth_limit):
+        view = nx.restricted_view(self.G, [2], [])
+        for H, missing in ((self.G, 999), (view, 2)):
+            with pytest.raises(nx.NetworkXError):
+                nx.dfs_tree(H, source=missing, depth_limit=depth_limit)
+            with pytest.raises(nx.NetworkXError):
+                next(nx.dfs_edges(H, source=missing, depth_limit=depth_limit))
+            with pytest.raises(nx.NetworkXError):
+                next(nx.dfs_labeled_edges(H, source=missing, depth_limit=depth_limit))
+            with pytest.raises(nx.NetworkXError):
+                next(nx.dfs_preorder_nodes(H, source=missing, depth_limit=depth_limit))
+            with pytest.raises(nx.NetworkXError):
+                next(nx.dfs_postorder_nodes(H, source=missing, depth_limit=depth_limit))
+            with pytest.raises(nx.NetworkXError):
+                nx.dfs_predecessors(H, source=missing, depth_limit=depth_limit)
+            with pytest.raises(nx.NetworkXError):
+                nx.dfs_successors(H, source=missing, depth_limit=depth_limit)

@@ -474,3 +474,86 @@ def test_k_components_self_loops_and_multigraph_density_one(flow_func):
         assert result[2] == [{0, 1, 2, 3, 4, 5}]
         assert {frozenset(c) for c in result[3]} == expected_3
         assert 4 not in result
+
+
+def test_reconstruct_k_components_transitive_overlap_fixed_point():
+    # A and B share 4 nodes ({5, 6, 7, 8}); c shares only 3 nodes with A
+    # ({2, 3, 4}) and 3 nodes with B ({9, 10, 11}) plus node 99.
+    # A single _consolidate pass merges A | B, leaving (A | B) and c
+    # overlapping in 6 >= 4 nodes unmerged.
+    A = set(range(1, 9))
+    B = set(range(5, 13))
+    c = {2, 3, 4, 9, 10, 11, 99}
+
+    # (a) Propagated from k+1 into k (else branch)
+    result = _reconstruct_k_components({4: [A, B], 5: [c]})
+    assert result[5] == [c]
+    for k in range(1, 5):
+        assert result[k] == [A | B | c]
+
+    # (b) Gap level (k not in k_comps): at k=5 none share 5 nodes, at k=4 all 3 merge
+    result_gap = _reconstruct_k_components({5: [A, B, c]})
+    assert {frozenset(s) for s in result_gap[5]} == {
+        frozenset(A),
+        frozenset(B),
+        frozenset(c),
+    }
+    for k in range(1, 5):
+        assert result_gap[k] == [A | B | c]
+
+    # (c) Multi-step chain at k == max_k requiring >= 3 consolidation passes
+    S1 = {1, 2, 3, 4, 5, 6}
+    S2 = {4, 5, 6, 7, 8, 9}  # |S1 & S2| == 3
+    S3 = {1, 2, 7, 10, 11}  # |S1 & S3| == 2, |S2 & S3| == 1, |(S1|S2) & S3| == 3
+    S4 = {3, 8, 10, 12}  # shares 1 each with S1, S2, S3 -> 3 with S1|S2|S3
+    result_chain = _reconstruct_k_components({3: [S1, S2, S3, S4]})
+    for k in range(1, 4):
+        assert result_chain[k] == [S1 | S2 | S3 | S4]
+
+    # (d) Distinct components at every level must share < k nodes and never nest
+    for res in (result, result_gap, result_chain):
+        for k, comps in res.items():
+            for i, comp in enumerate(comps):
+                for j, other in enumerate(comps):
+                    if i != j:
+                        assert len(comp & other) < k
+                        assert not (comp < other)
+
+    # (e) _consolidate itself preserves its single-pass contract
+    single_pass = list(_consolidate([A, B, c], 4))
+    assert {frozenset(s) for s in single_pass} == {frozenset(A | B), frozenset(c)}
+
+    # (f) Empty input and no mutable aliasing across levels
+    assert _reconstruct_k_components({}) == {}
+    orig = {1, 2, 3, 4}
+    res_alias = _reconstruct_k_components({3: [orig]})
+    assert res_alias[3][0] is not orig
+    assert res_alias[2][0] is not res_alias[3][0]
+
+
+def test_k_components_disconnected_multigraph_selfloops_and_views():
+    # Disconnected MultiGraph with two K_4 cliques, parallel edges, self-loops, and an isolate
+    G = nx.MultiGraph()
+    G.add_edges_from(nx.complete_graph(4).edges())
+    G.add_edges_from((u + 10, v + 10) for u, v in nx.complete_graph(4).edges())
+    G.add_edges_from([(0, 1), (0, 0), (10, 11), (10, 10)])
+    G.add_node(99)
+
+    res = nx.k_components(G)
+    expected = {frozenset({0, 1, 2, 3}), frozenset({10, 11, 12, 13})}
+    for k in (1, 2, 3):
+        assert {frozenset(c) for c in res[k]} == expected
+    assert 4 not in res
+
+    # Subgraph view and restricted_view
+    view = nx.restricted_view(G, [13], [])
+    res_view = nx.k_components(view)
+    assert res_view[3] == [{0, 1, 2, 3}]
+    assert {frozenset(c) for c in res_view[2]} == {
+        frozenset({0, 1, 2, 3}),
+        frozenset({10, 11, 12}),
+    }
+    sub = G.subgraph([0, 1, 2, 3])
+    res_sub = nx.k_components(sub)
+    for k in (1, 2, 3):
+        assert res_sub[k] == [{0, 1, 2, 3}]

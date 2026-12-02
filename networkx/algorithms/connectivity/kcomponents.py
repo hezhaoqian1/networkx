@@ -244,9 +244,9 @@ def _reconstruct_k_components(k_comps):
     max_k = max(k_comps) if k_comps else 0
     for k in range(max_k, 0, -1):
         if k == max_k:
-            comps = list(_consolidate(k_comps[k], k))
+            comps = k_comps[k]
         elif k not in k_comps:
-            comps = list(_consolidate(result[k + 1], k))
+            comps = result[k + 1]
         else:
             # Propagate a component from level k+1 down to level k unless it
             # is already contained in a single component recorded at level k.
@@ -257,14 +257,16 @@ def _reconstruct_k_components(k_comps):
             to_add = [
                 c for c in result[k + 1] if not any(c <= comp for comp in k_comps[k])
             ]
-            if to_add:
-                comps = list(_consolidate(k_comps[k] + to_add, k))
-            else:
-                comps = list(_consolidate(k_comps[k], k))
-        # A single _consolidate pass merges on pairwise overlaps of its
-        # input sets, so its output can still contain a set nested inside
-        # a merged one; a nested set is never a maximal k-connected
-        # subgraph, so drop it.
+            comps = k_comps[k] + to_add if to_add else k_comps[k]
+        # Repeat consolidation to a fixed point: merging two sets can increase
+        # their overlap with a third set to >= k, requiring further merges.
+        while True:
+            prev_len = len(comps)
+            comps = list(_consolidate(comps, k))
+            if len(comps) == prev_len or len(comps) <= 1:
+                break
+        # Drop any set nested inside another (possible when a set has fewer
+        # than k elements, so consolidation cannot merge it into a superset).
         result[k] = [c for c in comps if not any(c < d for d in comps)]
     return result
 

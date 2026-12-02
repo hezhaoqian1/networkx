@@ -298,7 +298,7 @@ def all_pairs_node_connectivity(G, nbunch=None, cutoff=None):
     if nbunch is None:
         nbunch = G
     else:
-        nbunch = set(nbunch)
+        nbunch = list(dict.fromkeys(G.nbunch_iter(nbunch)))
 
     directed = G.is_directed()
     if directed:

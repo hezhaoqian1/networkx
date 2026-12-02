@@ -516,7 +516,7 @@ def all_pairs_node_connectivity(G, nbunch=None, flow_func=None):
     if nbunch is None:
         nbunch = G
     else:
-        nbunch = set(nbunch)
+        nbunch = list(dict.fromkeys(G.nbunch_iter(nbunch)))
 
     directed = G.is_directed()
     if directed:
@@ -525,6 +525,8 @@ def all_pairs_node_connectivity(G, nbunch=None, flow_func=None):
         iter_func = itertools.combinations
 
     all_pairs = {n: {} for n in nbunch}
+    if len(all_pairs) < 2:
+        return all_pairs
 
     # Reuse auxiliary digraph and residual network
     H = build_auxiliary_node_connectivity(G)
