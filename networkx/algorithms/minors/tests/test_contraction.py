@@ -944,3 +944,104 @@ def test_quotient_graph_generator_partition_empty_blocks_and_weight_overflow():
         )
         Q_dec_small = nx.quotient_graph(G_dec_small, [{0, 1}, {2}], relabel=True)
         assert Q_dec_small[0][1]["weight"] == Decimal("3.5")
+
+
+def test_quotient_graph_decimal_cancellation_fraction_mix_and_snan():
+    import decimal
+    from decimal import Decimal
+    from fractions import Fraction
+    from time import perf_counter
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # 1. Decimal cancellation on cross-block edges
+        G_dec_cancel = nx.Graph(
+            [
+                (0, 3, {"weight": Decimal("1e30")}),
+                (1, 3, {"weight": Decimal("1")}),
+                (2, 3, {"weight": Decimal("-1e30")}),
+            ]
+        )
+        Q_dec_cancel = nx.quotient_graph(G_dec_cancel, [{0, 1, 2}, {3}], relabel=True)
+        w_dc = Q_dec_cancel[0][1]["weight"]
+        assert isinstance(w_dc, Decimal)
+        assert w_dc == Decimal("1")
+
+        # Parallel edges in MultiGraph quotient into simple Graph
+        MG_dec_cancel = nx.MultiGraph(
+            [
+                (0, 1, {"weight": Decimal("1e30")}),
+                (0, 1, {"weight": Decimal("1")}),
+                (0, 1, {"weight": Decimal("-1e30")}),
+            ]
+        )
+        QM = nx.quotient_graph(
+            MG_dec_cancel, [{0}, {1}], relabel=True, create_using=nx.Graph()
+        )
+        assert QM[0][1]["weight"] == Decimal("1")
+
+        # 2. Mixed Decimal + Fraction (exp <= 1000 -> exact Fraction)
+        G_dq = nx.Graph(
+            [
+                (0, 2, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+            ]
+        )
+        Q_dq = nx.quotient_graph(G_dq, [{0, 1}, {2}], relabel=True)
+        assert isinstance(Q_dq[0][1]["weight"], Fraction)
+        assert Q_dq[0][1]["weight"] == Fraction(11, 6)
+
+        # Mixed Decimal cancellation + Fraction
+        G_dq_cancel = nx.Graph(
+            [
+                (0, 3, {"weight": Decimal("1e30")}),
+                (1, 3, {"weight": Fraction(1, 3)}),
+                (2, 3, {"weight": Decimal("-1e30")}),
+            ]
+        )
+        Q_dq_cancel = nx.quotient_graph(G_dq_cancel, [{0, 1, 2}, {3}], relabel=True)
+        assert isinstance(Q_dq_cancel[0][1]["weight"], Fraction)
+        assert Q_dq_cancel[0][1]["weight"] == Fraction(1, 3)
+
+        # Mixed Decimal + float + Fraction
+        G_dfq = nx.Graph(
+            [
+                (0, 3, {"weight": Decimal("1.5")}),
+                (1, 3, {"weight": 0.5}),
+                (2, 3, {"weight": Fraction(1, 3)}),
+            ]
+        )
+        Q_dfq = nx.quotient_graph(G_dfq, [{0, 1, 2}, {3}], relabel=True)
+        assert isinstance(Q_dfq[0][1]["weight"], Fraction)
+        assert Q_dfq[0][1]["weight"] == Fraction(7, 3)
+
+        # 3. Huge Decimal (>1000 exp) cancellation & mixed with Fraction (no giant Fraction)
+        G_huge_cancel = nx.Graph(
+            [
+                (0, 3, {"weight": Decimal("1e5000")}),
+                (1, 3, {"weight": Fraction(1, 2)}),
+                (2, 3, {"weight": Decimal("-1e5000")}),
+            ]
+        )
+        t0 = perf_counter()
+        Q_huge_cancel = nx.quotient_graph(G_huge_cancel, [{0, 1, 2}, {3}], relabel=True)
+        assert perf_counter() - t0 < 0.5
+        assert isinstance(Q_huge_cancel[0][1]["weight"], Decimal)
+        assert Q_huge_cancel[0][1]["weight"] == Decimal("0.5")
+
+        # 4. Decimal("sNaN") respects InvalidOperation trap
+        G_snan = nx.Graph(
+            [(0, 2, {"weight": Decimal("sNaN")}), (1, 2, {"weight": Decimal("1")})]
+        )
+        with pytest.raises(decimal.InvalidOperation):
+            nx.quotient_graph(G_snan, [{0, 1}, {2}], relabel=True)
+
+        G_snan_single = nx.Graph([(0, 1, {"weight": Decimal("sNaN")})])
+        with pytest.raises(decimal.InvalidOperation):
+            nx.quotient_graph(G_snan_single, [{0}, {1}], relabel=True)
+
+        # Untrapped sNaN returns quiet Decimal("NaN")
+        ctx.traps[decimal.InvalidOperation] = False
+        Q_snan_q = nx.quotient_graph(G_snan, [{0, 1}, {2}], relabel=True)
+        assert Q_snan_q[0][1]["weight"].is_qnan()

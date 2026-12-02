@@ -195,9 +195,11 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
         or (min_pos_float < math.inf and float_sum + min_pos_float == float_sum)
     )
 
+    has_any_decimal = has_decimal or has_inf_decimal
+    has_any_float = has_float or has_inf_float
     dec_needed_prec = 0
     dec_needs_exact = False
-    if has_decimal and not has_float and not has_inf_float:
+    if has_any_decimal:
         dec_ctx = decimal.getcontext()
         if int_sum > 0:
             int_adj = (int_sum.bit_length() * 30103) // 100000 + 1
@@ -207,6 +209,27 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
                 dec_min_exp = 0
             if int_adj > dec_max_abs_exp:
                 dec_max_abs_exp = int_adj
+        if has_float or has_fraction:
+            frac_extra = max(28, dec_ctx.prec)
+            for _, _, d in edges:
+                w = d["weight"]
+                if isinstance(w, float) and math.isfinite(w) and w != 0.0:
+                    dw = Decimal.from_float(w)
+                    adj = dw.adjusted()
+                    exp = dw.as_tuple().exponent
+                    if isinstance(exp, int):
+                        if dec_max_adj is None or adj > dec_max_adj:
+                            dec_max_adj = adj
+                        if dec_min_exp is None or exp < dec_min_exp:
+                            dec_min_exp = exp
+                elif isinstance(w, Fraction) and w != 0:
+                    num_adj = (abs(w.numerator).bit_length() * 30103) // 100000 + 1
+                    den_adj = (w.denominator.bit_length() * 30103) // 100000 + 1
+                    frac_min_exp = -den_adj - frac_extra
+                    if dec_max_adj is None or num_adj > dec_max_adj:
+                        dec_max_adj = num_adj
+                    if dec_min_exp is None or frac_min_exp < dec_min_exp:
+                        dec_min_exp = frac_min_exp
         if dec_max_adj is not None and dec_min_exp is not None:
             extra_digits = len(str(m)) + 2
             dec_needed_prec = (dec_max_adj - dec_min_exp) + extra_digits
@@ -218,25 +241,19 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
 
     has_inf = has_inf_float or has_inf_decimal
     use_exact = (
-        (has_float_loss and not has_decimal and not has_inf_decimal)
+        (has_float_loss and not has_any_decimal)
+        or (has_inf_float and (has_large_int or has_fraction) and not has_any_decimal)
         or (
-            has_inf_float
-            and (has_large_int or has_fraction)
-            and not has_decimal
-            and not has_inf_decimal
-        )
-        or (dec_needs_exact and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
-        or (
-            (has_decimal or has_inf_decimal)
-            and has_fraction
-            and not has_float
-            and not has_inf_float
+            dec_needs_exact
+            and not has_any_float
             and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP
         )
+        or (has_any_decimal and has_fraction and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
     )
-    use_dec_localctx = (
-        dec_needs_exact and not use_exact and not has_float and not has_inf_float
+    convert_to_decimal = (
+        has_any_decimal and not use_exact and (has_any_float or has_fraction)
     )
+    use_dec_localctx = dec_needs_exact and not use_exact
 
     big_m = None
     if use_exact:
@@ -260,12 +277,8 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
             (u, v, {"weight": big_m if fw is None else fw}) for u, v, fw in exact_edges
         ]
 
-    G = nx.Graph(edges)
-    G.__networkx_cache__ = None  # Disable caching
-
     cut_value = float("inf")
     best_phase = None
-    nodes = set(G)
     contractions = []  # contracted node pairs
 
     # Repeatedly pick a pair of nodes to contract until only one node is left.
@@ -278,6 +291,29 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
                     decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + len(str(m)) + 4)
                 )
                 ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - 4))
+        if convert_to_decimal:
+            edges = [
+                (
+                    u,
+                    v,
+                    {
+                        "weight": (
+                            Decimal.from_float(w)
+                            if isinstance(w, float)
+                            else (
+                                Decimal(w.numerator) / Decimal(w.denominator)
+                                if isinstance(w, Fraction)
+                                else w
+                            )
+                        )
+                    },
+                )
+                for u, v, d in edges
+                for w in (d["weight"],)
+            ]
+        G = nx.Graph(edges)
+        G.__networkx_cache__ = None  # Disable caching
+        nodes = set(G)
         for i in range(n - 1):
             # Pick an arbitrary node u and create a set A = {u}.
             u = arbitrary_element(G)

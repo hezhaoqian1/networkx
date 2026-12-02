@@ -492,3 +492,179 @@ def test_cuts_one_shot_generator_and_exact_types():
         c_dec = nx.conductance(G_dec, {0}, {1, 2}, weight="w")
         assert isinstance(c_dec, Decimal)
         assert c_dec == Decimal("1")
+
+
+def test_cuts_expansion_huge_int_overflow_and_1e308_parallel_edges():
+    import math
+    from time import perf_counter
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # 1. Huge int 10**400 in edge_expansion & mixing_expansion (including generator S/T)
+        G_huge = nx.Graph([(0, 1, {"w": 10**400}), (1, 2, {"w": 1})])
+        assert nx.edge_expansion(G_huge, {0}, weight="w") == math.inf
+        assert nx.mixing_expansion(G_huge, {0}, weight="w") == math.inf
+        assert nx.mixing_expansion(G_huge, (n for n in [0]), weight="w") == math.inf
+        assert (
+            nx.mixing_expansion(
+                G_huge, (n for n in [0]), (n for n in [1, 2]), weight="w"
+            )
+            == math.inf
+        )
+
+        G_huge_neg = nx.Graph([(0, 1, {"w": -(10**400)})])
+        assert nx.edge_expansion(G_huge_neg, {0}, weight="w") == -math.inf
+        assert nx.mixing_expansion(G_huge_neg, {0}, weight="w") == -math.inf
+
+        # 2. 1e308 parallel-edge intermediate overflow cancellation: [1e308, 1e308, -1e308] == 1e308
+        MG = nx.MultiGraph()
+        MG.add_edge(0, 1, w=1e308)
+        MG.add_edge(0, 1, w=1e308)
+        MG.add_edge(0, 1, w=-1e308)
+        assert nx.cut_size(MG, {0}, weight="w") == 1e308
+        assert nx.volume(MG, {0}, weight="w") == 1e308
+        assert nx.edge_expansion(MG, {0}, weight="w") == 1e308
+        assert nx.mixing_expansion(MG, {0}, weight="w") == pytest.approx(1e308 / 6)
+        assert nx.conductance(MG, {0}, weight="w") == pytest.approx(1.0)
+        assert nx.normalized_cut_size(MG, {0}, weight="w") == pytest.approx(2.0)
+
+        # MultiGraph self-loop double-counting with 1e308 cancellation
+        MG_loop = nx.MultiGraph()
+        MG_loop.add_edge(0, 0, w=1e308)
+        MG_loop.add_edge(0, 0, w=1e308)
+        MG_loop.add_edge(0, 0, w=-1e308)
+        MG_loop.add_edge(0, 1, w=1.0)
+        assert (
+            nx.volume(MG_loop, {0}, weight="w") == math.inf
+        )  # 2 * 1e308 + 1 overflows
+        MG_loop2 = nx.MultiGraph()
+        MG_loop2.add_edge(0, 0, w=5e307)
+        MG_loop2.add_edge(0, 0, w=5e307)
+        MG_loop2.add_edge(0, 0, w=-5e307)
+        assert nx.volume(MG_loop2, {0}, weight="w") == 1e308
+
+        # Overflowing float cut_size whose ratio fits in float64
+        MG2 = nx.MultiGraph([(0, 1, {"w": 1e308}), (0, 1, {"w": 1e308})])
+        MG2.add_nodes_from([2, 3])
+        assert nx.edge_expansion(MG2, {0, 2}, {1, 3}, weight="w") == 1e308
+        assert nx.mixing_expansion(MG2, {0, 2}, {1, 3}, weight="w") == 5e307
+
+        # 3. Multi-node volume float cancellation (avoiding spurious 0.0 / ZeroDivisionError)
+        G_cancel = nx.Graph(
+            [
+                (0, 2, {"w": 1e16}),
+                (1, 2, {"w": -1e16}),
+                (0, 1, {"w": 0.5}),
+                (2, 3, {"w": 1.0}),
+            ]
+        )
+        assert nx.cut_size(G_cancel, {0, 1}, weight="w") == 0.0
+        assert nx.volume(G_cancel, {0, 1}, weight="w") == 1.0
+        assert nx.conductance(G_cancel, {0, 1}, weight="w") == 0.0
+        assert nx.normalized_cut_size(G_cancel, {0, 1}, weight="w") == 0.0
+
+    # 4. Decimal cancellation & mixed Decimal+float / Decimal+Fraction under FloatOperation trap
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        G_dec_cut = nx.MultiGraph(
+            [
+                (0, 1, {"w": Decimal("1e30")}),
+                (0, 1, {"w": Decimal("1")}),
+                (0, 1, {"w": Decimal("-1e30")}),
+                (1, 2, {"w": Decimal("1")}),
+            ]
+        )
+        assert nx.cut_size(G_dec_cut, {0}, weight="w") == Decimal("1")
+        assert nx.volume(G_dec_cut, {0}, weight="w") == Decimal("1")
+        assert nx.conductance(G_dec_cut, {0}, weight="w") == Decimal("1")
+        assert nx.edge_expansion(G_dec_cut, {0}, weight="w") == Decimal("1")
+        assert nx.mixing_expansion(G_dec_cut, {0}, weight="w") == Decimal("0.125")
+
+        G_dec_vol = nx.Graph(
+            [
+                (0, 2, {"w": Decimal("1e30")}),
+                (1, 2, {"w": Decimal("-1e30")}),
+                (0, 1, {"w": Decimal("0.5")}),
+                (2, 3, {"w": Decimal("1")}),
+            ]
+        )
+        assert nx.cut_size(G_dec_vol, {0, 1}, weight="w") == Decimal("0")
+        assert nx.volume(G_dec_vol, {0, 1}, weight="w") == Decimal("1.0")
+        assert nx.conductance(G_dec_vol, {0, 1}, weight="w") == Decimal("0")
+        assert nx.normalized_cut_size(G_dec_vol, {0, 1}, weight="w") == Decimal("0")
+
+        # Mixed Decimal + float (same cut & cross-component S/cut/T)
+        G_df = nx.Graph(
+            [
+                (0, 2, {"w": Decimal("1.5")}),
+                (1, 2, {"w": 2.5}),
+                (0, 1, {"w": Decimal("1.0")}),
+                (2, 3, {"w": 4.0}),
+            ]
+        )
+        assert nx.cut_size(G_df, {0, 1}, weight="w") == Decimal("4.0")
+        assert nx.volume(G_df, {0, 1}, weight="w") == Decimal("6.0")
+        assert nx.conductance(G_df, {0, 1}, weight="w") == Decimal("4") / Decimal("6")
+        assert nx.normalized_cut_size(G_df, {0, 1}, weight="w") == (
+            Decimal("4") / Decimal("6") + Decimal("4") / Decimal("12")
+        )
+        assert nx.edge_expansion(G_df, {0, 1}, weight="w") == Decimal("2.0")
+        assert nx.mixing_expansion(G_df, {0, 1}, weight="w") == Decimal("0.5")
+
+        # Cross-set Decimal on S only, float on cut & T
+        G_df_cross = nx.Graph(
+            [
+                (0, 1, {"w": Decimal("1.0")}),
+                (1, 2, {"w": 2.0}),
+                (2, 3, {"w": 3.0}),
+            ]
+        )
+        assert nx.conductance(G_df_cross, {0, 1}, {2, 3}, weight="w") == Decimal("0.5")
+        assert nx.normalized_cut_size(G_df_cross, {0, 1}, {2, 3}, weight="w") == (
+            Decimal("0.75")
+        )
+
+        # Mixed Decimal + Fraction (exact Fraction for exp <= 1000)
+        G_dq = nx.Graph(
+            [
+                (0, 2, {"w": Decimal("1.5")}),
+                (1, 2, {"w": Fraction(1, 2)}),
+                (0, 1, {"w": Decimal("1")}),
+                (2, 3, {"w": Fraction(1, 1)}),
+            ]
+        )
+        assert nx.cut_size(G_dq, {0, 1}, weight="w") == Fraction(2, 1)
+        assert nx.volume(G_dq, {0, 1}, weight="w") == Fraction(4, 1)
+        assert nx.conductance(G_dq, {0, 1}, weight="w") == Fraction(1, 2)
+        assert nx.normalized_cut_size(G_dq, {0, 1}, weight="w") == Fraction(1, 1)
+        assert nx.edge_expansion(G_dq, {0, 1}, weight="w") == Fraction(1, 1)
+        assert nx.mixing_expansion(G_dq, {0, 1}, weight="w") == Fraction(1, 4)
+
+        # Cross-set Decimal on S, Fraction on T (disconnected)
+        G_dq_disc = nx.Graph(
+            [
+                (0, 1, {"w": Decimal("1")}),
+                (2, 3, {"w": Fraction(1, 3)}),
+            ]
+        )
+        assert nx.conductance(G_dq_disc, {0, 1}, {2, 3}, weight="w") == Fraction(0)
+        assert nx.normalized_cut_size(G_dq_disc, {0, 1}, {2, 3}, weight="w") == (
+            Fraction(0)
+        )
+
+        # Huge Decimal("1e2000") + Fraction(1, 2) guard (no giant Fraction materialization)
+        G_dq_huge = nx.MultiGraph(
+            [
+                (0, 1, {"w": Decimal("1e2000")}),
+                (0, 1, {"w": Fraction(1, 2)}),
+                (0, 1, {"w": Decimal("-1e2000")}),
+                (1, 2, {"w": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        assert nx.cut_size(G_dq_huge, {0}, weight="w") == Decimal("0.5")
+        assert nx.volume(G_dq_huge, {0}, weight="w") == Decimal("0.5")
+        assert nx.conductance(G_dq_huge, {0}, weight="w") == Decimal("1")
+        assert perf_counter() - t0 < 0.5

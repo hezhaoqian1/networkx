@@ -474,9 +474,141 @@ def test_mixed_decimal_and_fraction_weights(heap):
             ]
         )
         t0 = perf_counter()
-        with pytest.raises(TypeError):
-            nx.stoer_wagner(G_huge, heap=heap)
+        cut_value, partition = nx.stoer_wagner(G_huge, heap=heap)
         assert perf_counter() - t0 < 0.5
+        assert isinstance(cut_value, Decimal)
+        assert {frozenset(p) for p in partition} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+        assert abs(cut_value - Decimal("1.333333333333333333333333333")) < Decimal(
+            "1e-25"
+        )
+
+        # Huge Decimal("1e2000") mixed with terminating Fraction(1, 2).
+        G_huge_half = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1e2000")}),
+                (1, 2, {"weight": Fraction(1, 2)}),
+                (0, 2, {"weight": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        cv_h, part_h = nx.stoer_wagner(G_huge_half, heap=heap)
+        assert perf_counter() - t0 < 0.5
+        assert isinstance(cv_h, Decimal)
+        assert cv_h == Decimal("1.5")
+        assert {frozenset(p) for p in part_h} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_mixed_decimal_and_float_weights(heap):
+    from time import perf_counter
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Small mixed Decimal + float (must not raise TypeError or FloatOperation)
+        G = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": 2.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        cut_value, partition = nx.stoer_wagner(G, heap=heap)
+        assert isinstance(cut_value, Decimal)
+        assert cut_value == Decimal("2.5")
+        assert {frozenset(p) for p in partition} == {
+            frozenset({0}),
+            frozenset({1, 2}),
+        }
+
+        # Exact binary float vs Decimal discrimination: Decimal("0.1") < float(0.1)
+        G_bin = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("10")}),
+                (0, 2, {"weight": Decimal("0.1")}),
+                (1, 2, {"weight": 10.0}),
+                (0, 3, {"weight": 10.0}),
+                (1, 3, {"weight": 0.1}),
+            ]
+        )
+        cv_b, part_b = nx.stoer_wagner(G_bin, heap=heap)
+        assert isinstance(cv_b, Decimal)
+        assert cv_b == Decimal("10.1")
+        assert {frozenset(p) for p in part_b} == {
+            frozenset({2}),
+            frozenset({0, 1, 3}),
+        }
+
+        # Huge Decimal("1e5000") + float under FloatOperation trap
+        G_big_f = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("1e5000")}),
+                (1, 2, {"weight": 2.0}),
+                (0, 2, {"weight": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        cv_big, part_big = nx.stoer_wagner(G_big_f, heap=heap)
+        assert perf_counter() - t0 < 0.5
+        assert isinstance(cv_big, Decimal)
+        assert cv_big == Decimal("3")
+        assert {frozenset(p) for p in part_big} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+        # Decimal("Infinity") + float and Decimal + float("inf")
+        G_inf_df = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("Infinity")}),
+                (1, 2, {"weight": 2.0}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        cv_idf, part_idf = nx.stoer_wagner(G_inf_df, heap=heap)
+        assert isinstance(cv_idf, Decimal)
+        assert cv_idf == Decimal("3")
+        assert {frozenset(p) for p in part_idf} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+        G_df_inf = nx.Graph(
+            [
+                (0, 1, {"weight": float("inf")}),
+                (1, 2, {"weight": Decimal("1.5")}),
+                (0, 2, {"weight": 1.0}),
+            ]
+        )
+        cv_dfi, part_dfi = nx.stoer_wagner(G_df_inf, heap=heap)
+        assert isinstance(cv_dfi, Decimal)
+        assert cv_dfi == Decimal("2.5")
+        assert {frozenset(p) for p in part_dfi} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
+
+        # Three-way mix: Decimal + float + Fraction (<= 1000 exp -> exact Fraction)
+        G_3mix = nx.Graph(
+            [
+                (0, 1, {"weight": Decimal("10")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+                (0, 2, {"weight": 0.5}),
+            ]
+        )
+        cv_3, part_3 = nx.stoer_wagner(G_3mix, heap=heap)
+        assert isinstance(cv_3, Fraction)
+        assert cv_3 == Fraction(5, 6)
+        assert {frozenset(p) for p in part_3} == {
+            frozenset({2}),
+            frozenset({0, 1}),
+        }
 
 
 @pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))

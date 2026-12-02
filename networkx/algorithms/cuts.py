@@ -1,5 +1,6 @@
 """Functions for finding and evaluating cuts in a graph."""
 
+import decimal
 import math
 from collections.abc import Collection
 from decimal import Decimal
@@ -23,6 +24,9 @@ __all__ = [
     "volume",
 ]
 
+_EXACT_FLOAT_INT_LIMIT = 1 << 53
+_MAX_EXACT_DEC_EXP = 1000
+
 
 # TODO STILL NEED TO UPDATE ALL THE DOCUMENTATION!
 
@@ -40,6 +44,250 @@ def _is_nonfinite_float(x):
     return isinstance(x, float) and not math.isfinite(x)
 
 
+def _sum_decimal_weights(vals, has_fraction):
+    for w in vals:
+        if isinstance(w, Decimal) and w.is_snan():
+            return Decimal(0) + w
+
+    has_nan = False
+    has_pos_inf = False
+    has_neg_inf = False
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_max_abs_exp = 0
+    dec_ctx = decimal.getcontext()
+    frac_extra = max(28, dec_ctx.prec)
+    for w in vals:
+        if isinstance(w, Decimal):
+            if w.is_nan():
+                has_nan = True
+            elif w.is_infinite():
+                if w > 0:
+                    has_pos_inf = True
+                else:
+                    has_neg_inf = True
+            elif w:
+                adj = w.adjusted()
+                exp = w.as_tuple().exponent
+                if isinstance(exp, int):
+                    if dec_max_adj is None or adj > dec_max_adj:
+                        dec_max_adj = adj
+                    if dec_min_exp is None or exp < dec_min_exp:
+                        dec_min_exp = exp
+                    abs_exp = max(abs(exp), abs(adj))
+                    if abs_exp > dec_max_abs_exp:
+                        dec_max_abs_exp = abs_exp
+        elif isinstance(w, float):
+            if math.isnan(w):
+                has_nan = True
+            elif math.isinf(w):
+                if w > 0:
+                    has_pos_inf = True
+                else:
+                    has_neg_inf = True
+            elif w != 0.0:
+                dw = Decimal.from_float(w)
+                adj = dw.adjusted()
+                exp = dw.as_tuple().exponent
+                if isinstance(exp, int):
+                    if dec_max_adj is None or adj > dec_max_adj:
+                        dec_max_adj = adj
+                    if dec_min_exp is None or exp < dec_min_exp:
+                        dec_min_exp = exp
+        elif isinstance(w, int):
+            if w != 0:
+                int_adj = (abs(w).bit_length() * 30103) // 100000 + 1
+                if dec_max_adj is None or int_adj > dec_max_adj:
+                    dec_max_adj = int_adj
+                if dec_min_exp is None or 0 < dec_min_exp:
+                    dec_min_exp = 0
+                if int_adj > dec_max_abs_exp:
+                    dec_max_abs_exp = int_adj
+        elif isinstance(w, Fraction):
+            if w != 0:
+                num_adj = (abs(w.numerator).bit_length() * 30103) // 100000 + 1
+                den_adj = (w.denominator.bit_length() * 30103) // 100000 + 1
+                frac_min_exp = -den_adj - frac_extra
+                if dec_max_adj is None or num_adj > dec_max_adj:
+                    dec_max_adj = num_adj
+                if dec_min_exp is None or frac_min_exp < dec_min_exp:
+                    dec_min_exp = frac_min_exp
+
+    if has_nan:
+        return Decimal("NaN")
+    if has_pos_inf and has_neg_inf:
+        return Decimal("Infinity") + Decimal("-Infinity")
+    if has_pos_inf:
+        return Decimal("Infinity")
+    if has_neg_inf:
+        return Decimal("-Infinity")
+
+    if has_fraction and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP:
+        exact = Fraction(0)
+        for w in vals:
+            exact += w if type(w) is Fraction else Fraction(w)
+        return exact
+
+    if dec_max_adj is None or dec_min_exp is None:
+        return Decimal(0)
+
+    extra_digits = len(str(len(vals))) + 2
+    dec_needed_prec = (dec_max_adj - dec_min_exp) + extra_digits
+    needs_wide = (
+        dec_needed_prec > dec_ctx.prec
+        or dec_max_adj + extra_digits > dec_ctx.Emax
+        or dec_min_exp < dec_ctx.Emin
+    )
+    if needs_wide:
+        with decimal.localcontext() as ctx:
+            ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+            ctx.Emax = min(
+                decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + extra_digits + 2)
+            )
+            ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - 2))
+            acc = None
+            for w in vals:
+                if not w:
+                    continue
+                if isinstance(w, float):
+                    w = Decimal.from_float(w)
+                elif isinstance(w, Fraction):
+                    w = Decimal(w.numerator) / Decimal(w.denominator)
+                if acc is None:
+                    acc = w if isinstance(w, Decimal) else Decimal(w)
+                else:
+                    acc += w
+            if acc is None:
+                return Decimal(0)
+        return +acc
+
+    acc = None
+    for w in vals:
+        if not w:
+            continue
+        if isinstance(w, float):
+            w = Decimal.from_float(w)
+        elif isinstance(w, Fraction):
+            w = Decimal(w.numerator) / Decimal(w.denominator)
+        if acc is None:
+            acc = w if isinstance(w, Decimal) else Decimal(w)
+        else:
+            acc += w
+    return Decimal(0) if acc is None else acc
+
+
+def _sum_weights(vals):
+    if not vals:
+        return 0
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_large_int = False
+    has_other = False
+    all_float_or_int = True
+    all_real_exact_or_float = True
+    for w in vals:
+        tw = type(w)
+        if tw is int or tw is bool:
+            if abs(w) >= _EXACT_FLOAT_INT_LIMIT:
+                has_large_int = True
+        elif isinstance(w, float):
+            has_float = True
+        elif isinstance(w, Decimal):
+            has_decimal = True
+            all_float_or_int = False
+            all_real_exact_or_float = False
+        elif isinstance(w, Fraction):
+            has_fraction = True
+            all_float_or_int = False
+        else:
+            has_other = True
+            all_float_or_int = False
+            all_real_exact_or_float = False
+
+    if has_decimal and not has_other:
+        return _sum_decimal_weights(vals, has_fraction)
+
+    if has_float and all_real_exact_or_float:
+        if all_float_or_int and not has_large_int:
+            try:
+                return math.fsum(vals)
+            except (OverflowError, ValueError):
+                pass
+        has_pos_inf = False
+        has_neg_inf = False
+        exact = Fraction(0)
+        for w in vals:
+            if isinstance(w, float):
+                if math.isnan(w):
+                    return math.nan
+                if math.isinf(w):
+                    if w > 0:
+                        has_pos_inf = True
+                    else:
+                        has_neg_inf = True
+                    continue
+            exact += w if type(w) is Fraction else Fraction(w)
+        if has_pos_inf and has_neg_inf:
+            return math.nan
+        if has_pos_inf:
+            return math.inf
+        if has_neg_inf:
+            return -math.inf
+        return _fraction_to_float(exact)
+
+    return sum(vals)
+
+
+def _harmonize_cut_numbers(num_cut, vol_s, vol_t):
+    vals = (num_cut, vol_s, vol_t)
+    has_decimal = False
+    has_float = False
+    has_fraction = False
+    has_other = False
+    for x in vals:
+        if isinstance(x, Decimal):
+            has_decimal = True
+        elif isinstance(x, float):
+            has_float = True
+        elif isinstance(x, Fraction):
+            has_fraction = True
+        elif not isinstance(x, int):
+            has_other = True
+    if not has_decimal or has_other or (not has_float and not has_fraction):
+        return num_cut, vol_s, vol_t
+
+    all_finite_small_dec = True
+    for x in vals:
+        if isinstance(x, Decimal):
+            if not x.is_finite():
+                all_finite_small_dec = False
+                break
+            exp = x.as_tuple().exponent
+            if (
+                not isinstance(exp, int)
+                or max(abs(exp), abs(x.adjusted())) > _MAX_EXACT_DEC_EXP
+            ):
+                all_finite_small_dec = False
+                break
+        elif isinstance(x, float) and not math.isfinite(x):
+            all_finite_small_dec = False
+            break
+
+    if has_fraction and all_finite_small_dec:
+        return tuple(x if type(x) is Fraction else Fraction(x) for x in vals)
+
+    out = []
+    for x in vals:
+        if isinstance(x, float):
+            out.append(Decimal.from_float(x))
+        elif isinstance(x, Fraction):
+            out.append(Decimal(x.numerator) / Decimal(x.denominator))
+        else:
+            out.append(x)
+    return out[0], out[1], out[2]
+
+
 def _finite_weight_to_fraction(w):
     w = _unwrap_scalar(w)
     if isinstance(w, float):
@@ -48,6 +296,12 @@ def _finite_weight_to_fraction(w):
         return Fraction(w)
     if isinstance(w, Decimal):
         if not w.is_finite():
+            return None
+        exp = w.as_tuple().exponent
+        if (
+            not isinstance(exp, int)
+            or max(abs(exp), abs(w.adjusted())) > _MAX_EXACT_DEC_EXP
+        ):
             return None
         return Fraction(w)
     return _to_fraction(w)
@@ -173,7 +427,7 @@ def cut_size(G, S, T=None, weight=None):
     edges = nx.edge_boundary(G, S, T, data=weight, default=1)
     if G.is_directed():
         edges = chain(edges, nx.edge_boundary(G, T, S, data=weight, default=1))
-    return sum(_unwrap_scalar(w) for u, v, w in edges)
+    return _sum_weights([_unwrap_scalar(w) for _, _, w in edges])
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -219,24 +473,24 @@ def volume(G, S, weight=None):
         degree = G.out_degree if G.is_directed() else G.degree
         return sum(d for _, d in degree(S))
     is_directed = G.is_directed()
-    total = 0
+    vals = []
     if G.is_multigraph():
         for v in G.nbunch_iter(S):
             nbrs = G[v]
-            total += sum(
-                _unwrap_scalar(d.get(weight, 1))
-                for key_dict in nbrs.values()
-                for d in key_dict.values()
-            )
+            for key_dict in nbrs.values():
+                for d in key_dict.values():
+                    vals.append(_unwrap_scalar(d.get(weight, 1)))
             if not is_directed and v in nbrs:
-                total += sum(_unwrap_scalar(d.get(weight, 1)) for d in nbrs[v].values())
+                for d in nbrs[v].values():
+                    vals.append(_unwrap_scalar(d.get(weight, 1)))
     else:
         for v in G.nbunch_iter(S):
             nbrs = G[v]
-            total += sum(_unwrap_scalar(d.get(weight, 1)) for d in nbrs.values())
+            for d in nbrs.values():
+                vals.append(_unwrap_scalar(d.get(weight, 1)))
             if not is_directed and v in nbrs:
-                total += _unwrap_scalar(nbrs[v].get(weight, 1))
-    return total
+                vals.append(_unwrap_scalar(nbrs[v].get(weight, 1)))
+    return _sum_weights(vals)
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -319,6 +573,10 @@ def normalized_cut_size(G, S, T=None, weight=None):
             return _fraction_to_float((cut_q / vol_S_q) + (cut_q / vol_T_q))
         if overflowed:
             raise OverflowError("int too large to convert to float")
+
+    num_cut_edges, volume_S, volume_T = _harmonize_cut_numbers(
+        num_cut_edges, volume_S, volume_T
+    )
 
     try:
         return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
@@ -410,6 +668,10 @@ def conductance(G, S, T=None, weight=None):
         if overflowed:
             raise OverflowError("int too large to convert to float")
 
+    num_cut_edges, volume_S, volume_T = _harmonize_cut_numbers(
+        num_cut_edges, volume_S, volume_T
+    )
+
     try:
         return num_cut_edges / min(volume_S, volume_T)
     except OverflowError:
@@ -421,6 +683,37 @@ def conductance(G, S, T=None, weight=None):
             if min_vol_q == 0:
                 raise ZeroDivisionError("division by zero")
             return _fraction_to_float(cut_q / min_vol_q)
+        raise
+
+
+def _safe_cut_ratio(G, S, T, weight, denom):
+    if weight is None:
+        num_cut_edges = cut_size(G, S, T=T, weight=None)
+        return num_cut_edges / denom
+
+    overflowed = False
+    try:
+        num_cut_edges = cut_size(G, S, T=T, weight=weight)
+    except OverflowError:
+        overflowed = True
+
+    if overflowed or _is_nonfinite_float(num_cut_edges):
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        if cut_q is not None:
+            if denom == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float(cut_q / denom)
+        if overflowed:
+            raise OverflowError("int too large to convert to float")
+
+    try:
+        return num_cut_edges / denom
+    except OverflowError:
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        if cut_q is not None:
+            if denom == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float(cut_q / denom)
         raise
 
 
@@ -471,8 +764,7 @@ def edge_expansion(G, S, T=None, weight=None):
         T = set(G) - set(S)
     elif not isinstance(T, Collection):
         T = list(T)
-    num_cut_edges = cut_size(G, S, T=T, weight=weight)
-    return num_cut_edges / min(len(S), len(T))
+    return _safe_cut_ratio(G, S, T, weight, min(len(S), len(T)))
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -516,9 +808,11 @@ def mixing_expansion(G, S, T=None, weight=None):
            <https://doi.org/10.1561/0400000010>
 
     """
-    num_cut_edges = cut_size(G, S, T=T, weight=weight)
-    num_total_edges = G.number_of_edges()
-    return num_cut_edges / (2 * num_total_edges)
+    if not isinstance(S, Collection):
+        S = list(S)
+    if T is not None and not isinstance(T, Collection):
+        T = list(T)
+    return _safe_cut_ratio(G, S, T, weight, 2 * G.number_of_edges())
 
 
 # TODO What is the generalization to two arguments, S and T? Does the

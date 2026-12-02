@@ -1,5 +1,6 @@
 """Provides functions for computing minors of a graph."""
 
+import decimal
 import math
 from decimal import Decimal
 from fractions import Fraction
@@ -18,11 +19,144 @@ __all__ = [
 ]
 
 chaini = chain.from_iterable
+_MAX_EXACT_DEC_EXP = 1000
+
+
+def _sum_decimal_weights(vals, has_fraction):
+    for w in vals:
+        if isinstance(w, Decimal) and w.is_snan():
+            return Decimal(0) + w
+
+    has_nan = False
+    has_pos_inf = False
+    has_neg_inf = False
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_max_abs_exp = 0
+    dec_ctx = decimal.getcontext()
+    frac_extra = max(28, dec_ctx.prec)
+    for w in vals:
+        if isinstance(w, Decimal):
+            if w.is_nan():
+                has_nan = True
+            elif w.is_infinite():
+                if w > 0:
+                    has_pos_inf = True
+                else:
+                    has_neg_inf = True
+            elif w:
+                adj = w.adjusted()
+                exp = w.as_tuple().exponent
+                if isinstance(exp, int):
+                    if dec_max_adj is None or adj > dec_max_adj:
+                        dec_max_adj = adj
+                    if dec_min_exp is None or exp < dec_min_exp:
+                        dec_min_exp = exp
+                    abs_exp = max(abs(exp), abs(adj))
+                    if abs_exp > dec_max_abs_exp:
+                        dec_max_abs_exp = abs_exp
+        elif isinstance(w, float):
+            if math.isnan(w):
+                has_nan = True
+            elif math.isinf(w):
+                if w > 0:
+                    has_pos_inf = True
+                else:
+                    has_neg_inf = True
+            elif w != 0.0:
+                dw = Decimal.from_float(w)
+                adj = dw.adjusted()
+                exp = dw.as_tuple().exponent
+                if isinstance(exp, int):
+                    if dec_max_adj is None or adj > dec_max_adj:
+                        dec_max_adj = adj
+                    if dec_min_exp is None or exp < dec_min_exp:
+                        dec_min_exp = exp
+        elif isinstance(w, int):
+            if w != 0:
+                int_adj = (abs(w).bit_length() * 30103) // 100000 + 1
+                if dec_max_adj is None or int_adj > dec_max_adj:
+                    dec_max_adj = int_adj
+                if dec_min_exp is None or 0 < dec_min_exp:
+                    dec_min_exp = 0
+                if int_adj > dec_max_abs_exp:
+                    dec_max_abs_exp = int_adj
+        elif isinstance(w, Fraction):
+            if w != 0:
+                num_adj = (abs(w.numerator).bit_length() * 30103) // 100000 + 1
+                den_adj = (w.denominator.bit_length() * 30103) // 100000 + 1
+                frac_min_exp = -den_adj - frac_extra
+                if dec_max_adj is None or num_adj > dec_max_adj:
+                    dec_max_adj = num_adj
+                if dec_min_exp is None or frac_min_exp < dec_min_exp:
+                    dec_min_exp = frac_min_exp
+
+    if has_nan:
+        return Decimal("NaN")
+    if has_pos_inf and has_neg_inf:
+        return Decimal("Infinity") + Decimal("-Infinity")
+    if has_pos_inf:
+        return Decimal("Infinity")
+    if has_neg_inf:
+        return Decimal("-Infinity")
+
+    if has_fraction and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP:
+        exact = Fraction(0)
+        for w in vals:
+            exact += w if type(w) is Fraction else Fraction(w)
+        return exact
+
+    if dec_max_adj is None or dec_min_exp is None:
+        return Decimal(0)
+
+    extra_digits = len(str(len(vals))) + 2
+    dec_needed_prec = (dec_max_adj - dec_min_exp) + extra_digits
+    needs_wide = (
+        dec_needed_prec > dec_ctx.prec
+        or dec_max_adj + extra_digits > dec_ctx.Emax
+        or dec_min_exp < dec_ctx.Emin
+    )
+    if needs_wide:
+        with decimal.localcontext() as ctx:
+            ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+            ctx.Emax = min(
+                decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + extra_digits + 2)
+            )
+            ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - 2))
+            acc = None
+            for w in vals:
+                if not w:
+                    continue
+                if isinstance(w, float):
+                    w = Decimal.from_float(w)
+                elif isinstance(w, Fraction):
+                    w = Decimal(w.numerator) / Decimal(w.denominator)
+                if acc is None:
+                    acc = w if isinstance(w, Decimal) else Decimal(w)
+                else:
+                    acc += w
+            if acc is None:
+                return Decimal(0)
+        return +acc
+
+    acc = None
+    for w in vals:
+        if not w:
+            continue
+        if isinstance(w, float):
+            w = Decimal.from_float(w)
+        elif isinstance(w, Fraction):
+            w = Decimal(w.numerator) / Decimal(w.denominator)
+        if acc is None:
+            acc = w if isinstance(w, Decimal) else Decimal(w)
+        else:
+            acc += w
+    return Decimal(0) if acc is None else acc
 
 
 def _sum_edge_weights(edgedata, weight):
-    """Sum edge weights without narrow NumPy overflow, float cancellation,
-    huge-int/float overflow, or Decimal+float crashes."""
+    """Sum edge weights without narrow NumPy overflow, float/Decimal cancellation,
+    huge-int/float overflow, or mixed Decimal+float/Fraction crashes."""
     if weight is None:
         return sum(1 for _ in edgedata)
     vals = []
@@ -41,7 +175,9 @@ def _sum_edge_weights(edgedata, weight):
 
     has_float = False
     has_decimal = False
+    has_fraction = False
     has_large_int = False
+    has_other = False
     all_float_or_int = True
     all_real_exact_or_float = True
     for w in vals:
@@ -56,20 +192,15 @@ def _sum_edge_weights(edgedata, weight):
             all_float_or_int = False
             all_real_exact_or_float = False
         elif isinstance(w, Fraction):
+            has_fraction = True
             all_float_or_int = False
         else:
+            has_other = True
             all_float_or_int = False
             all_real_exact_or_float = False
 
-    if has_decimal:
-        try:
-            return sum(vals)
-        except TypeError:
-            converted = [
-                Decimal.from_float(float(w)) if isinstance(w, float) else w
-                for w in vals
-            ]
-            return sum(converted, Decimal(0))
+    if has_decimal and not has_other:
+        return _sum_decimal_weights(vals, has_fraction)
 
     if has_float and all_real_exact_or_float:
         if all_float_or_int and not has_large_int:
