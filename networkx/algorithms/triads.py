@@ -198,9 +198,33 @@ def triadic_census(G, nodelist=None):
         http://vlado.fmf.uni-lj.si/pub/networks/doc/triads/triads.pdf
 
     """
-    nodeset = set(G.nbunch_iter(nodelist))
-    if nodelist is not None and len(nodelist) != len(nodeset):
-        raise ValueError("nodelist includes duplicate nodes or nodes not in G")
+    if nodelist is None:
+        nodeset = set(G)
+    else:
+        try:
+            is_single = nodelist in G
+        except TypeError:
+            is_single = False
+        if is_single:
+            nodeset = {nodelist}
+        else:
+            try:
+                node_iter = iter(nodelist)
+            except TypeError:
+                # Delegate to nbunch_iter to preserve standard NetworkXError
+                set(G.nbunch_iter(nodelist))
+                raise
+            count = 0
+
+            def _counted_iter():
+                nonlocal count
+                for n in node_iter:
+                    count += 1
+                    yield n
+
+            nodeset = set(G.nbunch_iter(_counted_iter()))
+            if count != len(nodeset):
+                raise ValueError("nodelist includes duplicate nodes or nodes not in G")
 
     N = len(G)
     Nnot = N - len(nodeset)  # can signal special counting for subset of nodes
@@ -337,7 +361,9 @@ def all_triads(G):
     """
     triplets = combinations(G.nodes(), 3)
     for triplet in triplets:
-        yield G.subgraph(triplet).copy()
+        triad = G.subgraph(triplet).copy()
+        triad.remove_edges_from(list(nx.selfloop_edges(triad)))
+        yield triad
 
 
 @not_implemented_for("undirected")

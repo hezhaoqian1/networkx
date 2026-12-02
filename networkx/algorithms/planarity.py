@@ -999,15 +999,33 @@ class PlanarEmbedding(nx.DiGraph):
 
         """
         succs = self._succ[v]
-        if not succs:
+        limit = len(succs)
+        if not limit:
             # v has no neighbors
             return
-        start_node = next(reversed(succs))
+        try:
+            start_node = next(reversed(succs))
+        except TypeError:
+            for start_node in succs:
+                pass
+        steps = 1
         yield start_node
-        current_node = succs[start_node]["cw"]
-        while start_node != current_node:
-            yield current_node
-            current_node = succs[current_node]["cw"]
+        try:
+            current_node = succs[start_node]["cw"]
+            while current_node != start_node:
+                if steps >= limit:
+                    limit = len(succs)
+                if steps >= limit or current_node not in succs:
+                    raise nx.NetworkXException(
+                        "Bad embedding. Edge orientations not set correctly."
+                    )
+                yield current_node
+                current_node = succs[current_node]["cw"]
+                steps += 1
+        except KeyError as err:
+            raise nx.NetworkXException(
+                "Bad embedding. Edge orientations not set correctly."
+            ) from err
 
     def add_half_edge(self, start_node, end_node, *, cw=None, ccw=None):
         """Adds a half-edge from `start_node` to `end_node`.
@@ -1118,10 +1136,27 @@ class PlanarEmbedding(nx.DiGraph):
             if sorted_nbrs != unsorted_nbrs:
                 msg = "Bad embedding. Edge orientations not set correctly."
                 raise nx.NetworkXException(msg)
-            for w in self[v]:
+            nbrs = self[v]
+            for w in nbrs:
                 # Check if opposite half-edge exists
                 if not self.has_edge(w, v):
                     msg = "Bad embedding. Opposite half-edge is missing."
+                    raise nx.NetworkXException(msg)
+                edge_data = nbrs[w]
+                if "cw" not in edge_data or "ccw" not in edge_data:
+                    msg = f"Bad embedding. Missing orientation for a neighbor of {v}"
+                    raise nx.NetworkXException(msg)
+                cw_nbr = edge_data["cw"]
+                ccw_nbr = edge_data["ccw"]
+                if (
+                    cw_nbr not in nbrs
+                    or ccw_nbr not in nbrs
+                    or "ccw" not in nbrs[cw_nbr]
+                    or nbrs[cw_nbr]["ccw"] != w
+                    or "cw" not in nbrs[ccw_nbr]
+                    or nbrs[ccw_nbr]["cw"] != w
+                ):
+                    msg = "Bad embedding. Edge orientations not set correctly."
                     raise nx.NetworkXException(msg)
 
         # Check planarity

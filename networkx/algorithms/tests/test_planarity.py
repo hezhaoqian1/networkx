@@ -1,3 +1,4 @@
+import itertools
 from collections import Counter
 
 import pytest
@@ -688,6 +689,163 @@ class TestPlanarEmbeddingClass:
         assert not embedding.has_edge(0, 0)
         embedding.check_structure()
         assert embedding.get_data() == {0: [2, 1], 1: [0], 2: [0]}
+
+    def test_graph_views_methods(self):
+        G = nx.disjoint_union(nx.cycle_graph(3), nx.cycle_graph(3))
+        is_planar, P = nx.check_planarity(G)
+        assert is_planar
+
+        expected_sub_data = {v: P.get_data()[v] for v in [0, 1, 2]}
+        views = [
+            P.subgraph([0, 1, 2]),
+            nx.subgraph_view(P, filter_node=lambda n: n < 3),
+            nx.restricted_view(P, [3, 4, 5], []),
+        ]
+        for view in views:
+            assert view.get_data() == expected_sub_data
+            for v in view:
+                assert list(view.neighbors_cw_order(v)) == list(P.neighbors_cw_order(v))
+            faces = list(view.faces())
+            assert len(faces) == 2
+            _assert_half_edge_partition(view, faces)
+            view.check_structure()
+
+        # Read-only graph view via copy(as_view=True)
+        copy_view = P.copy(as_view=True)
+        assert copy_view.get_data() == P.get_data()
+        assert len(list(copy_view.faces())) == 4
+        copy_view.check_structure()
+
+        # Subgraph slicing incident edges leaves dangling cw/ccw references
+        _, P_k4 = nx.check_planarity(nx.complete_graph(4))
+        bad_view = P_k4.subgraph([0, 1, 2])
+        with pytest.raises(nx.NetworkXException):
+            list(bad_view.neighbors_cw_order(0))
+        with pytest.raises(nx.NetworkXException):
+            bad_view.check_structure()
+
+    def test_check_structure_missing_or_inconsistent_ccw(self):
+        # Missing 'ccw' must raise NetworkXException, not raw KeyError
+        emb_no_ccw = nx.PlanarEmbedding({0: {1: {"cw": 1}}, 1: {0: {"cw": 0}}})
+        with pytest.raises(nx.NetworkXException):
+            emb_no_ccw.check_structure()
+
+        # Missing 'ccw' on single-node self-loop
+        emb_loop_no_ccw = nx.PlanarEmbedding({0: {0: {"cw": 0}}})
+        with pytest.raises(nx.NetworkXException):
+            emb_loop_no_ccw.check_structure()
+
+        # 'ccw' pointing to non-neighbor
+        emb_bad_ccw = nx.PlanarEmbedding(
+            {0: {1: {"cw": 1, "ccw": 99}}, 1: {0: {"cw": 0, "ccw": 0}}}
+        )
+        with pytest.raises(nx.NetworkXException):
+            emb_bad_ccw.check_structure()
+
+        # 'ccw' pointing to valid neighbor, but not inverse of 'cw'
+        emb_inconsistent = nx.PlanarEmbedding(
+            {
+                0: {
+                    1: {"cw": 2, "ccw": 2},
+                    2: {"cw": 3, "ccw": 1},
+                    3: {"cw": 1, "ccw": 2},
+                },
+                1: {0: {"cw": 0, "ccw": 0}},
+                2: {0: {"cw": 0, "ccw": 0}},
+                3: {0: {"cw": 0, "ccw": 0}},
+            }
+        )
+        with pytest.raises(nx.NetworkXException):
+            emb_inconsistent.check_structure()
+
+        # Missing 'cw' and dangling 'cw' in neighbors_cw_order raise NetworkXException
+        emb_no_cw = nx.PlanarEmbedding({0: {1: {"ccw": 1}}, 1: {0: {"ccw": 0}}})
+        with pytest.raises(nx.NetworkXException):
+            list(emb_no_cw.neighbors_cw_order(0))
+        emb_bad_cw_deg1 = nx.PlanarEmbedding(
+            {0: {1: {"cw": 99, "ccw": 1}}, 1: {0: {"cw": 0, "ccw": 0}}}
+        )
+        gen = emb_bad_cw_deg1.neighbors_cw_order(0)
+        assert next(gen) == 1
+        with pytest.raises(nx.NetworkXException):
+            next(gen)
+        emb_bad_cw_deg2 = nx.PlanarEmbedding(
+            {
+                0: {1: {"cw": 2, "ccw": 2}, 2: {"cw": 99, "ccw": 1}},
+                1: {0: {"cw": 0, "ccw": 0}},
+                2: {0: {"cw": 0, "ccw": 0}},
+            }
+        )
+        gen = emb_bad_cw_deg2.neighbors_cw_order(0)
+        assert next(gen) == 2
+        with pytest.raises(nx.NetworkXException):
+            next(gen)
+
+    def test_malformed_cw_lasso_raises(self):
+        embedding = nx.PlanarEmbedding(
+            {
+                0: {
+                    1: {"cw": 2, "ccw": 2},
+                    2: {"cw": 1, "ccw": 1},
+                    3: {"cw": 1, "ccw": 3},
+                },
+                1: {0: {"cw": 0, "ccw": 0}},
+                2: {0: {"cw": 0, "ccw": 0}},
+                3: {0: {"cw": 0, "ccw": 0}},
+            }
+        )
+        # Bound with islice first so an unguarded loop fails cleanly instead of hanging
+        with pytest.raises(nx.NetworkXException):
+            list(itertools.islice(embedding.neighbors_cw_order(0), 10))
+        with pytest.raises(nx.NetworkXException):
+            list(embedding.neighbors_cw_order(0))
+        with pytest.raises(nx.NetworkXException):
+            embedding.get_data()
+        with pytest.raises(nx.NetworkXException):
+            embedding.check_structure()
+
+    def test_neighbors_cw_order_live_mutation_and_triangulation(self):
+        # Adding a half-edge mid-iteration must be observed and terminate cleanly
+        embedding = nx.PlanarEmbedding()
+        embedding.add_half_edge(0, 1)
+        embedding.add_half_edge(1, 0)
+        seen = []
+        for nbr in embedding.neighbors_cw_order(0):
+            seen.append(nbr)
+            if nbr == 1:
+                embedding.add_half_edge(0, 2, ccw=1)
+                embedding.add_half_edge(2, 0)
+        assert seen == [1, 2]
+        embedding.check_structure()
+
+        # triangulate_embedding mutates half-edges during neighbors_cw_order iteration
+        graphs = [
+            nx.graph_atlas(333),
+            nx.graph_atlas(403),
+            nx.graph_atlas(420),
+            nx.graph_atlas(487),
+            nx.gnp_random_graph(12, 0.25, seed=184),
+        ]
+        for G in graphs:
+            is_planar, emb = nx.check_planarity(G)
+            assert is_planar
+            pos = nx.combinatorial_embedding_to_pos(emb)
+            assert set(pos) == set(G)
+            pos_full = nx.combinatorial_embedding_to_pos(emb, fully_triangulate=True)
+            assert set(pos_full) == set(G)
+
+    def test_planar_layout_with_mid_iteration_triangulation(self):
+        pytest.importorskip("numpy")
+        graphs = [
+            nx.graph_atlas(333),
+            nx.graph_atlas(403),
+            nx.graph_atlas(420),
+            nx.graph_atlas(487),
+            nx.gnp_random_graph(12, 0.25, seed=184),
+        ]
+        for G in graphs:
+            pos = nx.planar_layout(G)
+            assert set(pos) == set(G)
 
     @staticmethod
     def get_star_embedding(n):

@@ -301,3 +301,102 @@ def test_triads_reject_multigraphs():
 
     MG = nx.MultiGraph([(0, 1), (1, 2)])
     assert not nx.is_triad(MG)
+
+
+def test_triadic_census_nodelist_single_node_and_iterators():
+    G = nx.path_graph(4, create_using=nx.DiGraph)
+    expected_0 = nx.triadic_census(G, nodelist=[0])
+    expected_01 = nx.triadic_census(G, nodelist=[0, 1])
+    expected_empty = nx.triadic_census(G, nodelist=[])
+
+    # Single node in G
+    assert nx.triadic_census(G, nodelist=0) == expected_0
+
+    # Single-pass generators and iterators
+    assert nx.triadic_census(G, nodelist=(n for n in [0, 1])) == expected_01
+    assert nx.triadic_census(G, nodelist=iter([0, 1])) == expected_01
+    assert nx.triadic_census(G, nodelist=(n for n in ())) == expected_empty
+    assert nx.triadic_census(G, nodelist={0, 1}) == expected_01
+
+    # Multi-character string node and tuple node as single nodelist
+    G_str = nx.DiGraph([("ab", "cd"), ("cd", "ef")])
+    assert nx.triadic_census(G_str, nodelist="ab") == nx.triadic_census(
+        G_str, nodelist=["ab"]
+    )
+    G_tup = nx.DiGraph([((0, 1), (1, 2)), ((1, 2), (2, 0))])
+    assert nx.triadic_census(G_tup, nodelist=(0, 1)) == nx.triadic_census(
+        G_tup, nodelist=[(0, 1)]
+    )
+
+    # String container still iterates characters on single-character graph
+    G_chr = nx.path_graph("abcd", create_using=nx.DiGraph)
+    assert nx.triadic_census(G_chr, nodelist="ab") == nx.triadic_census(
+        G_chr, nodelist=["a", "b"]
+    )
+
+    # Duplicates and missing nodes in generators still raise ValueError
+    msg = r"nodelist includes duplicate nodes or nodes not in G"
+    with pytest.raises(ValueError, match=msg):
+        nx.triadic_census(G, nodelist=(n for n in [0, 1, 0]))
+    with pytest.raises(ValueError, match=msg):
+        nx.triadic_census(G, nodelist=(n for n in [0, 99]))
+
+    # Non-iterable missing node and unhashable element raise NetworkXError
+    with pytest.raises(nx.NetworkXError):
+        nx.triadic_census(G, nodelist=99)
+    with pytest.raises(nx.NetworkXError):
+        nx.triadic_census(G, nodelist=[[0]])
+
+    # Graph views (subgraph, restricted_view, reverse_view)
+    G5 = nx.path_graph(5, create_using=nx.DiGraph)
+    views = [
+        G5.subgraph([0, 1, 2, 3]),
+        nx.restricted_view(G5, [4], []),
+        G5.reverse(copy=False),
+    ]
+    for view in views:
+        expected_full = nx.triadic_census(view.copy())
+        assert nx.triadic_census(view) == expected_full
+        assert nx.triadic_census(view, nodelist=0) == nx.triadic_census(
+            view.copy(), nodelist=[0]
+        )
+        assert nx.triadic_census(
+            view, nodelist=(n for n in [0, 1])
+        ) == nx.triadic_census(view.copy(), nodelist=[0, 1])
+
+
+def test_all_triads_and_triads_by_type_selfloops():
+    G = nx.DiGraph([(0, 1), (1, 2), (2, 0), (0, 0)])
+    # Explicit 3-node DiGraph with self-loop is still rejected by is_triad / triad_type
+    assert not nx.is_triad(G)
+    with pytest.raises(nx.NetworkXAlgorithmError, match="G is not a triad"):
+        nx.triad_type(G)
+
+    # all_triads strips self-loops from yielded copies without mutating G
+    triads = list(nx.all_triads(G))
+    assert len(triads) == 1
+    assert all(nx.is_triad(t) for t in triads)
+    assert nx.triad_type(triads[0]) == "030C"
+    assert G.has_edge(0, 0)
+
+    # triads_by_type matches triadic_census even with self-loops
+    tbt = nx.triads_by_type(G)
+    tc = nx.triadic_census(G)
+    assert {tt: len(tbt[tt]) for tt in tc} == tc
+
+    # Larger graph with self-loops on every node and its views
+    GG = nx.path_graph("abcde", create_using=nx.DiGraph)
+    GG.add_edges_from((n, n) for n in GG)
+    for graph in (
+        GG,
+        GG.subgraph(["a", "b", "c", "d"]),
+        nx.restricted_view(GG, ["e"], []),
+        GG.reverse(copy=False),
+    ):
+        yielded = list(nx.all_triads(graph))
+        assert all(nx.is_triad(t) for t in yielded)
+        assert all(nx.number_of_selfloops(t) == 0 for t in yielded)
+        by_type = nx.triads_by_type(graph)
+        census = nx.triadic_census(graph)
+        assert {tt: len(by_type[tt]) for tt in census} == census
+    assert all(GG.has_edge(n, n) for n in GG)
