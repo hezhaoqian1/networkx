@@ -1133,3 +1133,253 @@ def test_numpy_scalar_weights_hit_fast_scipy_path(graph_cls, monkeypatch):
                 nx.constraint(G_bad, weight="w"),
                 nx.constraint(G_bad, nodes=list(G_bad), weight="w"),
             )
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_decimal_weights_hit_fast_scipy_and_fsum_paths(graph_cls, monkeypatch):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    import networkx.algorithms.structuralholes as sh_mod
+
+    slow_calls = 0
+    orig_row_norm = sh_mod._row_normalized_weights
+
+    def spy_row_norm(*args, **kwargs):
+        nonlocal slow_calls
+        slow_calls += 1
+        return orig_row_norm(*args, **kwargs)
+
+    monkeypatch.setattr(sh_mod, "_row_normalized_weights", spy_row_norm)
+
+    safe_weights = (
+        Decimal("0"),
+        Decimal("-0"),
+        Decimal("1.2345"),
+        Decimal("1e-150"),
+        Decimal("1e150"),
+        Decimal("1000000000000000000000000000001"),  # Decimal("1e30") + Decimal("1")
+    )
+
+    for prec in (28, 6):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            ctx.prec = prec
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+
+                for w in safe_weights:
+                    assert sh_mod._is_fast_float_weight(w)
+                    G = graph_cls(
+                        [
+                            (0, 1, {"w": w}),
+                            (1, 2, {"w": Decimal("1.2345")}),
+                            (0, 2, {"w": Decimal("1")}),
+                        ]
+                    )
+                    if G.is_multigraph():
+                        G.add_edge(0, 1, w=w)
+
+                    slow_calls = 0
+                    es_sp = nx.effective_size(G, weight="w")
+                    c_sp = nx.constraint(G, weight="w")
+                    assert slow_calls == 0
+
+                    es_py = nx.effective_size(G, nodes=list(G), weight="w")
+                    c_py = nx.constraint(G, nodes=list(G), weight="w")
+                    _assert_structuralholes_parity(es_sp, es_py)
+                    _assert_structuralholes_parity(c_sp, c_py)
+
+                # All-negative-zero Decimal graph hits fast path and matches pure Python
+                G_neg_zero = graph_cls(
+                    [
+                        (0, 1, {"w": Decimal("-0")}),
+                        (1, 2, {"w": Decimal("-0")}),
+                    ]
+                )
+                slow_calls = 0
+                es_nz_sp = nx.effective_size(G_neg_zero, weight="w")
+                c_nz_sp = nx.constraint(G_neg_zero, weight="w")
+                assert slow_calls == 0
+                _assert_structuralholes_parity(
+                    es_nz_sp,
+                    nx.effective_size(G_neg_zero, nodes=list(G_neg_zero), weight="w"),
+                )
+                _assert_structuralholes_parity(
+                    c_nz_sp,
+                    nx.constraint(G_neg_zero, nodes=list(G_neg_zero), weight="w"),
+                )
+
+                # Mixed ordinary Decimal + float + int hits fast path under FloatOperation trap
+                G_mix = graph_cls(
+                    [
+                        (0, 1, {"w": Decimal("1.2345")}),
+                        (1, 2, {"w": 2.5}),
+                        (0, 2, {"w": 3}),
+                    ]
+                )
+                if G_mix.is_multigraph():
+                    G_mix.add_edge(0, 1, w=Decimal("0.7655"))
+                    G_mix.add_edge(0, 1, w=1.5)
+                slow_calls = 0
+                es_m_sp = nx.effective_size(G_mix, weight="w")
+                c_m_sp = nx.constraint(G_mix, weight="w")
+                assert slow_calls == 0
+                _assert_structuralholes_parity(
+                    es_m_sp, nx.effective_size(G_mix, nodes=list(G_mix), weight="w")
+                )
+                _assert_structuralholes_parity(
+                    c_m_sp, nx.constraint(G_mix, nodes=list(G_mix), weight="w")
+                )
+
+                # gh-6916 single-node self-loop with ordinary Decimal preserves contract
+                G_loop = graph_cls([(0, 0, {"w": Decimal("10.25")})])
+                slow_calls = 0
+                assert math.isnan(nx.effective_size(G_loop, weight="w")[0])
+                assert math.isnan(nx.constraint(G_loop, weight="w")[0])
+                assert slow_calls == 0
+                assert math.isnan(nx.effective_size(G_loop, nodes=[0], weight="w")[0])
+                assert nx.constraint(G_loop, nodes=[0], weight="w")[0] == pytest.approx(
+                    4.0
+                )
+
+    # Pure-Python _row_normalized_weights uses math.fsum (not Fraction) on safe Decimal rows
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ctx.prec = 6
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            def _forbid_fraction(*args, **kwargs):
+                raise AssertionError(
+                    "Fraction should not be constructed for safe non-negative Decimal rows"
+                )
+
+            monkeypatch.setattr(sh_mod, "Fraction", _forbid_fraction)
+            G_fast_row = graph_cls(
+                [
+                    (0, 1, {"w": Decimal("1.2345")}),
+                    (1, 2, {"w": Decimal("1000000000000000000000000000001")}),
+                    (0, 2, {"w": Decimal("1")}),
+                    (0, 3, {"w": Decimal("-0")}),
+                ]
+            )
+            es_py = nx.effective_size(G_fast_row, nodes=list(G_fast_row), weight="w")
+            c_py = nx.constraint(G_fast_row, nodes=list(G_fast_row), weight="w")
+            es_sp = nx.effective_size(G_fast_row, weight="w")
+            c_sp = nx.constraint(G_fast_row, weight="w")
+            _assert_structuralholes_parity(es_sp, es_py)
+            _assert_structuralholes_parity(c_sp, c_py)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_decimal_huge_exp_uses_widened_decimal(graph_cls, monkeypatch):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    import networkx.algorithms.structuralholes as sh_mod
+
+    assert sh_mod._MAX_EXACT_DEC_EXP == 1000
+
+    def _forbid_fraction(*args, **kwargs):
+        raise AssertionError(
+            "Fraction should not be constructed for huge-exponent Decimal rows"
+        )
+
+    monkeypatch.setattr(sh_mod, "Fraction", _forbid_fraction)
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            G_huge = graph_cls(
+                [
+                    (0, 1, {"w": Decimal("1e9000")}),
+                    (1, 2, {"w": Decimal("1e9000")}),
+                    (0, 2, {"w": Decimal("1e-9000")}),
+                ]
+            )
+            es_h_sp = nx.effective_size(G_huge, weight="w")
+            es_h_py = nx.effective_size(G_huge, nodes=list(G_huge), weight="w")
+            _assert_structuralholes_parity(es_h_sp, es_h_py)
+            c_h_sp = nx.constraint(G_huge, weight="w")
+            c_h_py = nx.constraint(G_huge, nodes=list(G_huge), weight="w")
+            _assert_structuralholes_parity(c_h_sp, c_h_py)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_decimal_unsafe_and_cancelling_weights_exact_parity(graph_cls):
+    import decimal
+
+    pytest.importorskip("scipy")
+
+    import networkx.algorithms.structuralholes as sh_mod
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            for bad_w in (
+                Decimal("-1"),
+                Decimal("-1e-150"),
+                Decimal("1e151"),
+                Decimal("1e-151"),
+                Decimal("NaN"),
+                Decimal("sNaN"),
+                Decimal("Infinity"),
+                Decimal("-Infinity"),
+                Decimal("1e9000"),
+                Decimal("1e-9000"),
+            ):
+                assert not sh_mod._is_fast_float_weight(bad_w)
+                G_bad = graph_cls(
+                    [
+                        (0, 1, {"w": bad_w}),
+                        (1, 2, {"w": Decimal("1")}),
+                        (0, 2, {"w": Decimal("2")}),
+                    ]
+                )
+                _assert_structuralholes_parity(
+                    nx.effective_size(G_bad, weight="w"),
+                    nx.effective_size(G_bad, nodes=list(G_bad), weight="w"),
+                )
+                _assert_structuralholes_parity(
+                    nx.constraint(G_bad, weight="w"),
+                    nx.constraint(G_bad, nodes=list(G_bad), weight="w"),
+                )
+
+            # High-precision Decimal cancelling against negative Decimal or negative int
+            for cancel_edges in (
+                [
+                    (0, 1, {"w": Decimal("1000000000000000000000000000001")}),
+                    (0, 2, {"w": Decimal("-1e30")}),
+                    (0, 3, {"w": Decimal("1")}),
+                ],
+                [
+                    (0, 1, {"w": Decimal("10000000000.0000000001")}),
+                    (0, 2, {"w": -10000000000}),
+                    (0, 3, {"w": Decimal("1e-10")}),
+                ],
+            ):
+                G_cancel = graph_cls(cancel_edges)
+                assert normalized_mutual_weight(
+                    G_cancel, 0, 3, weight="w"
+                ) == pytest.approx(0.5)
+                _assert_structuralholes_parity(
+                    nx.effective_size(G_cancel, weight="w"),
+                    nx.effective_size(G_cancel, nodes=list(G_cancel), weight="w"),
+                )
+                _assert_structuralholes_parity(
+                    nx.constraint(G_cancel, weight="w"),
+                    nx.constraint(G_cancel, nodes=list(G_cancel), weight="w"),
+                )

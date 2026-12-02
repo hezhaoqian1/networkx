@@ -12,8 +12,10 @@ import networkx as nx
 __all__ = ["constraint", "local_constraint", "effective_size"]
 
 _MAX_EXACT_FLOAT_INT = 1 << 53
-_MAX_EXACT_DEC_EXP = 10000
+_MAX_EXACT_DEC_EXP = 1000
 _MAX_DEC_PREC = 10000
+_MIN_FAST_DEC = Decimal("1e-150")
+_MAX_FAST_DEC = Decimal("1e150")
 
 
 def _is_nan(x):
@@ -171,12 +173,20 @@ def _safe_mul(a, b):
     return a * b
 
 
+def _is_fast_decimal_weight(w):
+    return w.is_finite() and (
+        w == 0 or (not w.is_signed() and _MIN_FAST_DEC <= w <= _MAX_FAST_DEC)
+    )
+
+
 def _is_fast_float_weight(w):
     tw = type(w)
     if tw is int:
         return w >= 0 and w.bit_length() <= 53
     if tw is float:
         return math.isfinite(w) and (w == 0.0 or 1e-150 <= w <= 1e150)
+    if isinstance(w, Decimal):
+        return _is_fast_decimal_weight(w)
     if isinstance(w, float):
         fw = float(w)
         return math.isfinite(fw) and (fw == 0.0 or 1e-150 <= fw <= 1e150)
@@ -270,6 +280,8 @@ def _row_normalized_weights(G, u, nbrs, weight, *, need_sum=True, need_max=False
     edge_lists = {}
     has_inf = False
     all_float_or_small_int = True
+    has_decimal = False
+    has_negative = False
     has_huge_dec = False
     for w in nbrs:
         ws = _raw_edge_weights(G, u, w, weight) + _raw_edge_weights(G, w, u, weight)
@@ -287,11 +299,17 @@ def _row_normalized_weights(G, u, nbrs, weight, *, need_sum=True, need_max=False
                     )
                 if math.isinf(x):
                     has_inf = True
+                elif x < 0.0:
+                    has_negative = True
             elif tx is int:
                 if abs(x) > _MAX_EXACT_FLOAT_INT:
                     all_float_or_small_int = False
+                elif x < 0:
+                    has_negative = True
             elif isinstance(x, Decimal):
-                all_float_or_small_int = False
+                has_decimal = True
+                if not _is_fast_decimal_weight(x):
+                    all_float_or_small_int = False
                 if x != 0 and abs(x.adjusted()) > _MAX_EXACT_DEC_EXP:
                     has_huge_dec = True
             else:
@@ -365,7 +383,7 @@ def _row_normalized_weights(G, u, nbrs, weight, *, need_sum=True, need_max=False
 
         return p_map, m_map, nan_sum, False
 
-    if all_float_or_small_int:
+    if all_float_or_small_int and not (has_decimal and has_negative):
         try:
             mw_f = {w: math.fsum(ws) for w, ws in edge_lists.items()}
             row_sum_f = (

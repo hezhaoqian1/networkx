@@ -510,13 +510,13 @@ def test_hits_overflow_power_iteration_and_svd_no_warning(monkeypatch):
                     alg(G)
 
         # _hits_svd: h.sum() overflow must not warn or silently return all zeros.
-        G_svd = nx.DiGraph([(0, 1, {"weight": 1e308}), (1, 1, {"weight": 1e308})])
+        G_svd = nx.DiGraph([(0, 1, {"weight": 1.0}), (1, 1, {"weight": 1.0})])
 
         def fake_svds(*args, **kwargs):
             return (
                 np.array([[1.0 / np.sqrt(2)], [1.0 / np.sqrt(2)]]),
-                np.array([np.sqrt(2) * 1e308]),
-                np.array([[0.0, 1.0]]),
+                np.array([np.sqrt(2)]),
+                np.array([[0.0, 1e308]]),
             )
 
         monkeypatch.setattr(sp.sparse.linalg, "svds", fake_svds)
@@ -639,3 +639,101 @@ def test_hits_svd_extreme_weights():
             assert np.all(np.isfinite(av))
             assert np.linalg.norm(av) == pytest.approx(1.0, abs=1e-6)
             np.testing.assert_allclose(hv, A @ av, rtol=1e-6)
+
+
+def test_hits_svd_1e308_normalized_no_overflow():
+    base_edges = [(0, 1), (0, 2), (1, 2), (2, 0), (2, 2)]
+
+    cases = []
+    for cls in (nx.DiGraph, nx.Graph, nx.MultiDiGraph):
+        G_ref = cls()
+        G_big = cls()
+        G_neg = cls()
+        for u, v in base_edges:
+            G_ref.add_edge(u, v, weight=1.0)
+            G_big.add_edge(u, v, weight=1e308)
+            G_neg.add_edge(u, v, weight=-1e308)
+        cases.append((G_ref, G_big, G_neg))
+
+    # MultiDiGraph with parallel edges summing cleanly to 1e308
+    MDG_ref = nx.MultiDiGraph()
+    MDG_big = nx.MultiDiGraph()
+    MDG_neg = nx.MultiDiGraph()
+    for u, v in base_edges:
+        if (u, v) == (0, 1):
+            for _ in range(2):
+                MDG_ref.add_edge(u, v, weight=0.5)
+                MDG_big.add_edge(u, v, weight=5e307)
+                MDG_neg.add_edge(u, v, weight=-5e307)
+        else:
+            MDG_ref.add_edge(u, v, weight=1.0)
+            MDG_big.add_edge(u, v, weight=1e308)
+            MDG_neg.add_edge(u, v, weight=-1e308)
+    cases.append((MDG_ref, MDG_big, MDG_neg))
+
+    G_k5_ref = nx.complete_graph(5)
+    nx.set_edge_attributes(G_k5_ref, 1.0, "weight")
+    G_k5_big = nx.complete_graph(5)
+    nx.set_edge_attributes(G_k5_big, 1e308, "weight")
+    G_k5_neg = nx.complete_graph(5)
+    nx.set_edge_attributes(G_k5_neg, -1e308, "weight")
+    cases.append((G_k5_ref, G_k5_big, G_k5_neg))
+
+    G_dstar_ref = nx.DiGraph([(0, i, {"weight": 1.0}) for i in range(1, 5)])
+    G_dstar_big = nx.DiGraph([(0, i, {"weight": 1e308}) for i in range(1, 5)])
+    G_dstar_neg = nx.DiGraph([(0, i, {"weight": -1e308}) for i in range(1, 5)])
+    cases.append((G_dstar_ref, G_dstar_big, G_dstar_neg))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for G_ref, G_big, G_neg in cases:
+            h_ref, a_ref = nx.hits(G_ref, method="svd", normalized=True)
+            for G_case in (G_big, G_neg):
+                for alg in (_hits_svd, partial(nx.hits, method="svd")):
+                    h, a = alg(G_case, normalized=True)
+                    assert all(math.isfinite(v) for v in h.values())
+                    assert all(math.isfinite(v) for v in a.values())
+                    for n in G_case:
+                        assert h[n] == pytest.approx(h_ref[n], abs=1e-5)
+                        assert a[n] == pytest.approx(a_ref[n], abs=1e-5)
+
+        # Undirected star_graph(4) has degenerate top singular value (sigma=2, mult 2);
+        # verify finite normalized singular pair in the exact sigma=2 subspace.
+        G_star_ref = nx.star_graph(4)
+        nx.set_edge_attributes(G_star_ref, 1.0, "weight")
+        A_star = nx.to_numpy_array(G_star_ref, nodelist=list(G_star_ref))
+        nstart_star = {0: 2.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}
+        for w in (1e308, -1e308):
+            G_star = nx.star_graph(4)
+            nx.set_edge_attributes(G_star, w, "weight")
+            for alg in (_hits_svd, partial(nx.hits, method="svd")):
+                h, a = alg(G_star, nstart=nstart_star, normalized=True)
+                hv = np.array([h[n] for n in G_star], dtype=float)
+                av = np.array([a[n] for n in G_star], dtype=float)
+                assert np.all(np.isfinite(hv))
+                assert np.all(np.isfinite(av))
+                assert hv.sum() == pytest.approx(1.0, abs=1e-10)
+                assert av.sum() == pytest.approx(1.0, abs=1e-10)
+                assert np.allclose(hv[1:], hv[1], atol=1e-10)
+                assert np.allclose(av[1:], av[1], atol=1e-10)
+                assert (
+                    np.linalg.norm((A_star @ A_star.T) @ hv - 4.0 * hv)
+                    / np.linalg.norm(hv)
+                    < 1e-10
+                )
+                assert (
+                    np.linalg.norm((A_star.T @ A_star) @ av - 4.0 * av)
+                    / np.linalg.norm(av)
+                    < 1e-10
+                )
+                Aa = A_star @ av
+                scale = (hv @ Aa) / (hv @ hv)
+                assert np.linalg.norm(Aa - scale * hv) / np.linalg.norm(hv) < 1e-10
+
+        # Unnormalized 1e308 where A @ a overflows float64 still fails cleanly without warning
+        G_k6_big = nx.complete_graph(6)
+        nx.set_edge_attributes(G_k6_big, 1e308, "weight")
+        for G_over in (G_dstar_big, G_k6_big):
+            with pytest.raises(ValueError, match="finite"):
+                nx.hits(G_over, method="svd", normalized=False)

@@ -256,7 +256,7 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
 
     a = vt.flatten().real
     with np.errstate(over="ignore", invalid="ignore"):
-        h = (A_svds if normalized and max_abs < 1e-150 else A) @ a
+        h = (A_svds if normalized else A) @ a
     if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
         raise ValueError("HITS values must be finite numbers")
     if normalized:
