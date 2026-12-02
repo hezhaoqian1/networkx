@@ -27,12 +27,18 @@ This implementation is based on:
 #    pages={109-122},
 #    language={English}
 # }
+import decimal
+import math
 import string
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal
+from fractions import Fraction
 from numbers import Integral
 from operator import itemgetter
 from queue import PriorityQueue
+from typing import Any
 
 import networkx as nx
 from networkx.utils import py_random_state
@@ -59,6 +65,8 @@ STYLES = {
 }
 
 INF = float("inf")
+_EXACT_FLOAT_INT_LIMIT = 1 << 53
+_MAX_EXACT_DEC_EXP = 1000
 
 
 def _is_nan(x):
@@ -81,6 +89,142 @@ def _unwrap_weight(w):
         if kind == "f" and getattr(dtype, "itemsize", 8) <= 8:
             return float(w)
     return w
+
+
+def _compute_precision_plan(
+    n,
+    edge_count,
+    has_float,
+    has_inf_float,
+    max_abs_float,
+    min_pos_float,
+    has_int,
+    max_abs_int,
+    min_pos_int,
+    has_fraction,
+    has_decimal,
+    has_inf_decimal,
+    dec_max_adj,
+    dec_min_exp,
+    dec_max_abs_exp,
+    has_other,
+):
+    """Determine whether exact Fraction or widened Decimal context is needed."""
+    if has_other:
+        return ("fast", 0, None, None, 0)
+
+    scale = 4 * max(1, n)
+    if (has_float or has_inf_float) and not has_decimal and not has_inf_decimal:
+        if has_inf_float or has_fraction:
+            return ("fraction", 0, None, None, 0)
+        if has_int and max_abs_int >= _EXACT_FLOAT_INT_LIMIT:
+            return ("fraction", 0, None, None, 0)
+        if has_float:
+            eff_max = max_abs_float
+            eff_min_pos = min_pos_float
+            if has_int:
+                int_max_f = float(max_abs_int)
+                if int_max_f > eff_max:
+                    eff_max = int_max_f
+                if min_pos_int is not None:
+                    int_min_f = float(min_pos_int)
+                    if int_min_f < eff_min_pos:
+                        eff_min_pos = int_min_f
+            if eff_max > sys.float_info.max / scale:
+                return ("fraction", 0, None, None, 0)
+            bound = scale * eff_max
+            if (
+                not math.isfinite(bound)
+                or (eff_min_pos < INF and bound + eff_min_pos == bound)
+                or (has_int and bound >= _EXACT_FLOAT_INT_LIMIT)
+            ):
+                return ("fraction", 0, None, None, 0)
+    elif (has_decimal or has_inf_decimal) and not has_float and not has_inf_float:
+        dec_ctx = decimal.getcontext()
+        if has_int and max_abs_int > 0:
+            int_adj = (max_abs_int.bit_length() * 30103) // 100000 + 1
+            if dec_max_adj is None or int_adj > dec_max_adj:
+                dec_max_adj = int_adj
+            if dec_min_exp is None or 0 < dec_min_exp:
+                dec_min_exp = 0
+            if int_adj > dec_max_abs_exp:
+                dec_max_abs_exp = int_adj
+        dec_needs_exact = False
+        dec_needed_prec = 0
+        dec_extra_digits = 0
+        if dec_max_adj is not None and dec_min_exp is not None:
+            dec_extra_digits = (
+                2 * len(str(max(1, scale * max(1, edge_count)))) + 8
+                if has_inf_decimal
+                else len(str(max(1, scale))) + 4
+            )
+            dec_needed_prec = (dec_max_adj - dec_min_exp) + dec_extra_digits
+            dec_needs_exact = (
+                dec_needed_prec > dec_ctx.prec
+                or dec_max_adj + dec_extra_digits > dec_ctx.Emax
+                or dec_min_exp - dec_extra_digits < dec_ctx.Emin
+            )
+        if (
+            dec_needs_exact or has_fraction or has_inf_decimal
+        ) and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP:
+            return ("fraction", 0, None, None, 0)
+        if dec_needs_exact or has_inf_decimal:
+            return (
+                "dec_localctx",
+                dec_needed_prec,
+                dec_max_adj,
+                dec_min_exp,
+                dec_extra_digits,
+            )
+
+    return ("fast", 0, None, None, 0)
+
+
+def _exact_branching_key(
+    G, attr="weight", default=1, *, minimum=True, mode="fast", dec_ctx_params=None
+):
+    """Compute a priority-queue comparison key for an arborescence."""
+    if attr is None:
+        w = G.number_of_edges()
+        return w if minimum else -w
+    if mode == "fast":
+        w = branching_weight(G, attr=attr, default=default)
+        return w if minimum else -w
+    if mode == "fraction":
+        inf_balance = 0
+        total = Fraction(0)
+        for _, _, data in G.edges(data=True):
+            w = _unwrap_weight(data.get(attr, default))
+            if isinstance(w, Decimal):
+                if w.is_infinite():
+                    inf_balance += 1 if w > 0 else -1
+                else:
+                    total += Fraction(w)
+            elif isinstance(w, float) and math.isinf(w):
+                inf_balance += 1 if w > 0 else -1
+            else:
+                total += w if type(w) is Fraction else Fraction(w)
+        return (inf_balance, total) if minimum else (-inf_balance, -total)
+    # mode == "dec_localctx"
+    dec_needed_prec, dec_max_adj, dec_min_exp, dec_extra_digits = dec_ctx_params
+    with decimal.localcontext() as ctx:
+        ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+        if dec_max_adj is not None and dec_min_exp is not None:
+            ctx.Emax = min(
+                decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + dec_extra_digits)
+            )
+            ctx.Emin = max(
+                decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - dec_extra_digits)
+            )
+        inf_balance = 0
+        total_dec = Decimal(0)
+        for _, _, data in G.edges(data=True):
+            w = _unwrap_weight(data.get(attr, default))
+            if isinstance(w, Decimal) and w.is_infinite():
+                inf_balance += 1 if w > 0 else -1
+            else:
+                total_dec += w
+        return (inf_balance, total_dec) if minimum else (-inf_balance, -total_dec)
 
 
 @py_random_state(1)
@@ -197,10 +341,9 @@ def greedy_branching(G, attr="weight", default=1, kind="max", seed=None):
             continue
         else:
             # If attr was None, then don't insert weights...
-            data = {}
+            B.add_edge(u, v)
             if attr is not None:
-                data[attr] = w
-            B.add_edge(u, v, **data)
+                B[u][v][attr] = w
             uf.union(u, v)
 
     return B
@@ -220,7 +363,7 @@ def _edmonds_branching(
     ### Data Structure Helper Functions ###
     #######################################
 
-    def edmonds_add_edge(G, edge_index, u, v, key, **d):
+    def edmonds_add_edge(G, edge_index, u, v, key, d):
         """
         Adds an edge to `G` while also updating the edge index.
 
@@ -241,8 +384,8 @@ def _edmonds_branching(
             The destination node of the new edge.
         key : int
             The key to use from `edge_index`.
-        d : keyword arguments, optional
-            Other attributes to store on the new edge.
+        d : dict
+            Attributes to store on the new edge.
         """
 
         if key in edge_index:
@@ -250,7 +393,8 @@ def _edmonds_branching(
             if (u != uu) or (v != vv):
                 raise nx.NetworkXException(f"Key {key!r} is already in use.")
 
-        G.add_edge(u, v, key, **d)
+        G.add_edge(u, v, key)
+        G.succ[u][v][key].update(d)
         edge_index[key] = (u, v, G.succ[u][v][key])
 
     def edmonds_remove_node(G, edge_index, n):
@@ -281,8 +425,11 @@ def _edmonds_branching(
     ### Algorithm Setup ###
     #######################
 
-    # Pick an attribute name that the original graph is unlikly to have
-    candidate_attr = "edmonds' secret candidate attribute"
+    # Use unique sentinel keys internally so user edge attributes never collide
+    # with working weights, candidate flags, or partition metadata.
+    work_attr = object()
+    candidate_attr = object()
+    part_attr = object()
     new_node_base_name = "edmonds new node base name "
 
     G_original = G
@@ -300,6 +447,20 @@ def _edmonds_branching(
         if is_multigraph
         else G_original.edges(data=True)
     )
+    has_float = False
+    has_inf_float = False
+    max_abs_float = 0.0
+    min_pos_float = INF
+    has_int = False
+    max_abs_int = 0
+    min_pos_int = None
+    has_fraction = False
+    has_decimal = False
+    has_inf_decimal = False
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_max_abs_exp = 0
+    has_other = False
     # Each edge is given an arbitrary numerical key
     for key, edge in enumerate(edge_iter):
         if is_multigraph:
@@ -318,13 +479,61 @@ def _edmonds_branching(
         if u == v and not is_included:
             continue
 
-        orig_w = data.get(attr, default)
-        if _is_nan(orig_w):
-            if is_included:
-                raise ValueError(
-                    f"NaN found as an included edge weight on edge {(u, v)!r}."
+        if attr is None:
+            work_w = -1 if kind == "min" else 1
+        else:
+            orig_w = data.get(attr, default)
+            if _is_nan(orig_w):
+                if is_included:
+                    raise ValueError(
+                        f"NaN found as an included edge weight on edge {(u, v)!r}."
+                    )
+                continue
+            orig_weights[key] = orig_w
+            work_w = _unwrap_weight(orig_w)
+            if kind == "min":
+                work_w = (
+                    work_w.copy_negate() if isinstance(work_w, Decimal) else -work_w
                 )
-            continue
+
+            tw = type(work_w)
+            if tw is float:
+                if math.isfinite(work_w):
+                    has_float = True
+                    aw = abs(work_w)
+                    if aw > max_abs_float:
+                        max_abs_float = aw
+                    if 0.0 < aw < min_pos_float:
+                        min_pos_float = aw
+                else:
+                    has_inf_float = True
+            elif tw is int:
+                has_int = True
+                aw = abs(work_w)
+                if aw > max_abs_int:
+                    max_abs_int = aw
+                if aw > 0 and (min_pos_int is None or aw < min_pos_int):
+                    min_pos_int = aw
+            elif isinstance(work_w, Fraction):
+                has_fraction = True
+            elif isinstance(work_w, Decimal):
+                if work_w.is_finite():
+                    has_decimal = True
+                    if work_w:
+                        adj = work_w.adjusted()
+                        exp = work_w.as_tuple().exponent
+                        if isinstance(exp, int):
+                            if dec_max_adj is None or adj > dec_max_adj:
+                                dec_max_adj = adj
+                            if dec_min_exp is None or exp < dec_min_exp:
+                                dec_min_exp = exp
+                            abs_exp = max(abs(adj), abs(exp))
+                            if abs_exp > dec_max_abs_exp:
+                                dec_max_abs_exp = abs_exp
+                elif work_w.is_infinite():
+                    has_inf_decimal = True
+            else:
+                has_other = True
 
         if is_included:
             if v in included_targets:
@@ -333,36 +542,97 @@ def _edmonds_branching(
                 )
             included_targets.add(v)
 
-        orig_weights[key] = orig_w
         if is_multigraph:
             orig_keys[key] = orig_key
 
-        work_w = _unwrap_weight(orig_w)
-        if kind == "min":
-            work_w = -work_w
-
-        d = {attr: work_w}
+        d = {work_attr: work_w}
 
         if partition is not None and part_status is not None:
-            d[partition] = part_status
+            d[part_attr] = part_status
 
         if preserve_attrs:
             for d_k, d_v in data.items():
                 if d_k != attr:
                     d[d_k] = d_v
 
-        edmonds_add_edge(G, G_edge_index, u, v, key, **d)
+        edmonds_add_edge(G, G_edge_index, u, v, key, d)
 
     if included_targets:
         for v in included_targets:
             to_remove = [
                 (u, key)
                 for u, _, key, d in G.in_edges(v, keys=True, data=True)
-                if d.get(partition) != nx.EdgePartition.INCLUDED
+                if d.get(part_attr) != nx.EdgePartition.INCLUDED
             ]
             for u, key in to_remove:
                 G.remove_edge(u, v, key)
                 del G_edge_index[key]
+
+    if attr is not None and G_edge_index:
+        (
+            precision_mode,
+            dec_needed_prec,
+            dec_max_adj,
+            dec_min_exp,
+            dec_extra_digits,
+        ) = _compute_precision_plan(
+            len(G_original),
+            len(G_edge_index),
+            has_float,
+            has_inf_float,
+            max_abs_float,
+            min_pos_float,
+            has_int,
+            max_abs_int,
+            min_pos_int,
+            has_fraction,
+            has_decimal,
+            has_inf_decimal,
+            dec_max_adj,
+            dec_min_exp,
+            dec_max_abs_exp,
+            has_other,
+        )
+    else:
+        precision_mode = "fast"
+        dec_needed_prec = 0
+        dec_extra_digits = 0
+
+    if precision_mode == "fraction":
+        pos_inf_marker = object()
+        neg_inf_marker = object()
+        finite_sum = Fraction(0)
+        has_any_inf = False
+        converted = []
+        for _, _, d in G_edge_index.values():
+            w = d[work_attr]
+            if isinstance(w, Decimal):
+                if w.is_infinite():
+                    has_any_inf = True
+                    converted.append((d, pos_inf_marker if w > 0 else neg_inf_marker))
+                else:
+                    q = Fraction(w)
+                    finite_sum += abs(q)
+                    converted.append((d, q))
+            elif isinstance(w, float) and math.isinf(w):
+                has_any_inf = True
+                converted.append((d, pos_inf_marker if w > 0 else neg_inf_marker))
+            else:
+                q = w if type(w) is Fraction else Fraction(w)
+                finite_sum += abs(q)
+                converted.append((d, q))
+        if has_any_inf:
+            inf_frac = 2 * max(1, len(G_original)) * finite_sum + 1
+            for d, val in converted:
+                if val is pos_inf_marker:
+                    d[work_attr] = inf_frac
+                elif val is neg_inf_marker:
+                    d[work_attr] = -inf_frac
+                else:
+                    d[work_attr] = val
+        else:
+            for d, val in converted:
+                d[work_attr] = val
 
     level = 0  # Stores the number of contracted nodes
 
@@ -433,18 +703,18 @@ def _edmonds_branching(
             # Skip excluded edges
             if (
                 partition is not None
-                and data.get(partition) == nx.EdgePartition.EXCLUDED
+                and data.get(part_attr) == nx.EdgePartition.EXCLUDED
             ):
                 continue
 
-            new_weight = data[attr]
+            new_weight = data[work_attr]
             if _is_nan(new_weight):
                 continue
 
             # Return the included edge
             if (
                 partition is not None
-                and data.get(partition) == nx.EdgePartition.INCLUDED
+                and data.get(part_attr) == nx.EdgePartition.INCLUDED
             ):
                 max_weight = new_weight
                 edge = (u, v, key, new_weight, data)
@@ -488,13 +758,13 @@ def _edmonds_branching(
         Q_incoming_weight = {}
         for edge_key in Q_edges:
             u, v, data = B_edge_index[edge_key]
-            w = data[attr]
+            w = data[work_attr]
             # We cannot remove an included edge, even if it is the
             # minimum edge in the circuit
             Q_incoming_weight[v] = w
             if (
                 partition is not None
-                and data.get(partition) == nx.EdgePartition.INCLUDED
+                and data.get(part_attr) == nx.EdgePartition.INCLUDED
             ):
                 continue
             if minedge is None or w < minweight:
@@ -530,7 +800,7 @@ def _edmonds_branching(
                 if v in Q_incoming_weight:
                     # Incoming edge to the circuit.
                     # Update its weight
-                    w = data[attr]
+                    w = data[work_attr]
                     q_in = Q_incoming_weight[v]
                     if minweight == q_in:
                         pass
@@ -541,7 +811,7 @@ def _edmonds_branching(
                     else:
                         w = w + (minweight - q_in)
                     dd = data.copy()
-                    dd[attr] = w
+                    dd[work_attr] = w
                     new_edges.append((u, new_node, key, dd))
                 else:
                     # Outside edge. No modification needed
@@ -554,10 +824,10 @@ def _edmonds_branching(
         selected_nodes.difference_update(set(Q_nodes))
 
         for u, v, key, data in new_edges:
-            edmonds_add_edge(G, G_edge_index, u, v, key, **data)
+            edmonds_add_edge(G, G_edge_index, u, v, key, data)
             if candidate_attr in data:
                 del data[candidate_attr]
-                edmonds_add_edge(B, B_edge_index, u, v, key, **data)
+                edmonds_add_edge(B, B_edge_index, u, v, key, data)
                 uf.union(u, v)
 
     def is_root(G, u, edgekeys):
@@ -585,75 +855,105 @@ def _edmonds_branching(
         else:
             return True, None
 
-    nodes = iter(list(G.nodes))
-    while True:
-        try:
-            v = next(nodes)
-        except StopIteration:
-            # If there are no more new nodes to consider, then we should
-            # meet stopping condition (b) from the paper:
-            #   (b) every node of G^i is in D^i and E^i is a branching
-            assert len(G) == len(B)
-            if len(B):
-                assert is_branching(B)
+    ctx_mgr = (
+        decimal.localcontext() if precision_mode == "dec_localctx" else nullcontext()
+    )
+    with ctx_mgr as ctx:
+        if ctx is not None:
+            ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+            if dec_max_adj is not None and dec_min_exp is not None:
+                ctx.Emax = min(
+                    decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + dec_extra_digits)
+                )
+                ctx.Emin = max(
+                    decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - dec_extra_digits)
+                )
+            if has_inf_decimal:
+                finite_dec_sum = Decimal(0)
+                inf_dicts = []
+                for _, _, d in G_edge_index.values():
+                    w = d[work_attr]
+                    if isinstance(w, Decimal) and w.is_infinite():
+                        inf_dicts.append((d, w > 0))
+                    else:
+                        finite_dec_sum += abs(w)
+                inf_dec = (
+                    Decimal(3 * max(1, len(G_original))) * finite_dec_sum
+                    if finite_dec_sum > 0
+                    else Decimal(1)
+                )
+                for d, is_pos in inf_dicts:
+                    d[work_attr] = inf_dec if is_pos else -inf_dec
 
-            graphs.append((G.copy(), G_edge_index.copy()))
-            branchings.append((B.copy(), B_edge_index.copy()))
-            circuits.append([])
-            minedge_circuit.append(None)
+        nodes = iter(list(G.nodes))
+        while True:
+            try:
+                v = next(nodes)
+            except StopIteration:
+                # If there are no more new nodes to consider, then we should
+                # meet stopping condition (b) from the paper:
+                #   (b) every node of G^i is in D^i and E^i is a branching
+                assert len(G) == len(B)
+                if len(B):
+                    assert is_branching(B)
 
-            break
-        else:
-            #####################
-            ### BEGIN STEP I1 ###
-            #####################
+                graphs.append((G.copy(), G_edge_index.copy()))
+                branchings.append((B.copy(), B_edge_index.copy()))
+                circuits.append([])
+                minedge_circuit.append(None)
 
-            # This is a very simple step, so I don't think it needs a method of it's own
-            if v in selected_nodes:
-                continue
+                break
+            else:
+                #####################
+                ### BEGIN STEP I1 ###
+                #####################
 
-        selected_nodes.add(v)
-        B.add_node(v)
-        desired_edge, desired_edge_weight = edmonds_find_desired_edge(v)
+                # This is a very simple step, so I don't think it needs a method of it's own
+                if v in selected_nodes:
+                    continue
 
-        # There might be no desired edge if all edges are excluded or
-        # v is the last node to be added to B, the ultimate root of the branching
-        if desired_edge is not None and (
-            not require_positive
-            or desired_edge_weight > 0
-            or (
-                partition is not None
-                and desired_edge[4].get(partition) == nx.EdgePartition.INCLUDED
-            )
-        ):
-            u = desired_edge[0]
-            # Flag adding the edge will create a circuit before merging the two
-            # connected components of u and v in B
-            circuit = uf[u] == uf[v]
-            dd = {attr: desired_edge_weight}
-            if partition is not None and desired_edge[4].get(partition) is not None:
-                dd[partition] = desired_edge[4].get(partition)
+            selected_nodes.add(v)
+            B.add_node(v)
+            desired_edge, desired_edge_weight = edmonds_find_desired_edge(v)
 
-            edmonds_add_edge(B, B_edge_index, u, v, desired_edge[2], **dd)
-            G[u][v][desired_edge[2]][candidate_attr] = True
-            uf.union(u, v)
+            # There might be no desired edge if all edges are excluded or
+            # v is the last node to be added to B, the ultimate root of the branching
+            if desired_edge is not None and (
+                not require_positive
+                or desired_edge_weight > 0
+                or (
+                    partition is not None
+                    and desired_edge[4].get(part_attr) == nx.EdgePartition.INCLUDED
+                )
+            ):
+                u = desired_edge[0]
+                # Flag adding the edge will create a circuit before merging the two
+                # connected components of u and v in B
+                circuit = uf[u] == uf[v]
+                dd = {work_attr: desired_edge_weight}
+                if partition is not None and desired_edge[4].get(part_attr) is not None:
+                    dd[part_attr] = desired_edge[4].get(part_attr)
 
-            ###################
-            ### END STEP I1 ###
-            ###################
+                edmonds_add_edge(B, B_edge_index, u, v, desired_edge[2], dd)
+                G[u][v][desired_edge[2]][candidate_attr] = True
+                uf.union(u, v)
 
-            #####################
-            ### BEGIN STEP I2 ###
-            #####################
+                ###################
+                ### END STEP I1 ###
+                ###################
 
-            if circuit:
-                edmonds_step_I2(v, desired_edge, level)
-                nodes = iter(list(G.nodes()))
-                level += 1
+                #####################
+                ### BEGIN STEP I2 ###
+                #####################
 
-            ###################
-            ### END STEP I2 ###
-            ###################
+                if circuit:
+                    edmonds_step_I2(v, desired_edge, level)
+                    nodes = iter(list(G.nodes()))
+                    level += 1
+
+                ###################
+                ### END STEP I2 ###
+                ###################
 
     #####################
     ### BEGIN STEP I3 ###
@@ -713,17 +1013,20 @@ def _edmonds_branching(
     H.add_nodes_from(G_original)
     for edgekey in edges:
         u, v, d = graphs[0][1][edgekey]
-        dd = {attr: orig_weights[edgekey]}
+        dd = {} if attr is None else {attr: orig_weights[edgekey]}
 
         if preserve_attrs:
             for key, value in d.items():
-                if key not in (attr, candidate_attr):
+                if key not in (work_attr, candidate_attr, part_attr):
                     dd[key] = value
 
         if is_multigraph:
-            H.add_edge(u, v, key=orig_keys[edgekey], **dd)
+            orig_k = orig_keys[edgekey]
+            H.add_edge(u, v, key=orig_k)
+            H[u][v][orig_k].update(dd)
         else:
-            H.add_edge(u, v, **dd)
+            H.add_edge(u, v)
+            H[u][v].update(dd)
 
     ###################
     ### END STEP I3 ###
@@ -937,7 +1240,7 @@ class ArborescenceIterator:
         partition dict.
         """
 
-        mst_weight: float
+        mst_weight: Any
         partition_dict: dict = field(compare=False)
 
         def __copy__(self):
@@ -1006,6 +1309,105 @@ class ArborescenceIterator:
         else:
             self.init_partition = None
 
+    def _select_key_precision(self):
+        """Determine priority-queue weight precision mode once per iteration."""
+        if self.weight is None:
+            return "fast", None
+
+        has_float = False
+        has_inf_float = False
+        max_abs_float = 0.0
+        min_pos_float = INF
+        has_int = False
+        max_abs_int = 0
+        min_pos_int = None
+        has_fraction = False
+        has_decimal = False
+        has_inf_decimal = False
+        dec_max_adj = None
+        dec_min_exp = None
+        dec_max_abs_exp = 0
+        has_other = False
+        edge_count = 0
+
+        for u, v, data in self.G.edges(data=True):
+            if u == v:
+                continue
+            orig_w = data.get(self.weight, 1)
+            if _is_nan(orig_w):
+                continue
+            edge_count += 1
+            w = _unwrap_weight(orig_w)
+            tw = type(w)
+            if tw is float:
+                if math.isfinite(w):
+                    has_float = True
+                    aw = abs(w)
+                    if aw > max_abs_float:
+                        max_abs_float = aw
+                    if 0.0 < aw < min_pos_float:
+                        min_pos_float = aw
+                else:
+                    has_inf_float = True
+            elif tw is int:
+                has_int = True
+                aw = abs(w)
+                if aw > max_abs_int:
+                    max_abs_int = aw
+                if aw > 0 and (min_pos_int is None or aw < min_pos_int):
+                    min_pos_int = aw
+            elif isinstance(w, Fraction):
+                has_fraction = True
+            elif isinstance(w, Decimal):
+                if w.is_finite():
+                    has_decimal = True
+                    if w:
+                        adj = w.adjusted()
+                        exp = w.as_tuple().exponent
+                        if isinstance(exp, int):
+                            if dec_max_adj is None or adj > dec_max_adj:
+                                dec_max_adj = adj
+                            if dec_min_exp is None or exp < dec_min_exp:
+                                dec_min_exp = exp
+                            abs_exp = max(abs(adj), abs(exp))
+                            if abs_exp > dec_max_abs_exp:
+                                dec_max_abs_exp = abs_exp
+                elif w.is_infinite():
+                    has_inf_decimal = True
+            else:
+                has_other = True
+
+        (
+            mode,
+            dec_needed_prec,
+            dec_max_adj,
+            dec_min_exp,
+            dec_extra_digits,
+        ) = _compute_precision_plan(
+            len(self.G),
+            edge_count,
+            has_float,
+            has_inf_float,
+            max_abs_float,
+            min_pos_float,
+            has_int,
+            max_abs_int,
+            min_pos_int,
+            has_fraction,
+            has_decimal,
+            has_inf_decimal,
+            dec_max_adj,
+            dec_min_exp,
+            dec_max_abs_exp,
+            has_other,
+        )
+        dec_params = (
+            (dec_needed_prec, dec_max_adj, dec_min_exp, dec_extra_digits)
+            if mode == "dec_localctx"
+            else None
+        )
+        return mode, dec_params
+
     def __iter__(self):
         """
         Returns
@@ -1015,6 +1417,7 @@ class ArborescenceIterator:
         """
         self.partition_queue = PriorityQueue()
         self._clear_partition(self.G)
+        self._key_mode, self._dec_ctx_params = self._select_key_precision()
 
         # Write the initial partition if it exists.
         if self.init_partition is not None:
@@ -1026,11 +1429,17 @@ class ArborescenceIterator:
             partition=self.partition_key,
             preserve_attrs=True,
         )
-        mst_weight = branching_weight(mst, attr=self.weight)
+        mst_key = _exact_branching_key(
+            mst,
+            attr=self.weight,
+            minimum=self.minimum,
+            mode=self._key_mode,
+            dec_ctx_params=self._dec_ctx_params,
+        )
 
         self.partition_queue.put(
             self.Partition(
-                mst_weight if self.minimum else -mst_weight,
+                mst_key,
                 (
                     {}
                     if self.init_partition is None
@@ -1103,8 +1512,13 @@ class ArborescenceIterator:
                         preserve_attrs=True,
                     )
 
-                    p1_mst_weight = branching_weight(p1_mst, attr=self.weight)
-                    p1.mst_weight = p1_mst_weight if self.minimum else -p1_mst_weight
+                    p1.mst_weight = _exact_branching_key(
+                        p1_mst,
+                        attr=self.weight,
+                        minimum=self.minimum,
+                        mode=self._key_mode,
+                        dec_ctx_params=self._dec_ctx_params,
+                    )
                     self.partition_queue.put(p1.__copy__())
                 except nx.NetworkXException:
                     pass

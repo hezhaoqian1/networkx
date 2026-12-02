@@ -1,8 +1,17 @@
+import decimal
+import math
+import sys
+from contextlib import contextmanager, nullcontext
+from decimal import Decimal
+from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import count
+from numbers import Integral
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.weighted import (
+    _overflow_add_inf,
+    _to_fraction,
     _unwrap_check_cost,
     _weight_function,
 )
@@ -14,6 +23,216 @@ __all__ = [
     "shortest_simple_paths",
     "all_simple_edge_paths",
 ]
+
+_EXACT_FLOAT_INT_LIMIT = 1 << 53
+_MAX_EXACT_DEC_EXP = 1000
+
+
+def _normalize_path_cutoff(cutoff, max_len):
+    """Normalize cutoff for simple path enumeration; return None if none qualify."""
+    if cutoff is None:
+        return max_len
+    if type(cutoff) is int:
+        if cutoff < 0:
+            return None
+        return max_len if cutoff >= max_len else cutoff
+    if isinstance(cutoff, Integral):
+        c = int(cutoff)
+        if c < 0:
+            return None
+        return max_len if c >= max_len else c
+    if not isinstance(cutoff, (float, Decimal, Fraction)):
+        item = getattr(cutoff, "item", None)
+        if callable(item):
+            cutoff = item()
+    if isinstance(cutoff, Integral):
+        c = int(cutoff)
+        if c < 0:
+            return None
+        return max_len if c >= max_len else c
+    if isinstance(cutoff, Fraction):
+        if cutoff < 0:
+            return None
+        if cutoff >= max_len:
+            return max_len
+        return math.floor(cutoff)
+    if isinstance(cutoff, Decimal):
+        if cutoff.is_nan() or cutoff < 0:
+            return None
+        if cutoff.is_infinite() or cutoff >= max_len:
+            return max_len
+        return math.floor(cutoff)
+    if math.isnan(cutoff) or cutoff < 0:
+        return None
+    if math.isinf(cutoff) or cutoff >= max_len:
+        return max_len
+    return math.floor(cutoff)
+
+
+def _safe_add_cost(a, b):
+    try:
+        return a + b
+    except OverflowError:
+        return _overflow_add_inf(a, b)
+
+
+@contextmanager
+def _widened_decimal_context(dec_ctx_params):
+    dec_needed_prec, dec_max_adj, dec_min_exp, dec_extra_digits = dec_ctx_params
+    with decimal.localcontext() as ctx:
+        ctx.prec = min(decimal.MAX_PREC, max(ctx.prec, dec_needed_prec))
+        if dec_max_adj is not None and dec_min_exp is not None:
+            ctx.Emax = min(
+                decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + dec_extra_digits)
+            )
+            ctx.Emin = max(
+                decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - dec_extra_digits)
+            )
+        yield ctx
+
+
+def _select_ssp_precision_mode(G, weight):
+    """Inspect attribute weights once to detect overflow/absorption risk."""
+    max_edges = max(1, len(G) - 1)
+    has_float = False
+    has_inf_float = False
+    max_abs_float = 0.0
+    float_sum = 0.0
+    min_pos_float = math.inf
+    has_int = False
+    max_abs_int = 0
+    int_sum = 0
+    min_pos_int = None
+    has_fraction = False
+    has_decimal = False
+    has_inf_decimal = False
+    dec_max_adj = None
+    dec_min_exp = None
+    dec_max_abs_exp = 0
+    has_other = False
+    edge_count = 0
+
+    for u, v, raw_w in G.edges(data=weight, default=1):
+        if u == v:
+            continue
+        w = _unwrap_check_cost(raw_w)
+        if w is None:
+            continue
+        edge_count += 1
+        tw = type(w)
+        if tw is float:
+            if math.isfinite(w):
+                has_float = True
+                aw = abs(w)
+                float_sum += aw
+                if aw > max_abs_float:
+                    max_abs_float = aw
+                if 0.0 < aw < min_pos_float:
+                    min_pos_float = aw
+            else:
+                has_inf_float = True
+        elif isinstance(w, Integral):
+            if tw is not int:
+                w = int(w)
+            has_int = True
+            aw = abs(w)
+            int_sum += aw
+            if aw > max_abs_int:
+                max_abs_int = aw
+            if aw > 0 and (min_pos_int is None or aw < min_pos_int):
+                min_pos_int = aw
+        elif isinstance(w, Fraction):
+            has_fraction = True
+        elif isinstance(w, Decimal):
+            if w.is_finite():
+                has_decimal = True
+                if w:
+                    adj = w.adjusted()
+                    exp = w.as_tuple().exponent
+                    if isinstance(exp, int):
+                        if dec_max_adj is None or adj > dec_max_adj:
+                            dec_max_adj = adj
+                        if dec_min_exp is None or exp < dec_min_exp:
+                            dec_min_exp = exp
+                        abs_exp = max(abs(adj), abs(exp))
+                        if abs_exp > dec_max_abs_exp:
+                            dec_max_abs_exp = abs_exp
+            elif w.is_infinite():
+                has_inf_decimal = True
+        else:
+            has_other = True
+
+    if has_other or edge_count == 0:
+        return ("fast", None, False)
+
+    if (has_float or has_inf_float) and not has_decimal and not has_inf_decimal:
+        if has_inf_float or has_fraction:
+            return ("fraction", None, has_inf_float)
+        if has_int and max_abs_int >= _EXACT_FLOAT_INT_LIMIT:
+            return ("fraction", None, False)
+        if has_float:
+            if max_abs_float > sys.float_info.max / max_edges or not math.isfinite(
+                float_sum
+            ):
+                return ("fraction", None, False)
+            max_path_f = min(float_sum, max_edges * max_abs_float)
+            if has_int:
+                int_path_cap = min(int_sum, max_edges * max_abs_int)
+                if int_path_cap >= _EXACT_FLOAT_INT_LIMIT:
+                    return ("fraction", None, False)
+                eff_max_path = max_path_f + float(int_path_cap)
+                eff_min_pos = (
+                    min(min_pos_float, float(min_pos_int))
+                    if min_pos_int is not None
+                    else min_pos_float
+                )
+            else:
+                eff_max_path = max_path_f
+                eff_min_pos = min_pos_float
+            bound = 2.0 * eff_max_path
+            if (
+                not math.isfinite(bound)
+                or (eff_min_pos < math.inf and bound + eff_min_pos == bound)
+                or (has_int and eff_max_path >= _EXACT_FLOAT_INT_LIMIT)
+            ):
+                return ("fraction", None, False)
+    elif (has_decimal or has_inf_decimal) and not has_float and not has_inf_float:
+        dec_ctx = decimal.getcontext()
+        if int_sum > 0:
+            int_adj = (int_sum.bit_length() * 30103) // 100000 + 1
+            if dec_max_adj is None or int_adj > dec_max_adj:
+                dec_max_adj = int_adj
+            if dec_min_exp is None or 0 < dec_min_exp:
+                dec_min_exp = 0
+            if int_adj > dec_max_abs_exp:
+                dec_max_abs_exp = int_adj
+        dec_needs_exact = False
+        dec_needed_prec = 0
+        dec_extra_digits = 0
+        if dec_max_adj is not None and dec_min_exp is not None:
+            dec_extra_digits = (
+                2 * len(str(max(1, 2 * edge_count))) + 6
+                if has_inf_decimal
+                else len(str(max(1, 2 * max_edges))) + 4
+            )
+            dec_needed_prec = (dec_max_adj - dec_min_exp) + dec_extra_digits
+            dec_needs_exact = (
+                dec_needed_prec > dec_ctx.prec
+                or dec_max_adj + dec_extra_digits > dec_ctx.Emax
+                or dec_min_exp - dec_extra_digits < dec_ctx.Emin
+            )
+        if (
+            dec_needs_exact or has_fraction or has_inf_decimal
+        ) and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP:
+            return ("fraction", None, has_inf_decimal)
+        if dec_needs_exact or has_inf_decimal:
+            return (
+                "dec_localctx",
+                (dec_needed_prec, dec_max_adj, dec_min_exp, dec_extra_digits),
+                has_inf_decimal,
+            )
+
+    return ("fast", None, False)
 
 
 @nx._dispatchable
@@ -376,9 +595,9 @@ def all_simple_edge_paths(G, source, target, cutoff=None):
         except TypeError as err:
             raise nx.NodeNotFound(f"target node {target} not in graph") from err
 
-    cutoff = cutoff if cutoff is not None else len(G) - 1
+    cutoff = _normalize_path_cutoff(cutoff, len(G) - 1)
 
-    if cutoff >= 0 and targets:
+    if cutoff is not None and targets:
         yield from _all_simple_edge_paths(G, source, targets, cutoff)
 
 
@@ -522,17 +741,94 @@ def shortest_simple_paths(G, source, target, weight=None):
     if target not in G:
         raise nx.NodeNotFound(f"target node {target} not in graph")
 
+    dec_ctx_params = None
     if weight is None:
         length_func = len
         shortest_path_func = _bidirectional_shortest_path
+        work_weight = None
     else:
-        wt = _weight_function(G, weight)
+        precision_mode = "fast"
+        has_inf = False
+        if not callable(weight) and source != target:
+            precision_mode, dec_ctx_params, has_inf = _select_ssp_precision_mode(
+                G, weight
+            )
+
+        if precision_mode == "fraction":
+            inf_frac = None
+            if has_inf:
+                finite_sum = Fraction(0)
+                for u, v, raw_w in G.edges(data=weight, default=1):
+                    if u == v:
+                        continue
+                    w = _unwrap_check_cost(raw_w)
+                    if w is None:
+                        continue
+                    if isinstance(w, Decimal):
+                        if not w.is_infinite():
+                            finite_sum += abs(Fraction(w))
+                    elif not (isinstance(w, float) and math.isinf(w)):
+                        finite_sum += abs(_to_fraction(w))
+                inf_frac = 2 * finite_sum + 1
+
+            def wt(u, v, d):
+                w = _unwrap_check_cost(d.get(weight, 1))
+                if w is None:
+                    return None
+                if u == v:
+                    return -1 if w < 0 else None
+                if isinstance(w, Decimal):
+                    if w.is_infinite():
+                        return -inf_frac if w < 0 else inf_frac
+                    return Fraction(w)
+                if isinstance(w, float) and math.isinf(w):
+                    return -inf_frac if w < 0 else inf_frac
+                return _to_fraction(w)
+
+            work_weight = wt
+        elif precision_mode == "dec_localctx":
+            inf_dec = None
+            if has_inf:
+                with _widened_decimal_context(dec_ctx_params):
+                    finite_dec_sum = Decimal(0)
+                    for u, v, raw_w in G.edges(data=weight, default=1):
+                        if u == v:
+                            continue
+                        w = _unwrap_check_cost(raw_w)
+                        if w is None:
+                            continue
+                        if isinstance(w, Decimal):
+                            if not w.is_infinite():
+                                finite_dec_sum += abs(w)
+                        else:
+                            finite_dec_sum += abs(w)
+                    inf_dec = (
+                        Decimal(3) * finite_dec_sum
+                        if finite_dec_sum > 0
+                        else Decimal(1)
+                    )
+
+            def wt(u, v, d):
+                w = _unwrap_check_cost(d.get(weight, 1))
+                if w is None:
+                    return None
+                if u == v:
+                    return Decimal("-Infinity") if w < 0 else None
+                if has_inf and isinstance(w, Decimal) and w.is_infinite():
+                    return -inf_dec if w < 0 else inf_dec
+                return w
+
+            work_weight = wt
+        else:
+            wt = _weight_function(G, weight)
+            work_weight = weight
 
         def length_func(path):
-            return sum(
-                _unwrap_check_cost(wt(u, v, G.get_edge_data(u, v)))
-                for (u, v) in zip(path, path[1:])
-            )
+            total = 0
+            for u, v in zip(path, path[1:]):
+                cost = _unwrap_check_cost(wt(u, v, G.get_edge_data(u, v)))
+                total = _safe_add_cost(total, cost)
+            return total
 
         shortest_path_func = _bidirectional_dijkstra
 
@@ -540,40 +836,45 @@ def shortest_simple_paths(G, source, target, weight=None):
     listB = PathBuffer()
     prev_path = None
     while True:
-        if not prev_path:
-            length, path = shortest_path_func(G, source, target, weight=weight)
-            listB.push(length, path)
-        else:
-            ignore_nodes = set()
-            ignore_edges = set()
-            for i in range(1, len(prev_path)):
-                root = prev_path[:i]
-                root_length = length_func(root)
-                for path in listA:
-                    if path[:i] == root:
-                        ignore_edges.add((path[i - 1], path[i]))
-                try:
-                    length, spur = shortest_path_func(
-                        G,
-                        root[-1],
-                        target,
-                        ignore_nodes=ignore_nodes,
-                        ignore_edges=ignore_edges,
-                        weight=weight,
-                    )
-                    path = root[:-1] + spur
-                    listB.push(root_length + length, path)
-                except nx.NetworkXNoPath:
-                    pass
-                ignore_nodes.add(root[-1])
+        ctx_mgr = (
+            _widened_decimal_context(dec_ctx_params)
+            if dec_ctx_params is not None
+            else nullcontext()
+        )
+        with ctx_mgr:
+            if not prev_path:
+                length, path = shortest_path_func(G, source, target, weight=work_weight)
+                listB.push(length, path)
+            else:
+                ignore_nodes = set()
+                ignore_edges = set()
+                for i in range(1, len(prev_path)):
+                    root = prev_path[:i]
+                    root_length = length_func(root)
+                    for path in listA:
+                        if path[:i] == root:
+                            ignore_edges.add((path[i - 1], path[i]))
+                    try:
+                        length, spur = shortest_path_func(
+                            G,
+                            root[-1],
+                            target,
+                            ignore_nodes=ignore_nodes,
+                            ignore_edges=ignore_edges,
+                            weight=work_weight,
+                        )
+                        path = root[:-1] + spur
+                        listB.push(_safe_add_cost(root_length, length), path)
+                    except nx.NetworkXNoPath:
+                        pass
+                    ignore_nodes.add(root[-1])
 
-        if listB:
+            if not listB:
+                break
             path = listB.pop()
-            yield path
-            listA.append(path)
-            prev_path = path
-        else:
-            break
+        yield path
+        listA.append(path)
+        prev_path = path
 
 
 class PathBuffer:
@@ -951,7 +1252,7 @@ def _bidirectional_dijkstra(
             minweight = _unwrap_check_cost(minweight)
             if minweight is None:
                 continue
-            vwLength = dists[dir][v] + minweight
+            vwLength = _safe_add_cost(dists[dir][v], minweight)
 
             if w in dists[dir]:
                 if vwLength < dists[dir][w]:
@@ -964,7 +1265,7 @@ def _bidirectional_dijkstra(
                 if w in seen[0] and w in seen[1]:
                     # see if this path is better than the already
                     # discovered shortest path
-                    totaldist = seen[0][w] + seen[1][w]
+                    totaldist = _safe_add_cost(seen[0][w], seen[1][w])
                     if finalpath == [] or finaldist > totaldist:
                         finaldist = totaldist
                         revpath = paths[1][w][:]

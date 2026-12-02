@@ -336,3 +336,159 @@ class TestMixingExpansion:
     def test_directed_default_T(self):
         G = nx.DiGraph([(0, 1), (1, 2), (2, 0)])
         assert nx.mixing_expansion(G, {0}) == 2 / (2 * 3)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_cuts_extreme_weights_overflow_and_mixed_huge_int(graph_cls):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # 1. Extreme 1e308 weights causing float64 sum overflow to inf
+        G = graph_cls()
+        G.add_edge(0, 1, w=1e308)
+        G.add_edge(1, 2, w=1e308)
+        G.add_edge(2, 3, w=1e308)
+        G.add_edge(3, 0, w=1e308)
+        if G.is_multigraph():
+            G.add_edge(0, 1, w=1e308)
+        G.add_edge(0, 0, w=1e308)  # self-loop
+
+        # Compute exact expected cut & volumes via unit-scaled graph
+        G_unit = graph_cls()
+        G_unit.add_edge(0, 1, w=1)
+        G_unit.add_edge(1, 2, w=1)
+        G_unit.add_edge(2, 3, w=1)
+        G_unit.add_edge(3, 0, w=1)
+        if G_unit.is_multigraph():
+            G_unit.add_edge(0, 1, w=1)
+        G_unit.add_edge(0, 0, w=1)
+
+        S = {0, 1}
+        expected_cond = nx.conductance(G_unit, S, weight="w")
+        expected_ncut = nx.normalized_cut_size(G_unit, S, weight="w")
+
+        assert nx.conductance(G, S, weight="w") == pytest.approx(expected_cond)
+        assert nx.normalized_cut_size(G, S, weight="w") == pytest.approx(expected_ncut)
+        # Graph view
+        G_view = G.subgraph([0, 1, 2, 3])
+        assert nx.conductance(G_view, S, weight="w") == pytest.approx(expected_cond)
+        assert nx.normalized_cut_size(G_view, S, weight="w") == pytest.approx(
+            expected_ncut
+        )
+
+        # 2. Mixed huge int 10**400 + float 1.0 (must not raise OverflowError)
+        G_mix = graph_cls()
+        G_mix.add_edge(0, 1, w=10**400)
+        G_mix.add_edge(1, 2, w=1.0)
+        G_mix.add_edge(2, 3, w=10**400)
+        G_mix.add_edge(3, 0, w=1.0)
+        if G_mix.is_multigraph():
+            G_mix.add_edge(1, 2, w=1.0)
+        cond_mix = nx.conductance(G_mix, {0, 1}, weight="w")
+        ncut_mix = nx.normalized_cut_size(G_mix, {0, 1}, weight="w")
+        assert cond_mix == pytest.approx(0.0, abs=1e-12)
+        assert ncut_mix == pytest.approx(0.0, abs=1e-12)
+
+        # Non-trivial ratio with 10**400 on cut + 1.0 internal
+        G_mix2 = graph_cls()
+        G_mix2.add_edge(0, 1, w=10**400)
+        G_mix2.add_edge(1, 0, w=10**400) if G_mix2.is_directed() else None
+        G_mix2.add_edge(0, 2, w=1.0)
+        G_mix2.add_edge(1, 3, w=1.0)
+        if G_mix2.is_directed():
+            G_mix2.add_edge(2, 0, w=1.0)
+            G_mix2.add_edge(3, 1, w=1.0)
+        cond_mix2 = nx.conductance(G_mix2, {0, 2}, weight="w")
+        ncut_mix2 = nx.normalized_cut_size(G_mix2, {0, 2}, weight="w")
+        expected_c2 = 2.0 if G_mix2.is_directed() else 1.0
+        assert cond_mix2 == pytest.approx(expected_c2)
+        assert ncut_mix2 == pytest.approx(2.0 * expected_c2)
+
+    # 3. Cancelling +/-1e308 weights where exact volume is 0 must raise ZeroDivisionError
+    G_cancel = nx.Graph(
+        [
+            (0, 1, {"w": 1e308}),
+            (0, 2, {"w": 1e308}),
+            (0, 3, {"w": -1e308}),
+            (0, 4, {"w": -1e308}),
+            (1, 2, {"w": 1.0}),
+        ]
+    )
+    with pytest.raises(ZeroDivisionError):
+        nx.conductance(G_cancel, {0}, weight="w")
+    with pytest.raises(ZeroDivisionError):
+        nx.normalized_cut_size(G_cancel, {0}, weight="w")
+
+    # 4. Disconnected graph with overflowing 1e308 weights returns 0.0 (not 0/inf = 0 or nan)
+    G_disc = nx.Graph(
+        [
+            (0, 1, {"w": 1e308}),
+            (1, 2, {"w": 1e308}),
+            (2, 0, {"w": 1e308}),
+            (3, 4, {"w": 1e308}),
+            (4, 5, {"w": 1e308}),
+            (5, 3, {"w": 1e308}),
+        ]
+    )
+    assert nx.conductance(G_disc, {0, 1, 2}, weight="w") == 0.0
+    assert nx.normalized_cut_size(G_disc, {0, 1, 2}, weight="w") == 0.0
+
+
+def test_cuts_one_shot_generator_and_exact_types():
+    G = nx.path_graph(4)
+    DG = nx.DiGraph([(0, 1), (1, 2), (2, 3), (3, 0)])
+
+    for graph in (G, DG):
+        S_set = {1, 2}
+        T_set = {0, 3}
+        assert nx.normalized_cut_size(graph, (n for n in [1, 2])) == (
+            nx.normalized_cut_size(graph, S_set)
+        )
+        assert nx.normalized_cut_size(
+            graph, (n for n in [1, 2]), (n for n in [0, 3])
+        ) == nx.normalized_cut_size(graph, S_set, T_set)
+        assert nx.conductance(graph, (n for n in [1, 2])) == nx.conductance(
+            graph, S_set
+        )
+        assert nx.conductance(
+            graph, (n for n in [1, 2]), (n for n in [0, 3])
+        ) == nx.conductance(graph, S_set, T_set)
+        assert nx.edge_expansion(graph, (n for n in [1, 2])) == nx.edge_expansion(
+            graph, S_set
+        )
+        assert nx.edge_expansion(
+            graph, (n for n in [1, 2]), (n for n in [0, 3])
+        ) == nx.edge_expansion(graph, S_set, T_set)
+        assert nx.node_expansion(graph, (n for n in [1, 2])) == nx.node_expansion(
+            graph, S_set
+        )
+        assert nx.boundary_expansion(
+            graph, (n for n in [1, 2])
+        ) == nx.boundary_expansion(graph, S_set)
+
+    # Duplicate list elements in S preserved for volume semantics
+    # vol([0, 0]) = 6, vol({1, 2}) = 4 + 1 = 5 -> 3 / min(6, 5) = 3/5 (vs 3/3 = 1 for {0})
+    G_dup = nx.Graph([(0, 1, {"w": 3}), (1, 2, {"w": 1})])
+    assert nx.conductance(G_dup, {0}, {1, 2}, weight="w") == pytest.approx(1.0)
+    assert nx.conductance(G_dup, [0, 0], {1, 2}, weight="w") == pytest.approx(3 / 5)
+
+    # Exact Fraction and Decimal (under FloatOperation trap) preserved in conductance
+    G_frac = nx.Graph(
+        [
+            (0, 1, {"w": Fraction(1, 3)}),
+            (1, 2, {"w": Fraction(2, 3)}),
+            (2, 3, {"w": Fraction(1, 3)}),
+        ]
+    )
+    c_frac = nx.conductance(G_frac, {0, 1}, {2, 3}, weight="w")
+    assert isinstance(c_frac, Fraction)
+    assert c_frac == Fraction(1, 2)
+
+    G_dec = nx.Graph([(0, 1, {"w": Decimal("0.25")}), (1, 2, {"w": Decimal("0.75")})])
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        c_dec = nx.conductance(G_dec, {0}, {1, 2}, weight="w")
+        assert isinstance(c_dec, Decimal)
+        assert c_dec == Decimal("1")

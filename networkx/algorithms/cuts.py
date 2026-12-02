@@ -1,8 +1,16 @@
 """Functions for finding and evaluating cuts in a graph."""
 
+import math
+from collections.abc import Collection
+from decimal import Decimal
+from fractions import Fraction
 from itertools import chain
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.weighted import (
+    _fraction_to_float,
+    _to_fraction,
+)
 
 __all__ = [
     "boundary_expansion",
@@ -26,6 +34,75 @@ def _unwrap_scalar(w):
     if callable(item):
         return item()
     return w
+
+
+def _is_nonfinite_float(x):
+    return isinstance(x, float) and not math.isfinite(x)
+
+
+def _finite_weight_to_fraction(w):
+    w = _unwrap_scalar(w)
+    if isinstance(w, float):
+        if not math.isfinite(w):
+            return None
+        return Fraction(w)
+    if isinstance(w, Decimal):
+        if not w.is_finite():
+            return None
+        return Fraction(w)
+    return _to_fraction(w)
+
+
+def _exact_cut_size_fraction(G, S, T, weight):
+    if G.is_directed():
+        S_cut = set(S)
+        T_cut = set(G) - S_cut if T is None else set(T)
+    else:
+        S_cut, T_cut = S, T
+    edges = nx.edge_boundary(G, S_cut, T_cut, data=weight, default=1)
+    if G.is_directed():
+        edges = chain(edges, nx.edge_boundary(G, T_cut, S_cut, data=weight, default=1))
+    total = Fraction(0)
+    for _, _, w in edges:
+        q = _finite_weight_to_fraction(w)
+        if q is None:
+            return None
+        total += q
+    return total
+
+
+def _exact_volume_fraction(G, S, weight):
+    is_directed = G.is_directed()
+    total = Fraction(0)
+    if G.is_multigraph():
+        for v in G.nbunch_iter(S):
+            nbrs = G[v]
+            for key_dict in nbrs.values():
+                for d in key_dict.values():
+                    q = _finite_weight_to_fraction(d.get(weight, 1))
+                    if q is None:
+                        return None
+                    total += q
+            if not is_directed and v in nbrs:
+                for d in nbrs[v].values():
+                    q = _finite_weight_to_fraction(d.get(weight, 1))
+                    if q is None:
+                        return None
+                    total += q
+    else:
+        for v in G.nbunch_iter(S):
+            nbrs = G[v]
+            for d in nbrs.values():
+                q = _finite_weight_to_fraction(d.get(weight, 1))
+                if q is None:
+                    return None
+                total += q
+            if not is_directed and v in nbrs:
+                q = _finite_weight_to_fraction(nbrs[v].get(weight, 1))
+                if q is None:
+                    return None
+                total += q
+    return total
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -207,12 +284,53 @@ def normalized_cut_size(G, S, T=None, weight=None):
            <https://www.cs.purdue.edu/homes/dgleich/publications/Gleich%202005%20-%20hierarchical%20directed%20spectral.pdf>
 
     """
+    if not isinstance(S, Collection):
+        S = list(S)
     if T is None:
         T = set(G) - set(S)
-    num_cut_edges = cut_size(G, S, T=T, weight=weight)
-    volume_S = volume(G, S, weight=weight)
-    volume_T = volume(G, T, weight=weight)
-    return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
+    elif not isinstance(T, Collection):
+        T = list(T)
+    if weight is None:
+        num_cut_edges = cut_size(G, S, T=T, weight=None)
+        volume_S = volume(G, S, weight=None)
+        volume_T = volume(G, T, weight=None)
+        return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
+
+    overflowed = False
+    try:
+        num_cut_edges = cut_size(G, S, T=T, weight=weight)
+        volume_S = volume(G, S, weight=weight)
+        volume_T = volume(G, T, weight=weight)
+    except OverflowError:
+        overflowed = True
+
+    if (
+        overflowed
+        or _is_nonfinite_float(num_cut_edges)
+        or _is_nonfinite_float(volume_S)
+        or _is_nonfinite_float(volume_T)
+    ):
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        vol_S_q = _exact_volume_fraction(G, S, weight)
+        vol_T_q = _exact_volume_fraction(G, T, weight)
+        if cut_q is not None and vol_S_q is not None and vol_T_q is not None:
+            if vol_S_q == 0 or vol_T_q == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float((cut_q / vol_S_q) + (cut_q / vol_T_q))
+        if overflowed:
+            raise OverflowError("int too large to convert to float")
+
+    try:
+        return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
+    except OverflowError:
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        vol_S_q = _exact_volume_fraction(G, S, weight)
+        vol_T_q = _exact_volume_fraction(G, T, weight)
+        if cut_q is not None and vol_S_q is not None and vol_T_q is not None:
+            if vol_S_q == 0 or vol_T_q == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float((cut_q / vol_S_q) + (cut_q / vol_T_q))
+        raise
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -255,12 +373,55 @@ def conductance(G, S, T=None, weight=None):
            <https://www.cs.purdue.edu/homes/dgleich/publications/Gleich%202005%20-%20hierarchical%20directed%20spectral.pdf>
 
     """
+    if not isinstance(S, Collection):
+        S = list(S)
     if T is None:
         T = set(G) - set(S)
-    num_cut_edges = cut_size(G, S, T, weight=weight)
-    volume_S = volume(G, S, weight=weight)
-    volume_T = volume(G, T, weight=weight)
-    return num_cut_edges / min(volume_S, volume_T)
+    elif not isinstance(T, Collection):
+        T = list(T)
+    if weight is None:
+        num_cut_edges = cut_size(G, S, T, weight=None)
+        volume_S = volume(G, S, weight=None)
+        volume_T = volume(G, T, weight=None)
+        return num_cut_edges / min(volume_S, volume_T)
+
+    overflowed = False
+    try:
+        num_cut_edges = cut_size(G, S, T, weight=weight)
+        volume_S = volume(G, S, weight=weight)
+        volume_T = volume(G, T, weight=weight)
+    except OverflowError:
+        overflowed = True
+
+    if (
+        overflowed
+        or _is_nonfinite_float(num_cut_edges)
+        or _is_nonfinite_float(volume_S)
+        or _is_nonfinite_float(volume_T)
+    ):
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        vol_S_q = _exact_volume_fraction(G, S, weight)
+        vol_T_q = _exact_volume_fraction(G, T, weight)
+        if cut_q is not None and vol_S_q is not None and vol_T_q is not None:
+            min_vol_q = min(vol_S_q, vol_T_q)
+            if min_vol_q == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float(cut_q / min_vol_q)
+        if overflowed:
+            raise OverflowError("int too large to convert to float")
+
+    try:
+        return num_cut_edges / min(volume_S, volume_T)
+    except OverflowError:
+        cut_q = _exact_cut_size_fraction(G, S, T, weight)
+        vol_S_q = _exact_volume_fraction(G, S, weight)
+        vol_T_q = _exact_volume_fraction(G, T, weight)
+        if cut_q is not None and vol_S_q is not None and vol_T_q is not None:
+            min_vol_q = min(vol_S_q, vol_T_q)
+            if min_vol_q == 0:
+                raise ZeroDivisionError("division by zero")
+            return _fraction_to_float(cut_q / min_vol_q)
+        raise
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -304,8 +465,12 @@ def edge_expansion(G, S, T=None, weight=None):
            <http://www.math.ucsd.edu/~fan/research/revised.html>
 
     """
+    if not isinstance(S, Collection):
+        S = list(S)
     if T is None:
         T = set(G) - set(S)
+    elif not isinstance(T, Collection):
+        T = list(T)
     num_cut_edges = cut_size(G, S, T=T, weight=weight)
     return num_cut_edges / min(len(S), len(T))
 
@@ -392,6 +557,8 @@ def node_expansion(G, S):
            <https://doi.org/10.1561/0400000010>
 
     """
+    if not isinstance(S, Collection):
+        S = list(S)
     neighborhood = set(chain.from_iterable(G.neighbors(v) for v in S))
     return len(neighborhood) / len(S)
 
@@ -450,4 +617,6 @@ def boundary_expansion(G, S):
        "Pseudorandomness." *Foundations and Trends in Theoretical Computer Science*
        7.1–3 (2011): 1–336. <https://doi.org/10.1561/0400000010>
     """
+    if not isinstance(S, Collection):
+        S = list(S)
     return len(nx.node_boundary(G, S)) / len(S)

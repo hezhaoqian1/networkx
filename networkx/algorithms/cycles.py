@@ -1159,6 +1159,7 @@ def _min_cycle_basis(G, weight):
 
     use_fraction = False
     use_dec_localctx = False
+    replace_dec_inf = False
     dec_needed_prec = 0
     dec_max_adj = None
     dec_min_exp = None
@@ -1270,7 +1271,7 @@ def _min_cycle_basis(G, weight):
         )
 
         dec_needs_exact = False
-        if has_decimal and not has_float and not has_inf_float:
+        if (has_decimal or has_inf_decimal) and not has_float and not has_inf_float:
             dec_ctx = decimal.getcontext()
             if int_sum > 0:
                 int_adj = (int_sum.bit_length() * 30103) // 100000 + 1
@@ -1281,22 +1282,33 @@ def _min_cycle_basis(G, weight):
                 if int_adj > dec_max_abs_exp:
                     dec_max_abs_exp = int_adj
             if dec_max_adj is not None and dec_min_exp is not None:
-                dec_extra_digits = len(str(max(1, 2 * edge_count))) + 4
+                dec_extra_digits = (
+                    2 * len(str(max(1, 2 * edge_count))) + 6
+                    if has_inf_decimal
+                    else len(str(max(1, 2 * edge_count))) + 4
+                )
                 dec_needed_prec = (dec_max_adj - dec_min_exp) + dec_extra_digits
                 dec_needs_exact = (
                     dec_needed_prec > dec_ctx.prec
                     or dec_max_adj + dec_extra_digits > dec_ctx.Emax
-                    or dec_min_exp < dec_ctx.Emin
+                    or dec_min_exp - dec_extra_digits < dec_ctx.Emin
                 )
 
         use_fraction = (
             (has_float_loss and not has_decimal)
+            or (has_inf_float and not has_decimal)
             or (
                 (has_float or has_inf_float)
                 and (has_huge_exact or has_fraction)
                 and not has_decimal
             )
             or (dec_needs_exact and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
+            or (
+                has_inf_decimal
+                and not has_float
+                and not has_inf_float
+                and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP
+            )
             or (
                 (has_decimal or has_inf_decimal)
                 and has_fraction
@@ -1306,8 +1318,12 @@ def _min_cycle_basis(G, weight):
             )
         )
         use_dec_localctx = (
-            dec_needs_exact and not use_fraction and not has_float and not has_inf_float
+            (dec_needs_exact or has_inf_decimal)
+            and not use_fraction
+            and not has_float
+            and not has_inf_float
         )
+        replace_dec_inf = use_dec_localctx and has_inf_decimal
 
     # We maintain a set of vectors orthogonal to sofar found cycles
     set_orth = [{edge} for edge in chords]
@@ -1319,11 +1335,19 @@ def _min_cycle_basis(G, weight):
                 ctx.Emax = min(
                     decimal.MAX_EMAX, max(ctx.Emax, dec_max_adj + dec_extra_digits)
                 )
-                ctx.Emin = max(decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - 4))
+                ctx.Emin = max(
+                    decimal.MIN_EMIN, min(ctx.Emin, dec_min_exp - dec_extra_digits)
+                )
         while set_orth:
             base = set_orth.pop()
             # kth cycle is "parallel" to kth vector in set_orth
-            cycle_edges = _min_cycle(G, base, weight, use_fraction=use_fraction)
+            cycle_edges = _min_cycle(
+                G,
+                base,
+                weight,
+                use_fraction=use_fraction,
+                replace_dec_inf=replace_dec_inf,
+            )
             cb.append([v for u, v in cycle_edges])
 
             # now update set_orth so that k+1,k+2... th elements are
@@ -1340,7 +1364,7 @@ def _min_cycle_basis(G, weight):
     return cb
 
 
-def _min_cycle(G, orth, weight, use_fraction=False):
+def _min_cycle(G, orth, weight, use_fraction=False, replace_dec_inf=False):
     """
     Computes the minimum weight cycle in G,
     orthogonal to the vector orth as per [p. 338, 1]
@@ -1400,6 +1424,38 @@ def _min_cycle(G, orth, weight, use_fraction=False):
             inf_frac = 2 * finite_sum + 1
             edge_iter = (
                 (u, v, inf_frac if wt is pos_inf else wt) for u, v, wt in converted
+            )
+        else:
+            edge_iter = iter(converted)
+    elif replace_dec_inf:
+        pos_inf = object()
+        converted = []
+        has_pos_inf = False
+        finite_dec_sum = Decimal(0)
+        for u, v, wt in raw_edges:
+            if type(wt) is not int:
+                item = getattr(wt, "item", None)
+                if callable(item):
+                    wt = item()
+            if wt is not None and not _is_nan_weight(wt):
+                if isinstance(wt, Decimal):
+                    if wt.is_infinite():
+                        if wt < 0:
+                            raise ValueError(
+                                "Contradictory paths found:", "negative weights?"
+                            )
+                        wt = pos_inf
+                        has_pos_inf = True
+                    else:
+                        finite_dec_sum += abs(wt)
+                elif isinstance(wt, Integral):
+                    wt = int(wt)
+                    finite_dec_sum += abs(wt)
+            converted.append((u, v, wt))
+        if has_pos_inf:
+            inf_dec = Decimal(3) * finite_dec_sum if finite_dec_sum > 0 else Decimal(1)
+            edge_iter = (
+                (u, v, inf_dec if wt is pos_inf else wt) for u, v, wt in converted
             )
         else:
             edge_iter = iter(converted)

@@ -1376,6 +1376,93 @@ class TestMinimumCycleBasis:
             check_independent(mcb_mix)
             assert exact_frac_weight(G_mix, mcb_mix) == Fraction(11, 2)
 
+    def test_multiple_positive_infinite_edges_with_ordinary_and_extreme_weights(self):
+        import decimal
+        import math
+        from time import perf_counter
+
+        def count_inf_edges(G, basis):
+            total = 0
+            for cyc in basis:
+                for u, v in nx.utils.pairwise(cyc, cyclic=True):
+                    w = G[u][v]["weight"]
+                    if (isinstance(w, Decimal) and w.is_infinite()) or (
+                        isinstance(w, float) and math.isinf(w)
+                    ):
+                        total += 1
+            return total
+
+        def build_multi_inf_graph(finite_w, inf_w):
+            # Cycle space dim = 6 - 5 + 1 = 2.
+            # Three 0-to-2 paths:
+            #   0-3-2 (2 infs), 0-1-2 (1 inf + 1 finite), 0-4-2 (1 inf + 1 finite).
+            # Optimal basis has 2 + 3 = 5 inf edges: {0, 1, 2, 4} (2) and {0, 1, 2, 3} (3).
+            # Naive inf + inf == inf picks {0, 3, 2, 1} (3) and {0, 3, 2, 4} (3) -> 6 infs.
+            return nx.Graph(
+                [
+                    (0, 3, {"weight": inf_w}),
+                    (3, 2, {"weight": inf_w}),
+                    (0, 1, {"weight": inf_w}),
+                    (1, 2, {"weight": finite_w}),
+                    (0, 4, {"weight": inf_w}),
+                    (4, 2, {"weight": finite_w}),
+                ]
+            )
+
+        # 1. Ordinary float finite weights + multiple float('inf') edges
+        G_flt = build_multi_inf_graph(1.0, float("inf"))
+        mcb_flt = nx.minimum_cycle_basis(G_flt, weight="weight")
+        assert len(mcb_flt) == 2
+        check_independent(mcb_flt)
+        assert count_inf_edges(G_flt, mcb_flt) == 5
+
+        # With self-loop, disconnected component, and graph view
+        G_extra = G_flt.copy()
+        G_extra.add_edge(0, 0, weight=float("inf"))
+        G_extra.add_edges_from(
+            [
+                (10, 11, {"weight": 1.0}),
+                (11, 12, {"weight": 1.0}),
+                (12, 10, {"weight": 1.0}),
+            ]
+        )
+        mcb_extra = nx.minimum_cycle_basis(G_extra, weight="weight")
+        assert len(mcb_extra) == 4
+        assert [0] in mcb_extra
+        non_loop = [c for c in mcb_extra if len(c) > 1]
+        assert count_inf_edges(G_extra, non_loop) == 5
+
+        mcb_view = nx.minimum_cycle_basis(
+            G_extra.subgraph([0, 1, 2, 3, 4]), weight="weight"
+        )
+        assert len(mcb_view) == 3
+        assert count_inf_edges(G_extra, [c for c in mcb_view if len(c) > 1]) == 5
+
+        # 2. Decimal('Infinity') under FloatOperation trap (ordinary, huge >1000, tiny <-1000)
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            G_dec = build_multi_inf_graph(Decimal("1"), Decimal("Infinity"))
+            mcb_dec = nx.minimum_cycle_basis(G_dec, weight="weight")
+            assert len(mcb_dec) == 2
+            check_independent(mcb_dec)
+            assert count_inf_edges(G_dec, mcb_dec) == 5
+
+            for exp_w in (Decimal("1e5000"), Decimal("1e-5000")):
+                G_dec_ext = build_multi_inf_graph(exp_w, Decimal("Infinity"))
+                t0 = perf_counter()
+                mcb_dec_ext = nx.minimum_cycle_basis(G_dec_ext, weight="weight")
+                assert perf_counter() - t0 < 1.0
+                assert len(mcb_dec_ext) == 2
+                check_independent(mcb_dec_ext)
+                assert count_inf_edges(G_dec_ext, mcb_dec_ext) == 5
+
+            # Negative Decimal('-Infinity') with extreme finite Decimal raises ValueError
+            G_dec_neg = build_multi_inf_graph(Decimal("1e5000"), Decimal("Infinity"))
+            G_dec_neg[0][3]["weight"] = Decimal("-Infinity")
+            with pytest.raises(ValueError, match="Contradictory paths found"):
+                nx.minimum_cycle_basis(G_dec_neg, weight="weight")
+
 
 class TestGirth:
     @pytest.mark.parametrize(

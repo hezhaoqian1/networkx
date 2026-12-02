@@ -1047,3 +1047,420 @@ def test_shortest_simple_paths_nan_and_decimal_nan(nan_val):
         G_dec_only = nx.Graph([(0, 1, {"w": d_nan})])
         with pytest.raises(nx.NetworkXNoPath):
             list(nx.shortest_simple_paths(G_dec_only, 0, 1, weight="w"))
+
+
+@pytest.mark.parametrize("func", [nx.all_simple_paths, nx.all_simple_edge_paths])
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_all_simple_paths_fractional_and_special_cutoff(func, graph_cls):
+    import decimal
+    import math
+    from decimal import Decimal
+    from fractions import Fraction
+    from time import perf_counter
+
+    G = graph_cls([(0, 1), (1, 2), (2, 3), (0, 3), (0, 0), (1, 1)])
+    if G.is_multigraph():
+        G.add_edge(0, 3)
+
+    def path_len(p):
+        return len(p) - 1 if func is nx.all_simple_paths else len(p)
+
+    # Non-integer positive cutoffs must strictly enforce edge_len <= cutoff
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        for cutoff, int_cutoff in (
+            (0.5, 0),
+            (1.5, 1),
+            (2.5, 2),
+            (Decimal("0.5"), 0),
+            (Decimal("1.5"), 1),
+            (Decimal("2.5"), 2),
+            (Fraction(1, 2), 0),
+            (Fraction(3, 2), 1),
+            (Fraction(5, 2), 2),
+        ):
+            got = list(func(G, 0, 3, cutoff=cutoff))
+            expected = list(func(G, 0, 3, cutoff=int_cutoff))
+            assert got == expected
+            assert all(path_len(p) <= cutoff for p in got)
+
+        # Source == target with fractional cutoff in (0, 1) still yields trivial path
+        assert list(func(G, 0, 0, cutoff=0.5)) == (
+            [[0]] if func is nx.all_simple_paths else [[]]
+        )
+        assert list(func(G, 0, 0, cutoff=Decimal("0.5"))) == (
+            [[0]] if func is nx.all_simple_paths else [[]]
+        )
+
+        # +inf and huge cutoffs return all simple paths quickly
+        all_paths = list(func(G, 0, 3))
+        t0 = perf_counter()
+        assert list(func(G, 0, 3, cutoff=math.inf)) == all_paths
+        assert list(func(G, 0, 3, cutoff=Decimal("Infinity"))) == all_paths
+        assert list(func(G, 0, 3, cutoff=Decimal("1e10000000"))) == all_paths
+        assert list(func(G, 0, 3, cutoff=Fraction(10**400, 1))) == all_paths
+        assert perf_counter() - t0 < 0.2
+
+        # NaN and negative cutoffs yield empty sequence
+        for bad_cutoff in (
+            float("nan"),
+            -0.5,
+            -math.inf,
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("-0.5"),
+            Decimal("-Infinity"),
+            Fraction(-1, 2),
+        ):
+            assert list(func(G, 0, 3, cutoff=bad_cutoff)) == []
+            assert list(func(G, 0, 0, cutoff=bad_cutoff)) == []
+
+    # Graph view and NumPy scalar cutoffs
+    np = pytest.importorskip("numpy")
+    G_view = G.subgraph([0, 1, 2, 3])
+    assert list(func(G_view, 0, 3, cutoff=np.float64(1.5))) == list(
+        func(G_view, 0, 3, cutoff=1)
+    )
+    assert list(func(G_view, 0, 3, cutoff=np.int64(1))) == list(
+        func(G_view, 0, 3, cutoff=1)
+    )
+    assert list(func(G_view, 0, 3, cutoff=np.float64("nan"))) == []
+
+
+def test_shortest_simple_paths_absorption_overflow_and_mixed_weights():
+    import decimal
+    import math
+    import warnings
+    from decimal import Decimal
+    from fractions import Fraction
+    from time import perf_counter
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # 1. Float64 multi-scale absorption (1e16 + 0.5 < 1e16 + 1.0)
+        for graph_cls in (nx.Graph, nx.DiGraph):
+            G_abs = graph_cls(
+                [
+                    (0, 1, {"w": 1e16}),
+                    (1, 3, {"w": 1.0}),
+                    (0, 2, {"w": 1e16}),
+                    (2, 3, {"w": 0.5}),
+                    (0, 0, {"w": 1e16}),  # self-loop ignored
+                ]
+            )
+            assert list(nx.shortest_simple_paths(G_abs, 0, 3, weight="w")) == [
+                [0, 2, 3],
+                [0, 1, 3],
+            ]
+            assert list(
+                nx.shortest_simple_paths(G_abs.subgraph([0, 1, 2, 3]), 0, 3, weight="w")
+            ) == [[0, 2, 3], [0, 1, 3]]
+
+        # Multi-hop Yen spur with float64 absorption in root_length + spur_length
+        G_yen = nx.DiGraph(
+            [
+                (0, 1, {"w": 1e16}),
+                (1, 2, {"w": 0.25}),
+                (2, 4, {"w": 0.25}),
+                (1, 3, {"w": 0.5}),
+                (3, 4, {"w": 0.5}),
+                (0, 5, {"w": 1e16}),
+                (5, 4, {"w": 0.75}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_yen, 0, 4, weight="w")) == [
+            [0, 1, 2, 4],
+            [0, 5, 4],
+            [0, 1, 3, 4],
+        ]
+
+        # 2. Float64 overflow (2.5e308 < 3.0e308)
+        for graph_cls in (nx.Graph, nx.DiGraph):
+            G_ovf = graph_cls(
+                [
+                    (0, 1, {"w": 1.5e308}),
+                    (1, 3, {"w": 1.5e308}),
+                    (0, 2, {"w": 1.2e308}),
+                    (2, 3, {"w": 1.3e308}),
+                ]
+            )
+            assert list(nx.shortest_simple_paths(G_ovf, 0, 3, weight="w")) == [
+                [0, 2, 3],
+                [0, 1, 3],
+            ]
+
+        # 3. Mixed huge int + float (10**400 + 1.0 < 10**400 + 2.0, no OverflowError)
+        G_mix = nx.DiGraph(
+            [
+                (0, 1, {"w": 10**400}),
+                (1, 3, {"w": 2.0}),
+                (0, 2, {"w": 10**400}),
+                (2, 3, {"w": 1.0}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_mix, 0, 3, weight="w")) == [
+            [0, 2, 3],
+            [0, 1, 3],
+        ]
+        # Direct _bidirectional_dijkstra must not crash with OverflowError
+        dist_mix, path_mix = _bidirectional_dijkstra(G_mix, 0, 3, weight="w")
+        assert dist_mix == math.inf
+        assert path_mix in ([0, 1, 3], [0, 2, 3])
+
+        # Callable weight returning mixed 10**400 and 1.0 must not crash with OverflowError
+        calls = 0
+
+        def mix_wt(u, v, d):
+            nonlocal calls
+            calls += 1
+            return d["w"]
+
+        G_call = nx.DiGraph([(0, 1, {"w": 10**400}), (1, 2, {"w": 1.0})])
+        assert list(nx.shortest_simple_paths(G_call, 0, 2, weight=mix_wt)) == [
+            [0, 1, 2]
+        ]
+
+        # Mixed float + Fraction
+        G_frac = nx.DiGraph(
+            [
+                (0, 1, {"w": 1e16}),
+                (1, 3, {"w": Fraction(2, 3)}),
+                (0, 2, {"w": 1e16}),
+                (2, 3, {"w": Fraction(1, 3)}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_frac, 0, 3, weight="w")) == [
+            [0, 2, 3],
+            [0, 1, 3],
+        ]
+
+        # +inf mixed with extreme float64 and multiple +inf edges
+        G_inf = nx.DiGraph(
+            [
+                (0, 1, {"w": math.inf}),
+                (1, 3, {"w": math.inf}),
+                (0, 2, {"w": math.inf}),
+                (2, 3, {"w": 1.0}),
+                (0, 4, {"w": 1.5e308}),
+                (4, 3, {"w": 1.5e308}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_inf, 0, 3, weight="w")) == [
+            [0, 4, 3],
+            [0, 2, 3],
+            [0, 1, 3],
+        ]
+
+    # 4. Multi-scale Decimal absorption under FloatOperation trap + context isolation
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        orig_prec = ctx.prec
+
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"w": Decimal("1e30")}),
+                (1, 3, {"w": Decimal("2")}),
+                (0, 2, {"w": Decimal("1e30")}),
+                (2, 3, {"w": Decimal("1")}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_dec, 0, 3, weight="w")) == [
+            [0, 2, 3],
+            [0, 1, 3],
+        ]
+
+        # Extreme Decimal exponent (>1000): widened localcontext, must not leak across yield
+        G_dec_huge = nx.DiGraph(
+            [
+                (0, 1, {"w": Decimal("1e5000")}),
+                (1, 3, {"w": Decimal("2")}),
+                (0, 2, {"w": Decimal("1e5000")}),
+                (2, 3, {"w": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        gen = nx.shortest_simple_paths(G_dec_huge, 0, 3, weight="w")
+        first = next(gen)
+        assert first == [0, 2, 3]
+        assert decimal.getcontext().prec == orig_prec
+        second = next(gen)
+        assert second == [0, 1, 3]
+        assert decimal.getcontext().prec == orig_prec
+        assert list(gen) == []
+        assert perf_counter() - t0 < 1.0
+
+
+def test_shortest_simple_paths_self_loops_in_exact_modes():
+    import decimal
+    import math
+    from decimal import Decimal
+    from time import perf_counter
+
+    # -inf self-loop on float64 absorption graph must raise ValueError, not TypeError
+    G_neg_inf_loop = nx.DiGraph(
+        [
+            (0, 0, {"w": -math.inf}),
+            (0, 1, {"w": 1e16}),
+            (1, 2, {"w": 1.0}),
+            (0, 3, {"w": 1e16}),
+            (3, 2, {"w": 0.5}),
+        ]
+    )
+    with pytest.raises(ValueError, match="Contradictory paths found"):
+        list(nx.shortest_simple_paths(G_neg_inf_loop, 0, 2, weight="w"))
+
+    # +inf self-loop on float64 absorption graph must be skipped cleanly
+    G_pos_inf_loop = nx.DiGraph(
+        [
+            (0, 0, {"w": math.inf}),
+            (0, 1, {"w": 1e16}),
+            (1, 2, {"w": 1.0}),
+            (0, 3, {"w": 1e16}),
+            (3, 2, {"w": 0.5}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_pos_inf_loop, 0, 2, weight="w")) == [
+        [0, 3, 2],
+        [0, 1, 2],
+    ]
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Decimal("-Infinity") self-loop on Decimal("1e30")/Decimal("1") graph
+        G_dec_neg_inf_loop = nx.DiGraph(
+            [
+                (0, 0, {"w": Decimal("-Infinity")}),
+                (0, 1, {"w": Decimal("1e30")}),
+                (1, 2, {"w": Decimal("2")}),
+                (0, 3, {"w": Decimal("1e30")}),
+                (3, 2, {"w": Decimal("1")}),
+            ]
+        )
+        with pytest.raises(ValueError, match="Contradictory paths found"):
+            list(nx.shortest_simple_paths(G_dec_neg_inf_loop, 0, 2, weight="w"))
+
+        # Huge positive Decimal("1e10000000") self-loop must not OOM in Fraction(...)
+        G_dec_huge_loop = nx.DiGraph(
+            [
+                (0, 0, {"w": Decimal("1e10000000")}),
+                (0, 1, {"w": Decimal("1e30")}),
+                (1, 2, {"w": Decimal("2")}),
+                (0, 3, {"w": Decimal("1e30")}),
+                (3, 2, {"w": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        assert list(nx.shortest_simple_paths(G_dec_huge_loop, 0, 2, weight="w")) == [
+            [0, 3, 2],
+            [0, 1, 2],
+        ]
+        assert perf_counter() - t0 < 0.5
+
+        # Huge negative Decimal("-1e10000000") self-loop must raise ValueError fast
+        G_dec_neg_huge_loop = nx.DiGraph(
+            [
+                (0, 0, {"w": Decimal("-1e10000000")}),
+                (0, 1, {"w": Decimal("1e30")}),
+                (1, 2, {"w": Decimal("2")}),
+                (0, 3, {"w": Decimal("1e30")}),
+                (3, 2, {"w": Decimal("1")}),
+            ]
+        )
+        t0 = perf_counter()
+        with pytest.raises(ValueError, match="Contradictory paths found"):
+            list(nx.shortest_simple_paths(G_dec_neg_huge_loop, 0, 2, weight="w"))
+        assert perf_counter() - t0 < 0.5
+
+        # Self-loops in dec_localctx mode (with and without non-loop Infinity)
+        G_dec_ctx_loop = nx.DiGraph(
+            [
+                (0, 0, {"w": Decimal("1e10000000")}),
+                (0, 1, {"w": Decimal("1e5000")}),
+                (1, 2, {"w": Decimal("2")}),
+                (0, 3, {"w": Decimal("1e5000")}),
+                (3, 2, {"w": Decimal("1")}),
+                (0, 4, {"w": Decimal("Infinity")}),
+                (4, 2, {"w": Decimal("1")}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_dec_ctx_loop, 0, 2, weight="w")) == [
+            [0, 3, 2],
+            [0, 1, 2],
+            [0, 4, 2],
+        ]
+
+        G_dec_ctx_neg_loop = nx.DiGraph(
+            [
+                (1, 1, {"w": Decimal("-1")}),
+                (0, 1, {"w": Decimal("1e1000005")}),
+                (1, 2, {"w": Decimal("1e1000005")}),
+                (0, 3, {"w": Decimal("1e1000005")}),
+                (3, 2, {"w": Decimal("2e1000005")}),
+            ]
+        )
+        with pytest.raises(ValueError, match="Contradictory paths found"):
+            list(nx.shortest_simple_paths(G_dec_ctx_neg_loop, 0, 2, weight="w"))
+
+
+def test_shortest_simple_paths_bool_and_numpy_bool_weights():
+    import decimal
+    from decimal import Decimal
+
+    G_bool = nx.DiGraph(
+        [
+            (0, 1, {"w": 1e16}),
+            (1, 3, {"w": True}),
+            (0, 2, {"w": 1e16}),
+            (2, 3, {"w": 0.5}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_bool, 0, 3, weight="w")) == [
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+
+    G_false = nx.DiGraph(
+        [
+            (0, 1, {"w": 1e16}),
+            (1, 3, {"w": 0.5}),
+            (0, 2, {"w": 1e16}),
+            (2, 3, {"w": False}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_false, 0, 3, weight="w")) == [
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        G_dec_bool = nx.DiGraph(
+            [
+                (0, 1, {"w": Decimal("1e30")}),
+                (1, 3, {"w": True}),
+                (0, 2, {"w": Decimal("1e30")}),
+                (2, 3, {"w": Decimal("0.5")}),
+            ]
+        )
+        assert list(nx.shortest_simple_paths(G_dec_bool, 0, 3, weight="w")) == [
+            [0, 2, 3],
+            [0, 1, 3],
+        ]
+
+    np = pytest.importorskip("numpy")
+    G_np_bool = nx.DiGraph(
+        [
+            (0, 1, {"w": 1e16}),
+            (1, 3, {"w": np.bool_(True)}),
+            (0, 2, {"w": 1e16}),
+            (2, 3, {"w": 0.5}),
+        ]
+    )
+    assert list(nx.shortest_simple_paths(G_np_bool, 0, 3, weight="w")) == [
+        [0, 2, 3],
+        [0, 1, 3],
+    ]
