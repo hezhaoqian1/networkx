@@ -36,12 +36,18 @@ def _float_epsilon(x):
     return None
 
 
-def _edge_weight_epsilon(x):
-    """Return machine epsilon for a raw edge weight after Dijkstra scalar unwrapping."""
+def _unwrap_edge_scalar(x):
+    """Unwrap 0-d scalar wrappers (e.g. NumPy scalars) matching Dijkstra."""
     if getattr(x, "ndim", None) == 0:
         item_fn = getattr(x, "item", None)
         if callable(item_fn):
-            x = item_fn()
+            return item_fn()
+    return x
+
+
+def _edge_weight_epsilon(x):
+    """Return machine epsilon for a raw edge weight after Dijkstra scalar unwrapping."""
+    x = _unwrap_edge_scalar(x)
     if x is None or type(x) is int:
         return None
     if type(x) is float:
@@ -153,39 +159,139 @@ def _extrema_bounding(G, compute="diameter", weight=None):
     applied_eps = None
     lower_factor = 1.0
     upper_factor = 1.0
+    exact_float_grid = False
 
     # Determine float_eps before iteration 1 updates bounds or rules out nodes.
     inspect_weight = None
     if weight is not None:
+        raw_float_eps = None
+        grid_ok = True
+        grid_min_lsb = None
+        grid_max_msb = None
+        hop_bits = (2 * N).bit_length()
+
+        def _record_weight(val):
+            nonlocal raw_float_eps, grid_ok, grid_min_lsb, grid_max_msb
+            val = _unwrap_edge_scalar(val)
+            if val is None:
+                return None
+            t_val = type(val)
+            if t_val is float:
+                if val != val:
+                    return None
+                eps = sys.float_info.epsilon
+                if raw_float_eps is None or eps > raw_float_eps:
+                    raw_float_eps = eps
+                if grid_ok:
+                    if not math.isfinite(val) or val < 0.0:
+                        grid_ok = False
+                    elif val > 0.0:
+                        num, den = val.as_integer_ratio()
+                        if den == 1:
+                            lsb = (num & -num).bit_length() - 1
+                            msb = num.bit_length()
+                        else:
+                            p = den.bit_length() - 1
+                            lsb = -p
+                            msb = num.bit_length() - p
+                        if grid_min_lsb is None or lsb < grid_min_lsb:
+                            grid_min_lsb = lsb
+                        if grid_max_msb is None or msb > grid_max_msb:
+                            grid_max_msb = msb
+                        if (
+                            grid_max_msb - grid_min_lsb + hop_bits > 53
+                            or grid_max_msb + hop_bits > 1023
+                        ):
+                            grid_ok = False
+                return val
+            if t_val is int:
+                if grid_ok:
+                    if val < 0:
+                        grid_ok = False
+                    elif val > 0:
+                        lsb = (val & -val).bit_length() - 1
+                        msb = val.bit_length()
+                        if grid_min_lsb is None or lsb < grid_min_lsb:
+                            grid_min_lsb = lsb
+                        if grid_max_msb is None or msb > grid_max_msb:
+                            grid_max_msb = msb
+                        if (
+                            grid_max_msb - grid_min_lsb + hop_bits > 53
+                            or grid_max_msb + hop_bits > 1023
+                        ):
+                            grid_ok = False
+                return val
+            grid_ok = False
+            eps = _float_epsilon(val)
+            if eps is not None and (raw_float_eps is None or eps > raw_float_eps):
+                raw_float_eps = eps
+            return val
+
         if callable(weight):
 
             def _inspect_weight(u, v, d):
-                nonlocal float_eps
                 w = weight(u, v, d)
-                if u != v and type(w) is not int and w is not None:
-                    if type(w) is float:
-                        if w != w:
-                            return w
-                        eps = sys.float_info.epsilon
-                    else:
-                        eps = _edge_weight_epsilon(w)
-                    if eps is not None and (float_eps is None or eps > float_eps):
-                        float_eps = eps
+                if u != v and w is not None:
+                    _record_weight(w)
                 return w
 
             inspect_weight = _inspect_weight
         else:
+            is_uniform_pos_float = True
+            uniform_w = None
             for u, v, val in G.edges(data=weight, default=1):
-                if u == v or type(val) is int or val is None:
-                    continue
-                if type(val) is float:
-                    if val != val:
+                if u == v:
+                    if val is None:
                         continue
-                    eps = sys.float_info.epsilon
-                else:
-                    eps = _edge_weight_epsilon(val)
-                if eps is not None and (float_eps is None or eps > float_eps):
-                    float_eps = eps
+                    uval = _unwrap_edge_scalar(val)
+                    if type(uval) is int:
+                        if uval < 0:
+                            is_uniform_pos_float = False
+                    elif type(uval) is float:
+                        if uval < 0.0:
+                            is_uniform_pos_float = False
+                    else:
+                        is_uniform_pos_float = False
+                    continue
+                uval = _record_weight(val)
+                if is_uniform_pos_float:
+                    if type(uval) is float and uval > 0.0 and math.isfinite(uval):
+                        if uniform_w is None:
+                            uniform_w = uval
+                        elif uval != uniform_w:
+                            is_uniform_pos_float = False
+                    else:
+                        is_uniform_pos_float = False
+
+            if grid_ok and raw_float_eps == sys.float_info.epsilon:
+                exact_float_grid = True
+            else:
+                float_eps = raw_float_eps
+                if (
+                    float_eps is not None
+                    and is_uniform_pos_float
+                    and uniform_w is not None
+                    and N > 1
+                    and N <= (1 << 50)
+                    and uniform_w <= sys.float_info.max / (2 * N)
+                ):
+                    hop_result = _extrema_bounding(G, compute=compute, weight=None)
+                    if compute in ("center", "periphery"):
+                        return hop_result
+                    if compute in ("diameter", "radius"):
+                        acc = 0
+                        for _ in range(hop_result):
+                            acc += uniform_w
+                        return acc
+                    if compute == "eccentricities":
+                        max_hops = max(hop_result.values())
+                        hop_to_dist = [0]
+                        acc = 0
+                        for _ in range(max_hops):
+                            acc += uniform_w
+                            hop_to_dist.append(acc)
+                        return {v: hop_to_dist[k] for v, k in hop_result.items()}
+                    return hop_result
 
     # repeat the following until there are no more candidates
     while candidates:
@@ -207,10 +313,17 @@ def _extrema_bounding(G, compute="diameter", weight=None):
         current_ecc = max(dist.values())
 
         if weight is not None:
+            if not evaluated and inspect_weight is not None:
+                if grid_ok and raw_float_eps == sys.float_info.epsilon:
+                    exact_float_grid = True
+                else:
+                    float_eps = raw_float_eps
             for val in dist.values():
                 if type(val) is int:
                     continue
                 if type(val) is float:
+                    if exact_float_grid:
+                        continue
                     eps = sys.float_info.epsilon
                 else:
                     eps = _float_epsilon(val)

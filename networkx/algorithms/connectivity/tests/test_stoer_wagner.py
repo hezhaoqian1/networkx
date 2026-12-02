@@ -477,3 +477,61 @@ def test_mixed_decimal_and_fraction_weights(heap):
         with pytest.raises(TypeError):
             nx.stoer_wagner(G_huge, heap=heap)
         assert perf_counter() - t0 < 0.5
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_float_int_mixed_no_fraction_return_leak(heap):
+    # Ordinary float + int (including default unit weight 1) graphs must return
+    # float, never leak an internal Fraction when no Fraction weights were given.
+    G_big_flt = nx.Graph(
+        [(0, 1, {"weight": 1e16}), (1, 2, {"weight": 0.1}), (0, 2, {})]
+    )
+    cv, part = nx.stoer_wagner(G_big_flt, heap=heap)
+    assert type(cv) is float
+    assert isinstance(cv, (int, float))
+    assert cv == 1.1
+    assert {frozenset(p) for p in part} == {frozenset({2}), frozenset({0, 1})}
+
+    G_tiny_flt = nx.Graph(
+        [(0, 1, {"weight": 1e-18}), (1, 2, {"weight": 0.1}), (0, 2, {})]
+    )
+    cv2, part2 = nx.stoer_wagner(G_tiny_flt, heap=heap)
+    assert type(cv2) is float
+    assert isinstance(cv2, (int, float))
+    assert cv2 == 0.1
+    assert {frozenset(p) for p in part2} == {frozenset({1}), frozenset({0, 2})}
+
+    G_tiny_offcut = nx.Graph(
+        [
+            (0, 1, {"weight": 1e-18}),
+            (0, 2, {"weight": 10.0}),
+            (1, 2, {"weight": 10.0}),
+            (2, 3, {"weight": 0.1}),
+            (0, 3, {}),
+        ]
+    )
+    cv3, part3 = nx.stoer_wagner(G_tiny_offcut, heap=heap)
+    assert type(cv3) is float
+    assert cv3 == 1.1
+    assert {frozenset(p) for p in part3} == {frozenset({3}), frozenset({0, 1, 2})}
+
+    # Large int on a non-cut edge with ordinary float + int min-cut still returns float.
+    G_huge_offcut = nx.Graph(
+        [(0, 1, {"weight": 10**20}), (1, 2, {"weight": 0.1}), (0, 2, {})]
+    )
+    cv4, part4 = nx.stoer_wagner(G_huge_offcut, heap=heap)
+    assert type(cv4) is float
+    assert cv4 == 1.1
+    assert {frozenset(p) for p in part4} == {frozenset({2}), frozenset({0, 1})}
+
+    # Explicit Fraction weights still return exact Fraction.
+    G_frac = nx.Graph(
+        [
+            (0, 1, {"weight": Fraction(10**16, 1)}),
+            (1, 2, {"weight": Fraction(1, 10)}),
+            (0, 2, {}),
+        ]
+    )
+    cv_f, _ = nx.stoer_wagner(G_frac, heap=heap)
+    assert type(cv_f) is Fraction
+    assert cv_f == Fraction(11, 10)

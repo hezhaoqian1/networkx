@@ -1494,6 +1494,122 @@ class TestMaxWeightMatching:
                     {("n0", "n1"), ("n2", "n3"), ("n4", "n5")},
                 )
 
+    def test_uniform_large_float_avoids_fraction_fallback(self, monkeypatch):
+        from random import Random
+
+        from networkx.algorithms import matching as matching_mod
+
+        orig_to_exact = matching_mod._to_exact_fin
+        exact_calls = 0
+
+        def spy_to_exact(wt):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_to_exact(wt)
+
+        monkeypatch.setattr(matching_mod, "_to_exact_fin", spy_to_exact)
+
+        # Pure-float uniform [1e16, 2e16] graph has no scale separation,
+        # no int weights, and no overflow risk, so it must stay on float64.
+        rng = Random(42)
+        G_f16 = nx.erdos_renyi_graph(30, 0.35, seed=42)
+        for u, v in G_f16.edges():
+            G_f16[u][v]["weight"] = rng.uniform(1e16, 2e16)
+
+        exact_calls = 0
+        m_f16 = nx.max_weight_matching(G_f16)
+        assert exact_calls == 0
+        assert nx.is_matching(G_f16, m_f16)
+
+        exact_calls = 0
+        m_f16_min = nx.min_weight_matching(G_f16)
+        assert exact_calls == 0
+        assert nx.is_matching(G_f16, m_f16_min)
+
+        # Mixed int + float near 2**52 must still use exact arithmetic to preserve
+        # unit integer differences.
+        base = 1 << 52
+        G_mix_int_f = nx.Graph(
+            [
+                (0, 1, {"weight": base + 1}),
+                (1, 2, {"weight": base}),
+                (2, 3, {"weight": base + 1}),
+                (3, 0, {"weight": float(base)}),
+            ]
+        )
+        assert edges_equal(nx.max_weight_matching(G_mix_int_f), {(0, 1), (2, 3)})
+        assert edges_equal(nx.min_weight_matching(G_mix_int_f), {(1, 2), (3, 0)})
+
+    def test_ordinary_decimal_avoids_fraction_fallback(self, monkeypatch):
+        from random import Random
+
+        from networkx.algorithms import matching as matching_mod
+
+        orig_to_exact = matching_mod._to_exact_fin
+        exact_calls = 0
+
+        def spy_to_exact(wt):
+            nonlocal exact_calls
+            exact_calls += 1
+            return orig_to_exact(wt)
+
+        monkeypatch.setattr(matching_mod, "_to_exact_fin", spy_to_exact)
+
+        # Ordinary 4-dp Decimal graph (with blossoms, negative weights, and
+        # FloatOperation trap ON) must run native Decimal without Fraction fallback
+        # and match exact Fraction ground truth.
+        G_dec = nx.erdos_renyi_graph(24, 0.35, seed=99)
+        G_frac = nx.Graph()
+        rng_d = Random(99)
+        for u, v in G_dec.edges():
+            raw = rng_d.randint(-20000, 20000)
+            wd = Decimal(raw) / Decimal(10000)
+            G_dec[u][v]["weight"] = wd
+            G_frac.add_edge(u, v, weight=Fraction(raw, 10000))
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            for mc in (False, True):
+                exact_calls = 0
+                m_dec = nx.max_weight_matching(G_dec, maxcardinality=mc)
+                assert exact_calls == 0
+                m_frac = nx.max_weight_matching(G_frac, maxcardinality=mc)
+                w_dec = sum(Fraction(G_dec[u][v]["weight"]) for u, v in m_dec)
+                w_frac = sum(G_frac[u][v]["weight"] for u, v in m_frac)
+                assert w_dec == w_frac
+                if mc:
+                    assert len(m_dec) == len(m_frac)
+
+            exact_calls = 0
+            m_dec_min = nx.min_weight_matching(G_dec)
+            assert exact_calls == 0
+            m_frac_min = nx.min_weight_matching(G_frac)
+            w_dec_min = sum(Fraction(G_dec[u][v]["weight"]) for u, v in m_dec_min)
+            w_frac_min = sum(G_frac[u][v]["weight"] for u, v in m_frac_min)
+            assert len(m_dec_min) == len(m_frac_min)
+            assert w_dec_min == w_frac_min
+
+            # Narrow Decimal context precision (prec=6) and zero with extreme
+            # negative exponent (0E-50) must still yield exact matching.
+            ctx.prec = 6
+            G_narrow = nx.Graph(
+                [
+                    (0, 1, {"weight": Decimal("1000000.0001")}),
+                    (1, 2, {"weight": Decimal("1000000.0002")}),
+                    (2, 3, {"weight": Decimal("1000000.0001")}),
+                    (3, 0, {"weight": Decimal("1000000.0002")}),
+                    (4, 5, {"weight": Decimal("0E-50")}),
+                ]
+            )
+            assert edges_equal(nx.max_weight_matching(G_narrow), {(1, 2), (3, 0)})
+            assert edges_equal(
+                nx.max_weight_matching(G_narrow, maxcardinality=True),
+                {(1, 2), (3, 0), (4, 5)},
+            )
+            assert edges_equal(
+                nx.min_weight_matching(G_narrow), {(0, 1), (2, 3), (4, 5)}
+            )
+
 
 class TestIsMatching:
     """Unit tests for the

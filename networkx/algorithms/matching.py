@@ -331,7 +331,6 @@ def min_weight_matching(G, weight="weight"):
 
 _INF = float("inf")
 _MAX_EXACT_FLOAT_INT = 1 << 53
-_MAX_EXACT_DEC_EXP = 1000
 
 
 def _unwrap_scalar(x):
@@ -908,7 +907,6 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
     min_pos_int = 0
     dec_max_adj = None
     dec_min_exp = None
-    dec_max_abs_exp = 0
     max_abs_fin = 0.0
     min_pos_fin = inf
     maxweight = 0
@@ -965,9 +963,6 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                             dec_max_adj = adj
                         if dec_min_exp is None or exp < dec_min_exp:
                             dec_min_exp = exp
-                        abs_exp = max(abs(exp), abs(adj))
-                        if abs_exp > dec_max_abs_exp:
-                            dec_max_abs_exp = abs_exp
             elif isinstance(wt, Fraction):
                 has_fraction = True
             else:
@@ -987,8 +982,13 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
         if (
             max_abs_fin > safe_float_limit
             or has_large_int
-            or max_abs_fin >= _MAX_EXACT_FLOAT_INT / 2
-            or max_abs_int >= _MAX_EXACT_FLOAT_INT // 2
+            or (
+                max_abs_int > 0
+                and (
+                    max_abs_fin >= _MAX_EXACT_FLOAT_INT / 2
+                    or max_abs_int >= _MAX_EXACT_FLOAT_INT // 2
+                )
+            )
         ):
             has_float_absorption = True
         else:
@@ -1047,10 +1047,8 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                 if lw > maxweight:
                     maxweight = lw
     elif not allinteger:
-        if (
-            (has_fraction and not (has_decimal and has_float))
-            or (has_decimal and not has_float and dec_max_abs_exp <= _MAX_EXACT_DEC_EXP)
-            or (not has_decimal and has_float_absorption)
+        if (has_fraction and not (has_decimal and has_float)) or (
+            not has_decimal and has_float_absorption
         ):
             maxweight = Fraction(0)
             for nbrs in wt_adj.values():
@@ -1084,12 +1082,14 @@ def max_weight_matching(G, maxcardinality=False, weight="weight"):
                         return max_weight_matching(
                             G, maxcardinality=maxcardinality, weight=weight
                         )
-            if type(maxweight) is int:
-                maxweight = Decimal(maxweight)
+            if type(maxweight) is int or not maxweight:
+                maxweight = Decimal(0) if not maxweight else Decimal(maxweight)
             for nbrs in wt_adj.values():
                 for j, wt in nbrs.items():
                     if type(wt) is int:
                         nbrs[j] = Decimal(wt)
+                    elif not wt:
+                        nbrs[j] = Decimal(0)
 
     # If v is a matched vertex, mate[v] is its partner vertex.
     # If v is a single vertex, v does not occur as a key in mate.

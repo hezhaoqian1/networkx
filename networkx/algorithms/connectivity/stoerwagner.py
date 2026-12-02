@@ -342,9 +342,11 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
                     cut_value.numerator if cut_value.denominator == 1 else cut_value
                 )
             else:
-                if (has_large_int or has_float_int_loss) and Fraction(
-                    f_val
-                ) != cut_value:
+                if (
+                    has_large_int
+                    and cut_value >= _EXACT_FLOAT_INT_LIMIT
+                    and Fraction(f_val) != cut_value
+                ):
                     cut_value = (
                         cut_value.numerator if cut_value.denominator == 1 else cut_value
                     )

@@ -923,6 +923,101 @@ class TestWeightedDistance:
             assert got == metric(G_path_f16, e=ref_e, weight="w")
             assert calls <= 15
 
+    def test_bound_float_exact_grid_and_uniform_pruning_efficiency(self, monkeypatch):
+        # Exact binary-grid floats (1.0, 0.5, 2.0, mixed int+0.5) and uniform
+        # positive non-dyadic floats (0.3, 0.1) must preserve O(N) peripheral
+        # pruning on graphs with many tied peripheral nodes and match
+        # usebounds=False bit-for-bit.
+        metrics = (nx.diameter, nx.radius, nx.center, nx.periphery)
+        orig_spl = nx.shortest_path_length
+
+        def run_counted(G, metric, weight="w"):
+            calls = 0
+
+            def counting_spl(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_spl(*args, **kwargs)
+
+            monkeypatch.setattr(nx, "shortest_path_length", counting_spl)
+            try:
+                got = metric(G, usebounds=True, weight=weight)
+            finally:
+                monkeypatch.setattr(nx, "shortest_path_length", orig_spl)
+            return calls, got
+
+        for w_val in (1.0, 0.5, 2.0, 0.3, 0.1):
+            for name, G_base, budgets in [
+                ("star_200", nx.star_graph(200), (5, 5, 5, 5)),
+                ("wheel_200", nx.wheel_graph(200), (5, 5, 5, 5)),
+                ("barbell_30_15", nx.barbell_graph(30, 15), (10, 10, 10, 35)),
+                ("balanced_tree_2_7", nx.balanced_tree(2, 7), (15, 15, 15, 150)),
+            ]:
+                G = G_base.copy()
+                for u, v in G.edges():
+                    G[u][v]["w"] = w_val
+                ref_e = nx.eccentricity(G, weight="w")
+                for metric, max_calls in zip(metrics, budgets):
+                    calls, got = run_counted(G, metric, weight="w")
+                    expected = metric(G, e=ref_e, weight="w")
+                    assert got == expected, f"{name} w={w_val} {metric.__name__}"
+                    assert calls <= max_calls, (
+                        f"{name} w={w_val} {metric.__name__} made {calls}/{len(G)} "
+                        f"calls (budget <= {max_calls})"
+                    )
+                if name == "star_200":
+                    calls_e, got_e = run_counted(
+                        G,
+                        lambda g, usebounds=True, weight="w": _extrema_bounding(
+                            g, compute="eccentricities", weight=weight
+                        ),
+                        weight="w",
+                    )
+                    assert got_e == ref_e
+                    assert calls_e <= 5
+
+        # Mixed exact binary-grid int + float (default 1 and 0.5) on star_200
+        G_mix_grid = nx.star_graph(200)
+        for idx, (u, v) in enumerate(G_mix_grid.edges()):
+            if idx % 2 == 0:
+                G_mix_grid[u][v]["w"] = 0.5
+        ref_mix = nx.eccentricity(G_mix_grid, weight="w")
+        for metric in metrics:
+            calls, got = run_counted(G_mix_grid, metric, weight="w")
+            assert got == metric(G_mix_grid, e=ref_mix, weight="w")
+            assert calls <= 5
+
+        # Callable weight returning exact binary-grid float on star_100
+        G_call = nx.star_graph(100)
+        calls_c, diam_c = run_counted(G_call, nx.diameter, weight=lambda u, v, d: 1.0)
+        assert diam_c == 2.0
+        assert calls_c <= 5
+
+        # Uniform 0.3 graph with a hidden None edge must not collapse to unweighted BFS
+        G_hidden = nx.Graph(
+            [
+                (0, 1, {"w": 0.3}),
+                (1, 2, {"w": 0.3}),
+                (2, 3, {"w": 0.3}),
+                (0, 3, {"w": None}),
+            ]
+        )
+        for metric in metrics:
+            assert metric(G_hidden, usebounds=True, weight="w") == metric(
+                G_hidden, usebounds=False, weight="w"
+            )
+        assert math.isclose(
+            nx.diameter(G_hidden, usebounds=True, weight="w"), 0.9, abs_tol=1e-12
+        )
+
+        # Uniform 0.3 graph with a negative self-loop must still raise ValueError
+        G_neg_loop = nx.star_graph(5)
+        for u, v in G_neg_loop.edges():
+            G_neg_loop[u][v]["w"] = 0.3
+        G_neg_loop.add_edge(0, 0, w=-0.5)
+        with pytest.raises(ValueError, match="negative weights"):
+            nx.diameter(G_neg_loop, usebounds=True, weight="w")
+
 
 class TestResistanceDistance:
     @classmethod
