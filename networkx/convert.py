@@ -423,11 +423,13 @@ def from_dict_of_dicts(d, create_using=None, multigraph_input=False):
                 seen = set()  # don't add both directions of undirected graph
                 for u, nbrs in d.items():
                     for v, datadict in nbrs.items():
-                        if (u, v) not in seen:
-                            G.add_edges_from(
-                                (u, v, key, data) for key, data in datadict.items()
-                            )
-                            seen.add((v, u))
+                        new_edges = []
+                        for key, data in datadict.items():
+                            if (u, v, key) not in seen:
+                                new_edges.append((u, v, key, data))
+                                seen.add((v, u, key))
+                        if new_edges:
+                            G.add_edges_from(new_edges)
             else:
                 seen = set()  # don't add both directions of undirected graph
                 for u, nbrs in d.items():

@@ -228,6 +228,35 @@ class BaseMultiDiGraphTester(BaseMultiGraphTester):
         G.add_edge(2, 1)
         assert G.to_undirected(reciprocal=True).has_edge(1, 2)
 
+    def test_to_undirected_reciprocal_as_view(self):
+        G = self.Graph()
+        G.add_edge(0, 1, key="a")
+        G.add_edge(1, 0, key="b")
+        G.add_edge(1, 2, key=0)
+        G.add_edge(1, 2, key=1)
+        G.add_edge(2, 1, key=0)
+        G.add_edge(3, 3, key="loop")
+        V = G.to_undirected(reciprocal=True, as_view=True)
+        H = G.to_undirected(reciprocal=True, as_view=False)
+        assert edges_equal(V.edges(keys=True), H.edges(keys=True))
+        assert edges_equal(V.edges(keys=True), [(1, 2, 0), (3, 3, "loop")])
+        assert len(V.edges()) == 2
+        assert not V.has_edge(0, 1)
+        assert V.has_edge(1, 2, 0)
+        assert not V.has_edge(1, 2, 1)
+        assert (1, 2, 0) in V.edges(keys=True)
+        assert (1, 2, 1) not in V.edges(keys=True)
+
+        # View reflects mutations to G
+        G.add_edge(1, 0, key="a")
+        assert V.has_edge(0, 1, "a")
+        assert not V.has_edge(0, 1, "b")
+        G.remove_edge(2, 1, key=0)
+        assert not V.has_edge(1, 2)
+
+        with pytest.raises(nx.NetworkXError):
+            V.add_edge(0, 2)
+
     def test_reverse_copy(self):
         G = nx.MultiDiGraph([(0, 1), (0, 1)])
         R = G.reverse()

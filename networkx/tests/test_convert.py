@@ -247,6 +247,27 @@ class TestConvert:
         assert self.edgelists_equal(nx.Graph(nx.MultiDiGraph(edges1)).edges(), edges1)
         assert self.edgelists_equal(nx.Graph(nx.MultiDiGraph(edges2)).edges(), edges1)
 
+    def test_multidigraph_to_multigraph_distinct_keys(self):
+        MDG = nx.MultiDiGraph([(0, 1), (1, 0), (1, 0)])
+        MG = nx.MultiGraph(MDG)
+        assert edges_equal(MG.edges(keys=True), MDG.to_undirected().edges(keys=True))
+
+        MDG2 = nx.MultiDiGraph()
+        MDG2.add_edge(0, 1, key="a", w=1)
+        MDG2.add_edge(1, 0, key="b", w=2)
+        MDG2.add_edge(0, 0, key="loop", w=3)
+        MG2 = nx.MultiGraph(MDG2)
+        assert edges_equal(
+            MG2.edges(keys=True, data=True),
+            [(0, 1, "a", {"w": 1}), (0, 1, "b", {"w": 2}), (0, 0, "loop", {"w": 3})],
+        )
+
+        # Symmetric MultiGraph dict-of-dicts must still deduplicate matching keys
+        MG3 = nx.MultiGraph(nx.to_dict_of_dicts(MG2))
+        assert edges_equal(
+            MG3.edges(keys=True, data=True), MG2.edges(keys=True, data=True)
+        )
+
     def test_attribute_dict_integrity(self):
         # we must not replace dict-like graph data structures with dicts
         G = nx.Graph()

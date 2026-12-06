@@ -1292,7 +1292,14 @@ class Graph:
                     self.add_edges_from(edges)
                 else:  # edges is Graph-like
                     self.add_nodes_from(graph_nodes.data())
-                    self.add_edges_from(graph_edges.data())
+                    if (
+                        self.is_multigraph()
+                        and hasattr(edges, "is_multigraph")
+                        and edges.is_multigraph()
+                    ):
+                        self.add_edges_from(graph_edges.data(keys=True))
+                    else:
+                        self.add_edges_from(graph_edges.data())
                     self.graph.update(edges.graph)
         elif nodes is not None:
             self.add_nodes_from(nodes)

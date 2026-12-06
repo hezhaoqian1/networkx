@@ -1,7 +1,7 @@
 """Base class for directed graphs."""
 
 from copy import deepcopy
-from functools import cached_property
+from functools import cached_property, partial
 
 import networkx as nx
 from networkx import convert
@@ -16,6 +16,10 @@ from networkx.classes.reportviews import (
 )
 
 __all__ = ["DiGraph"]
+
+
+def _has_reciprocal_edge(G, u, v):
+    return G.has_edge(u, v) and G.has_edge(v, u)
 
 
 class _CachedPropertyResetterAdjAndSucc:
@@ -1320,7 +1324,12 @@ class DiGraph(Graph):
         """
         graph_class = self.to_undirected_class()
         if as_view is True:
-            return nx.graphviews.generic_graph_view(self, graph_class)
+            view = nx.graphviews.generic_graph_view(self, graph_class)
+            if reciprocal:
+                return nx.graphviews.subgraph_view(
+                    view, filter_edge=partial(_has_reciprocal_edge, self)
+                )
+            return view
         # deepcopy when not a view
         G = graph_class()
         G.graph.update(deepcopy(self.graph))

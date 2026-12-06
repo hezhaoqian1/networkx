@@ -106,6 +106,32 @@ class BaseDiGraphTester(BaseGraphTester):
         G.add_edge(2, 1)
         assert G.to_undirected(reciprocal=True).has_edge(1, 2)
 
+    def test_to_undirected_reciprocal_as_view(self):
+        G = self.Graph([(0, 1), (1, 2), (2, 1), (3, 3)])
+        V = G.to_undirected(reciprocal=True, as_view=True)
+        H = G.to_undirected(reciprocal=True, as_view=False)
+        assert sorted(V.edges()) == sorted(H.edges()) == [(1, 2), (3, 3)]
+        assert len(V.edges()) == 2
+        assert (0, 1) not in V.edges()
+        assert (1, 2) in V.edges()
+        assert (2, 1) in V.edges()
+        assert (3, 3) in V.edges()
+        assert not V.has_edge(0, 1)
+        assert V.has_edge(1, 2)
+        assert V.degree(0) == 0
+        assert V.degree(1) == 1
+
+        # View reflects mutations to G
+        G.add_edge(1, 0)
+        assert V.has_edge(0, 1)
+        assert (0, 1) in V.edges()
+        G.remove_edge(2, 1)
+        assert not V.has_edge(1, 2)
+        assert (1, 2) not in V.edges()
+
+        with pytest.raises(nx.NetworkXError):
+            V.add_edge(0, 2)
+
     def test_reverse_copy(self):
         G = nx.DiGraph([(0, 1), (1, 2)])
         R = G.reverse()

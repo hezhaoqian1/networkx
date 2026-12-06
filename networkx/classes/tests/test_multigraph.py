@@ -405,6 +405,48 @@ class TestMultiGraph(BaseMultiGraphTester, _TestGraph):
         with pytest.raises(nx.NetworkXError):
             G.remove_edge(-1, 0)
 
+    def test_update_preserves_keys(self):
+        H = self.Graph()
+        H.add_edge(0, 1, key="k", weight=5)
+        H.add_edge(0, 1, key="k2", weight=7)
+
+        G = self.Graph()
+        G.update(H)
+        assert edges_equal(
+            G.edges(keys=True, data=True),
+            H.edges(keys=True, data=True),
+            directed=G.is_directed(),
+        )
+
+        # Updating again must not duplicate existing parallel edges
+        G.update(H)
+        assert G.number_of_edges() == 2
+        assert edges_equal(
+            G.edges(keys=True, data=True),
+            H.edges(keys=True, data=True),
+            directed=G.is_directed(),
+        )
+
+        # Updating merges attributes on matching keys without aliasing H's dicts
+        H2 = self.Graph()
+        H2.add_edge(0, 1, key="k", color="red")
+        G.update(H2)
+        assert G.number_of_edges() == 2
+        assert G[0][1]["k"] == {"weight": 5, "color": "red"}
+        assert H[0][1]["k"] == {"weight": 5}
+
+        # Mixed simple Graph / MultiGraph update still works
+        S = (
+            nx.DiGraph([(1, 2, {"w": 3})])
+            if G.is_directed()
+            else nx.Graph([(1, 2, {"w": 3})])
+        )
+        G.update(S)
+        assert G.has_edge(1, 2)
+        S2 = nx.DiGraph() if G.is_directed() else nx.Graph()
+        S2.update(H)
+        assert S2.has_edge(0, 1)
+
 
 class TestEdgeSubgraph:
     """Unit tests for the :meth:`MultiGraph.edge_subgraph` method."""

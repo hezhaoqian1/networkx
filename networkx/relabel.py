@@ -168,18 +168,23 @@ def _relabel_inplace(G, mapping):
             ]
             if directed:
                 new_edges += [
-                    (new if old == source else source, new, key, data)
+                    (source, new, key, data)
                     for (source, _, key, data) in G.in_edges(old, data=True, keys=True)
+                    if source != old
                 ]
             # Ensure new edges won't overwrite existing ones
             seen = set()
             for i, (source, target, key, data) in enumerate(new_edges):
-                if target in G[source] and key in G[source][target]:
+                existing = G[source][target] if target in G[source] else ()
+                if key in existing or (source, target, key) in seen:
                     new_key = 0 if not isinstance(key, int | float) else key
-                    while new_key in G[source][target] or (target, new_key) in seen:
+                    while new_key in existing or (source, target, new_key) in seen:
                         new_key += 1
                     new_edges[i] = (source, target, new_key, data)
-                    seen.add((target, new_key))
+                    key = new_key
+                seen.add((source, target, key))
+                if not directed:
+                    seen.add((target, source, key))
         else:
             new_edges = [
                 (new, new if old == target else target, data)

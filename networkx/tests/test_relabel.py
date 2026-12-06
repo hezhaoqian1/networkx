@@ -356,3 +356,39 @@ class TestRelabel:
         actual = {frozenset(e) for e in G.edges}
         expected = {frozenset(e) for e in [("a", 2), ("a", 3), ("b", 3)]}
         assert actual == expected
+
+    def test_relabel_multidigraph_inplace_merge_and_selfloops(self):
+        # Merging nodes connected by opposite edges must not drop an edge
+        G = nx.MultiDiGraph([(0, 1, 0, {"w": 1}), (1, 0, 0, {"w": 2})])
+        H_copy = nx.relabel_nodes(G, {1: 0}, copy=True)
+        H_inplace = nx.relabel_nodes(G, {1: 0}, copy=False)
+        assert edges_equal(
+            H_inplace.edges(data=True), H_copy.edges(data=True), directed=True
+        )
+        assert H_inplace.number_of_edges() == 2
+
+        # Merging nodes with self-loops must not duplicate self-loops
+        G = nx.MultiDiGraph([(0, 0, 0, {"w": 1}), (1, 1, 0, {"w": 2})])
+        H_copy = nx.relabel_nodes(G, {1: 0}, copy=True)
+        H_inplace = nx.relabel_nodes(G, {1: 0}, copy=False)
+        assert edges_equal(
+            H_inplace.edges(data=True), H_copy.edges(data=True), directed=True
+        )
+        assert H_inplace.number_of_edges() == 2
+
+    def test_relabel_multigraph_inplace_key_collision_cascade(self):
+        # Reassigning a colliding key must not overwrite a subsequent edge in new_edges
+        G = nx.MultiGraph(
+            [(0, 2, 0, {"w": 1}), (1, 2, 0, {"w": 2}), (1, 2, 1, {"w": 3})]
+        )
+        H_copy = nx.relabel_nodes(G, {1: 0}, copy=True)
+        H_inplace = nx.relabel_nodes(G, {1: 0}, copy=False)
+        assert H_inplace.number_of_edges() == H_copy.number_of_edges() == 3
+        assert sorted(d["w"] for _, _, d in H_inplace.edges(data=True)) == [1, 2, 3]
+
+        # Edge + self-loop merging onto same node must preserve both edges
+        G2 = nx.MultiGraph([(0, 1, 0, {"w": 1}), (1, 1, 0, {"w": 2})])
+        H2_copy = nx.relabel_nodes(G2, {1: 0}, copy=True)
+        H2_inplace = nx.relabel_nodes(G2, {1: 0}, copy=False)
+        assert H2_inplace.number_of_edges() == H2_copy.number_of_edges() == 2
+        assert sorted(d["w"] for _, _, d in H2_inplace.edges(data=True)) == [1, 2]
