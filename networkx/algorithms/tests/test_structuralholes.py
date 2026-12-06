@@ -1383,3 +1383,132 @@ def test_decimal_unsafe_and_cancelling_weights_exact_parity(graph_cls):
                     nx.constraint(G_cancel, weight="w"),
                     nx.constraint(G_cancel, nodes=list(G_cancel), weight="w"),
                 )
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_mutual_weight_preserves_exact_int_and_float_types(graph_cls, monkeypatch):
+    G = graph_cls(
+        [
+            (0, 1),
+            (0, 2, {"w": 3}),
+            (0, 3, {"w": True}),
+            (0, 4, {"w": 1.5}),
+            (0, 5, {"w": 10**400}),
+        ]
+    )
+    G.add_node(6)
+    mult = 1 if G.is_directed() else 2
+
+    fsum_calls = 0
+    orig_fsum = math.fsum
+
+    def spy_fsum(vals):
+        nonlocal fsum_calls
+        fsum_calls += 1
+        return orig_fsum(vals)
+
+    monkeypatch.setattr(math, "fsum", spy_fsum)
+
+    mw_default = mutual_weight(G, 0, 1, weight="w")
+    assert type(mw_default) is int
+    assert mw_default == mult
+
+    mw_int = mutual_weight(G, 0, 2, weight="w")
+    assert type(mw_int) is int
+    assert mw_int == 3 * mult
+
+    mw_bool = mutual_weight(G, 0, 3, weight="w")
+    assert type(mw_bool) is int
+    assert mw_bool == mult
+
+    mw_absent = mutual_weight(G, 0, 6, weight="w")
+    assert type(mw_absent) is int
+    assert mw_absent == 0
+
+    mw_large = mutual_weight(G, 0, 5, weight="w")
+    assert type(mw_large) is int
+    assert mw_large == mult * 10**400
+    assert fsum_calls == 0
+
+    mw_float = mutual_weight(G, 0, 4, weight="w")
+    assert type(mw_float) is float
+    assert mw_float == 1.5 * mult
+    assert fsum_calls == 1
+
+    if G.is_multigraph():
+        G_exact = graph_cls([(0, 1, {"w": 1 << 53}), (0, 1, {"w": 1})])
+        mw_exact = mutual_weight(G_exact, 0, 1, weight="w")
+        assert type(mw_exact) is int
+        assert mw_exact == mult * ((1 << 53) + 1)
+
+        G_mix = graph_cls([(0, 1, {"w": 1}), (0, 1, {"w": 1e-20}), (0, 1, {"w": -1.0})])
+        mw_mix = mutual_weight(G_mix, 0, 1, weight="w")
+        assert type(mw_mix) is float
+        assert mw_mix == pytest.approx(mult * 1e-20)
+        assert fsum_calls == 2
+    elif G.is_directed():
+        G_exact = graph_cls([(0, 1, {"w": 1 << 53}), (1, 0, {"w": 1})])
+        mw_exact = mutual_weight(G_exact, 0, 1, weight="w")
+        assert type(mw_exact) is int
+        assert mw_exact == (1 << 53) + 1
+
+        G_mix = graph_cls([(0, 1, {"w": 1}), (1, 0, {"w": 0.5})])
+        mw_mix = mutual_weight(G_mix, 0, 1, weight="w")
+        assert type(mw_mix) is float
+        assert mw_mix == 1.5
+        assert fsum_calls == 2
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+@pytest.mark.parametrize("other_edge", ((0, 2), (0, 2, {"w": 1})))
+def test_mutual_weight_exact_int_interop_with_decimal_and_fraction(
+    graph_cls, other_edge
+):
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        G_dec = graph_cls([(0, 1, {"w": Decimal("1.5")}), other_edge])
+        mult = 1 if G_dec.is_directed() else 2
+
+        total_dec = sum(
+            mutual_weight(G_dec, 0, w, weight="w")
+            for w in set(nx.all_neighbors(G_dec, 0))
+        )
+        assert type(total_dec) is Decimal
+        assert total_dec == Decimal("2.5") * mult
+
+        nmw_dec_min = normalized_mutual_weight(G_dec, 0, 1, norm=min, weight="w")
+        assert type(nmw_dec_min) is Decimal
+        assert nmw_dec_min == Decimal("1.5")
+
+        nmw_dec_sum = normalized_mutual_weight(
+            G_dec, 0, 1, norm=lambda xs: sum(xs), weight="w"
+        )
+        assert type(nmw_dec_sum) is Decimal
+        assert nmw_dec_sum == Decimal("0.6")
+
+    big = 10**400
+    G_frac = graph_cls([(0, 1, {"w": Fraction(big, 1)}), other_edge])
+    mult = 1 if G_frac.is_directed() else 2
+
+    total_frac = sum(
+        mutual_weight(G_frac, 0, w, weight="w")
+        for w in set(nx.all_neighbors(G_frac, 0))
+    )
+    assert type(total_frac) is Fraction
+    assert total_frac == Fraction(mult * (big + 1), 1)
+
+    nmw_frac_min = normalized_mutual_weight(G_frac, 0, 1, norm=min, weight="w")
+    assert type(nmw_frac_min) is Fraction
+    assert nmw_frac_min == Fraction(big, 1)
+
+    nmw_frac_sum = normalized_mutual_weight(
+        G_frac, 0, 1, norm=lambda xs: sum(xs), weight="w"
+    )
+    assert type(nmw_frac_sum) is Fraction
+    assert nmw_frac_sum == Fraction(big, big + 1)

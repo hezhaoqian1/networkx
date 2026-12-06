@@ -245,7 +245,7 @@ def _sum_raw_weights_exact(ws):
             return float("nan")
         return float("inf") if has_pos_inf else float("-inf")
 
-    if not has_decimal and not has_fraction and not has_large_int:
+    if has_float and not has_decimal and not has_fraction and not has_large_int:
         try:
             return math.fsum(ws)
         except OverflowError:
