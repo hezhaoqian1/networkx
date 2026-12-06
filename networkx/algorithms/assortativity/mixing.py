@@ -110,7 +110,8 @@ def attribute_mixing_matrix(G, attribute, nodes=None, mapping=None, normalized=T
     d = attribute_mixing_dict(G, attribute, nodes)
     a = dict_to_numpy_array(d, mapping=mapping)
     if normalized:
-        a = a / a.sum()
+        if (s := a.sum()) != 0:
+            a = a / s
     return a
 
 
@@ -214,7 +215,8 @@ def degree_mixing_matrix(
     d = degree_mixing_dict(G, x=x, y=y, nodes=nodes, weight=weight)
     a = dict_to_numpy_array(d, mapping=mapping)
     if normalized:
-        a = a / a.sum()
+        if (s := a.sum()) != 0:
+            a = a / s
     return a
 
 

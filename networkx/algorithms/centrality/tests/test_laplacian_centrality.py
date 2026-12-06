@@ -837,3 +837,48 @@ def test_laplacian_centrality_directed_alpha_coercion_and_validation():
             ):
                 with pytest.raises(nx.NetworkXError):
                     nx.laplacian_centrality(DG, walk_type="pagerank", alpha=bad_alpha)
+
+
+def test_laplacian_centrality_directed_negative_weights():
+    DG = nx.DiGraph(
+        [
+            (0, 1, {"weight": 2.0}),
+            (1, 2, {"weight": -1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    MDG_neg = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (0, 1, {"weight": -3.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    for G in (DG, MDG_neg):
+        for walk_type in (None, "random", "lazy", "pagerank"):
+            for normalized in (True, False):
+                with pytest.raises(nx.NetworkXError, match="negative edge weights"):
+                    nx.laplacian_centrality(
+                        G, normalized=normalized, walk_type=walk_type
+                    )
+
+    # Parallel edges with positive net weight (+3, -1 -> +2) still succeed
+    MDG_pos = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 3.0}),
+            (0, 1, {"weight": -1.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    DG_ref = nx.DiGraph(
+        [
+            (0, 1, {"weight": 2.0}),
+            (1, 2, {"weight": 1.0}),
+            (2, 0, {"weight": 1.0}),
+        ]
+    )
+    assert nx.laplacian_centrality(MDG_pos, nodelist=[0, 1, 2]) == pytest.approx(
+        nx.laplacian_centrality(DG_ref, nodelist=[0, 1, 2]), abs=1e-7
+    )

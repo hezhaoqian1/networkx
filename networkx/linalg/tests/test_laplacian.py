@@ -1156,3 +1156,103 @@ def test_laplacian_infinite_and_nan_selfloops(graph_cls):
             assert np.isnan(L_nan[0, 0])
             assert L_nan[0, 1] == -1.0
             assert L_nan[1, 1] == L_ref[1, 1]
+
+
+def test_magnetic_laplacian_normalized_zero_degree_and_nonfinite():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Isolated node: (D^+)^0.5 L (D^+)^0.5 has 0 on isolated diagonal
+        G_iso = nx.DiGraph([(0, 1)])
+        G_iso.add_node(2)
+        for q in (0.0, 0.25, 0.5):
+            M = nx.magnetic_laplacian_matrix(
+                G_iso, nodelist=[0, 1, 2], normalized=True, q=q
+            ).toarray()
+            assert M[2, 2] == 0.0
+            np.testing.assert_array_equal(M[2, :], np.zeros(3, dtype=complex))
+            np.testing.assert_array_equal(M[:, 2], np.zeros(3, dtype=complex))
+            np.testing.assert_allclose(np.diag(M), [1.0, 1.0, 0.0], atol=1e-12)
+
+        # Self-loop-only node has zero degree in magnetic Laplacian
+        G_loop = nx.DiGraph([(0, 0), (1, 2)])
+        M_loop = nx.magnetic_laplacian_matrix(
+            G_loop, nodelist=[0, 1, 2], normalized=True, q=0.25
+        ).toarray()
+        np.testing.assert_allclose(np.diag(M_loop), [0.0, 1.0, 1.0], atol=1e-12)
+        np.testing.assert_array_equal(M_loop[0, :], np.zeros(3, dtype=complex))
+        np.testing.assert_array_equal(M_loop[:, 0], np.zeros(3, dtype=complex))
+
+        # Zero-weight edge and canceling reciprocal weights (u, v, +w), (v, u, -w)
+        G_zero = nx.DiGraph([(0, 1, {"weight": 0.0})])
+        np.testing.assert_array_equal(
+            nx.magnetic_laplacian_matrix(
+                G_zero, nodelist=[0, 1], normalized=True
+            ).toarray(),
+            np.zeros((2, 2), dtype=complex),
+        )
+        G_cancel = nx.DiGraph(
+            [
+                (0, 1, {"weight": 2.0}),
+                (1, 0, {"weight": -2.0}),
+                (2, 3, {"weight": 1.0}),
+            ]
+        )
+        M_cancel = nx.magnetic_laplacian_matrix(
+            G_cancel, nodelist=[0, 1, 2, 3], normalized=True, q=0.25
+        ).toarray()
+        np.testing.assert_allclose(np.diag(M_cancel), [0.0, 0.0, 1.0, 1.0], atol=1e-12)
+        np.testing.assert_array_equal(M_cancel[:2, :2], np.zeros((2, 2), dtype=complex))
+
+        # Non-finite weights (NaN, +inf, -inf) preserve NaN on affected diagonals
+        for bad_w in (np.nan, np.inf, -np.inf):
+            G_bad = nx.DiGraph([(0, 1, {"weight": bad_w})])
+            G_bad.add_node(2)
+            M_bad = nx.magnetic_laplacian_matrix(
+                G_bad, nodelist=[0, 1, 2], normalized=True
+            ).toarray()
+            assert np.isnan(M_bad[0, 0].real)
+            assert np.isnan(M_bad[1, 1].real)
+            assert M_bad[2, 2] == 0.0
+
+
+def test_directed_laplacian_negative_weights():
+    G_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": 2.0}),
+            (1, 2, {"weight": -1.0}),
+            (2, 0, {"weight": 1.0}),
+            (0, 0, {"weight": 1.0}),
+        ]
+    )
+    G_neg_inf = nx.DiGraph([(0, 1, {"weight": -np.inf}), (1, 0, {"weight": 1.0})])
+
+    for G in (G_neg, G_neg_inf):
+        for fn in (
+            nx.directed_laplacian_matrix,
+            nx.directed_combinatorial_laplacian_matrix,
+        ):
+            for walk_type in (None, "random", "lazy", "pagerank"):
+                with pytest.raises(nx.NetworkXError, match="negative edge weights"):
+                    fn(G, walk_type=walk_type)
+
+    # nodelist excluding negative edges succeeds cleanly
+    G_sub = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1.0}),
+            (1, 0, {"weight": 1.0}),
+            (1, 2, {"weight": -5.0}),
+        ]
+    )
+    np.testing.assert_allclose(
+        nx.directed_laplacian_matrix(G_sub, nodelist=[0, 1]),
+        np.array([[0.5, -0.5], [-0.5, 0.5]]),
+        atol=1e-12,
+    )
+
+    # weight=None ignores negative 'weight' attribute
+    L_unw = nx.directed_laplacian_matrix(G_neg, weight=None)
+    assert np.all(np.isfinite(L_unw))
+    np.testing.assert_allclose(L_unw, L_unw.T, atol=1e-12)

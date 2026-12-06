@@ -172,3 +172,76 @@ class TestAttributeMixingMatrix(BaseTestAttributeMixing):
         np.testing.assert_equal(a, a_result)
         a = nx.attribute_mixing_matrix(self.F, "margin", mapping=mapping)
         np.testing.assert_equal(a, a_result / a_result.sum())
+
+
+@pytest.mark.parametrize(
+    "graph_cls", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_mixing_matrix_zero_sum_normalized(graph_cls):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Empty graph (0 nodes, 0 edges)
+        G_empty = graph_cls()
+        for mapping, shape in (
+            ({"a": 0, "b": 1}, (2, 2)),
+            ({}, (0, 0)),
+            (None, (0, 0)),
+        ):
+            a = nx.attribute_mixing_matrix(G_empty, "color", mapping=mapping)
+            assert a.dtype == np.float64
+            np.testing.assert_array_equal(a, np.zeros(shape, dtype=float))
+        for mapping, shape in (({0: 0, 1: 1}, (2, 2)), ({}, (0, 0)), (None, (0, 0))):
+            a = nx.degree_mixing_matrix(G_empty, mapping=mapping)
+            assert a.dtype == np.float64
+            np.testing.assert_array_equal(a, np.zeros(shape, dtype=float))
+
+        # Isolated nodes only (no edges)
+        G_iso = graph_cls()
+        G_iso.add_node(0, color="red")
+        G_iso.add_node(1, color="blue")
+        a_attr = nx.attribute_mixing_matrix(
+            G_iso, "color", mapping={"red": 0, "blue": 1}
+        )
+        assert a_attr.dtype == np.float64
+        np.testing.assert_array_equal(a_attr, np.zeros((2, 2), dtype=float))
+        a_deg = nx.degree_mixing_matrix(G_iso, mapping={0: 0, 1: 1})
+        assert a_deg.dtype == np.float64
+        np.testing.assert_array_equal(a_deg, np.zeros((2, 2), dtype=float))
+
+        # Graph with edges: edgeless induced nodes, disjoint mapping, empty mapping
+        G = graph_cls()
+        G.add_node(0, color="red")
+        G.add_node(1, color="blue")
+        G.add_node(2, color="red")
+        G.add_node(3, color="blue")
+        G.add_edge(0, 1)
+
+        a_sub_attr = nx.attribute_mixing_matrix(
+            G, "color", nodes=[2, 3], mapping={"red": 0, "blue": 1}
+        )
+        assert a_sub_attr.dtype == np.float64
+        np.testing.assert_array_equal(a_sub_attr, np.zeros((2, 2), dtype=float))
+
+        a_sub_deg = nx.degree_mixing_matrix(G, nodes=[2, 3], mapping={0: 0, 1: 1})
+        assert a_sub_deg.dtype == np.float64
+        np.testing.assert_array_equal(a_sub_deg, np.zeros((2, 2), dtype=float))
+
+        a_disj_attr = nx.attribute_mixing_matrix(
+            G, "color", mapping={"green": 0, "yellow": 1}
+        )
+        assert a_disj_attr.dtype == np.float64
+        np.testing.assert_array_equal(a_disj_attr, np.zeros((2, 2), dtype=float))
+
+        a_disj_deg = nx.degree_mixing_matrix(G, mapping={5: 0, 6: 1})
+        assert a_disj_deg.dtype == np.float64
+        np.testing.assert_array_equal(a_disj_deg, np.zeros((2, 2), dtype=float))
+
+        for a_empty_map in (
+            nx.attribute_mixing_matrix(G, "color", mapping={}),
+            nx.degree_mixing_matrix(G, mapping={}),
+        ):
+            assert a_empty_map.dtype == np.float64
+            np.testing.assert_array_equal(a_empty_map, np.zeros((0, 0), dtype=float))

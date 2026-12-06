@@ -504,9 +504,7 @@ def magnetic_laplacian_matrix(
         DH = sp.sparse.dia_array((diags_sqrt, 0), shape=(n, n)).tocsr()
         with np.errstate(over="ignore", invalid="ignore"):
             H = DH @ (H @ DH)
-        diags = np.ones(
-            n,
-        )
+        diags = np.where(np.isfinite(diags), (diags > 0).astype(float), np.nan)
     else:
         # Build degree matrix D
         with np.errstate(over="ignore", invalid="ignore"):
@@ -570,6 +568,16 @@ def directed_laplacian_matrix(
     -------
     L : NumPy matrix
       Normalized Laplacian of G.
+
+    Raises
+    ------
+    NetworkXError
+        If `walk_type` is invalid, `alpha` is not in ``(0, 1)``, any edge
+        has a negative weight, or the stationary distribution has zero entries.
+    NetworkXNotImplemented
+        If `G` is undirected or a multigraph.
+    NetworkXPointlessConcept
+        If `G` is the null graph.
 
     Notes
     -----
@@ -670,6 +678,16 @@ def directed_combinatorial_laplacian_matrix(
     L : NumPy matrix
       Combinatorial Laplacian of G.
 
+    Raises
+    ------
+    NetworkXError
+        If `walk_type` is invalid, `alpha` is not in ``(0, 1)``, or any edge
+        has a negative weight.
+    NetworkXNotImplemented
+        If `G` is undirected or a multigraph.
+    NetworkXPointlessConcept
+        If `G` is the null graph.
+
     Notes
     -----
     Only implemented for DiGraphs
@@ -767,7 +785,8 @@ def _transition_matrix(G, nodelist=None, weight="weight", walk_type=None, alpha=
     Raises
     ------
     NetworkXError
-        If walk_type not specified or alpha not in valid range
+        If walk_type not specified, alpha not in valid range, or any edge has a
+        negative weight.
     """
     import numpy as np
     import scipy as sp
@@ -781,6 +800,8 @@ def _transition_matrix(G, nodelist=None, weight="weight", walk_type=None, alpha=
         G, nodelist=nodelist, weight=weight, dtype=float, format="csr"
     )
     A.eliminate_zeros()
+    if np.any(A.data < 0):
+        raise nx.NetworkXError("negative edge weights are not supported")
     if A.nnz:
         abs_data = np.abs(A.data)
         if np.any(

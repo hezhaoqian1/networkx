@@ -29,7 +29,7 @@ __all__ = ["harmonic_function", "local_and_global_consistency"]
 
 
 @nx.utils.not_implemented_for("directed")
-@nx._dispatchable(node_attrs="label_name")
+@nx._dispatchable(node_attrs="label_name", preserve_edge_attrs={"G": {"weight": 1}})
 def harmonic_function(G, max_iter=30, label_name="label"):
     """Node classification by Harmonic function
 
@@ -51,7 +51,8 @@ def harmonic_function(G, max_iter=30, label_name="label"):
     Raises
     ------
     NetworkXError
-        If no nodes in `G` have attribute `label_name`.
+        If no nodes in `G` have attribute `label_name`, or if any edge has a
+        negative or non-finite weight.
 
     Examples
     --------
@@ -83,6 +84,8 @@ def harmonic_function(G, max_iter=30, label_name="label"):
         raise nx.NetworkXError(
             f"No node on the input graph is labeled by '{label_name}'."
         )
+    if np.any(X.data < 0) or not np.all(np.isfinite(X.data)):
+        raise nx.NetworkXError("Edge weights must be finite and non-negative.")
 
     n_samples = X.shape[0]
     n_classes = len(label_dict)
@@ -106,7 +109,7 @@ def harmonic_function(G, max_iter=30, label_name="label"):
 
 
 @nx.utils.not_implemented_for("directed")
-@nx._dispatchable(node_attrs="label_name")
+@nx._dispatchable(node_attrs="label_name", preserve_edge_attrs={"G": {"weight": 1}})
 def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label"):
     """Node classification by Local and Global Consistency
 
@@ -130,7 +133,8 @@ def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label")
     Raises
     ------
     NetworkXError
-        If no nodes in `G` have attribute `label_name`.
+        If no nodes in `G` have attribute `label_name`, or if any edge has a
+        negative or non-finite weight.
 
     Examples
     --------
@@ -162,6 +166,8 @@ def local_and_global_consistency(G, alpha=0.99, max_iter=30, label_name="label")
         raise nx.NetworkXError(
             f"No node on the input graph is labeled by '{label_name}'."
         )
+    if np.any(X.data < 0) or not np.all(np.isfinite(X.data)):
+        raise nx.NetworkXError("Edge weights must be finite and non-negative.")
 
     n_samples = X.shape[0]
     n_classes = len(label_dict)

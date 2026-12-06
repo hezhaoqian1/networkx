@@ -57,6 +57,20 @@ class TestSpectrum:
         e = sorted(nx.magnetic_spectrum(self.Dcycle, normalized=True))
         np.testing.assert_allclose(e, evals, atol=1e-9)
 
+    def test_normalized_magnetic_spectrum_isolated_and_selfloop(self):
+        D = self.Dcycle.copy()
+        D.add_node(5)  # isolated
+        D.add_edge(6, 6)  # self-loop only
+        e = sorted(nx.magnetic_spectrum(D, normalized=True))
+        np.testing.assert_allclose(e, [0.0, 0.0, 0.0, 1.0, 1.0, 2.0], atol=1e-9)
+
+        D_cancel = nx.DiGraph([(0, 1, {"weight": 2.0}), (1, 0, {"weight": -2.0})])
+        np.testing.assert_allclose(
+            sorted(nx.magnetic_spectrum(D_cancel, normalized=True)),
+            [0.0, 0.0],
+            atol=1e-12,
+        )
+
     def test_magnetic_spectrum_raises(self):
         G = nx.cycle_graph(4)
         with pytest.raises(nx.NetworkXNotImplemented):
