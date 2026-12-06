@@ -508,6 +508,97 @@ class TestMultiSourceDijkstra:
         paths = nx.multi_source_dijkstra_path(G, [0])
         assert paths == {n: list(range(n + 1)) for n in G}
 
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_generator_sources(self, graph_cls):
+        G = graph_cls()
+        G.add_weighted_edges_from([(0, 1, 1), (1, 2, 1)])
+        if G.is_multigraph():
+            G.add_edge(0, 1, weight=5)
+
+        expected_dist = {0: 0, 1: 1, 2: 2}
+        expected_paths = {0: [0], 1: [0, 1], 2: [0, 1, 2]}
+
+        assert nx.multi_source_dijkstra(G, (n for n in [0])) == (
+            expected_dist,
+            expected_paths,
+        )
+        assert nx.multi_source_dijkstra(G, (n for n in [0]), target=2) == (
+            2,
+            [0, 1, 2],
+        )
+        assert nx.multi_source_dijkstra(G, (n for n in [0]), target=0) == (0, [0])
+        assert nx.multi_source_dijkstra_path(G, (n for n in [0])) == expected_paths
+        assert (
+            nx.multi_source_dijkstra_path_length(G, (n for n in [0])) == expected_dist
+        )
+
+        # Callable weight with generator sources
+        def wf(u, v, d):
+            if G.is_multigraph():
+                return min(attr.get("weight", 1) for attr in d.values()) * 2
+            return d.get("weight", 1) * 2
+
+        assert nx.multi_source_dijkstra(G, (n for n in [0]), target=2, weight=wf) == (
+            4,
+            [0, 1, 2],
+        )
+        assert nx.multi_source_dijkstra_path_length(G, (n for n in [0]), weight=wf) == {
+            0: 0,
+            1: 2,
+            2: 4,
+        }
+
+        # Empty generator raises ValueError
+        for fn in (
+            nx.multi_source_dijkstra,
+            nx.multi_source_dijkstra_path,
+            nx.multi_source_dijkstra_path_length,
+        ):
+            with pytest.raises(ValueError):
+                fn(G, (n for n in []))
+
+        # Generator containing an absent node raises NodeNotFound
+        for fn in (
+            nx.multi_source_dijkstra,
+            nx.multi_source_dijkstra_path,
+            nx.multi_source_dijkstra_path_length,
+        ):
+            with pytest.raises(nx.NodeNotFound):
+                fn(G, (n for n in [0, 99]))
+
+    def test_generator_sources_preserves_insertion_order(self):
+        G = nx.path_graph(3)
+        assert nx.multi_source_dijkstra_path(G, (n for n in [0, 2]))[1] == [0, 1]
+        assert nx.multi_source_dijkstra_path(G, (n for n in [2, 0]))[1] == [2, 1]
+        assert nx.multi_source_dijkstra(G, (n for n in [2, 0, 2]), target=1) == (
+            1,
+            [2, 1],
+        )
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            nx.multi_source_dijkstra,
+            nx.multi_source_dijkstra_path,
+            nx.multi_source_dijkstra_path_length,
+        ],
+    )
+    @pytest.mark.parametrize(
+        "sources_factory",
+        [
+            lambda: [[]],
+            lambda: [0, [1, 2]],
+            lambda: (x for x in [[]]),
+            lambda: (x for x in [0, [1, 2]]),
+        ],
+    )
+    def test_unhashable_sources(self, fn, sources_factory):
+        G = nx.path_graph(3)
+        with pytest.raises(nx.NodeNotFound):
+            fn(G, sources_factory())
+
 
 class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
     def test_single_node_graph(self):
@@ -617,6 +708,106 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
             nx.NetworkXUnbounded, nx.bellman_ford_predecessor_and_distance, G, 1
         )
         pytest.raises(nx.NetworkXUnbounded, nx.goldberg_radzik, G, 1)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_bellman_ford_source_equals_target_negative_cycle(self, graph_cls):
+        # Negative self-loop (with a heavier parallel loop for multigraphs)
+        G_loop = graph_cls()
+        if G_loop.is_multigraph():
+            G_loop.add_edge(0, 0, weight=5)
+        G_loop.add_edge(0, 0, weight=-1)
+
+        for fn in (
+            lambda g: nx.bellman_ford_path(g, 0, 0),
+            lambda g: nx.bellman_ford_path_length(g, 0, 0),
+            lambda g: nx.single_source_bellman_ford(g, 0, target=0),
+            lambda g: nx.shortest_path(g, 0, 0, weight="weight", method="bellman-ford"),
+            lambda g: nx.shortest_path_length(
+                g, 0, 0, weight="weight", method="bellman-ford"
+            ),
+        ):
+            with pytest.raises(nx.NetworkXUnbounded):
+                fn(G_loop)
+
+        # Reachable negative cycle not containing source
+        G_reach = graph_cls()
+        G_reach.add_weighted_edges_from([(0, 1, 1), (1, 2, -3), (2, 3, 1), (3, 1, 1)])
+        for fn in (
+            lambda g: nx.bellman_ford_path(g, 0, 0),
+            lambda g: nx.bellman_ford_path_length(g, 0, 0),
+            lambda g: nx.single_source_bellman_ford(g, 0, target=0),
+            lambda g: nx.shortest_path(g, 0, 0, weight="weight", method="bellman-ford"),
+            lambda g: nx.shortest_path_length(
+                g, 0, 0, weight="weight", method="bellman-ford"
+            ),
+        ):
+            with pytest.raises(nx.NetworkXUnbounded):
+                fn(G_reach)
+
+        # Unreachable negative cycle in a disconnected component must NOT raise
+        G_disc = graph_cls()
+        G_disc.add_edge(0, 1, weight=2)
+        G_disc.add_edge(2, 2, weight=-1)
+        G_disc.add_weighted_edges_from([(3, 4, -5), (4, 5, 1), (5, 3, 1)])
+        assert nx.bellman_ford_path(G_disc, 0, 0) == [0]
+        assert nx.bellman_ford_path_length(G_disc, 0, 0) == 0
+        assert nx.single_source_bellman_ford(G_disc, 0, target=0) == (0, [0])
+        assert nx.shortest_path(
+            G_disc, 0, 0, weight="weight", method="bellman-ford"
+        ) == [0]
+        assert (
+            nx.shortest_path_length(
+                G_disc, 0, 0, weight="weight", method="bellman-ford"
+            )
+            == 0
+        )
+
+        # Zero-weight self-loop (and directed zero-weight cycle through source)
+        # must NOT raise
+        G_zero = graph_cls()
+        G_zero.add_edge(0, 0, weight=0)
+        if G_zero.is_directed():
+            G_zero.add_weighted_edges_from([(0, 1, 1), (1, 0, -1)])
+        assert nx.bellman_ford_path(G_zero, 0, 0) == [0]
+        assert nx.bellman_ford_path_length(G_zero, 0, 0) == 0
+        assert nx.single_source_bellman_ford(G_zero, 0, target=0) == (0, [0])
+
+        # In a directed graph, a negative cycle that reaches source (but is not
+        # reachable from source) must NOT raise.
+        if G_disc.is_directed():
+            G_disc.add_edge(2, 0, weight=1)
+            assert nx.bellman_ford_path(G_disc, 0, 0) == [0]
+            assert nx.bellman_ford_path_length(G_disc, 0, 0) == 0
+            assert nx.single_source_bellman_ford(G_disc, 0, target=0) == (0, [0])
+
+        # Callable weight: negative self-loop raises, hidden self-loop returns 0/[0]
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_path(G_zero, 0, 0, weight=lambda u, v, d: -1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.bellman_ford_path_length(G_zero, 0, 0, weight=lambda u, v, d: -1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.single_source_bellman_ford(
+                G_zero, 0, target=0, weight=lambda u, v, d: -1
+            )
+
+        assert nx.bellman_ford_path(G_loop, 0, 0, weight=lambda u, v, d: None) == [0]
+        assert (
+            nx.bellman_ford_path_length(G_loop, 0, 0, weight=lambda u, v, d: None) == 0
+        )
+        assert nx.single_source_bellman_ford(
+            G_loop, 0, target=0, weight=lambda u, v, d: None
+        ) == (0, [0])
+
+        # Absent source when source == target still raises NodeNotFound
+        for fn in (
+            nx.bellman_ford_path,
+            nx.bellman_ford_path_length,
+            nx.single_source_bellman_ford,
+        ):
+            with pytest.raises(nx.NodeNotFound):
+                fn(G_loop, 99, 99)
 
     def test_zero_cycle(self):
         G = nx.cycle_graph(5, create_using=nx.DiGraph())
@@ -2690,6 +2881,90 @@ class TestWeightedEdgeCasesAndFallback:
             nx.dijkstra_predecessor_and_distance(G, 99, cutoff=cutoff)
         with pytest.raises(ValueError):
             nx.multi_source_dijkstra(G, set(), cutoff=cutoff)
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    @pytest.mark.parametrize("cutoff", [-1, -0.5, -math.inf])
+    def test_dijkstra_negative_cutoff(self, graph_cls, cutoff):
+        G = graph_cls()
+        G.add_weighted_edges_from([(0, 1, 1), (1, 2, 0)])
+        if G.is_multigraph():
+            G.add_edge(0, 1, weight=3)
+
+        assert nx.single_source_dijkstra(G, 0, cutoff=cutoff) == ({}, {})
+        assert nx.single_source_dijkstra_path(G, 0, cutoff=cutoff) == {}
+        assert nx.single_source_dijkstra_path_length(G, 0, cutoff=cutoff) == {}
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G, 0, target=0, cutoff=cutoff)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G, 0, target=1, cutoff=cutoff)
+
+        assert nx.multi_source_dijkstra(G, {0, 2}, cutoff=cutoff) == ({}, {})
+        assert nx.multi_source_dijkstra(G, (n for n in [0, 2]), cutoff=cutoff) == (
+            {},
+            {},
+        )
+        assert nx.multi_source_dijkstra_path(G, {0, 2}, cutoff=cutoff) == {}
+        assert nx.multi_source_dijkstra_path_length(G, {0, 2}, cutoff=cutoff) == {}
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.multi_source_dijkstra(G, {0, 2}, target=0, cutoff=cutoff)
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.multi_source_dijkstra(G, {0, 2}, target=1, cutoff=cutoff)
+
+        assert nx.dijkstra_predecessor_and_distance(G, 0, cutoff=cutoff) == ({}, {})
+        assert dict(nx.all_pairs_dijkstra(G, cutoff=cutoff)) == {
+            0: ({}, {}),
+            1: ({}, {}),
+            2: ({}, {}),
+        }
+        assert dict(nx.all_pairs_dijkstra_path(G, cutoff=cutoff)) == {
+            0: {},
+            1: {},
+            2: {},
+        }
+        assert dict(nx.all_pairs_dijkstra_path_length(G, cutoff=cutoff)) == {
+            0: {},
+            1: {},
+            2: {},
+        }
+
+        # Callable weight with negative cutoff
+        assert nx.single_source_dijkstra(
+            G, 0, cutoff=cutoff, weight=lambda u, v, d: 1
+        ) == ({}, {})
+
+        # Missing source and empty sources still raise before cutoff short-circuit
+        with pytest.raises(nx.NodeNotFound):
+            nx.single_source_dijkstra(G, 99, cutoff=cutoff)
+        with pytest.raises(nx.NodeNotFound):
+            nx.single_source_dijkstra_path_length(G, 99, cutoff=cutoff)
+        with pytest.raises(nx.NodeNotFound):
+            nx.dijkstra_predecessor_and_distance(G, 99, cutoff=cutoff)
+        with pytest.raises(nx.NodeNotFound):
+            nx.multi_source_dijkstra(G, (n for n in [0, 99]), cutoff=cutoff)
+        with pytest.raises(ValueError):
+            nx.multi_source_dijkstra(G, set(), cutoff=cutoff)
+        with pytest.raises(ValueError):
+            nx.multi_source_dijkstra(G, (n for n in []), cutoff=cutoff)
+        with pytest.raises(ValueError):
+            nx.multi_source_dijkstra_path_length(G, (n for n in []), cutoff=cutoff)
+
+    @pytest.mark.parametrize("cutoff", [0, 0.0, -0.0])
+    def test_dijkstra_zero_cutoff_preserves_zero_distance_paths(self, cutoff):
+        G = nx.DiGraph([(0, 1, {"weight": 0}), (1, 2, {"weight": 1})])
+        assert nx.single_source_dijkstra(G, 0, cutoff=cutoff) == (
+            {0: 0, 1: 0},
+            {0: [0], 1: [0, 1]},
+        )
+        assert nx.single_source_dijkstra(G, 0, target=0, cutoff=cutoff) == (0, [0])
+        assert nx.single_source_dijkstra(G, 0, target=1, cutoff=cutoff) == (0, [0, 1])
+        with pytest.raises(nx.NetworkXNoPath):
+            nx.single_source_dijkstra(G, 0, target=2, cutoff=cutoff)
+        assert nx.dijkstra_predecessor_and_distance(G, 0, cutoff=cutoff) == (
+            {0: [], 1: [0]},
+            {0: 0, 1: 0},
+        )
 
     @pytest.mark.parametrize(
         "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]

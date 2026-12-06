@@ -1088,11 +1088,7 @@ def multi_source_dijkstra_path_length(G, sources, cutoff=None, weight="weight"):
     multi_source_dijkstra
 
     """
-    if not sources:
-        raise ValueError("sources must not be empty")
-    for s in sources:
-        if s not in G:
-            raise nx.NodeNotFound(f"Node {s} not found in graph")
+    sources = _validate_sources(G, sources)
     return _dijkstra_multisource(G, sources, weight, cutoff=cutoff)
 
 
@@ -1196,14 +1192,10 @@ def multi_source_dijkstra(G, sources, target=None, cutoff=None, weight="weight")
     multi_source_dijkstra_path_length
 
     """
-    if not sources:
-        raise ValueError("sources must not be empty")
-    for s in sources:
-        if s not in G:
-            raise nx.NodeNotFound(f"Node {s} not found in graph")
+    sources = _validate_sources(G, sources)
     if cutoff is not None:
         cutoff = _normalize_cutoff(cutoff)
-        if _is_nan(cutoff):
+        if _is_nan(cutoff) or cutoff < 0:
             if target is not None:
                 raise nx.NetworkXNoPath(f"No path to {target}.")
             return ({}, {})
@@ -1219,6 +1211,25 @@ def multi_source_dijkstra(G, sources, target=None, cutoff=None, weight="weight")
         return (dist[target], paths[target])
     except KeyError as err:
         raise nx.NetworkXNoPath(f"No path to {target}.") from err
+
+
+def _validate_sources(G, sources):
+    """Validate and materialize multi-source node iterables."""
+    if isinstance(sources, (set, frozenset, dict)):
+        if not sources:
+            raise ValueError("sources must not be empty")
+        for s in sources:
+            if s not in G:
+                raise nx.NodeNotFound(f"Node {s} not found in graph")
+        return sources
+    validated = {}
+    for s in sources:
+        if s not in G:
+            raise nx.NodeNotFound(f"Node {s} not found in graph")
+        validated[s] = None
+    if not validated:
+        raise ValueError("sources must not be empty")
+    return validated
 
 
 def _dijkstra(G, source, weight, pred=None, paths=None, cutoff=None, target=None):
@@ -1290,7 +1301,7 @@ def _dijkstra_multisource(
     """
     if cutoff is not None:
         cutoff = _normalize_cutoff(cutoff)
-        if _is_nan(cutoff):
+        if _is_nan(cutoff) or cutoff < 0:
             if pred is not None:
                 pred.clear()
             if paths is not None:
@@ -3055,10 +3066,8 @@ def bellman_ford_path_length(G, source, target, weight="weight"):
     --------
     dijkstra_path_length, bellman_ford_path
     """
-    if source == target:
-        if source not in G:
-            raise nx.NodeNotFound(f"Node {source} not found in graph")
-        return 0
+    if source not in G:
+        raise nx.NodeNotFound(f"Node {source} not found in graph")
 
     weight = _weight_function(G, weight)
 
@@ -3265,10 +3274,8 @@ def single_source_bellman_ford(G, source, target=None, weight="weight"):
     single_source_bellman_ford_path
     single_source_bellman_ford_path_length
     """
-    if source == target:
-        if source not in G:
-            raise nx.NodeNotFound(f"Node {source} is not found in the graph")
-        return (0, [source])
+    if source not in G:
+        raise nx.NodeNotFound(f"Node {source} is not found in the graph")
 
     weight = _weight_function(G, weight)
 
