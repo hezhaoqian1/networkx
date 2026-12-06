@@ -668,3 +668,208 @@ def test_cuts_expansion_huge_int_overflow_and_1e308_parallel_edges():
         assert nx.volume(G_dq_huge, {0}, weight="w") == Decimal("0.5")
         assert nx.conductance(G_dq_huge, {0}, weight="w") == Decimal("1")
         assert perf_counter() - t0 < 0.5
+
+
+class TestMixedDecimalIntHarmonization:
+    def test_connected_undirected_and_multigraph_self_loops(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            # Connected undirected Decimal + default (int 1) weights
+            G = nx.Graph()
+            G.add_edge(0, 1)
+            G.add_edge(1, 2)
+            G.add_edge(2, 3, weight=Decimal("2.5"))
+            ncs = nx.normalized_cut_size(G, {0, 1}, {2, 3}, weight="weight")
+            cond = nx.conductance(G, {0, 1}, {2, 3}, weight="weight")
+            assert type(ncs) is Decimal
+            assert ncs == Decimal(1) / Decimal(3) + Decimal(1) / Decimal("6.0")
+            assert type(cond) is Decimal
+            assert cond == Decimal(1) / Decimal(3)
+
+            # Connected MultiGraph with self-loops, default int(1), explicit int, and Decimal
+            MG = nx.MultiGraph()
+            MG.add_edge(0, 0, weight=1)
+            MG.add_edge(0, 1)
+            MG.add_edge(1, 2, weight=2)
+            MG.add_edge(2, 3, weight=Decimal("2.5"))
+            MG.add_edge(2, 3, weight=Decimal("0.5"))
+            # cut = 2, vol_S = (2 + 1) + (1 + 2) = 6 (int), vol_T = 5.0 + 3.0 = 8.0 (Decimal)
+            mg_ncs = nx.normalized_cut_size(MG, {0, 1}, {2, 3}, weight="weight")
+            mg_cond = nx.conductance(MG, {0, 1}, {2, 3}, weight="weight")
+            assert type(mg_ncs) is Decimal
+            assert mg_ncs == Decimal(2) / Decimal(6) + Decimal(2) / Decimal(8)
+            assert type(mg_cond) is Decimal
+            assert mg_cond == Decimal(2) / Decimal(6)
+
+            # Symmetry when Decimal side has smaller volume than int side (with self-loop)
+            MG_rev = nx.MultiGraph()
+            MG_rev.add_edge(0, 0, weight=3)
+            MG_rev.add_edge(0, 1, weight=2)
+            MG_rev.add_edge(1, 2, weight=2)
+            MG_rev.add_edge(2, 3, weight=Decimal("1.5"))
+            MG_rev.add_edge(3, 3, weight=Decimal("0.5"))
+            # cut = 2, vol_S = (6 + 2) + (2 + 2) = 12 (int), vol_T = (2 + 1.5) + (1.5 + 1.0) = 6.0 (Decimal)
+            mg_rev_ncs = nx.normalized_cut_size(MG_rev, {0, 1}, {2, 3}, weight="weight")
+            mg_rev_cond = nx.conductance(MG_rev, {0, 1}, {2, 3}, weight="weight")
+            assert type(mg_rev_ncs) is Decimal
+            assert mg_rev_ncs == Decimal(2) / Decimal(12) + Decimal(2) / Decimal(6)
+            assert type(mg_rev_cond) is Decimal
+            assert mg_rev_cond == Decimal(2) / Decimal(6)
+
+    def test_disconnected_int_and_decimal_sides(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            for int_w, dec_w in ((2, Decimal("2.5")), (5, Decimal("2.5"))):
+                G_disc = nx.Graph()
+                G_disc.add_edge(0, 1, weight=int_w)
+                G_disc.add_edge(2, 3, weight=dec_w)
+                disc_ncs = nx.normalized_cut_size(
+                    G_disc, {0, 1}, {2, 3}, weight="weight"
+                )
+                disc_cond = nx.conductance(G_disc, {0, 1}, {2, 3}, weight="weight")
+                assert type(disc_ncs) is Decimal
+                assert disc_ncs == Decimal(0)
+                assert type(disc_cond) is Decimal
+                assert disc_cond == Decimal(0)
+
+    def test_directed_and_multidigraph_int_and_decimal(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            DG = nx.DiGraph()
+            DG.add_edge(0, 1, weight=1)
+            DG.add_edge(1, 2, weight=2)
+            DG.add_edge(2, 3, weight=Decimal("4.0"))
+            # cut = 2, vol_S = 3 (int), vol_T = 4.0 (Decimal)
+            dg_ncs = nx.normalized_cut_size(DG, {0, 1}, {2, 3}, weight="weight")
+            dg_cond = nx.conductance(DG, {0, 1}, {2, 3}, weight="weight")
+            assert type(dg_ncs) is Decimal
+            assert dg_ncs == Decimal(2) / Decimal(3) + Decimal(2) / Decimal(4)
+            assert type(dg_cond) is Decimal
+            assert dg_cond == Decimal(2) / Decimal(3)
+
+            MDG = nx.MultiDiGraph()
+            MDG.add_edge(0, 1)
+            MDG.add_edge(1, 2, weight=1)
+            MDG.add_edge(1, 2, weight=2)
+            MDG.add_edge(2, 3, weight=Decimal("1.5"))
+            MDG.add_edge(2, 3, weight=Decimal("1.5"))
+            # cut = 3, vol_S = 4 (int), vol_T = 3.0 (Decimal)
+            mdg_ncs = nx.normalized_cut_size(MDG, {0, 1}, {2, 3}, weight="weight")
+            mdg_cond = nx.conductance(MDG, {0, 1}, {2, 3}, weight="weight")
+            assert type(mdg_ncs) is Decimal
+            assert mdg_ncs == Decimal("1.75")
+            assert type(mdg_cond) is Decimal
+            assert mdg_cond == Decimal(1)
+
+    def test_huge_int_and_extreme_decimal_under_float_trap(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            G_huge = nx.Graph()
+            G_huge.add_edge(0, 1, weight=10**400)
+            G_huge.add_edge(1, 2, weight=10**400)
+            G_huge.add_edge(2, 3, weight=Decimal("1e5000"))
+            huge_ncs = nx.normalized_cut_size(G_huge, {0, 1}, {2, 3}, weight="weight")
+            huge_cond = nx.conductance(G_huge, {0, 1}, {2, 3}, weight="weight")
+            assert type(huge_ncs) is Decimal
+            assert huge_ncs == Decimal(1) / Decimal(3)
+            assert type(huge_cond) is Decimal
+            assert huge_cond == Decimal(1) / Decimal(3)
+
+            # Directed OverflowError case: cut=10**400 (int), vol_S=1 (int), vol_T=Decimal("1e5000")
+            DG_huge = nx.DiGraph()
+            DG_huge.add_edge(0, 1, weight=1)
+            DG_huge.add_edge(2, 0, weight=10**400)
+            DG_huge.add_edge(2, 3, weight=Decimal("1e5000"))
+            dg_huge_ncs = nx.normalized_cut_size(
+                DG_huge, {0, 1}, {2, 3}, weight="weight"
+            )
+            dg_huge_cond = nx.conductance(DG_huge, {0, 1}, {2, 3}, weight="weight")
+            assert type(dg_huge_ncs) is Decimal
+            assert dg_huge_ncs == Decimal("1e400")
+            assert type(dg_huge_cond) is Decimal
+            assert dg_huge_cond == Decimal("1e400")
+
+    def test_pure_type_fast_path_parity(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            G_dec = nx.Graph(
+                [
+                    (0, 1, {"w": Decimal("1")}),
+                    (1, 2, {"w": Decimal("1")}),
+                    (2, 3, {"w": Decimal("2")}),
+                ]
+            )
+            dec_ncs = nx.normalized_cut_size(G_dec, {0, 1}, {2, 3}, weight="w")
+            dec_cond = nx.conductance(G_dec, {0, 1}, {2, 3}, weight="w")
+            assert type(dec_ncs) is Decimal
+            assert dec_ncs == Decimal(1) / Decimal(3) + Decimal(1) / Decimal(5)
+            assert type(dec_cond) is Decimal
+            assert dec_cond == Decimal(1) / Decimal(3)
+
+        G_int = nx.Graph([(0, 1, {"w": 1}), (1, 2, {"w": 1}), (2, 3, {"w": 2})])
+        int_ncs = nx.normalized_cut_size(G_int, {0, 1}, {2, 3}, weight="w")
+        int_cond = nx.conductance(G_int, {0, 1}, {2, 3}, weight="w")
+        assert type(int_ncs) is float
+        assert int_ncs == pytest.approx(1 / 3 + 1 / 5)
+        assert type(int_cond) is float
+        assert int_cond == pytest.approx(1 / 3)
+
+        G_flt = nx.Graph([(0, 1, {"w": 1.0}), (1, 2, {"w": 1.0}), (2, 3, {"w": 2.0})])
+        flt_ncs = nx.normalized_cut_size(G_flt, {0, 1}, {2, 3}, weight="w")
+        flt_cond = nx.conductance(G_flt, {0, 1}, {2, 3}, weight="w")
+        assert type(flt_ncs) is float
+        assert flt_ncs == pytest.approx(1 / 3 + 1 / 5)
+        assert type(flt_cond) is float
+        assert flt_cond == pytest.approx(1 / 3)
+
+    @pytest.mark.parametrize("func", [nx.normalized_cut_size, nx.conductance])
+    @pytest.mark.parametrize("trap_invalid_op", [True, False])
+    def test_zero_volume_raises_zero_division_error(self, func, trap_invalid_op):
+        G_dec = nx.Graph([(0, 1, {"w": Decimal("2.5")})])
+        G_dec.add_node(2)
+
+        G_mix = nx.Graph([(0, 1, {"w": Decimal("2.5")}), (1, 3, {"w": 1})])
+        G_mix.add_node(2)
+
+        cases = [
+            (G_dec, {2}, None),
+            (G_dec, {0, 1}, {2}),
+            (G_dec, set(), None),
+            (G_mix, {2}, None),
+            (G_mix, {0, 1, 3}, {2}),
+            (G_mix, set(), None),
+        ]
+
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.InvalidOperation] = trap_invalid_op
+            ctx.traps[decimal.FloatOperation] = True
+            for G, S, T in cases:
+                with pytest.raises(ZeroDivisionError):
+                    func(G, S, T, weight="w")
+
+    def test_negative_volume_conductance_with_zero_other_side(self):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+
+            # Undirected: vol_S = Decimal("-5.0"), vol_T = 0, cut = 0
+            G_neg = nx.Graph([(0, 1, {"w": Decimal("-2.5")})])
+            G_neg.add_node(2)
+            cond_zero = nx.conductance(G_neg, {0, 1}, {2}, weight="w")
+            assert type(cond_zero) is Decimal
+            assert cond_zero == Decimal(0)
+
+            # Directed: cut = 1 (int), vol_S = Decimal("-5"), vol_T = 0 -> min(-5, 0) == -5
+            DG_neg = nx.DiGraph()
+            DG_neg.add_edge(0, 1, w=Decimal("-6"))
+            DG_neg.add_edge(0, 2, w=1)
+            for S, T in (({0, 1}, {2}), ({2}, {0, 1})):
+                cond = nx.conductance(DG_neg, S, T, weight="w")
+                assert type(cond) is Decimal
+                assert cond == Decimal("-0.2")
+                with pytest.raises(ZeroDivisionError):
+                    nx.normalized_cut_size(DG_neg, S, T, weight="w")

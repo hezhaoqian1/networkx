@@ -244,6 +244,7 @@ def _harmonize_cut_numbers(num_cut, vol_s, vol_t):
     has_decimal = False
     has_float = False
     has_fraction = False
+    has_int = False
     has_other = False
     for x in vals:
         if isinstance(x, Decimal):
@@ -252,9 +253,15 @@ def _harmonize_cut_numbers(num_cut, vol_s, vol_t):
             has_float = True
         elif isinstance(x, Fraction):
             has_fraction = True
-        elif not isinstance(x, int):
+        elif isinstance(x, int):
+            has_int = True
+        else:
             has_other = True
-    if not has_decimal or has_other or (not has_float and not has_fraction):
+    if (
+        not has_decimal
+        or has_other
+        or (not has_float and not has_fraction and not has_int)
+    ):
         return num_cut, vol_s, vol_t
 
     all_finite_small_dec = True
@@ -283,6 +290,8 @@ def _harmonize_cut_numbers(num_cut, vol_s, vol_t):
             out.append(Decimal.from_float(x))
         elif isinstance(x, Fraction):
             out.append(Decimal(x.numerator) / Decimal(x.denominator))
+        elif isinstance(x, int):
+            out.append(Decimal(int(x)))
         else:
             out.append(x)
     return out[0], out[1], out[2]
@@ -577,6 +586,8 @@ def normalized_cut_size(G, S, T=None, weight=None):
     num_cut_edges, volume_S, volume_T = _harmonize_cut_numbers(
         num_cut_edges, volume_S, volume_T
     )
+    if volume_S == 0 or volume_T == 0:
+        raise ZeroDivisionError("division by zero")
 
     try:
         return (num_cut_edges / volume_S) + (num_cut_edges / volume_T)
@@ -671,9 +682,12 @@ def conductance(G, S, T=None, weight=None):
     num_cut_edges, volume_S, volume_T = _harmonize_cut_numbers(
         num_cut_edges, volume_S, volume_T
     )
+    min_volume = min(volume_S, volume_T)
+    if min_volume == 0:
+        raise ZeroDivisionError("division by zero")
 
     try:
-        return num_cut_edges / min(volume_S, volume_T)
+        return num_cut_edges / min_volume
     except OverflowError:
         cut_q = _exact_cut_size_fraction(G, S, T, weight)
         vol_S_q = _exact_volume_fraction(G, S, weight)
