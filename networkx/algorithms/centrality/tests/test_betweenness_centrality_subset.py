@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 import networkx as nx
@@ -387,3 +389,41 @@ def test_edge_betweenness_node_edge_tuple_collision():
     assert b[(0, 1)] == pytest.approx(0.5)
     assert b[(1, (0, 1))] == pytest.approx(0.5)
     assert b[((0, 1), 2)] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(("directed", "layers"), [(True, 650), (False, 1300)])
+def test_subset_sigma_overflow(directed, layers):
+    # sigma(s, t) = 3**layers > DBL_MAX (~1.8e308)
+    G = nx.DiGraph() if directed else nx.Graph()
+    s = 0
+    t = 1 + 3 * layers
+    G.add_nodes_from(range(t + 1))
+    for j in range(3):
+        G.add_edge(s, 1 + j, weight=1.0)
+        G.add_edge(1 + 3 * (layers - 1) + j, t, weight=1.0)
+    for i in range(layers - 1):
+        base = 1 + 3 * i
+        nxt = base + 3
+        for j in range(3):
+            for k in range(3):
+                G.add_edge(base + j, nxt + k, weight=1.0)
+
+    factor = 1.0 if directed else 0.5
+    for weight in (None, "weight", lambda u, v, d: d["weight"]):
+        bc = nx.betweenness_centrality_subset(
+            G, sources=[s], targets=[t], normalized=False, weight=weight
+        )
+        assert all(math.isfinite(v) for v in bc.values())
+        assert bc[s] == 0.0
+        assert bc[t] == 0.0
+        assert bc[1] == pytest.approx(factor / 3)
+        assert bc[1 + 3 * (layers // 2)] == pytest.approx(factor / 3)
+        assert bc[1 + 3 * (layers - 1)] == pytest.approx(factor / 3)
+
+        eb = nx.edge_betweenness_centrality_subset(
+            G, sources=[s], targets=[t], normalized=False, weight=weight
+        )
+        assert all(math.isfinite(v) for v in eb.values())
+        assert eb[(s, 1)] == pytest.approx(factor / 3)
+        assert eb[(1, 4)] == pytest.approx(factor / 9)
+        assert eb[(1 + 3 * (layers - 1), t)] == pytest.approx(factor / 3)

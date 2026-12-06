@@ -13,6 +13,10 @@ from networkx.utils.decorators import not_implemented_for
 
 __all__ = ["betweenness_centrality", "edge_betweenness_centrality"]
 
+# Above this threshold, `(1 + delta[w]) / sigma[w]` approaches IEEE-754
+# subnormal/overflow bounds; compute `(sigma[v] / sigma[w]) * (1 + delta[w])`.
+_SIGMA_FLOAT_LIMIT = 10**300
+
 
 @py_random_state("seed")
 @nx._dispatchable(edge_attrs="weight")
@@ -553,7 +557,7 @@ def _betweenness_unweighted_flat(G, nodes_list, node_to_idx, source_indices, end
     adj = [None] * n
     unvisited = n + 1
     D = [unvisited] * n
-    sigma = [0.0] * n
+    sigma = [0] * n
     P = [[] for _ in range(n)]
     delta = [0] * n
     betweenness = [0.0] * n
@@ -562,7 +566,7 @@ def _betweenness_unweighted_flat(G, nodes_list, node_to_idx, source_indices, end
         S = [s]
         S_append = S.append
         D[s] = 0
-        sigma[s] = 1.0
+        sigma[s] = 1
         for v in S:
             adj_v = adj[v]
             if adj_v is None:
@@ -587,25 +591,37 @@ def _betweenness_unweighted_flat(G, nodes_list, node_to_idx, source_indices, end
             for w in reversed(S):
                 Pw = P[w]
                 if Pw:
-                    coeff = (1 + delta[w]) / sigma[w]
-                    for v in Pw:
-                        delta[v] += sigma[v] * coeff
+                    sw = sigma[w]
+                    if sw <= _SIGMA_FLOAT_LIMIT:
+                        coeff = (1 + delta[w]) / sw
+                        for v in Pw:
+                            delta[v] += sigma[v] * coeff
+                    else:
+                        scale = 1 + delta[w]
+                        for v in Pw:
+                            delta[v] += (sigma[v] / sw) * scale
                     betweenness[w] += delta[w] + 1
                     Pw.clear()
                 D[w] = unvisited
-                sigma[w] = 0.0
+                sigma[w] = 0
                 delta[w] = 0
         else:
             for w in reversed(S):
                 Pw = P[w]
                 if Pw:
-                    coeff = (1 + delta[w]) / sigma[w]
-                    for v in Pw:
-                        delta[v] += sigma[v] * coeff
+                    sw = sigma[w]
+                    if sw <= _SIGMA_FLOAT_LIMIT:
+                        coeff = (1 + delta[w]) / sw
+                        for v in Pw:
+                            delta[v] += sigma[v] * coeff
+                    else:
+                        scale = 1 + delta[w]
+                        for v in Pw:
+                            delta[v] += (sigma[v] / sw) * scale
                     betweenness[w] += delta[w]
                     Pw.clear()
                 D[w] = unvisited
-                sigma[w] = 0.0
+                sigma[w] = 0
                 delta[w] = 0
 
     return dict(zip(nodes_list, betweenness))
@@ -621,7 +637,7 @@ def _betweenness_weighted_flat(
     all_builtin_num = True
     settled = [False] * n
     seen = [None] * n
-    sigma = [0.0] * n
+    sigma = [0] * n
     P = [[] for _ in range(n)]
     delta = [0] * n
     betweenness = [0.0] * n
@@ -631,7 +647,7 @@ def _betweenness_weighted_flat(
     pop = heappop
 
     for s in source_indices:
-        sigma[s] = 1.0
+        sigma[s] = 1
         seen[s] = 0
         c = 0
         Q = [(0, 0, s, s)]
@@ -661,18 +677,18 @@ def _betweenness_weighted_flat(
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w].append(v)
-                    elif vw_dist > seen_w:
+                    elif vw_dist > seen_w or settled[w]:
                         continue
                     elif vw_dist == seen_w:
                         sigma[w] += sigma[v]
                         P[w].append(v)
-                    elif not settled[w] and vw_dist < seen_w:
+                    elif vw_dist < seen_w:
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w] = [v]
             else:
                 for w, wt in adj_v:
@@ -682,38 +698,50 @@ def _betweenness_weighted_flat(
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w].append(v)
                     elif not settled[w] and vw_dist < seen_w:
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w] = [v]
-                    elif vw_dist == seen_w:
+                    elif not settled[w] and vw_dist == seen_w:
                         sigma[w] += sigma[v]
                         P[w].append(v)
 
         if endpoints:
             betweenness[s] += len(S) - 1
             for w in reversed(S):
-                coeff = (1 + delta[w]) / sigma[w]
-                for v in P[w]:
-                    delta[v] += sigma[v] * coeff
+                sw = sigma[w]
+                if sw <= _SIGMA_FLOAT_LIMIT:
+                    coeff = (1 + delta[w]) / sw
+                    for v in P[w]:
+                        delta[v] += sigma[v] * coeff
+                else:
+                    scale = 1 + delta[w]
+                    for v in P[w]:
+                        delta[v] += (sigma[v] / sw) * scale
                 if w != s:
                     betweenness[w] += delta[w] + 1
         else:
             for w in reversed(S):
-                coeff = (1 + delta[w]) / sigma[w]
-                for v in P[w]:
-                    delta[v] += sigma[v] * coeff
+                sw = sigma[w]
+                if sw <= _SIGMA_FLOAT_LIMIT:
+                    coeff = (1 + delta[w]) / sw
+                    for v in P[w]:
+                        delta[v] += sigma[v] * coeff
+                else:
+                    scale = 1 + delta[w]
+                    for v in P[w]:
+                        delta[v] += (sigma[v] / sw) * scale
                 if w != s:
                     betweenness[w] += delta[w]
 
         for w in S:
             settled[w] = False
             seen[w] = None
-            sigma[w] = 0.0
+            sigma[w] = 0
             delta[w] = 0
             P[w].clear()
         S.clear()
@@ -729,7 +757,7 @@ def _edge_betweenness_unweighted_flat(
     adj = [None] * n
     unvisited = n + 1
     D = [unvisited] * n
-    sigma = [0.0] * n
+    sigma = [0] * n
     P = [[] for _ in range(n)]
     delta = [0] * n
     ebetw = [0.0] * len(edges)
@@ -738,7 +766,7 @@ def _edge_betweenness_unweighted_flat(
         S = [s]
         S_append = S.append
         D[s] = 0
-        sigma[s] = 1.0
+        sigma[s] = 1
         for v in S:
             adj_v = adj[v]
             if adj_v is None:
@@ -761,15 +789,23 @@ def _edge_betweenness_unweighted_flat(
         for w in reversed(S):
             Pw = P[w]
             if Pw:
-                coeff = (1 + delta[w]) / sigma[w]
+                sw = sigma[w]
                 em_w = edge_map[w]
-                for v in Pw:
-                    val = sigma[v] * coeff
-                    ebetw[em_w[v]] += val
-                    delta[v] += val
+                if sw <= _SIGMA_FLOAT_LIMIT:
+                    coeff = (1 + delta[w]) / sw
+                    for v in Pw:
+                        val = sigma[v] * coeff
+                        ebetw[em_w[v]] += val
+                        delta[v] += val
+                else:
+                    scale = 1 + delta[w]
+                    for v in Pw:
+                        val = (sigma[v] / sw) * scale
+                        ebetw[em_w[v]] += val
+                        delta[v] += val
                 Pw.clear()
             D[w] = unvisited
-            sigma[w] = 0.0
+            sigma[w] = 0
             delta[w] = 0
 
     return dict(zip(edges, ebetw))
@@ -785,7 +821,7 @@ def _edge_betweenness_weighted_flat(
     all_builtin_num = True
     settled = [False] * n
     seen = [None] * n
-    sigma = [0.0] * n
+    sigma = [0] * n
     P = [[] for _ in range(n)]
     delta = [0] * n
     ebetw = [0.0] * len(edges)
@@ -795,7 +831,7 @@ def _edge_betweenness_weighted_flat(
     pop = heappop
 
     for s in source_indices:
-        sigma[s] = 1.0
+        sigma[s] = 1
         seen[s] = 0
         c = 0
         Q = [(0, 0, s, s)]
@@ -825,18 +861,18 @@ def _edge_betweenness_weighted_flat(
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w].append(v)
-                    elif vw_dist > seen_w:
+                    elif vw_dist > seen_w or settled[w]:
                         continue
                     elif vw_dist == seen_w:
                         sigma[w] += sigma[v]
                         P[w].append(v)
-                    elif not settled[w] and vw_dist < seen_w:
+                    elif vw_dist < seen_w:
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w] = [v]
             else:
                 for w, wt in adj_v:
@@ -846,30 +882,38 @@ def _edge_betweenness_weighted_flat(
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w].append(v)
                     elif not settled[w] and vw_dist < seen_w:
                         seen[w] = vw_dist
                         c += 1
                         push(Q, (vw_dist, c, v, w))
-                        sigma[w] = 0.0
+                        sigma[w] = 0
                         P[w] = [v]
-                    elif vw_dist == seen_w:
+                    elif not settled[w] and vw_dist == seen_w:
                         sigma[w] += sigma[v]
                         P[w].append(v)
 
         for w in reversed(S):
-            coeff = (1 + delta[w]) / sigma[w]
+            sw = sigma[w]
             em_w = edge_map[w]
-            for v in P[w]:
-                val = sigma[v] * coeff
-                ebetw[em_w[v]] += val
-                delta[v] += val
+            if sw <= _SIGMA_FLOAT_LIMIT:
+                coeff = (1 + delta[w]) / sw
+                for v in P[w]:
+                    val = sigma[v] * coeff
+                    ebetw[em_w[v]] += val
+                    delta[v] += val
+            else:
+                scale = 1 + delta[w]
+                for v in P[w]:
+                    val = (sigma[v] / sw) * scale
+                    ebetw[em_w[v]] += val
+                    delta[v] += val
 
         for w in S:
             settled[w] = False
             seen[w] = None
-            sigma[w] = 0.0
+            sigma[w] = 0
             delta[w] = 0
             P[w].clear()
         S.clear()
@@ -881,10 +925,10 @@ def _single_source_shortest_path_basic(G, s):
     S = [s]
     S_append = S.append
     P = {v: [] for v in G}
-    sigma = dict.fromkeys(G, 0.0)  # sigma[v]=0 for v in G
+    sigma = dict.fromkeys(G, 0)  # sigma[v]=0 for v in G
     D = {s: 0}
     D_get = D.get
-    sigma[s] = 1.0
+    sigma[s] = 1
     G_adj = G._adj
     for v in S:  # use BFS to find shortest paths
         Dv1 = D[v] + 1
@@ -907,9 +951,9 @@ def _single_source_dijkstra_path_basic(G, s, weight):
     S = []
     S_append = S.append
     P = {v: [] for v in G}
-    sigma = dict.fromkeys(G, 0.0)  # sigma[v]=0 for v in G
+    sigma = dict.fromkeys(G, 0)  # sigma[v]=0 for v in G
     D = {}
-    sigma[s] = 1.0
+    sigma[s] = 1
     seen = {s: 0}
     seen_get = seen.get
     c = 0
@@ -947,15 +991,15 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
                 elif w not in D and vw_dist < seen_w:
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
-                elif vw_dist == seen_w:  # handle equal paths
+                elif w not in D and vw_dist == seen_w:  # handle equal paths
                     sigma[w] += sigma[v]
                     P[w].append(v)
         elif is_multigraph:
@@ -987,15 +1031,15 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
                 elif w not in D and vw_dist < seen_w:
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
-                elif vw_dist == seen_w:  # handle equal paths
+                elif w not in D and vw_dist == seen_w:  # handle equal paths
                     sigma[w] += sigma[v]
                     P[w].append(v)
         else:
@@ -1019,15 +1063,15 @@ def _single_source_dijkstra_path_basic(G, s, weight):
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
                 elif w not in D and vw_dist < seen_w:
                     seen[w] = vw_dist
                     c += 1
                     push(Q, (vw_dist, c, v, w))
-                    sigma[w] = 0.0
+                    sigma[w] = 0
                     P[w] = [v]
-                elif vw_dist == seen_w:  # handle equal paths
+                elif w not in D and vw_dist == seen_w:  # handle equal paths
                     sigma[w] += sigma[v]
                     P[w].append(v)
     return S, P, sigma, D
@@ -1036,9 +1080,15 @@ def _single_source_dijkstra_path_basic(G, s, weight):
 def _accumulate_basic(betweenness, S, P, sigma, s):
     delta = dict.fromkeys(S, 0)
     for w in reversed(S):
-        coeff = (1 + delta[w]) / sigma[w]
-        for v in P[w]:
-            delta[v] += sigma[v] * coeff
+        sw = sigma[w]
+        if sw <= _SIGMA_FLOAT_LIMIT:
+            coeff = (1 + delta[w]) / sw
+            for v in P[w]:
+                delta[v] += sigma[v] * coeff
+        else:
+            scale = 1 + delta[w]
+            for v in P[w]:
+                delta[v] += (sigma[v] / sw) * scale
         if w != s:
             betweenness[w] += delta[w]
     S.clear()
@@ -1049,9 +1099,15 @@ def _accumulate_endpoints(betweenness, S, P, sigma, s):
     betweenness[s] += len(S) - 1
     delta = dict.fromkeys(S, 0)
     for w in reversed(S):
-        coeff = (1 + delta[w]) / sigma[w]
-        for v in P[w]:
-            delta[v] += sigma[v] * coeff
+        sw = sigma[w]
+        if sw <= _SIGMA_FLOAT_LIMIT:
+            coeff = (1 + delta[w]) / sw
+            for v in P[w]:
+                delta[v] += sigma[v] * coeff
+        else:
+            scale = 1 + delta[w]
+            for v in P[w]:
+                delta[v] += (sigma[v] / sw) * scale
         if w != s:
             betweenness[w] += delta[w] + 1
     S.clear()
@@ -1061,14 +1117,21 @@ def _accumulate_endpoints(betweenness, S, P, sigma, s):
 def _accumulate_edges(betweenness, S, P, sigma, s):
     delta = dict.fromkeys(S, 0)
     for w in reversed(S):
-        coeff = (1 + delta[w]) / sigma[w]
-        for v in P[w]:
-            c = sigma[v] * coeff
-            edge = (v, w)
-            if edge not in betweenness:
-                edge = (w, v)
-            betweenness[edge] += c
-            delta[v] += c
+        sw = sigma[w]
+        if sw <= _SIGMA_FLOAT_LIMIT:
+            coeff = (1 + delta[w]) / sw
+            for v in P[w]:
+                c = sigma[v] * coeff
+                edge = (v, w) if (v, w) in betweenness else (w, v)
+                betweenness[edge] += c
+                delta[v] += c
+        else:
+            scale = 1 + delta[w]
+            for v in P[w]:
+                c = (sigma[v] / sw) * scale
+                edge = (v, w) if (v, w) in betweenness else (w, v)
+                betweenness[edge] += c
+                delta[v] += c
         if w != s:
             betweenness[w] += delta[w]
     S.clear()

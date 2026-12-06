@@ -3,6 +3,7 @@ Tests for Group Centrality Measures
 """
 
 import itertools
+import math
 from functools import partial
 from unittest.mock import patch
 
@@ -1158,3 +1159,47 @@ def test_group_centrality_narrow_numpy_weights(dtype_name, w_leg, w_direct, grap
         assert nx.group_closeness_centrality(G, [0], weight=wf) == pytest.approx(
             exp_gcc
         )
+
+
+def test_group_betweenness_sigma_overflow():
+    # 650-layer 3-wide directed graph: sigma(0, t) = 3**650 > DBL_MAX.
+    # Group spanning layers (0, 325, 649) also exercises all three _update_pb_sigma
+    # branches and _group_preprocessing with pair counts exceeding DBL_MAX.
+    L = 650
+    s = 0
+    t = 1 + 3 * L
+    DG = nx.DiGraph()
+    DG.add_nodes_from(range(t + 1))
+    for j in range(3):
+        DG.add_edge(s, 1 + j, weight=1.0)
+        DG.add_edge(1 + 3 * (L - 1) + j, t, weight=1.0)
+    for i in range(L - 1):
+        base = 1 + 3 * i
+        nxt = base + 3
+        for j in range(3):
+            for k in range(3):
+                DG.add_edge(base + j, nxt + k, weight=1.0)
+
+    mid = L // 2
+    chosen = (0, mid, L - 1)
+    single_grp = [1 + 3 * mid]
+    multi_grp = [1 + 3 * i for i in chosen]
+
+    exp_single = (1 + 3 * mid) * (1 + 3 * (L - 1 - mid)) / 3
+    sizes = {-1: 1, L: 1, **{i: (2 if i in chosen else 3) for i in range(L)}}
+    exp_multi = 0.0
+    for a in range(-1, L):
+        sa = sizes[a]
+        for b in range(a + 1, L + 1):
+            r = (a < 0 < b) + (a < mid < b) + (a < L - 1 < b)
+            if r:
+                exp_multi += sa * sizes[b] * (1.0 - (2.0 / 3.0) ** r)
+
+    for weight in (None, "weight"):
+        got_single, got_multi = nx.group_betweenness_centrality(
+            DG, [single_grp, multi_grp], normalized=False, weight=weight
+        )
+        assert math.isfinite(got_single)
+        assert math.isfinite(got_multi)
+        assert got_single == pytest.approx(exp_single)
+        assert got_multi == pytest.approx(exp_multi)

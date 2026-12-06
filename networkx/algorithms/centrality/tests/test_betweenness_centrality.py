@@ -1478,3 +1478,159 @@ class TestNarrowNumPyWeights:
             assert nx.edge_betweenness_centrality(
                 G, weight="weight", normalized=False
             ) == pytest.approx({(0, 1): 2.0, (1, 2): 2.0, (0, 2): 0.0})
+
+
+def _layered_bipartite_chain(layers, width=3, *, directed=True):
+    """Build s -> layers (each of `width` nodes) -> t with sigma(s, t) = width**layers."""
+    G = nx.DiGraph() if directed else nx.Graph()
+    s = 0
+    t = 1 + layers * width
+    G.add_nodes_from(range(t + 1))
+    for j in range(width):
+        G.add_edge(s, 1 + j, weight=1.0)
+        G.add_edge(1 + (layers - 1) * width + j, t, weight=1.0)
+    for i in range(layers - 1):
+        base = 1 + i * width
+        nxt = base + width
+        for j in range(width):
+            for k in range(width):
+                G.add_edge(base + j, nxt + k, weight=1.0)
+    return G, s, t
+
+
+class TestSigmaOverflowAndSettledGuard:
+    def test_directed_650_layer_sigma_overflow(self):
+        # sigma(s, t) = 3**650 > DBL_MAX (~1.8e308)
+        L = 650
+        DG, s, t = _layered_bipartite_chain(L, width=3, directed=True)
+
+        def wf(u, v, d):
+            return d["weight"]
+
+        # Exact single-source (s=0) check via k=1 (dict path) with endpoints=True
+        for weight in (None, "weight", wf):
+            bc1 = nx.betweenness_centrality(
+                DG, k=1, seed=1514, normalized=False, endpoints=True, weight=weight
+            )
+            assert all(math.isfinite(v) for v in bc1.values())
+            n = len(DG)
+            assert bc1[s] == pytest.approx(n * (n - 1))
+            assert bc1[1] == pytest.approx(n * (L + 1 / 3))
+            assert bc1[1 + 3 * (L - 1)] == pytest.approx(n * (1 + 1 / 3))
+            assert bc1[t] == pytest.approx(n * 1.0)
+
+        # Flat node path (k=2, seed=475 samples [132, 0])
+        for endpoints in (False, True):
+            for weight in (None, "weight", wf):
+                bc2 = nx.betweenness_centrality(
+                    DG,
+                    k=2,
+                    seed=475,
+                    normalized=True,
+                    endpoints=endpoints,
+                    weight=weight,
+                )
+                assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in bc2.values())
+
+        # Edge betweenness: dict fallback (k=2, seed=475) and flat path (k=3, seed=309)
+        for k, seed in ((2, 475), (3, 309)):
+            for weight in (None, "weight", wf):
+                eb = nx.edge_betweenness_centrality(
+                    DG, k=k, seed=seed, normalized=True, weight=weight
+                )
+                assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in eb.values())
+
+    def test_undirected_1300_layer_sigma_overflow_sampled(self):
+        # Every source is >= 650 hops from an end, so sigma >= 3**650 > DBL_MAX.
+        L = 1300
+        G, _, _ = _layered_bipartite_chain(L, width=3, directed=False)
+
+        def wf(u, v, d):
+            return d["weight"]
+
+        for weight in (None, "weight", wf):
+            bc = nx.betweenness_centrality(
+                G, k=2, seed=0, normalized=True, weight=weight
+            )
+            assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in bc.values())
+
+            bc_ep = nx.betweenness_centrality(
+                G, k=2, seed=0, normalized=True, endpoints=True, weight=weight
+            )
+            assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in bc_ep.values())
+
+            eb = nx.edge_betweenness_centrality(
+                G, k=3, seed=0, normalized=True, weight=weight
+            )
+            assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in eb.values())
+
+            eb_dict = nx.edge_betweenness_centrality(
+                G, k=2, seed=0, normalized=True, weight=weight
+            )
+            assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in eb_dict.values())
+
+    @pytest.mark.parametrize(
+        ("heavy", "unit"),
+        [
+            (1e17, 1.0),
+            (float("inf"), 1.0),
+            (Decimal("1e30"), Decimal("1")),
+        ],
+    )
+    @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+    def test_weighted_settled_node_cycle_bounded(self, heavy, unit, graph_cls):
+        # Heavy edge into K6 causes dist + unit == dist absorption; without the
+        # settled-node guard, backward cycles push normalized BC above 1.0.
+        G = graph_cls()
+        G.add_edge(0, 1, weight=heavy)
+        for u in range(1, 7):
+            for v in range(u + 1, 7):
+                G.add_edge(u, v, weight=unit)
+
+        def wf(u, v, d):
+            if G.is_multigraph():
+                return min(attr["weight"] for attr in d.values())
+            return d["weight"]
+
+        for weight in ("weight", wf):
+            for endpoints in (False, True):
+                bc = nx.betweenness_centrality(
+                    G, normalized=True, endpoints=endpoints, weight=weight
+                )
+                assert all(
+                    math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in bc.values()
+                )
+            eb = nx.edge_betweenness_centrality(G, normalized=True, weight=weight)
+            assert all(
+                math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in eb.values()
+            )
+            # Also exercise dict fallback path (k=1 node, k=2 edge)
+            bc_k1 = nx.betweenness_centrality(
+                G, k=1, seed=0, normalized=True, endpoints=True, weight=weight
+            )
+            assert all(
+                math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in bc_k1.values()
+            )
+            eb_k2 = nx.edge_betweenness_centrality(
+                G, k=2, seed=0, normalized=True, weight=weight
+            )
+            assert all(
+                math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in eb_k2.values()
+            )
+
+    def test_zero_weight_self_loop_and_disconnected_bounded(self):
+        # Zero-weight self-loop and zero-weight cycle plus disconnected component:
+        # settled-node guard keeps (S, P) acyclic and normalized BC in [0, 1].
+        G = nx.Graph()
+        G.add_edge(0, 0, weight=0.0)
+        for u in range(4):
+            for v in range(u + 1, 4):
+                G.add_edge(u, v, weight=0.0)
+        G.add_edge(4, 5, weight=1.0)
+        G.add_node(6)
+
+        bc = nx.betweenness_centrality(G, normalized=True, weight="weight")
+        eb = nx.edge_betweenness_centrality(G, normalized=True, weight="weight")
+        assert all(math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in bc.values())
+        assert all(math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in eb.values())
+        assert bc[6] == 0.0

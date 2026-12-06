@@ -217,12 +217,12 @@ def _update_pb_sigma(PB, sigma, D, v, active_nodes):
             # Order x-y-v  If v_in_Dy then v_in_Dx for sure.
             if v_in_Dy and Dx[v] == Dx[y] + Dy[v] and sig_xv:
                 if y != v:
-                    PB_x[y] -= PB_xv * sig_xy * sig_col_v[y] / sig_xv
+                    PB_x[y] -= PB_xv * ((sig_xy * sig_col_v[y]) / sig_xv)
             # Order v-x-y  If x_in_Dv then y_in_Dv for sure.
             if x_in_Dv and Dv[y] == Dv[x] + Dx[y] and sig_vy:
                 if x != v:
                     # fraction of v->y paths that pass through x
-                    PB_x[y] -= PB_row_v[y] * sig_vx * sig_xy / sig_vy
+                    PB_x[y] -= PB_row_v[y] * ((sig_vx * sig_xy) / sig_vy)
             # Order x-v-y
             if v_in_Dx and y_in_Dv and Dx[y] == Dx[v] + Dv[y] and sig_xy:
                 sig_xvy = sig_xv * sig_vy
@@ -266,7 +266,7 @@ def _group_preprocessing(G, set_v, weight):
             if s != i:
                 delta[s][i] += 1
             if weight is not None:
-                sigma[s][i] = sigma[s][i] / 2
+                sigma[s][i] //= 2
 
     # building the path betweenness matrix only for nodes that appear in the group
     PB = dict.fromkeys(set_v)
@@ -284,7 +284,7 @@ def _group_preprocessing(G, set_v, weight):
             sig_sx = sig_s[x]
             for y in s_descendants & Dx.keys():
                 if Ds[y] == Dsx + Dx[y]:
-                    PB[x][y] += delta_s[y] * sig_sx * sig_x[y] / sig_s[y]
+                    PB[x][y] += delta_s[y] * ((sig_sx * sig_x[y]) / sig_s[y])
     return PB, sigma, D
 
 

@@ -439,3 +439,43 @@ def test_percolation_integral_and_wide_float_states():
             G, states={0: bad, 1: np.int64(1), 2: np.int64(2), 3: np.int64(3)}
         )
         assert any(math.isnan(v) for v in res.values())
+
+
+def test_percolation_sigma_overflow():
+    # 650-layer 3-wide directed graph: sigma(0, t) = 3**650 > DBL_MAX.
+    L = 650
+    s = 0
+    t = 1 + 3 * L
+    DG = nx.DiGraph()
+    DG.add_nodes_from(range(t + 1))
+    for j in range(3):
+        DG.add_edge(s, 1 + j, weight=1.0)
+        DG.add_edge(1 + 3 * (L - 1) + j, t, weight=1.0)
+    for i in range(L - 1):
+        base = 1 + 3 * i
+        nxt = base + 3
+        for j in range(3):
+            for k in range(3):
+                DG.add_edge(base + j, nxt + k, weight=1.0)
+
+    n = len(DG)
+    denom = (n - 1) * (n - 2)
+    for weight in (None, "weight"):
+        pc = nx.percolation_centrality(DG, weight=weight)
+        assert all(math.isfinite(v) for v in pc.values())
+        assert pc[s] == 0.0
+        assert pc[t] == 0.0
+        for layer in (0, 1, L // 2, L - 1):
+            expected = (1 + 3 * layer) * (1 + 3 * (L - 1 - layer)) / (3 * denom)
+            assert pc[1 + 3 * layer] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("heavy", [1e17, float("inf")])
+def test_percolation_settled_node_cycle_bounded(heavy):
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=heavy)
+    for u in range(1, 7):
+        for v in range(u + 1, 7):
+            G.add_edge(u, v, weight=1.0)
+    pc = nx.percolation_centrality(G, weight="weight")
+    assert all(math.isfinite(v) and 0.0 <= v <= 1.0 + 1e-12 for v in pc.values())

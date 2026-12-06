@@ -2,6 +2,7 @@
 
 import networkx as nx
 from networkx.algorithms.centrality.betweenness import (
+    _SIGMA_FLOAT_LIMIT,
     _add_edge_keys,
     _rescale,
 )
@@ -209,12 +210,15 @@ def _accumulate_subset(betweenness, S, P, sigma, s, targets):
     target_set = set(targets) - {s}
     while S:
         w = S.pop()
-        if w in target_set:
-            coeff = (delta[w] + 1.0) / sigma[w]
+        sw = sigma[w]
+        scale = delta[w] + 1.0 if w in target_set else delta[w]
+        if sw <= _SIGMA_FLOAT_LIMIT:
+            coeff = scale / sw
+            for v in P[w]:
+                delta[v] += sigma[v] * coeff
         else:
-            coeff = delta[w] / sigma[w]
-        for v in P[w]:
-            delta[v] += sigma[v] * coeff
+            for v in P[w]:
+                delta[v] += (sigma[v] / sw) * scale
         if w != s:
             betweenness[w] += delta[w]
     return betweenness

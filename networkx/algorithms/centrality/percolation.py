@@ -6,6 +6,7 @@ from fractions import Fraction
 from numbers import Integral
 
 import networkx as nx
+from networkx.algorithms.centrality.betweenness import _SIGMA_FLOAT_LIMIT
 from networkx.algorithms.centrality.betweenness import (
     _single_source_dijkstra_path_basic as dijkstra,
 )
@@ -226,9 +227,15 @@ def _accumulate_percolation(percolation, S, P, sigma, s, states, p_sigma_x_t):
     delta = dict.fromkeys(S, 0)
     while S:
         w = S.pop()
-        coeff = (1 + delta[w]) / sigma[w]
-        for v in P[w]:
-            delta[v] += sigma[v] * coeff
+        sw = sigma[w]
+        if sw <= _SIGMA_FLOAT_LIMIT:
+            coeff = (1 + delta[w]) / sw
+            for v in P[w]:
+                delta[v] += sigma[v] * coeff
+        else:
+            scale = 1 + delta[w]
+            for v in P[w]:
+                delta[v] += (sigma[v] / sw) * scale
         if w != s:
             # percolation weight
             denom = p_sigma_x_t - states[w]
