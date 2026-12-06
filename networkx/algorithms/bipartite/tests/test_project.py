@@ -2,6 +2,7 @@ import pytest
 
 import networkx as nx
 from networkx.algorithms import bipartite
+from networkx.classes.coreviews import AdjacencyView
 from networkx.utils import edges_equal, nodes_equal
 
 
@@ -490,3 +491,69 @@ class TestBipartiteWeightedProjection:
         for mg in (nx.MultiGraph([(0, 1), (1, 2)]), nx.MultiDiGraph([(0, 1), (1, 2)])):
             with pytest.raises(nx.NetworkXNotImplemented):
                 bipartite.collaboration_weighted_projected_graph(mg, [0, 2])
+
+    def test_directed_collaboration_hub_degree_caching(self):
+        # Hub with pure incoming, pure outgoing, and mutual edges:
+        # 7 distinct incident neighbors -> weight 1 / (7 - 1) = 1 / 6.
+        in_nodes = ["in_0", "in_1", "in_2"]
+        out_nodes = ["out_0", "out_1"]
+        both_nodes = ["both_0", "both_1"]
+        nodes = in_nodes + out_nodes + both_nodes
+
+        B = nx.DiGraph()
+        B.add_edges_from((u, "hub") for u in in_nodes + both_nodes)
+        B.add_edges_from(("hub", v) for v in out_nodes + both_nodes)
+
+        P = bipartite.collaboration_weighted_projected_graph(B, nodes)
+        expected_edges = {
+            (u, v)
+            for u in in_nodes + both_nodes
+            for v in out_nodes + both_nodes
+            if u != v
+        }
+        assert set(P.edges()) == expected_edges
+        for u, v in expected_edges:
+            assert P[u][v]["weight"] == pytest.approx(1 / 6)
+
+        # Adding a self-loop on "hub" increases its distinct neighbor count by 1
+        # (counted once, matching undirected len(B["hub"])), so deg = 8 -> 1 / 7.
+        # Adding a second hub ("hub2", deg = 2) verifies summation across hubs.
+        B.add_edge("hub", "hub")
+        B.add_edges_from([("in_0", "hub2"), ("hub2", "out_0")])
+        for G_in in (B, B.subgraph(B)):
+            P_loop = bipartite.collaboration_weighted_projected_graph(G_in, nodes)
+            assert P_loop["in_0"]["out_0"]["weight"] == pytest.approx(1 / 7 + 1.0)
+            for u, v in expected_edges - {("in_0", "out_0")}:
+                assert P_loop[u][v]["weight"] == pytest.approx(1 / 7)
+            assert P_loop["in_0"]["hub"]["weight"] == pytest.approx(1 / 7)
+
+        # Verify directed hub degree is cached once per hub rather than recomputed
+        # for each of the O(m^2) projected (u, v) pairs.
+        hub_lookups_per_call = []
+
+        class CountingPredDiGraph(nx.DiGraph):
+            @property
+            def pred(self):
+                call_idx = len(hub_lookups_per_call)
+                hub_lookups_per_call.append(0)
+
+                class CountingAdjacencyView(AdjacencyView):
+                    def __getitem__(self, name):
+                        if name == "hub":
+                            hub_lookups_per_call[call_idx] += 1
+                        return super().__getitem__(name)
+
+                return CountingAdjacencyView(self._pred)
+
+        m = 20
+        H = CountingPredDiGraph()
+        H.add_edges_from((i, "hub") for i in range(m))
+        H.add_edges_from(("hub", m + j) for j in range(m))
+        H.add_edge("hub", 0)  # mutual edge 0 <-> hub
+        PH = bipartite.collaboration_weighted_projected_graph(H, range(2 * m))
+        # 20 incoming * (20 outgoing + node 0) minus (0, 0) = 419 directed edges
+        assert PH.number_of_edges() == m * (m + 1) - 1
+        for _, _, data in PH.edges(data=True):
+            assert data["weight"] == pytest.approx(1 / (2 * m - 1))
+        assert hub_lookups_per_call
+        assert hub_lookups_per_call == [1] * len(hub_lookups_per_call)

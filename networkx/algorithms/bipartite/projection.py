@@ -299,6 +299,7 @@ def collaboration_weighted_projected_graph(B, nodes):
     directed = B.is_directed()
     if directed:
         pred = B.pred
+        deg_cache = {}
         G = nx.DiGraph()
     else:
         pred = B.adj
@@ -313,7 +314,10 @@ def collaboration_weighted_projected_graph(B, nodes):
             vnbrs = set(pred[v])
             if directed:
                 common_degree = (
-                    len(B.adj[n].keys() | pred[n].keys()) for n in unbrs & vnbrs
+                    deg_cache[n]
+                    if n in deg_cache
+                    else deg_cache.setdefault(n, len(B.adj[n].keys() | pred[n].keys()))
+                    for n in unbrs & vnbrs
                 )
             else:
                 common_degree = (len(B[n]) for n in unbrs & vnbrs)
