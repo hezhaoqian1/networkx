@@ -994,6 +994,333 @@ def test_arborescence_iterator_invalid_init_partitions():
         branchings.minimum_spanning_arborescence(G_di_p, partition="p")
 
 
+def test_arborescence_iterator_protocol_and_empty_or_disconnected():
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1}),
+            (0, 2, {"weight": 2}),
+        ]
+    )
+    # next() before iter() works; repeated iter() returns self without resetting
+    it = branchings.ArborescenceIterator(G)
+    first = next(it)
+    assert set(first.edges()) == {(0, 1), (1, 2)}
+    assert iter(it) is it
+    second = next(it)
+    assert set(second.edges()) == {(0, 1), (0, 2)}
+    # Repeated next() and iter() after exhaustion conform to PEP 234
+    with pytest.raises(StopIteration):
+        next(it)
+    with pytest.raises(StopIteration):
+        next(it)
+    assert iter(it) is it
+    with pytest.raises(StopIteration):
+        next(it)
+
+    # Single-node graph yields one 0-edge arborescence
+    G_one = nx.DiGraph()
+    G_one.add_node(0)
+    one_trees = list(branchings.ArborescenceIterator(G_one))
+    assert len(one_trees) == 1
+    assert list(one_trees[0].nodes()) == [0]
+    assert list(one_trees[0].edges()) == []
+
+    # Empty, disconnected, and unreachable-root graphs yield [] and stay exhausted
+    no_arb_graphs = [
+        nx.DiGraph(),
+        nx.MultiDiGraph(),
+        nx.DiGraph([(0, 1), (2, 3)]),
+        nx.MultiDiGraph([(0, 1), (2, 3)]),
+        nx.DiGraph([(0, 2), (1, 2)]),
+    ]
+    for H in no_arb_graphs:
+        for minimum in (True, False):
+            it_empty = branchings.ArborescenceIterator(H, minimum=minimum)
+            assert list(it_empty) == []
+            with pytest.raises(StopIteration):
+                next(it_empty)
+            with pytest.raises(StopIteration):
+                next(it_empty)
+
+
+def test_arborescence_iterator_init_partition_validation():
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1}),
+            (0, 2, {"weight": 2}),
+        ]
+    )
+    # Missing included edge on DiGraph (and wrong tuple length)
+    for bad_inc in ([(2, 0)], [(0, 9)], [(0, 1, 0)]):
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(G, init_partition=(bad_inc, []))
+
+    # Contradicting included and excluded edge on DiGraph
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(G, init_partition=([(0, 2)], [(0, 2)]))
+
+    # Missing excluded edge on DiGraph is a no-op
+    arbs = list(branchings.ArborescenceIterator(G, init_partition=([], [(2, 0)])))
+    assert [set(t.edges()) for t in arbs] == [{(0, 1), (1, 2)}, {(0, 1), (0, 2)}]
+
+    # Self-loop in included (both missing and present) rejected on DiGraph
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(G, init_partition=([(0, 0)], []))
+    G_loop = G.copy()
+    G_loop.add_edge(0, 0, weight=1)
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(G_loop, init_partition=([(0, 0)], []))
+    # Self-loop in excluded is a harmless no-op
+    arbs_loop = list(
+        branchings.ArborescenceIterator(G_loop, init_partition=([], [(0, 0)]))
+    )
+    assert len(arbs_loop) == 2
+
+    # MultiDiGraph missing included (2-tuple, 3-tuple, absent key, absent key=None)
+    MG = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1}),
+            (0, 2, {"weight": 2}),
+        ]
+    )
+    MG.add_edge(0, 1, key="alt", weight=4)
+    for bad_inc in ([(2, 0)], [(2, 0, 0)], [(0, 1, "missing")], [(0, 1, None)]):
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(MG, init_partition=(bad_inc, []))
+
+    # MultiDiGraph contradicting included & excluded across 2-tuple/3-tuple forms
+    for inc, exc in (
+        ([(0, 2, 0)], [(0, 2, 0)]),
+        ([(0, 2)], [(0, 2)]),
+        ([(0, 2)], [(0, 2, 0)]),
+        ([(0, 2, 0)], [(0, 2)]),
+        ([(0, 1, "alt")], [(0, 1)]),
+    ):
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(MG, init_partition=(inc, exc))
+
+    # Distinct parallel edges in included & excluded remain valid
+    mg_distinct = list(
+        branchings.ArborescenceIterator(
+            MG, init_partition=([(0, 1, "alt")], [(0, 1, 0)])
+        )
+    )
+    assert [set(t.edges(keys=True)) for t in mg_distinct] == [
+        {(0, 1, "alt"), (1, 2, 0)},
+        {(0, 1, "alt"), (0, 2, 0)},
+    ]
+
+    # Missing excluded edges on MultiDiGraph (2-tuple, 3-tuple, absent key=None) are no-ops
+    mg_all = list(
+        branchings.ArborescenceIterator(
+            MG, init_partition=([], [(2, 0), (2, 0, 0), (0, 1, None)])
+        )
+    )
+    assert len(mg_all) == 4
+
+    # Present self-loop in included rejected on MultiDiGraph (2-tuple and 3-tuple)
+    MG_loop = MG.copy()
+    MG_loop.add_edge(0, 0, key="self", weight=1)
+    for bad_loop in ([(0, 0)], [(0, 0, "self")]):
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(MG_loop, init_partition=(bad_loop, []))
+
+
+def test_arborescence_iterator_undirected_not_implemented():
+    for G in (nx.Graph(), nx.Graph([(0, 1)]), nx.MultiGraph([(0, 1)])):
+        for minimum in (True, False):
+            with pytest.raises(nx.NetworkXNotImplemented):
+                branchings.ArborescenceIterator(G, minimum=minimum)
+
+    # Lazy init must not swallow NetworkXNotImplemented from self.method
+    it = branchings.ArborescenceIterator(nx.DiGraph([(0, 1)]))
+
+    def _not_impl(*args, **kwargs):
+        raise nx.NetworkXNotImplemented("backend unsupported")
+
+    it.method = _not_impl
+    with pytest.raises(nx.NetworkXNotImplemented):
+        next(it)
+
+
+def test_arborescence_iterator_init_partition_unhashable():
+    G = nx.DiGraph(
+        [(0, 1, {"weight": 1}), (1, 2, {"weight": 1}), (0, 2, {"weight": 2})]
+    )
+    bad_di = [([0], 1), (0, [1]), ([0], [1]), (0, 1, [0]), (0, 1, {"weight": 1})]
+    for bad in bad_di:
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(G, init_partition=([bad], []))
+    assert (
+        len(list(branchings.ArborescenceIterator(G, init_partition=([], bad_di)))) == 2
+    )
+
+    MG = nx.MultiDiGraph(G)
+    MG.add_edge(0, 1, key="alt", weight=4)
+    bad_multi = [
+        ([0], 1),
+        (0, [1]),
+        ([0], 1, 0),
+        (0, [1], 0),
+        (0, 1, [0]),
+        (0, 1, {"weight": 1}),
+    ]
+    for bad in bad_multi:
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(MG, init_partition=([bad], []))
+    assert (
+        len(list(branchings.ArborescenceIterator(MG, init_partition=([], bad_multi))))
+        == 4
+    )
+
+
+def test_arborescence_iterator_init_partition_edge_cases():
+    G = nx.DiGraph(
+        [(0, 1, {"weight": 1}), (1, 2, {"weight": 1}), (0, 2, {"weight": 2})]
+    )
+
+    # Duplicate edges in included (DiGraph & MultiDiGraph 2/3-tuple)
+    arbs_dup = list(
+        branchings.ArborescenceIterator(G, init_partition=([(0, 1), (0, 1)], []))
+    )
+    assert [set(t.edges()) for t in arbs_dup] == [{(0, 1), (1, 2)}, {(0, 1), (0, 2)}]
+
+    MG = nx.MultiDiGraph(G)
+    MG.add_edge(0, 1, key="alt", weight=4)
+    mg_dup = list(
+        branchings.ArborescenceIterator(
+            MG, init_partition=([(0, 2), (0, 2, 0), (0, 1, "alt"), (0, 1, "alt")], [])
+        )
+    )
+    assert [set(t.edges(keys=True)) for t in mg_dup] == [{(0, 1, "alt"), (0, 2, 0)}]
+
+    # Single-pass generator init_partition and inner iterables
+    gen_part = (part for part in ((e for e in [(0, 1)]), (e for e in [(0, 2)])))
+    arbs_gen = list(branchings.ArborescenceIterator(G, init_partition=gen_part))
+    assert [set(t.edges()) for t in arbs_gen] == [{(0, 1), (1, 2)}]
+
+    # Unsatisfiable included cycle yields [] and remains exhausted
+    G_cyc = nx.DiGraph(
+        [(0, 1, {"weight": 1}), (1, 0, {"weight": 1}), (1, 2, {"weight": 1})]
+    )
+    it_cyc = branchings.ArborescenceIterator(
+        G_cyc, init_partition=([(0, 1), (1, 0)], [])
+    )
+    assert list(it_cyc) == []
+    with pytest.raises(StopIteration):
+        next(it_cyc)
+
+    # Repeated next() after lazy-init errors keeps raising (not silent StopIteration)
+    G_nan = nx.DiGraph([(0, 1, {"weight": float("nan")})])
+    it_nan = branchings.ArborescenceIterator(G_nan, init_partition=([(0, 1)], []))
+    with pytest.raises(ValueError):
+        next(it_nan)
+    with pytest.raises(ValueError):
+        next(it_nan)
+
+    it_conflict = branchings.ArborescenceIterator(
+        G, init_partition=([(0, 2), (1, 2)], [])
+    )
+    with pytest.raises(nx.NetworkXException):
+        next(it_conflict)
+    with pytest.raises(nx.NetworkXException):
+        next(it_conflict)
+
+
+def test_arborescence_iterator_init_partition_malformed_items():
+    G = nx.DiGraph(
+        [(0, 1, {"weight": 1}), (1, 2, {"weight": 1}), (0, 2, {"weight": 2})]
+    )
+    MG = nx.MultiDiGraph(G)
+    MG.add_edge(0, 1, key="alt", weight=4)
+
+    # Non-sized and unsubscriptable elements raise TypeError consistently on both types
+    for H in (G, MG):
+        bad_partitions = [
+            ([], (0, 1)),
+            ((0, 1), []),
+            ([None], []),
+            ([], [None]),
+            ([(x for x in (0, 1))], []),
+            ([], [(x for x in (0, 1))]),
+            ([frozenset({0, 1})], []),
+            ([], [frozenset({0, 1})]),
+            ([{0, 1}], []),
+            ([], [{0, 1}]),
+        ]
+        for part in bad_partitions:
+            with pytest.raises(TypeError):
+                branchings.ArborescenceIterator(H, init_partition=part)
+
+    # 3-element unsubscriptable items also raise TypeError on MultiDiGraph
+    for bad3 in (frozenset({0, 1, 2}), {0, 1, 2}):
+        for part in (([bad3], []), ([], [bad3])):
+            with pytest.raises(TypeError):
+                branchings.ArborescenceIterator(MG, init_partition=part)
+
+
+def test_arborescence_iterator_init_partition_mapping_consistency():
+    # Mapping {0: 1, 1: 2} must resolve via indexing (1, 2), never tuple-key (0, 1)
+    G_map = nx.DiGraph(
+        [(1, 2, {"weight": 2}), (2, 0, {"weight": 1}), (2, 1, {"weight": 1})]
+    )
+    MG_map = nx.MultiDiGraph(G_map)
+
+    arbs_inc = list(
+        branchings.ArborescenceIterator(G_map, init_partition=([{0: 1, 1: 2}], []))
+    )
+    assert [set(t.edges()) for t in arbs_inc] == [{(1, 2), (2, 0)}]
+    arbs_exc = list(
+        branchings.ArborescenceIterator(G_map, init_partition=([], [{0: 1, 1: 2}]))
+    )
+    assert [set(t.edges()) for t in arbs_exc] == [{(2, 0), (2, 1)}]
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(
+            G_map, init_partition=([{0: 1, 1: 2}], [(1, 2)])
+        )
+
+    mg_inc = list(
+        branchings.ArborescenceIterator(MG_map, init_partition=([{0: 1, 1: 2}], []))
+    )
+    assert [set(t.edges(keys=True)) for t in mg_inc] == [{(1, 2, 0), (2, 0, 0)}]
+    mg_exc = list(
+        branchings.ArborescenceIterator(MG_map, init_partition=([], [{0: 1, 1: 2}]))
+    )
+    assert [set(t.edges(keys=True)) for t in mg_exc] == [{(2, 0, 0), (2, 1, 0)}]
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(
+            MG_map, init_partition=([{0: 1, 1: 2}], [(1, 2)])
+        )
+
+    # 3-element mapping on MultiDiGraph resolves (1, 2, 0), never (0, 1, 2)
+    mg_inc3 = list(
+        branchings.ArborescenceIterator(
+            MG_map, init_partition=([{0: 1, 1: 2, 2: 0}], [])
+        )
+    )
+    assert [set(t.edges(keys=True)) for t in mg_inc3] == [{(1, 2, 0), (2, 0, 0)}]
+    mg_exc3 = list(
+        branchings.ArborescenceIterator(
+            MG_map, init_partition=([], [{0: 1, 1: 2, 2: 0}])
+        )
+    )
+    assert [set(t.edges(keys=True)) for t in mg_exc3] == [{(2, 0, 0), (2, 1, 0)}]
+    with pytest.raises(nx.NetworkXError):
+        branchings.ArborescenceIterator(
+            MG_map, init_partition=([{0: 1, 1: 2, 2: 0}], [(1, 2, 0)])
+        )
+
+    # When (0, 1) exists but (1, 2) does not, {0: 1, 1: 2} is rejected on both types
+    G_no_12 = nx.DiGraph([(0, 1, {"weight": 1}), (0, 2, {"weight": 1})])
+    MG_no_12 = nx.MultiDiGraph(G_no_12)
+    for H in (G_no_12, MG_no_12):
+        with pytest.raises(nx.NetworkXError):
+            branchings.ArborescenceIterator(H, init_partition=([{0: 1, 1: 2}], []))
+
+
 def test_numpy_bool_weights():
     numpy = pytest.importorskip("numpy")
 

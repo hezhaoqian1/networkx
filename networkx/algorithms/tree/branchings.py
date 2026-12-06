@@ -1327,6 +1327,8 @@ class ArborescenceIterator:
             `(u, v)`-tuple inside an iterable such as a list or set.
 
         """
+        if not G.is_directed():
+            raise nx.NetworkXNotImplemented("not implemented for undirected type")
         self.G = G.copy()
         self.weight = weight
         self.minimum = minimum
@@ -1338,32 +1340,73 @@ class ArborescenceIterator:
             "ArborescenceIterators super secret partition attribute name"
         )
         if init_partition is not None:
+            included_edges, excluded_edges = init_partition
             partition_dict = {}
             is_multigraph = self.G.is_multigraph()
-            for status, edge_list in (
-                (nx.EdgePartition.INCLUDED, init_partition[0]),
-                (nx.EdgePartition.EXCLUDED, init_partition[1]),
-            ):
-                for e in edge_list:
-                    if is_multigraph and len(e) == 2:
-                        u, v = e
-                        if self.G.has_edge(u, v):
-                            if (
-                                status == nx.EdgePartition.INCLUDED
-                                and len(self.G[u][v]) > 1
-                            ):
-                                raise nx.NetworkXError(
-                                    f"Ambiguous 2-tuple edge {e!r} in included "
-                                    "partition of a multigraph; specify a 3-tuple "
-                                    "(u, v, key)."
-                                )
-                            for k in self.G[u][v]:
-                                partition_dict[(u, v, k)] = status
-                    else:
-                        partition_dict[e] = status
+            expected_len = 3 if is_multigraph else 2
+
+            def _has_uv(u, v):
+                try:
+                    return self.G.has_edge(u, v)
+                except TypeError:
+                    return False
+
+            def _has_exact_edge(e):
+                if len(e) != expected_len:
+                    return False
+                u, v = e[0], e[1]
+                if not _has_uv(u, v):
+                    return False
+                if not is_multigraph:
+                    return True
+                k = e[2]
+                try:
+                    return k in self.G[u][v]
+                except TypeError:
+                    return False
+
+            for e in included_edges:
+                if is_multigraph and len(e) == 2:
+                    u, v = e[0], e[1]
+                    if not _has_uv(u, v):
+                        raise nx.NetworkXError(f"Included edge {e!r} is not in G.")
+                    if len(self.G[u][v]) > 1:
+                        raise nx.NetworkXError(
+                            f"Ambiguous 2-tuple edge {e!r} in included "
+                            "partition of a multigraph; specify a 3-tuple "
+                            "(u, v, key)."
+                        )
+                    edge_key = (u, v, next(iter(self.G[u][v])))
+                elif _has_exact_edge(e):
+                    edge_key = (e[0], e[1], e[2]) if is_multigraph else (e[0], e[1])
+                else:
+                    raise nx.NetworkXError(f"Included edge {e!r} is not in G.")
+                if edge_key[0] == edge_key[1]:
+                    raise nx.NetworkXError(
+                        f"Self-loop edge {e!r} cannot be included in an arborescence."
+                    )
+                partition_dict[edge_key] = nx.EdgePartition.INCLUDED
+
+            for e in excluded_edges:
+                if is_multigraph and len(e) == 2:
+                    u, v = e[0], e[1]
+                    keys = [(u, v, k) for k in self.G[u][v]] if _has_uv(u, v) else []
+                elif _has_exact_edge(e):
+                    keys = [(e[0], e[1], e[2]) if is_multigraph else (e[0], e[1])]
+                else:
+                    keys = []
+                for edge_key in keys:
+                    if partition_dict.get(edge_key) == nx.EdgePartition.INCLUDED:
+                        raise nx.NetworkXError(
+                            f"Edge {e!r} cannot be both included and excluded."
+                        )
+                    partition_dict[edge_key] = nx.EdgePartition.EXCLUDED
+
             self.init_partition = ArborescenceIterator.Partition(0, partition_dict)
         else:
             self.init_partition = None
+        self.partition_queue = None
+        self._exhausted = False
 
     def _select_key_precision(self):
         """Determine priority-queue weight precision mode once per iteration."""
@@ -1471,39 +1514,6 @@ class ArborescenceIterator:
         ArborescenceIterator
             The iterator object for this graph
         """
-        self.partition_queue = PriorityQueue()
-        self._clear_partition(self.G)
-        self._key_mode, self._dec_ctx_params = self._select_key_precision()
-
-        # Write the initial partition if it exists.
-        if self.init_partition is not None:
-            self._write_partition(self.init_partition)
-
-        mst = self.method(
-            self.G,
-            self.weight,
-            partition=self.partition_key,
-            preserve_attrs=True,
-        )
-        mst_key = _exact_branching_key(
-            mst,
-            attr=self.weight,
-            minimum=self.minimum,
-            mode=self._key_mode,
-            dec_ctx_params=self._dec_ctx_params,
-        )
-
-        self.partition_queue.put(
-            self.Partition(
-                mst_key,
-                (
-                    {}
-                    if self.init_partition is None
-                    else self.init_partition.partition_dict
-                ),
-            )
-        )
-
         return self
 
     def __next__(self):
@@ -1514,8 +1524,52 @@ class ArborescenceIterator:
             The spanning tree of next greatest weight, which ties broken
             arbitrarily.
         """
+        if self._exhausted:
+            raise StopIteration
+        if self.partition_queue is None:
+            queue = PriorityQueue()
+            self._clear_partition(self.G)
+            self._key_mode, self._dec_ctx_params = self._select_key_precision()
+
+            # Write the initial partition if it exists.
+            if self.init_partition is not None:
+                self._write_partition(self.init_partition)
+
+            if len(self.G) > 0:
+                try:
+                    mst = self.method(
+                        self.G,
+                        self.weight,
+                        partition=self.partition_key,
+                        preserve_attrs=True,
+                    )
+                except nx.NetworkXNotImplemented:
+                    raise
+                except nx.NetworkXException:
+                    pass
+                else:
+                    mst_key = _exact_branching_key(
+                        mst,
+                        attr=self.weight,
+                        minimum=self.minimum,
+                        mode=self._key_mode,
+                        dec_ctx_params=self._dec_ctx_params,
+                    )
+                    queue.put(
+                        self.Partition(
+                            mst_key,
+                            (
+                                {}
+                                if self.init_partition is None
+                                else self.init_partition.partition_dict
+                            ),
+                        )
+                    )
+            self.partition_queue = queue
         if self.partition_queue.empty():
-            del self.G, self.partition_queue
+            self._exhausted = True
+            self.G = None
+            self.partition_queue = None
             raise StopIteration
 
         partition = self.partition_queue.get()
