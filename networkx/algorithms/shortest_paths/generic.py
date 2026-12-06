@@ -7,7 +7,18 @@ These algorithms work with undirected and directed graphs.
 
 import math
 import sys
-from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, getcontext, localcontext
+from decimal import (
+    MAX_EMAX,
+    MAX_PREC,
+    MIN_EMIN,
+    Decimal,
+    Inexact,
+    Overflow,
+    Subnormal,
+    Underflow,
+    getcontext,
+    localcontext,
+)
 from fractions import Fraction
 from numbers import Integral
 
@@ -48,235 +59,255 @@ def _unwrap_scalar(x):
 
 
 def _average_values(values, denom):
-    """Return ``sum(values) / denom`` without float sum overflow or cancellation."""
+    """Return ``sum(values) / denom`` in O(1) memory without overflow or cancellation."""
     from networkx.algorithms.shortest_paths.weighted import (
         _FRAC_ZERO,
         _MAX_EXACT_FLOAT_INT,
         _fraction_to_float,
-        _to_fraction,
     )
 
-    vals = [_unwrap_scalar(v) for v in values]
+    inf = math.inf
+    int_total = 0
     has_float = False
+    partials = []
+    exact_frac = None
+    has_nonfinite_float = False
+    nonfinite_float = 0.0
     has_decimal = False
+    dec_total = Decimal(0)
+    dec_ctx = None
+    dec_add = None
     has_fraction = False
-    has_large_int = False
+    frac_total = _FRAC_ZERO
     has_other = False
-    has_nonfinite = False
-    has_pos = False
-    has_neg = False
-    has_nonzero_int = False
-    max_int_bits = 0
-    dec_max_hi = None
-    dec_min_lo = None
-    dec_max_abs_exp = 0
+    other_total = None
 
-    for v in vals:
+    def _add_finite_float(v):
+        nonlocal exact_frac
+        if exact_frac is not None:
+            exact_frac += Fraction(v)
+            return
+        n_p = len(partials)
+        if n_p == 0:
+            partials.append(v)
+            return
+        x = v
+        i = 0
+        for j in range(n_p):
+            y = partials[j]
+            if abs(x) < abs(y):
+                x, y = y, x
+            hi = x + y
+            if not (-inf < hi < inf):
+                acc = Fraction(x) + Fraction(y)
+                for k in range(i):
+                    acc += Fraction(partials[k])
+                for k in range(j + 1, n_p):
+                    acc += Fraction(partials[k])
+                exact_frac = acc
+                partials.clear()
+                return
+            lo = y - (hi - x)
+            if lo:
+                partials[i] = lo
+                i += 1
+            x = hi
+        if i < n_p:
+            partials[i] = x
+            del partials[i + 1 :]
+        else:
+            partials.append(x)
+
+    def _dec_exact_add(a, b):
+        nonlocal dec_ctx, dec_add
+        if dec_ctx is None:
+            dec_ctx = getcontext().copy()
+            dec_ctx.traps[Inexact] = True
+            dec_ctx.traps[Overflow] = True
+            dec_ctx.traps[Underflow] = True
+            dec_ctx.traps[Subnormal] = True
+            dec_add = dec_ctx.add
+        try:
+            return dec_add(a, b)
+        except (Inexact, Overflow, Underflow, Subnormal):
+            max_hi = None
+            min_lo = None
+            for operand in (a, b):
+                if operand.is_finite() and operand != 0:
+                    hi = operand.adjusted()
+                    lo = operand.as_tuple().exponent
+                    if isinstance(lo, int):
+                        if max_hi is None or hi > max_hi:
+                            max_hi = hi
+                        if min_lo is None or lo < min_lo:
+                            min_lo = lo
+            if max_hi is not None and min_lo is not None:
+                span = max_hi - min_lo + 2
+                needed_prec = min(MAX_PREC, max(dec_ctx.prec * 2, span + 64))
+                max_abs_exp = max(abs(max_hi), abs(min_lo)) + 64
+                widened = False
+                if needed_prec > dec_ctx.prec:
+                    dec_ctx.prec = needed_prec
+                    widened = True
+                if max_abs_exp > dec_ctx.Emax:
+                    dec_ctx.Emax = min(MAX_EMAX, max_abs_exp)
+                    widened = True
+                if -max_abs_exp < dec_ctx.Emin:
+                    dec_ctx.Emin = max(MIN_EMIN, -max_abs_exp)
+                    widened = True
+                if widened:
+                    try:
+                        return dec_add(a, b)
+                    except (Inexact, Overflow, Underflow, Subnormal):
+                        pass
+            dec_ctx.traps[Inexact] = False
+            dec_ctx.traps[Overflow] = False
+            dec_ctx.traps[Underflow] = False
+            dec_ctx.traps[Subnormal] = False
+            return dec_add(a, b)
+
+    def _flush_to_other(v):
+        nonlocal has_other, other_total
+        acc = int_total
+        if has_float:
+            if has_nonfinite_float:
+                acc = acc + nonfinite_float
+            elif exact_frac is not None:
+                acc = acc + _fraction_to_float(exact_frac)
+            else:
+                try:
+                    acc = acc + math.fsum(partials)
+                except OverflowError:
+                    total_frac = sum((Fraction(p) for p in partials), _FRAC_ZERO)
+                    acc = acc + _fraction_to_float(total_frac)
+        if has_fraction:
+            acc = acc + frac_total
+        if has_decimal:
+            acc = acc + dec_total
+        has_other = True
+        other_total = acc + v
+
+    for v in values:
+        if has_other:
+            other_total += _unwrap_scalar(v)
+            continue
         tv = type(v)
         if tv is int:
-            if v != 0:
-                has_nonzero_int = True
-                if v > 0:
-                    has_pos = True
+            int_total += v
+            continue
+        if tv is float:
+            has_float = True
+            if -inf < v < inf:
+                if exact_frac is None and len(partials) == 1:
+                    x = v
+                    y = partials[0]
+                    if abs(x) < abs(y):
+                        x, y = y, x
+                    hi = x + y
+                    if -inf < hi < inf:
+                        lo = y - (hi - x)
+                        if lo:
+                            partials[0] = lo
+                            partials.append(hi)
+                        else:
+                            partials[0] = hi
+                    else:
+                        exact_frac = Fraction(x) + Fraction(y)
+                        partials.clear()
                 else:
-                    has_neg = True
-                bl = v.bit_length()
-                if bl > max_int_bits:
-                    max_int_bits = bl
-                if v > _MAX_EXACT_FLOAT_INT or v < -_MAX_EXACT_FLOAT_INT:
-                    has_large_int = True
+                    _add_finite_float(v)
+            else:
+                has_nonfinite_float = True
+                nonfinite_float += v
+            continue
+        v = _unwrap_scalar(v)
+        tv = type(v)
+        if tv is int:
+            int_total += v
         elif tv is float:
             has_float = True
-            if not math.isfinite(v):
-                has_nonfinite = True
-            elif v > 0.0:
-                has_pos = True
-            elif v < 0.0:
-                has_neg = True
+            if -inf < v < inf:
+                _add_finite_float(v)
+            else:
+                has_nonfinite_float = True
+                nonfinite_float += v
         elif isinstance(v, Decimal):
             has_decimal = True
-            if v.is_nan() or v.is_infinite():
-                has_nonfinite = True
-            elif v != 0:
-                if v > 0:
-                    has_pos = True
-                else:
-                    has_neg = True
-                hi = v.adjusted()
-                lo = v.as_tuple().exponent
-                if isinstance(lo, int):
-                    if dec_max_hi is None or hi > dec_max_hi:
-                        dec_max_hi = hi
-                    if dec_min_lo is None or lo < dec_min_lo:
-                        dec_min_lo = lo
-                    abs_exp = max(abs(hi), abs(lo))
-                    if abs_exp > dec_max_abs_exp:
-                        dec_max_abs_exp = abs_exp
+            if dec_add is not None:
+                try:
+                    dec_total = dec_add(dec_total, v)
+                except (Inexact, Overflow, Underflow, Subnormal):
+                    dec_total = _dec_exact_add(dec_total, v)
+            else:
+                dec_total = _dec_exact_add(dec_total, v)
         elif isinstance(v, Fraction):
             has_fraction = True
-            if v > 0:
-                has_pos = True
-            elif v < 0:
-                has_neg = True
+            frac_total += v
         elif isinstance(v, Integral):
-            iv = int(v)
-            if iv != 0:
-                has_nonzero_int = True
-                if iv > 0:
-                    has_pos = True
-                else:
-                    has_neg = True
-                bl = iv.bit_length()
-                if bl > max_int_bits:
-                    max_int_bits = bl
-                if iv > _MAX_EXACT_FLOAT_INT or iv < -_MAX_EXACT_FLOAT_INT:
-                    has_large_int = True
+            int_total += int(v)
         elif isinstance(v, float):
             has_float = True
             fv = float(v)
-            if not math.isfinite(fv):
-                has_nonfinite = True
-            elif fv > 0.0:
-                has_pos = True
-            elif fv < 0.0:
-                has_neg = True
+            if -inf < fv < inf:
+                _add_finite_float(fv)
+            else:
+                has_nonfinite_float = True
+                nonfinite_float += fv
         else:
-            has_other = True
+            _flush_to_other(v)
+
+    if has_other:
+        return other_total / denom
+
+    if has_decimal:
+        if has_float:
+            _ = Decimal(0) + 0.0
+        if has_fraction:
+            _ = Decimal(0) + Fraction(0)
+        if int_total:
+            dec_total = _dec_exact_add(dec_total, Decimal(int_total))
+        try:
+            return dec_total / denom
+        except Overflow:
+            if dec_ctx is not None:
+                with localcontext() as ctx:
+                    ctx.Emax = dec_ctx.Emax
+                    ctx.Emin = dec_ctx.Emin
+                    res = dec_total / denom
+                return +res
+            raise
+
+    if not has_float:
+        if has_fraction:
+            return (frac_total + int_total) / denom
+        try:
+            return int_total / denom
+        except OverflowError:
+            return -inf if int_total < 0 else inf
+
+    if has_nonfinite_float:
+        return nonfinite_float / denom
 
     if (
-        has_float
-        and not has_decimal
-        and not has_fraction
-        and not has_large_int
-        and not has_other
-        and not has_nonfinite
+        exact_frac is not None
+        or has_fraction
+        or int_total > _MAX_EXACT_FLOAT_INT
+        or int_total < -_MAX_EXACT_FLOAT_INT
     ):
-        try:
-            return math.fsum(vals) / denom
-        except OverflowError:
-            if not (has_pos and has_neg):
-                shift = denom.bit_length() + 2
-                try:
-                    scaled_sum = math.fsum(math.ldexp(float(v), -shift) for v in vals)
-                except OverflowError:
-                    pass
-                else:
-                    try:
-                        return math.ldexp(scaled_sum / denom, shift)
-                    except OverflowError:
-                        return math.copysign(math.inf, scaled_sum)
-            total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
-            return _fraction_to_float(total_frac / denom)
-
-    if has_float and not has_decimal and not has_other and not has_nonfinite:
-        total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
+        total_frac = frac_total + int_total
+        if exact_frac is not None:
+            total_frac += exact_frac
+        for p in partials:
+            total_frac += Fraction(p)
         return _fraction_to_float(total_frac / denom)
 
-    if (
-        has_decimal
-        and not has_float
-        and not has_fraction
-        and not has_other
-        and not has_nonfinite
-        and has_pos
-        and has_neg
-        and (dec_max_hi is not None or has_nonzero_int)
-    ):
-        if has_nonzero_int:
-            dec_min_lo = 0 if dec_min_lo is None else min(dec_min_lo, 0)
-            int_hi = int(max_int_bits * 0.30103) + 1
-            dec_max_hi = int_hi if dec_max_hi is None else max(dec_max_hi, int_hi)
-        ctx_prec = getcontext().prec
-        span = dec_max_hi - dec_min_lo + 1
-        if span + len(vals).bit_length() + 2 >= ctx_prec:
-            if dec_max_abs_exp <= 10000:
-                total_frac = sum((_to_fraction(v) for v in vals), _FRAC_ZERO)
-                return Decimal(total_frac.numerator) / Decimal(
-                    total_frac.denominator * denom
-                )
-            with localcontext() as ctx:
-                ctx.prec = min(
-                    MAX_PREC,
-                    max(ctx.prec, span + len(vals).bit_length() + ctx_prec + 10),
-                )
-                exp_limit = dec_max_abs_exp + len(vals).bit_length() + 16
-                if exp_limit > ctx.Emax:
-                    ctx.Emax = min(MAX_EMAX, exp_limit)
-                if -exp_limit < ctx.Emin:
-                    ctx.Emin = max(MIN_EMIN, -exp_limit)
-                exact_total = sum(vals, Decimal(0))
-            return exact_total / denom
-
-    threshold = sys.float_info.max / (2 * denom)
-    shift = denom.bit_length() + 2
-    scale_denom = 1 << shift
-
-    def _ldexp_scaled(x):
-        tx = type(x)
-        if tx is float:
-            return math.ldexp(x, -shift) if math.isfinite(x) else x
-        if tx is int:
-            try:
-                return x / scale_denom
-            except OverflowError:
-                return -math.inf if x < 0 else math.inf
-        if isinstance(x, Integral):
-            ix = int(x)
-            try:
-                return ix / scale_denom
-            except OverflowError:
-                return -math.inf if ix < 0 else math.inf
-        if isinstance(x, Fraction):
-            try:
-                return float(x / scale_denom)
-            except OverflowError:
-                return -math.inf if x < 0 else math.inf
-        try:
-            fx = float(x)
-        except OverflowError:
-            return -math.inf if x < 0 else math.inf
-        return math.ldexp(fx, -shift) if math.isfinite(fx) else fx
-
-    total = 0
-    scaled = False
-    for v in vals:
-        if scaled:
-            total += _ldexp_scaled(v)
-        elif (
-            type(v) is float
-            and math.isfinite(v)
-            and (
-                abs(v) > threshold
-                or (
-                    type(total) is not float
-                    and (type(total) is int or isinstance(total, (Integral, Fraction)))
-                    and abs(total) > threshold
-                )
-            )
-        ) or (
-            type(total) is float
-            and math.isfinite(total)
-            and (type(v) is int or isinstance(v, (Integral, Fraction)))
-            and abs(v) > threshold
-        ):
-            scaled = True
-            total = _ldexp_scaled(total) + _ldexp_scaled(v)
-        else:
-            try:
-                total += v
-            except OverflowError:
-                scaled = True
-                total = _ldexp_scaled(total) + _ldexp_scaled(v)
+    if int_total:
+        partials.append(float(int_total))
     try:
-        avg = total / denom
+        return math.fsum(partials) / denom
     except OverflowError:
-        return -math.inf if total < 0 else math.inf
-    if scaled:
-        try:
-            return math.ldexp(avg, shift)
-        except OverflowError:
-            return math.copysign(math.inf, avg)
-    return avg
+        total_frac = sum((Fraction(p) for p in partials), _FRAC_ZERO)
+        return _fraction_to_float(total_frac / denom)
 
 
 def _average_shortest_path_length_exact_fraction(
@@ -382,6 +413,7 @@ def _cancelling_weight_regime(G, weight, method):
     has_decimal = False
     has_fraction = False
     has_large_int = False
+    has_f64_lossy = False
     has_other = False
     has_nonfinite = False
     has_finite_pos = False
@@ -394,6 +426,9 @@ def _cancelling_weight_regime(G, weight, method):
     dec_max_hi = None
     dec_min_lo = None
     dec_max_abs_exp = 0
+    frac_lcm = 1
+    frac_lcm_overflow = False
+    max_frac_lcm = 1 << 90
 
     is_multi = G.is_multigraph()
     for u, nbrs in G._adj.items():
@@ -469,12 +504,54 @@ def _cancelling_weight_regime(G, weight, method):
                         abs_exp = max(abs(hi), abs(lo))
                         if abs_exp > dec_max_abs_exp:
                             dec_max_abs_exp = abs_exp
+                    fw = float(w)
+                    if not math.isfinite(fw) or abs(fw) < sys.float_info.min:
+                        has_f64_lossy = True
+                    elif abs(fw) > max_exact_int:
+                        has_f64_lossy = True
+                    if math.isfinite(fw) and fw != 0.0:
+                        aw = abs(fw)
+                        if fw > 0.0:
+                            if aw > max_pos:
+                                max_pos = aw
+                        elif aw > max_neg:
+                            max_neg = aw
+                        if aw < min_pos:
+                            min_pos = aw
             elif isinstance(w, Fraction):
                 has_fraction = True
-                if w > 0:
-                    has_finite_pos = True
-                elif w < 0:
-                    has_finite_neg = True
+                if w != 0:
+                    if w > 0:
+                        has_finite_pos = True
+                    else:
+                        has_finite_neg = True
+                    num = abs(w.numerator)
+                    den = w.denominator
+                    if not frac_lcm_overflow:
+                        if den > max_frac_lcm:
+                            frac_lcm_overflow = True
+                        else:
+                            frac_lcm = math.lcm(frac_lcm, den)
+                            if frac_lcm > max_frac_lcm:
+                                frac_lcm_overflow = True
+                    if num > max_exact_int or den > max_exact_int:
+                        has_f64_lossy = True
+                    try:
+                        fw = float(w)
+                    except OverflowError:
+                        has_f64_lossy = True
+                    else:
+                        if not math.isfinite(fw) or abs(fw) < sys.float_info.min:
+                            has_f64_lossy = True
+                        if math.isfinite(fw) and fw != 0.0:
+                            aw = abs(fw)
+                            if fw > 0.0:
+                                if aw > max_pos:
+                                    max_pos = aw
+                            elif aw > max_neg:
+                                max_neg = aw
+                            if aw < min_pos:
+                                min_pos = aw
             elif isinstance(w, Integral):
                 wi = int(w)
                 if wi == 0:
@@ -537,20 +614,47 @@ def _cancelling_weight_regime(G, weight, method):
     all_decimal_or_int = has_decimal and not has_float and not has_fraction
     return_decimal = all_decimal_or_int and method != "floyd-warshall-numpy"
 
-    if method == "floyd-warshall-numpy" and (
-        has_large_int or has_decimal or has_fraction
-    ):
-        if not has_decimal or dec_max_abs_exp <= 10000:
-            return "fraction_float", 0, 0
-
+    dec_span = 0
     if has_decimal and (dec_max_hi is not None or has_nonzero_int):
         if has_nonzero_int:
             dec_min_lo = 0 if dec_min_lo is None else min(dec_min_lo, 0)
             int_hi = int(max_int_bits * 0.30103) + 1
             dec_max_hi = int_hi if dec_max_hi is None else max(dec_max_hi, int_hi)
+        dec_span = dec_max_hi - dec_min_lo + 1
+
+    cancel_scale = min(max_pos, max_neg)
+    has_scale_cancel = cancel_scale > 0.0 and cancel_scale / min_pos > (1 << 36) / (
+        2 * n
+    )
+
+    if method == "floyd-warshall-numpy":
+        n_dec_digits = len(str(max(n, 1)))
+        frac_budget = (1 << 36) / (2 * max(n, 1))
+        f64_risk = (
+            has_large_int
+            or has_f64_lossy
+            or has_scale_cancel
+            or (has_decimal and has_fraction)
+            or (has_float and has_fraction)
+            or (has_decimal and dec_span > 0 and dec_span + n_dec_digits > 10)
+            or (
+                has_fraction
+                and (frac_lcm_overflow or cancel_scale * frac_lcm > frac_budget)
+            )
+        )
+        if f64_risk:
+            if not has_decimal or dec_max_abs_exp <= 10000:
+                return "fraction_float", 0, 0
+            if all_decimal_or_int:
+                ctx_prec = getcontext().prec
+                denom_bits = (n * (n - 1)).bit_length()
+                prec = dec_span + n.bit_length() + denom_bits + ctx_prec + 10
+                return "decimal_context", prec, dec_max_abs_exp
+        return "normal", 0, 0
+
+    if has_decimal and dec_span > 0:
         ctx_prec = getcontext().prec
-        span = dec_max_hi - dec_min_lo + 1
-        if span + n.bit_length() >= ctx_prec:
+        if dec_span + n.bit_length() >= ctx_prec:
             if dec_max_abs_exp <= 10000:
                 return (
                     ("fraction_decimal" if return_decimal else "fraction_float"),
@@ -559,15 +663,11 @@ def _cancelling_weight_regime(G, weight, method):
                 )
             if all_decimal_or_int:
                 denom_bits = (n * (n - 1)).bit_length()
-                prec = span + n.bit_length() + denom_bits + ctx_prec + 10
+                prec = dec_span + n.bit_length() + denom_bits + ctx_prec + 10
                 return "decimal_context", prec, dec_max_abs_exp
 
-    if has_float:
-        if has_large_int or has_fraction:
-            return "fraction_float", 0, 0
-        cancel_scale = min(max_pos, max_neg)
-        if cancel_scale > 0.0 and cancel_scale / min_pos > (1 << 36) / (2 * n):
-            return "fraction_float", 0, 0
+    if has_float and (has_large_int or has_fraction or has_scale_cancel):
+        return "fraction_float", 0, 0
 
     return "normal", 0, 0
 
@@ -1248,17 +1348,25 @@ def average_shortest_path_length(G, weight=None, method=None):
             return _average_shortest_path_length_exact_fraction(
                 G, weight, denom, method, scale_shift=scale_shift
             )
-        try:
-            total = math.fsum(A.ravel().tolist())
-        except OverflowError:
-            if float(A.min()) < 0.0 and float(A.max()) > 0.0:
+        a_min = float(A.min())
+        a_max = float(A.max())
+        if a_min >= 0.0 or a_max <= 0.0:
+            with np.errstate(over="ignore"):
+                total = float(A.sum())
+            if math.isfinite(total):
+                avg = total / denom
+            else:
+                shift = denom.bit_length() + 2
+                factor = math.ldexp(1.0, -shift)
+                avg = sum(float((row * factor).sum()) for row in A) / denom
+                scale_shift += shift
+        else:
+            try:
+                total = math.fsum(x for row in A for x in row.tolist())
+            except OverflowError:
                 return _average_shortest_path_length_exact_fraction(
                     G, weight, denom, method, scale_shift=scale_shift
                 )
-            shift = denom.bit_length() + 2
-            avg = float((A * math.ldexp(1.0, -shift)).sum()) / denom
-            scale_shift += shift
-        else:
             avg = total / denom
     if scale_shift:
         try:

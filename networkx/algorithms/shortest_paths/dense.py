@@ -3,7 +3,8 @@
 import math
 import sys
 from collections import defaultdict, deque
-from decimal import Decimal
+from contextlib import nullcontext
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, getcontext, localcontext
 from fractions import Fraction
 from numbers import Integral
 
@@ -26,6 +27,9 @@ __all__ = [
     "floyd_warshall_numpy",
     "floyd_warshall_tree",
 ]
+
+_MAX_EXACT_DEC_EXP = 1000
+_MAX_FRAC_LCM = 1 << 90
 
 
 def _cycle_weights_negative(cycle, edge_w):
@@ -204,15 +208,27 @@ def _has_overflowing_or_cancelling_weight(G, weight):
     max_safe_float = sys.float_info.max / (2 * n)
     max_safe_int = int(sys.float_info.max) // (2 * n)
     max_exact_int = _MAX_EXACT_FLOAT_INT // n
+    n_dec_digits = len(str(n))
     has_finite_pos = False
     has_finite_neg = False
     has_exact_lossy = False
+    has_float = False
+    has_decimal = False
+    has_fraction = False
+    has_nonzero_int = False
+    max_int_bits = 0
+    dec_max_hi = None
+    dec_min_lo = None
+    frac_lcm = 1
+    frac_lcm_overflow = False
     max_pos = 0.0
     max_neg = 0.0
     min_pos = math.inf
 
     def _record(w):
         nonlocal has_finite_pos, has_finite_neg, has_exact_lossy
+        nonlocal has_float, has_decimal, has_fraction, has_nonzero_int, max_int_bits
+        nonlocal dec_max_hi, dec_min_lo, frac_lcm, frac_lcm_overflow
         nonlocal max_pos, max_neg, min_pos
         tw = type(w)
         if tw is not int and tw is not float:
@@ -226,45 +242,91 @@ def _has_overflowing_or_cancelling_weight(G, weight):
                 tw = type(w)
         if _is_overflowing_finite_weight(w, max_safe_float, max_safe_int):
             return True
-        if tw is not int and tw is not float:
-            if isinstance(w, Decimal):
-                if w.is_nan() or w.is_infinite() or w == 0:
-                    return False
-                has_exact_lossy = True
-                if w > 0:
-                    has_finite_pos = True
-                else:
-                    has_finite_neg = True
-                return False
-            if isinstance(w, Fraction):
-                if w == 0:
-                    return False
-                has_exact_lossy = True
-                if w > 0:
-                    has_finite_pos = True
-                else:
-                    has_finite_neg = True
-                return False
         if tw is int:
             if w == 0:
                 return False
+            has_nonzero_int = True
+            bl = w.bit_length()
+            if bl > max_int_bits:
+                max_int_bits = bl
             if abs(w) > max_exact_int:
                 has_exact_lossy = True
             fw = float(w)
         elif tw is float:
-            if not math.isfinite(w) or w == 0.0:
+            if not math.isfinite(w):
+                return False
+            has_float = True
+            if w == 0.0:
                 return False
             fw = w
+        elif isinstance(w, Decimal):
+            if w.is_nan() or w.is_infinite():
+                return False
+            has_decimal = True
+            if w == 0:
+                return False
+            hi = w.adjusted()
+            lo = w.as_tuple().exponent
+            if isinstance(lo, int):
+                if dec_max_hi is None or hi > dec_max_hi:
+                    dec_max_hi = hi
+                if dec_min_lo is None or lo < dec_min_lo:
+                    dec_min_lo = lo
+            fw = float(w)
+            if not math.isfinite(fw) or fw == 0.0:
+                has_exact_lossy = True
+                if w > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                return False
+            if abs(fw) < sys.float_info.min or abs(fw) > max_exact_int:
+                has_exact_lossy = True
+        elif isinstance(w, Fraction):
+            has_fraction = True
+            if w == 0:
+                return False
+            num = abs(w.numerator)
+            den = w.denominator
+            if not frac_lcm_overflow:
+                if den > _MAX_FRAC_LCM:
+                    frac_lcm_overflow = True
+                else:
+                    frac_lcm = math.lcm(frac_lcm, den)
+                    if frac_lcm > _MAX_FRAC_LCM:
+                        frac_lcm_overflow = True
+            if num > max_exact_int or den > max_exact_int:
+                has_exact_lossy = True
+            try:
+                fw = float(w)
+            except OverflowError:
+                return True
+            if not math.isfinite(fw) or fw == 0.0:
+                has_exact_lossy = True
+                if w > 0:
+                    has_finite_pos = True
+                else:
+                    has_finite_neg = True
+                return False
+            if abs(fw) < sys.float_info.min:
+                has_exact_lossy = True
         elif isinstance(w, Integral):
             wi = int(w)
             if wi == 0:
                 return False
+            has_nonzero_int = True
+            bl = wi.bit_length()
+            if bl > max_int_bits:
+                max_int_bits = bl
             if abs(wi) > max_exact_int:
                 has_exact_lossy = True
             fw = float(wi)
         elif isinstance(w, float):
             fw = float(w)
-            if not math.isfinite(fw) or fw == 0.0:
+            if not math.isfinite(fw):
+                return False
+            has_float = True
+            if fw == 0.0:
                 return False
         else:
             if _is_nan(w):
@@ -310,10 +372,26 @@ def _has_overflowing_or_cancelling_weight(G, weight):
 
     if not (has_finite_pos and has_finite_neg):
         return False
-    if has_exact_lossy:
+    if (
+        has_exact_lossy
+        or (has_decimal and has_fraction)
+        or (has_decimal and has_float)
+        or (has_float and has_fraction)
+    ):
         return True
+    if has_decimal and dec_max_hi is not None:
+        if has_nonzero_int:
+            dec_min_lo = min(dec_min_lo, 0)
+            int_hi = int(max_int_bits * 0.30103) + 1
+            if int_hi > dec_max_hi:
+                dec_max_hi = int_hi
+        if dec_max_hi - dec_min_lo + 1 + n_dec_digits > 10:
+            return True
     cancel_scale = min(max_pos, max_neg)
-    return cancel_scale > 0.0 and cancel_scale / min_pos > (1 << 36) / (2 * n)
+    budget = (1 << 36) / (2 * n)
+    if has_fraction and (frac_lcm_overflow or cancel_scale * frac_lcm > budget):
+        return True
+    return cancel_scale > 0.0 and cancel_scale / min_pos > budget
 
 
 def _has_decimal_snan_weight(G, weight):
@@ -496,22 +574,220 @@ def _verify_johnson_potential(G_succ, weight_fn, h):
     return _needs_exact_float_fallback(G_succ, weight_fn, h, h)
 
 
+_SPLIT_ZERO = (0, _FRAC_ZERO)
+
+
+def _fraction_terminating_exp(den):
+    """Return ``k >= 0`` if ``den = 2^a * 5^b`` with ``k = max(a, b)``, else ``None``."""
+    a = (den & -den).bit_length() - 1
+    rem = den >> a
+    b = 0
+    while rem % 15625 == 0:
+        rem //= 15625
+        b += 6
+    while rem % 5 == 0:
+        rem //= 5
+        b += 1
+    if rem != 1:
+        return None
+    return a if a >= b else b
+
+
+def _fraction_to_exact_decimal(q):
+    """Convert a ``Fraction`` to ``Decimal`` without truncating terminating values."""
+    num = q.numerator
+    den = q.denominator
+    if den == 1:
+        return Decimal(num)
+    k = _fraction_terminating_exp(den)
+    num_digits = (abs(num).bit_length() * 30103) // 100000 + 2
+    if k is not None:
+        needed_prec = num_digits + k + 4
+        exp_need = num_digits + k + 16
+        with localcontext() as ctx:
+            ctx.clamp = 0
+            if needed_prec > ctx.prec:
+                ctx.prec = min(MAX_PREC, needed_prec)
+            if exp_need > ctx.Emax:
+                ctx.Emax = min(MAX_EMAX, exp_need)
+            if -exp_need < ctx.Emin:
+                ctx.Emin = max(MIN_EMIN, -exp_need)
+            return Decimal(num) / Decimal(den)
+    den_digits = (den.bit_length() * 30103) // 100000 + 2
+    exp_need = max(num_digits, den_digits) + 16
+    cur = getcontext()
+    if exp_need > cur.Emax or -exp_need < cur.Emin or cur.clamp:
+        with localcontext() as ctx:
+            ctx.clamp = 0
+            if exp_need > ctx.Emax:
+                ctx.Emax = min(MAX_EMAX, exp_need)
+            if -exp_need < ctx.Emin:
+                ctx.Emin = max(MIN_EMIN, -exp_need)
+            return Decimal(num) / Decimal(den)
+    return Decimal(num) / Decimal(den)
+
+
+def _dec_add_exact_no_zero(a, b):
+    """Add ``Decimal``/``int`` values without zero-operand exponent rounding."""
+    if a == 0:
+        return b
+    if b == 0:
+        return a
+    res = a + b
+    return 0 if res == 0 else res
+
+
+def _split_lt(a, b):
+    """Return True iff exact split sum ``a[0] + a[1] < b[0] + b[1]``."""
+    d1, q1 = a
+    d2, q2 = b
+    if q1 == q2:
+        return d1 < d2
+    if d1 == d2:
+        return q1 < q2
+    if d2 == 0:
+        diff_d = d1
+    elif d1 == 0:
+        diff_d = d2.copy_negate() if isinstance(d2, Decimal) else -d2
+    else:
+        diff_d = d1 - d2
+    return diff_d < (q2 - q1)
+
+
+def _split_to_decimal(d, q):
+    """Convert an exact split pair ``(dec_or_int, Fraction)`` to ``Decimal``."""
+    if q == 0:
+        if d == 0:
+            return Decimal(0)
+        return d if isinstance(d, Decimal) else Decimal(d)
+    if d == 0:
+        return _fraction_to_exact_decimal(q)
+    dec = d if isinstance(d, Decimal) else Decimal(d)
+    num = q.numerator
+    den = q.denominator
+    d_hi = dec.adjusted()
+    d_lo = dec.as_tuple().exponent
+    if not isinstance(d_lo, int):
+        return dec
+    if den == 1 or _fraction_terminating_exp(den) is not None:
+        dq = _fraction_to_exact_decimal(q)
+        q_hi = dq.adjusted()
+        q_lo = dq.as_tuple().exponent
+        if isinstance(q_lo, int):
+            hi = d_hi if d_hi >= q_hi else q_hi
+            lo = d_lo if d_lo <= q_lo else q_lo
+            needed_prec = (hi - lo + 1) + 16
+            exp_need = max(abs(hi), abs(lo)) + 16
+            with localcontext() as ctx:
+                ctx.clamp = 0
+                if needed_prec > ctx.prec:
+                    ctx.prec = min(MAX_PREC, needed_prec)
+                if exp_need > ctx.Emax:
+                    ctx.Emax = min(MAX_EMAX, exp_need)
+                if -exp_need < ctx.Emin:
+                    ctx.Emin = max(MIN_EMIN, -exp_need)
+                res = dec + dq
+                return Decimal(0) if res == 0 else res
+    # Non-terminating Fraction: preserve exact rounding in caller ctx.prec while
+    # widening Emax/Emin and avoiding giant Fraction allocation on separated scales.
+    caller_prec = getcontext().prec
+    diff_bits = abs(num).bit_length() - den.bit_length()
+    q_hi_min = ((diff_bits - 1) * (30102 if diff_bits >= 1 else 30103)) // 100000 - 1
+    q_hi_max = ((diff_bits + 1) * (30103 if diff_bits >= -1 else 30102)) // 100000 + 1
+    p = min(d_lo, d_hi - caller_prec) - 3
+    if q_hi_max < p:
+        sticky = Decimal((1 if num < 0 else 0, (1,), p))
+        exp_need = max(abs(d_hi), abs(p)) + 16
+        with localcontext() as ctx:
+            ctx.clamp = 0
+            if exp_need > ctx.Emax:
+                ctx.Emax = min(MAX_EMAX, exp_need)
+            if -exp_need < ctx.Emin:
+                ctx.Emin = max(MIN_EMIN, -exp_need)
+            return dec + sticky
+    den_digits = (den.bit_length() * 30103) // 100000 + 2
+    q_lo_bound = min(0, q_hi_min - caller_prec) - den_digits - 4
+    if d_hi < q_lo_bound:
+        return _fraction_to_exact_decimal(q)
+    return _fraction_to_exact_decimal(Fraction(dec) + q)
+
+
 def _floyd_warshall_exact(G, edge_w):
-    """Exact Fraction Floyd-Warshall fallback for inexact negative-weight drift.
+    """Exact Fraction/widened-Decimal Floyd-Warshall fallback for inexact drift.
 
     Every entry stores ``(flag, key, hops, tag, ftype)`` where finite distances
-    use ``(0, Fraction, hops, tag, ftype)`` and ``-inf`` distances use
+    use ``(0, value, hops, tag, ftype)`` and ``-inf`` distances use
     ``(-1, hops, hops, tag, ftype)``. Type tags follow the lattice
     ``0=int/Integral, 1=Fraction, 2=float/subclass, 3=Decimal`` so each
     ``(u, v)`` pair preserves its own path numeric representation. Relaxations
-    compare ``(flag, key)`` so finite paths compare by exact ``Fraction``
-    weight while ``-inf`` relaxations strictly reduce exact hop count and
-    cannot cycle in ``pred``, and any ``-inf`` or negative ``Fraction`` on the
-    diagonal raises ``NetworkXUnbounded``. Direct ``NaN`` and ``+inf`` edges
-    are preserved without participating in relaxations.
+    compare ``(flag, key)`` so finite paths compare by exact weight while
+    ``-inf`` relaxations strictly reduce exact hop count and cannot cycle in
+    ``pred``, and any ``-inf`` or negative weight on the diagonal raises
+    ``NetworkXUnbounded``. Direct ``NaN`` and ``+inf`` edges are preserved
+    without participating in relaxations. Extreme-exponent ``Decimal`` inputs
+    (``|exp| > _MAX_EXACT_DEC_EXP``) stay in a widened ``Decimal`` local
+    context rather than constructing giant ``Fraction`` integers; when combined
+    with ``Fraction`` edges, finite distances are stored as exact split pairs
+    ``(dec_part, frac_part)`` summed without intermediate rounding and converted
+    to ``Decimal`` only on output.
     """
+    has_huge_dec = False
+    has_fraction = False
+    dec_max_hi = None
+    dec_min_lo = None
+    dec_max_abs_exp = 0
+    max_int_bits = 0
+    for u, nbrs in edge_w.items():
+        for v, w in nbrs.items():
+            if u == v:
+                continue
+            if isinstance(w, Decimal):
+                if w.is_finite() and w != 0:
+                    hi = w.adjusted()
+                    lo = w.as_tuple().exponent
+                    if isinstance(lo, int):
+                        if dec_max_hi is None or hi > dec_max_hi:
+                            dec_max_hi = hi
+                        if dec_min_lo is None or lo < dec_min_lo:
+                            dec_min_lo = lo
+                        abs_exp = max(abs(hi), abs(lo))
+                        if abs_exp > dec_max_abs_exp:
+                            dec_max_abs_exp = abs_exp
+                        if abs_exp > _MAX_EXACT_DEC_EXP:
+                            has_huge_dec = True
+            elif isinstance(w, Fraction):
+                has_fraction = True
+            elif type(w) is int:
+                if w != 0:
+                    bl = w.bit_length()
+                    if bl > max_int_bits:
+                        max_int_bits = bl
+            elif isinstance(w, Integral):
+                wi = int(w)
+                if wi != 0:
+                    bl = wi.bit_length()
+                    if bl > max_int_bits:
+                        max_int_bits = bl
+
+    use_split = has_huge_dec and has_fraction
+    dec_needed_prec = 0
+    dec_exp_limit = 0
+    if has_huge_dec:
+        if max_int_bits > 0:
+            int_hi = (max_int_bits * 30103) // 100000 + 1
+            dec_max_hi = int_hi if dec_max_hi is None else max(dec_max_hi, int_hi)
+            dec_min_lo = 0 if dec_min_lo is None else min(dec_min_lo, 0)
+            if int_hi > dec_max_abs_exp:
+                dec_max_abs_exp = int_hi
+        extra = max(getcontext().prec, 28) + len(str(max(len(G), 1))) + 16
+        dec_needed_prec = (dec_max_hi - dec_min_lo + 1) + extra
+        dec_exp_limit = dec_max_abs_exp + extra
+
     nodes = list(G)
-    zero_val = (0, _FRAC_ZERO, 0, 0, None)
+    if use_split:
+        zero_val = (0, _SPLIT_ZERO, 0, 0, None)
+    else:
+        zero_val = (0, 0 if has_huge_dec else _FRAC_ZERO, 0, 0, None)
     exact_dist = {u: {u: zero_val} for u in nodes}
     exact_pred = {u: {} for u in nodes}
     nan_edges = {}
@@ -534,7 +810,12 @@ def _floyd_warshall_exact(G, edge_w):
                     else:
                         pos_inf_edges[(u, v)] = w
                     continue
-                ed_u[v] = (0, Fraction(w), 1, 3, None)
+                if has_huge_dec:
+                    if w == 0:
+                        w = Decimal(0)
+                    ed_u[v] = (0, (w, _FRAC_ZERO) if use_split else w, 1, 3, None)
+                else:
+                    ed_u[v] = (0, Fraction(w), 1, 3, None)
                 ep_u[v] = u
             else:
                 if w != w:  # NaN
@@ -549,66 +830,114 @@ def _floyd_warshall_exact(G, edge_w):
                     continue
                 tw = type(w)
                 if tw is int:
-                    ed_u[v] = (0, Fraction(w), 1, 0, None)
+                    key = (
+                        (w, _FRAC_ZERO)
+                        if use_split
+                        else (w if has_huge_dec else Fraction(w))
+                    )
+                    ed_u[v] = (0, key, 1, 0, None)
                 elif tw is float:
-                    ed_u[v] = (0, Fraction(w), 1, 2, float)
+                    fq = Fraction(w)
+                    ed_u[v] = (0, (0, fq) if use_split else fq, 1, 2, float)
                 elif isinstance(w, Integral):
-                    ed_u[v] = (0, Fraction(int(w)), 1, 0, None)
+                    wi = int(w)
+                    key = (
+                        (wi, _FRAC_ZERO)
+                        if use_split
+                        else (wi if has_huge_dec else Fraction(wi))
+                    )
+                    ed_u[v] = (0, key, 1, 0, None)
                 elif isinstance(w, Fraction):
-                    ed_u[v] = (0, w if tw is Fraction else Fraction(w), 1, 1, None)
+                    fq = w if tw is Fraction else Fraction(w)
+                    ed_u[v] = (0, (0, fq) if use_split else fq, 1, 1, None)
                 else:
-                    ed_u[v] = (0, _to_fraction(w), 1, 2, tw)
+                    fq = _to_fraction(w)
+                    ed_u[v] = (0, (0, fq) if use_split else fq, 1, 2, tw)
                 ep_u[v] = u
 
-    for w in nodes:
-        ed_w = exact_dist[w]
-        ep_w = exact_pred[w]
-        if len(ed_w) <= 1:
-            continue
-        ed_w_items = [(v, d_wv) for v, d_wv in ed_w.items() if v != w]
-        for u in nodes:
-            if u == w:
+    with localcontext() if has_huge_dec else nullcontext() as ctx:
+        if ctx is not None:
+            ctx.clamp = 0
+            if dec_needed_prec > ctx.prec:
+                ctx.prec = min(MAX_PREC, dec_needed_prec)
+            if dec_exp_limit > ctx.Emax:
+                ctx.Emax = min(MAX_EMAX, dec_exp_limit)
+            if -dec_exp_limit < ctx.Emin:
+                ctx.Emin = max(MIN_EMIN, -dec_exp_limit)
+        for w in nodes:
+            ed_w = exact_dist[w]
+            ep_w = exact_pred[w]
+            if len(ed_w) <= 1:
                 continue
-            ed_u = exact_dist[u]
-            d_uw = ed_u.get(w)
-            if d_uw is None:
-                continue
-            f1, k1, h1, t1, ft1 = d_uw
-            ep_u = exact_pred[u]
-            for v, d_wv in ed_w_items:
-                f2, k2, h2, t2, ft2 = d_wv
-                if (t1 == 3 and t2 == 2) or (t2 == 3 and t1 == 2):
-                    _ = Decimal(0) + 0.0
-                hops = h1 + h2
-                if f1 == 0 and f2 == 0:
-                    cand_flag = 0
-                    cand_key = k1 + k2
-                else:
-                    cand_flag = -1
-                    cand_key = hops
-                old = ed_u.get(v)
-                cand_tag = t1 if t1 >= t2 else t2
-                if old is not None and (
-                    (cand_tag == 3 and old[3] == 2) or (cand_tag == 2 and old[3] == 3)
-                ):
-                    _ = Decimal(0) < 0.0
-                if (
-                    old is None
-                    or cand_flag < old[0]
-                    or (cand_flag == old[0] and cand_key < old[1])
-                ):
-                    if u == v and (cand_flag < 0 or cand_key < 0):
-                        raise nx.NetworkXUnbounded("Negative cycle detected.")
-                    tag = cand_tag
-                    if t1 >= t2:
-                        if tag == 2:
-                            ftype = ft1 if (t2 != 2 or ft1 is ft2) else float
+            ed_w_items = [(v, d_wv) for v, d_wv in ed_w.items() if v != w]
+            for u in nodes:
+                if u == w:
+                    continue
+                ed_u = exact_dist[u]
+                d_uw = ed_u.get(w)
+                if d_uw is None:
+                    continue
+                f1, k1, h1, t1, ft1 = d_uw
+                ep_u = exact_pred[u]
+                for v, d_wv in ed_w_items:
+                    f2, k2, h2, t2, ft2 = d_wv
+                    if (t1 == 3 and t2 == 2) or (t2 == 3 and t1 == 2):
+                        _ = Decimal(0) + 0.0
+                    hops = h1 + h2
+                    if f1 == 0 and f2 == 0:
+                        cand_flag = 0
+                        if use_split:
+                            q1 = k1[1]
+                            q2 = k2[1]
+                            cand_key = (
+                                _dec_add_exact_no_zero(k1[0], k2[0]),
+                                q2 if not q1 else (q1 if not q2 else q1 + q2),
+                            )
+                        elif has_huge_dec and (t1 == 3 or t2 == 3):
+                            cand_key = _dec_add_exact_no_zero(k1, k2)
                         else:
-                            ftype = None
+                            cand_key = k1 + k2
                     else:
-                        ftype = ft2 if tag == 2 else None
-                    ed_u[v] = (cand_flag, cand_key, hops, tag, ftype)
-                    ep_u[v] = ep_w[v]
+                        cand_flag = -1
+                        cand_key = hops
+                    old = ed_u.get(v)
+                    cand_tag = t1 if t1 >= t2 else t2
+                    if old is not None and (
+                        (cand_tag == 3 and old[3] == 2)
+                        or (cand_tag == 2 and old[3] == 3)
+                    ):
+                        _ = Decimal(0) < 0.0
+                    if (
+                        old is None
+                        or cand_flag < old[0]
+                        or (
+                            cand_flag == old[0]
+                            and (
+                                _split_lt(cand_key, old[1])
+                                if (use_split and cand_flag == 0)
+                                else cand_key < old[1]
+                            )
+                        )
+                    ):
+                        if u == v and (
+                            cand_flag < 0
+                            or (
+                                _split_lt(cand_key, _SPLIT_ZERO)
+                                if use_split
+                                else cand_key < 0
+                            )
+                        ):
+                            raise nx.NetworkXUnbounded("Negative cycle detected.")
+                        tag = cand_tag
+                        if t1 >= t2:
+                            if tag == 2:
+                                ftype = ft1 if (t2 != 2 or ft1 is ft2) else float
+                            else:
+                                ftype = None
+                        else:
+                            ftype = ft2 if tag == 2 else None
+                        ed_u[v] = (cand_flag, cand_key, hops, tag, ftype)
+                        ep_u[v] = ep_w[v]
 
     # Convert exact distances back to each pair's path numeric representation.
     inf = float("inf")
@@ -635,13 +964,24 @@ def _floyd_warshall_exact(G, edge_w):
                 else:
                     du[v] = -math.inf
             elif tag == 0:
-                du[v] = int(q.numerator)
+                if use_split:
+                    du[v] = q[0]
+                else:
+                    du[v] = q if type(q) is int else int(q.numerator)
             elif tag == 1:
-                du[v] = q
+                du[v] = q[1] + q[0] if use_split else q
             elif tag == 3:
-                du[v] = Decimal(q.numerator) / Decimal(q.denominator)
+                if use_split:
+                    du[v] = _split_to_decimal(q[0], q[1])
+                elif isinstance(q, Decimal):
+                    du[v] = Decimal(0) if q == 0 else q
+                elif type(q) is int:
+                    du[v] = Decimal(q)
+                else:
+                    du[v] = _fraction_to_exact_decimal(q)
             else:
-                val = _fraction_to_float(q)
+                fq = q[1] + q[0] if use_split else q
+                val = _fraction_to_float(fq)
                 du[v] = val if ftype is float else ftype(val)
             out_pred[u][v] = ep_u[v]
 
@@ -992,15 +1332,25 @@ def floyd_warshall_numpy(G, nodelist=None, weight="weight"):
             )
 
     if callable(weight) or (weight is None and _has_none_weight_attr(G)):
-        nodes = list(G) if nodelist is None else nodelist
-        if not nodes:
+        if len(G) == 0:
             return np.empty((0, 0), dtype=float)
         weight_fn = weight if callable(weight) else _floyd_numpy_weight(G, weight)
-        _, dist = floyd_warshall_predecessor_and_distance(G, weight=weight_fn)
-        return np.array(
-            [[_dist_to_float(dist[u][v]) for v in nodes] for u in nodes],
-            dtype=float,
-        )
+        H = nx.DiGraph()
+        H.add_nodes_from(G)
+        for u, nbrs in G._adj.items():
+            for v, data in nbrs.items():
+                w = weight_fn(u, v, data)
+                if w is None:
+                    continue
+                if type(w) is not int and type(w) is not float:
+                    item_fn = getattr(w, "item", None)
+                    if callable(item_fn):
+                        w = item_fn()
+                        if w is None:
+                            continue
+                H.add_edge(u, v, weight=w)
+        G = H
+        weight = "weight"
 
     # To handle cases when an edge has weight=0, we must make sure that
     # nonedges are not given the value 0 as well.

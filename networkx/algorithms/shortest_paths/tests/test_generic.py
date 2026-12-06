@@ -1654,3 +1654,306 @@ def test_aspl_extreme_exponent_decimal_cancellation(method):
             )
             with pytest.raises(nx.NetworkXUnbounded):
                 nx.average_shortest_path_length(G_neg, weight="weight", method=method)
+
+
+def test_average_values_streaming_o1_memory_and_exactness():
+    import decimal
+    import tracemalloc
+
+    from networkx.algorithms.shortest_paths.generic import _average_values
+
+    # Streaming float, int, Decimal, and Fraction generators must stay O(1) memory.
+    n_items = 200_000
+    tracemalloc.start()
+    avg_f = _average_values((float(i % 97) * 0.5 for i in range(n_items)), n_items)
+    _, peak_f = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_f < 1_000_000
+    expected_f = sum(float(i % 97) * 0.5 for i in range(n_items)) / n_items
+    assert math.isclose(avg_f, expected_f, rel_tol=1e-15, abs_tol=0.0)
+
+    tracemalloc.start()
+    avg_i = _average_values((i % 97 for i in range(n_items)), n_items)
+    _, peak_i = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_i < 1_000_000
+    assert avg_i == sum(i % 97 for i in range(n_items)) / n_items
+
+    n_exact = 50_000
+    tracemalloc.start()
+    avg_d = _average_values((Decimal("1.5") for _ in range(n_exact)), n_exact)
+    _, peak_d = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_d < 1_000_000
+    assert isinstance(avg_d, Decimal) and avg_d == Decimal("1.5")
+
+    tracemalloc.start()
+    avg_q = _average_values((Fraction(1, 3) for _ in range(n_exact)), n_exact)
+    _, peak_q = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_q < 1_000_000
+    assert isinstance(avg_q, Fraction) and avg_q == Fraction(1, 3)
+
+    # average_shortest_path_length on cycle_graph(300) must stay O(V), not O(V^2).
+    for wval, expected in (
+        (1.5, 1.5 * 300 * 300 / (4 * 299)),
+        (1, 300 * 300 / (4 * 299)),
+        (Decimal("1.5"), Decimal("1.5") * (300 * 300) / (4 * 299)),
+    ):
+        G = nx.cycle_graph(300)
+        for u, v in G.edges():
+            G[u][v]["weight"] = wval
+        tracemalloc.start()
+        ans = nx.average_shortest_path_length(G, weight="weight", method="dijkstra")
+        _, peak_g = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak_g < 1_000_000
+        if isinstance(expected, Decimal):
+            assert isinstance(ans, Decimal) and ans == expected
+        else:
+            assert math.isclose(ans, expected, rel_tol=1e-15, abs_tol=0.0)
+
+    # Single-pass generators with cancellation, overflow, nonfinite, and type errors.
+    assert _average_values(iter([1e20, 1.0, -1e20]), 2) == 0.5
+    assert _average_values(iter([1e308, 1e308, -1e308, 1.0]), 2) == pytest.approx(
+        0.5e308, rel=1e-15
+    )
+    assert _average_values(iter([1e308, 1.0, -1e308]), 2) == 0.5
+    assert _average_values(
+        iter([1e308, Fraction(2 * 10**308, 1), Fraction(10**308, 1)]), 4
+    ) == pytest.approx(1.0e308, rel=1e-15)
+    assert _average_values(iter([math.inf, 1.0]), 2) == math.inf
+    assert _average_values(iter([-math.inf, 1.0]), 2) == -math.inf
+    assert math.isnan(_average_values(iter([math.inf, -math.inf]), 2))
+    assert math.isnan(_average_values(iter([math.nan, 1.0]), 2))
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ans_ext = _average_values(
+            iter([Decimal("1e50000"), Decimal("1"), Decimal("-1e50000")]), 2
+        )
+        assert isinstance(ans_ext, Decimal) and ans_ext == Decimal("0.5")
+        ans_mix = _average_values(iter([10**30, Decimal("0"), 1, -(10**30)]), 2)
+        assert isinstance(ans_mix, Decimal) and ans_mix == Decimal("0.5")
+        with pytest.raises(TypeError):
+            _average_values(iter([Decimal("1"), 1.0]), 2)
+        with pytest.raises(TypeError):
+            _average_values(iter([Decimal("1"), Fraction(1, 2)]), 2)
+
+
+def test_average_shortest_path_length_numpy_avoids_ravel_tolist_spike():
+    import tracemalloc
+
+    pytest.importorskip("numpy")
+
+    G = nx.cycle_graph(400)
+    for u, v in G.edges():
+        G[u][v]["weight"] = 1.5
+    tracemalloc.start()
+    ans = nx.average_shortest_path_length(
+        G, weight="weight", method="floyd-warshall-numpy"
+    )
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    # A is 400x400 float64 (~1.28 MB); avoiding A.ravel().tolist() prevents ~6+ MB spike.
+    assert peak < 4_000_000
+    assert math.isclose(ans, 1.5 * 400 * 400 / (4 * 399), rel_tol=1e-15, abs_tol=0.0)
+
+
+@pytest.mark.parametrize("kind", ["dec_dyadic", "dec_2dp", "frac_dyadic", "frac_small"])
+def test_aspl_signed_ordinary_decimal_and_fraction_fast_path(monkeypatch, kind):
+    import decimal
+    from random import Random
+
+    pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense, generic
+
+    def _forbid_exact(*args, **kwargs):
+        raise AssertionError("unexpected exact fallback on ordinary signed weights")
+
+    monkeypatch.setattr(
+        generic, "_average_shortest_path_length_exact_fraction", _forbid_exact
+    )
+    monkeypatch.setattr(dense, "floyd_warshall_predecessor_and_distance", _forbid_exact)
+
+    rng = Random(77)
+    n = 15
+    pot = [rng.randint(-5, 5) for _ in range(n)]
+    G = nx.DiGraph()
+    G.add_nodes_from(range(n))
+    for u in range(n):
+        v_next = (u + 1) % n
+        targets = [v_next] + [
+            x for x in range(n) if x != u and x != v_next and rng.random() < 0.35
+        ]
+        for v in targets:
+            b = rng.randint(1, 6) + pot[u] - pot[v]
+            if kind == "dec_dyadic":
+                w = Decimal(b) / Decimal(2)
+            elif kind == "dec_2dp":
+                w = Decimal(b * 10 + rng.randint(1, 9)) / Decimal(10)
+            elif kind == "frac_dyadic":
+                w = Fraction(b, 2)
+            else:
+                w = Fraction(b * 3 + rng.randint(1, 2), 3)
+            G.add_edge(u, v, weight=w)
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ans_np = nx.average_shortest_path_length(
+            G, weight="weight", method="floyd-warshall-numpy"
+        )
+    ans_bf = nx.average_shortest_path_length(G, weight="weight", method="bellman-ford")
+    assert isinstance(ans_np, float)
+    if kind in ("dec_dyadic", "frac_dyadic"):
+        assert ans_np == float(ans_bf)
+    else:
+        assert math.isclose(ans_np, float(ans_bf), rel_tol=1e-13, abs_tol=0.0)
+
+
+def test_aspl_signed_lossy_decimal_and_fraction_still_exact():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # High-precision Decimal residue cancellation (17 digits > float64 15-digit span)
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.0000000000000001")}),
+                (1, 2, {"weight": Decimal("-1.0")}),
+                (2, 0, {"weight": Decimal("0")}),
+            ]
+        )
+        ans_dec = nx.average_shortest_path_length(
+            G_dec, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isclose(ans_dec, 0.5e-16, rel_tol=1e-15, abs_tol=0.0)
+
+        # Large-numerator Fraction residue cancellation
+        G_frac = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(10**14, 3)}),
+                (1, 2, {"weight": Fraction(-(10**14) + 3, 3)}),
+                (2, 0, {"weight": Fraction(0, 1)}),
+            ]
+        )
+        ans_frac = nx.average_shortest_path_length(
+            G_frac, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert ans_frac == 0.5
+
+
+def test_aspl_signed_multi_denom_frac_14digit_dec_and_mixed_float_frac():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Blocker 1A: multi-denominator Fraction catastrophic cancellation
+        G_1a = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(1, 2_000_000_001)}),
+                (1, 2, {"weight": Fraction(1, 2_000_000_003)}),
+                (2, 3, {"weight": Fraction(-1, 1_000_000_001)}),
+                (3, 0, {"weight": Fraction(0, 1)}),
+            ]
+        )
+        ans_1a = nx.average_shortest_path_length(
+            G_1a, weight="weight", method="floyd-warshall-numpy"
+        )
+        exp_1a = float(
+            nx.average_shortest_path_length(
+                G_1a, weight="weight", method="bellman-ford"
+            )
+        )
+        assert math.isclose(ans_1a, exp_1a, rel_tol=1e-14, abs_tol=0.0)
+
+        # Blocker 1B: 4-edge Fraction finite-difference cancellation
+        k = 1_000_000
+        G_1b = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(1, k)}),
+                (1, 2, {"weight": Fraction(-3, k + 1)}),
+                (2, 3, {"weight": Fraction(3, k + 2)}),
+                (3, 4, {"weight": Fraction(-1, k + 3)}),
+                (4, 0, {"weight": Fraction(0, 1)}),
+            ]
+        )
+        ans_1b = nx.average_shortest_path_length(
+            G_1b, weight="weight", method="floyd-warshall-numpy"
+        )
+        exp_1b = float(
+            nx.average_shortest_path_length(
+                G_1b, weight="weight", method="bellman-ford"
+            )
+        )
+        assert math.isclose(ans_1b, exp_1b, rel_tol=1e-14, abs_tol=0.0)
+
+        # Blocker 2A & 2B: 14-digit Decimal residue cancellation
+        G_2a = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("9.9999999999999")}),
+                (1, 2, {"weight": Decimal("-9.9999999999998")}),
+                (2, 0, {"weight": Decimal("0")}),
+            ]
+        )
+        ans_2a = nx.average_shortest_path_length(
+            G_2a, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isclose(ans_2a, 5e-14, rel_tol=1e-14, abs_tol=0.0)
+
+        G_2b = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("9999999999999.1")}),
+                (1, 2, {"weight": Decimal("-9999999999999.0")}),
+                (2, 0, {"weight": Decimal("0")}),
+            ]
+        )
+        ans_2b = nx.average_shortest_path_length(
+            G_2b, weight="weight", method="floyd-warshall-numpy"
+        )
+        assert math.isclose(ans_2b, 0.05, rel_tol=1e-14, abs_tol=0.0)
+
+    # Blocker 3: signed mixed float + Fraction cancellation
+    G_3 = nx.DiGraph(
+        [
+            (0, 1, {"weight": Fraction(1, 3)}),
+            (1, 2, {"weight": -float(Fraction(1, 3))}),
+            (2, 0, {"weight": 0.0}),
+        ]
+    )
+    ans_3 = nx.average_shortest_path_length(
+        G_3, weight="weight", method="floyd-warshall-numpy"
+    )
+    exp_3 = float((Fraction(1, 3) + Fraction(-float(Fraction(1, 3)))) / 2)
+    assert math.isclose(ans_3, exp_3, rel_tol=1e-14, abs_tol=0.0)
+
+
+def test_average_values_flush_to_other_handles_fsum_overflow():
+    import sys
+
+    from networkx.algorithms.shortest_paths.generic import _average_values
+
+    class _CustomScalar:
+        def __init__(self, val):
+            self.val = val
+
+        def __radd__(self, other):
+            return _CustomScalar(other + self.val)
+
+        def __add__(self, other):
+            return _CustomScalar(self.val + other)
+
+        def __truediv__(self, other):
+            return self.val / other
+
+    # Two floats whose pairwise sum stays finite (hi=DBL_MAX, lo=1e292)
+    # but math.fsum([lo, hi]) raises OverflowError inside _flush_to_other.
+    vals = [sys.float_info.max, 1e292, _CustomScalar(0.0)]
+    res = _average_values(iter(vals), 2)
+    assert math.isinf(res) and res > 0

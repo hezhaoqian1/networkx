@@ -3076,3 +3076,668 @@ def test_floyd_warshall_subnormal_and_extreme_ratio_cancellation():
         G_big.add_edge(0, 3, weight=2e298)
         assert nx.floyd_warshall(G_big)[0][3] == 1e298
         assert nx.floyd_warshall_numpy(G_big, nodelist=list(range(100)))[0, 3] == 1e298
+
+
+@pytest.mark.parametrize("kind", ["dec_dyadic", "dec_2dp", "frac_dyadic", "frac_small"])
+def test_floyd_warshall_numpy_signed_ordinary_decimal_and_fraction_fast_path(
+    monkeypatch, kind
+):
+    import decimal
+
+    np = pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("unexpected Python FW fallback on ordinary signed weights")
+
+    rng = Random(77)
+    n = 15
+    pot = [rng.randint(-5, 5) for _ in range(n)]
+    G = nx.DiGraph()
+    G.add_nodes_from(range(n))
+    for u in range(n):
+        v_next = (u + 1) % n
+        targets = [v_next] + [
+            x for x in range(n) if x != u and x != v_next and rng.random() < 0.35
+        ]
+        for v in targets:
+            b = rng.randint(1, 6) + pot[u] - pot[v]
+            if kind == "dec_dyadic":
+                w = Decimal(b) / Decimal(2)
+            elif kind == "dec_2dp":
+                w = Decimal(b * 10 + rng.randint(1, 9)) / Decimal(10)
+            elif kind == "frac_dyadic":
+                w = Fraction(b, 2)
+            else:
+                w = Fraction(b * 3 + rng.randint(1, 2), 3)
+            G.add_edge(u, v, weight=w)
+
+    ref = nx.floyd_warshall(G)
+    nodes = list(G)
+    expected = np.array([[float(ref[u][v]) for v in nodes] for u in nodes], dtype=float)
+
+    monkeypatch.setattr(
+        dense, "floyd_warshall_predecessor_and_distance", _forbid_fallback
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        A = nx.floyd_warshall_numpy(G, nodelist=nodes)
+
+    if kind in ("dec_dyadic", "frac_dyadic"):
+        assert np.array_equal(A, expected)
+    else:
+        assert np.allclose(A, expected, rtol=1e-13, atol=1e-13)
+
+
+def test_floyd_warshall_numpy_signed_lossy_decimal_fraction_and_mixed_exact():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # 17-digit Decimal residue cancellation
+        G_dec = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.0000000000000001")}),
+                (1, 2, {"weight": Decimal("-1.0")}),
+                (0, 2, {"weight": Decimal("2e-16")}),
+            ]
+        )
+        A_dec = nx.floyd_warshall_numpy(G_dec, nodelist=[0, 1, 2])
+        assert math.isclose(A_dec[0, 2], 1e-16, rel_tol=1e-15, abs_tol=0.0)
+
+        # Large-numerator Fraction residue cancellation
+        G_frac = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(10**14, 3)}),
+                (1, 2, {"weight": Fraction(-(10**14) + 3, 3)}),
+                (0, 2, {"weight": Fraction(2, 1)}),
+            ]
+        )
+        A_frac = nx.floyd_warshall_numpy(G_frac, nodelist=[0, 1, 2])
+        assert A_frac[0, 2] == 1.0
+
+        # Signed mixed Decimal + Fraction must not crash with TypeError
+        G_mix = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": Fraction(-1, 2)}),
+                (0, 2, {"weight": Decimal("2.0")}),
+            ]
+        )
+        A_mix = nx.floyd_warshall_numpy(G_mix, nodelist=[0, 1, 2])
+        assert A_mix[0, 2] == 1.0
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_floyd_warshall_numpy_callable_uses_numpy_fast_path(monkeypatch, graph_cls):
+    import decimal
+
+    np = pytest.importorskip("numpy")
+    from networkx.algorithms.shortest_paths import dense
+
+    orig_fw_pd = dense.floyd_warshall_predecessor_and_distance
+    fw_pd_calls = 0
+
+    def _spy_fw_pd(*args, **kwargs):
+        nonlocal fw_pd_calls
+        fw_pd_calls += 1
+        return orig_fw_pd(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "floyd_warshall_predecessor_and_distance", _spy_fw_pd)
+
+    G = graph_cls()
+    G.add_nodes_from([0, 1, 2, 3, 4])
+    G.add_edge(0, 1, w=2.5)
+    G.add_edge(1, 2, w=3.5)
+    G.add_edge(0, 2, w=10.0)
+    G.add_edge(2, 3, w=1.0)
+    G.add_edge(0, 0, w=4.0)
+    if G.is_multigraph():
+        G.add_edge(0, 1, w=99.0)
+
+    calls = 0
+
+    def weight_fn(u, v, d):
+        nonlocal calls
+        calls += 1
+        if (u, v) == (0, 2):
+            return None
+        if G.is_multigraph():
+            return min(a["w"] for a in d.values())
+        return d["w"]
+
+    nodelist = [3, 0, 4, 2, 1]
+    A = nx.floyd_warshall_numpy(G, nodelist=nodelist, weight=weight_fn)
+    expected_calls = sum(len(nbrs) for nbrs in G._adj.values())
+    assert calls == expected_calls
+    assert fw_pd_calls == 0
+
+    fw = nx.floyd_warshall(G, weight=weight_fn)
+    expected = np.array([[fw[u][v] for v in nodelist] for u in nodelist], dtype=float)
+    assert np.array_equal(A, expected)
+
+    # Signed asymmetric undirected callable without negative cycle stays on NumPy fast path
+    if not G.is_directed():
+        fw_pd_calls = 0
+        calls_asym = 0
+
+        def asym_signed(u, v, d):
+            nonlocal calls_asym
+            calls_asym += 1
+            if u == v:
+                return 0.0
+            return -2.0 if u < v else 5.0
+
+        A_asym = nx.floyd_warshall_numpy(
+            G, nodelist=[0, 1, 2, 3, 4], weight=asym_signed
+        )
+        assert fw_pd_calls == 0
+        assert calls_asym == expected_calls
+        assert A_asym[0, 3] == -6.0
+        assert A_asym[3, 0] == 10.0  # 3 -> 2 -> 0 via chord (0, 2)
+
+        # Asymmetric negative 2-cycle (5 + (-10) = -5 < 0) raises NetworkXUnbounded
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.floyd_warshall_numpy(G, weight=lambda u, v, d: 5.0 if u < v else -10.0)
+
+        # One-way negative edge (hidden reverse) is NOT a negative cycle
+        fw_pd_calls = 0
+        A_oneway = nx.floyd_warshall_numpy(
+            G,
+            nodelist=[0, 1, 2, 3, 4],
+            weight=lambda u, v, d: -2.0 if u < v else None,
+        )
+        assert fw_pd_calls == 0
+        assert A_oneway[0, 3] == -6.0
+        assert A_oneway[3, 0] == np.inf
+
+    # Special callable returns: NaN detour, sNaN, +/-inf, extreme Decimal("1e50000"), single eval
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            G_nan = graph_cls()
+            G_nan.add_edges_from([(0, 1), (1, 2), (0, 2)])
+            nan_calls = 0
+
+            def nan_fn(u, v, d):
+                nonlocal nan_calls
+                nan_calls += 1
+                return float("nan") if (u, v) == (0, 2) else 1.5
+
+            fw_pd_calls = 0
+            A_nan = nx.floyd_warshall_numpy(G_nan, nodelist=[0, 1, 2], weight=nan_fn)
+            assert fw_pd_calls == 0
+            assert nan_calls == sum(len(nbrs) for nbrs in G_nan._adj.values())
+            assert A_nan[0, 2] == 3.0
+
+            G_snan = graph_cls()
+            G_snan.add_edges_from([(0, 1), (1, 2), (0, 2)])
+            snan_calls = 0
+
+            def snan_fn(u, v, d):
+                nonlocal snan_calls
+                snan_calls += 1
+                return Decimal("sNaN") if (u, v) == (0, 2) else Decimal("1.5")
+
+            A_snan = nx.floyd_warshall_numpy(G_snan, nodelist=[0, 1, 2], weight=snan_fn)
+            assert snan_calls == sum(len(nbrs) for nbrs in G_snan._adj.values())
+            assert A_snan[0, 2] == 3.0
+
+    if graph_cls in (nx.DiGraph, nx.MultiDiGraph):
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            G_ext = graph_cls()
+            G_ext.add_edges_from([(0, 1), (1, 2), (2, 3)])
+            ext_map = {
+                (0, 1): Decimal("1e50000"),
+                (1, 2): Decimal("1"),
+                (2, 3): Decimal("-1e50000"),
+            }
+            ext_calls = 0
+
+            def ext_fn(u, v, d):
+                nonlocal ext_calls
+                ext_calls += 1
+                return ext_map[(u, v)]
+
+            A_ext = nx.floyd_warshall_numpy(G_ext, nodelist=[0, 1, 2, 3], weight=ext_fn)
+            assert ext_calls == 3
+            assert A_ext[0, 3] == 1.0
+
+
+def test_floyd_warshall_numpy_multi_denom_frac_14digit_dec_and_mixed_float_frac():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Blocker 1A: multi-denominator Fraction catastrophic cancellation
+        G_1a = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(1, 2_000_000_001)}),
+                (1, 2, {"weight": Fraction(1, 2_000_000_003)}),
+                (2, 3, {"weight": Fraction(-1, 1_000_000_001)}),
+                (3, 0, {"weight": Fraction(0, 1)}),
+            ]
+        )
+        A_1a = nx.floyd_warshall_numpy(G_1a, nodelist=[0, 1, 2, 3])
+        exp_1a = float(
+            Fraction(1, 2_000_000_001)
+            + Fraction(1, 2_000_000_003)
+            - Fraction(1, 1_000_000_001)
+        )
+        assert math.isclose(A_1a[0, 3], exp_1a, rel_tol=1e-14, abs_tol=0.0)
+
+        # Blocker 1B: 4-edge Fraction finite-difference cancellation
+        k = 1_000_000
+        G_1b = nx.DiGraph(
+            [
+                (0, 1, {"weight": Fraction(1, k)}),
+                (1, 2, {"weight": Fraction(-3, k + 1)}),
+                (2, 3, {"weight": Fraction(3, k + 2)}),
+                (3, 4, {"weight": Fraction(-1, k + 3)}),
+            ]
+        )
+        A_1b = nx.floyd_warshall_numpy(G_1b, nodelist=[0, 1, 2, 3, 4])
+        exp_1b = float(
+            Fraction(1, k)
+            - Fraction(3, k + 1)
+            + Fraction(3, k + 2)
+            - Fraction(1, k + 3)
+        )
+        assert math.isclose(A_1b[0, 4], exp_1b, rel_tol=1e-14, abs_tol=0.0)
+
+        # Blocker 2A & 2B: 14-digit Decimal residue cancellation
+        G_2a = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("9.9999999999999")}),
+                (1, 2, {"weight": Decimal("-9.9999999999998")}),
+                (2, 0, {"weight": Decimal("0")}),
+            ]
+        )
+        A_2a = nx.floyd_warshall_numpy(G_2a, nodelist=[0, 1, 2])
+        assert math.isclose(A_2a[0, 2], 1e-13, rel_tol=1e-14, abs_tol=0.0)
+
+        G_2b = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("9999999999999.1")}),
+                (1, 2, {"weight": Decimal("-9999999999999.0")}),
+                (2, 0, {"weight": Decimal("0")}),
+            ]
+        )
+        A_2b = nx.floyd_warshall_numpy(G_2b, nodelist=[0, 1, 2])
+        assert math.isclose(A_2b[0, 2], 0.1, rel_tol=1e-14, abs_tol=0.0)
+
+    # Blocker 3: signed mixed float + Fraction cancellation
+    G_3 = nx.DiGraph(
+        [
+            (0, 1, {"weight": Fraction(1, 3)}),
+            (1, 2, {"weight": -float(Fraction(1, 3))}),
+            (2, 0, {"weight": 0.0}),
+        ]
+    )
+    A_3 = nx.floyd_warshall_numpy(G_3, nodelist=[0, 1, 2])
+    exp_3 = float(Fraction(1, 3) + Fraction(-float(Fraction(1, 3))))
+    assert math.isclose(A_3[0, 2], exp_3, rel_tol=1e-14, abs_tol=0.0)
+
+
+@pytest.mark.parametrize(
+    "floyd_fn",
+    [
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+    ],
+)
+def test_floyd_warshall_exact_decimal_no_28digit_truncation_and_huge_exp(floyd_fn):
+    import decimal
+
+    def _run(G):
+        res = floyd_fn(G)
+        if floyd_fn is nx.floyd_warshall:
+            return None, res
+        return res
+
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+
+        # Exact 31-digit integer Decimal (must not truncate to 28 digits)
+        G_30 = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1E+30")}),
+                (1, 2, {"weight": Decimal("10")}),
+                (0, 3, {"weight": Decimal("1E+30")}),
+                (3, 2, {"weight": Decimal("1")}),
+            ]
+        )
+        pred_30, dist_30 = _run(G_30)
+        assert dist_30[0][2] == Decimal("1000000000000000000000000000001")
+        if pred_30 is not None:
+            assert nx.reconstruct_path(0, 2, pred_30) == [0, 3, 2]
+
+        # Exact terminating Decimal with denominator 2 (> 28 digits)
+        G_half = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1E+30")}),
+                (1, 2, {"weight": Decimal("0.5")}),
+            ]
+        )
+        _, dist_half = _run(G_half)
+        assert dist_half[0][2] == Decimal("1000000000000000000000000000000.5")
+
+        # Huge-exponent Decimals (> _MAX_EXACT_DEC_EXP) without giant Fraction OOM
+        for exp in (2000, 50000):
+            big = Decimal(f"1E+{exp}")
+            G_huge = nx.DiGraph(
+                [
+                    (0, 1, {"weight": big}),
+                    (1, 2, {"weight": Decimal("1")}),
+                    (2, 3, {"weight": -big}),
+                ]
+            )
+            _, dist_huge = _run(G_huge)
+            assert dist_huge[0][2] == Decimal("1" + "0" * (exp - 1) + "1")
+            assert dist_huge[0][3] == Decimal("1")
+
+        # Ultra-huge same-scale Decimal (would OOM/hang if converted to Fraction)
+        G_ultra = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1E+10000000")}),
+                (1, 2, {"weight": Decimal("2E+10000000")}),
+            ]
+        )
+        _, dist_ultra = _run(G_ultra)
+        assert dist_ultra[0][2] == Decimal("3E+10000000")
+
+        # Preserve Suite #12 decimal_fraction_mix semantics
+        G_mix = nx.DiGraph(
+            [
+                (0, 1, {"weight": Decimal("1.5")}),
+                (1, 2, {"weight": Fraction(1, 3)}),
+            ]
+        )
+        _, dist_mix = _run(G_mix)
+        assert isinstance(dist_mix[0][2], Decimal)
+        assert dist_mix[0][2] == Decimal(11) / Decimal(6)
+
+
+_ALL_DEC_TRAPS = (
+    "FloatOperation",
+    "Inexact",
+    "Overflow",
+    "Underflow",
+    "Subnormal",
+    "Rounded",
+    "Clamped",
+)
+
+
+def test_floyd_warshall_huge_dec_frac_missed_negative_cycle():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    # 3-node negative cycle: 1E+2000 + (-1/3) - 1E+2000 (default ctx & all traps ON)
+    G_neg3 = nx.DiGraph()
+    G_neg3.add_nodes_from([1, 2, 0])
+    G_neg3.add_edge(0, 1, weight=Decimal("1E+2000"))
+    G_neg3.add_edge(1, 2, weight=Fraction(-1, 3))
+    G_neg3.add_edge(2, 0, weight=Decimal("-1E+2000"))
+    for fn in (
+        nx.floyd_warshall,
+        nx.floyd_warshall_predecessor_and_distance,
+        nx.floyd_warshall_tree,
+        nx.floyd_warshall_numpy,
+    ):
+        with pytest.raises(nx.NetworkXUnbounded):
+            fn(G_neg3)
+    with decimal.localcontext() as ctx:
+        for name in _ALL_DEC_TRAPS:
+            ctx.traps[getattr(decimal, name)] = True
+        for fn in (
+            nx.floyd_warshall,
+            nx.floyd_warshall_predecessor_and_distance,
+            nx.floyd_warshall_tree,
+            nx.floyd_warshall_numpy,
+        ):
+            with pytest.raises(nx.NetworkXUnbounded):
+                fn(G_neg3)
+
+    # Cross-part negative cycle: 1E+2000 + (-1E+2000 - 1/3) < 0
+    G_neg_cross = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 0, {"weight": Fraction(-3 * 10**2000 - 1, 3)}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall(G_neg_cross)
+    with pytest.raises(nx.NetworkXUnbounded):
+        nx.floyd_warshall_numpy(G_neg_cross)
+
+    # Cross-part exact zero cycle: 1E+2000 + (-10**2000) == 0 (no false positive)
+    G_zero_cross = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 0, {"weight": Fraction(-(10**2000), 1)}),
+        ]
+    )
+    assert nx.floyd_warshall(G_zero_cross)[0][0] == 0
+    assert nx.floyd_warshall_numpy(G_zero_cross, nodelist=[0, 1])[0, 0] == 0.0
+
+    # 4-node negative cycle with Fraction(-1, 2)
+    G_neg4 = nx.DiGraph()
+    G_neg4.add_nodes_from([1, 2, 3, 0])
+    G_neg4.add_edge(0, 1, weight=Decimal("1E+2000"))
+    G_neg4.add_edge(1, 2, weight=Fraction(-1, 2))
+    G_neg4.add_edge(2, 3, weight=Decimal("0"))
+    G_neg4.add_edge(3, 0, weight=Decimal("-1E+2000"))
+    for fn in (nx.floyd_warshall, nx.floyd_warshall_numpy):
+        with pytest.raises(nx.NetworkXUnbounded):
+            fn(G_neg4)
+
+
+def test_floyd_warshall_huge_dec_frac_zero_cycle_no_false_positive():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    G_zero = nx.DiGraph()
+    G_zero.add_nodes_from([1, 2, 3, 4, 5, 0])
+    G_zero.add_edge(0, 1, weight=Decimal("1E+2000"))
+    G_zero.add_edge(1, 2, weight=Fraction(1, 3))
+    G_zero.add_edge(2, 3, weight=Fraction(1, 3))
+    G_zero.add_edge(3, 4, weight=Fraction(1, 3))
+    G_zero.add_edge(4, 5, weight=Decimal("-1"))
+    G_zero.add_edge(5, 0, weight=Decimal("-1E+2000"))
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        d_zero = nx.floyd_warshall(G_zero)
+        assert d_zero[0][0] == 0
+        assert d_zero[0][4] == Decimal("1" + "0" * 1999 + "1")
+        assert d_zero[0][5] == Decimal("1E+2000")
+        a_zero = nx.floyd_warshall_numpy(G_zero, nodelist=[0, 1, 2, 3, 4, 5])
+        assert a_zero[0, 0] == 0.0
+
+
+def test_floyd_warshall_huge_dec_frac_distance_cancellation_and_precision():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    # Distance cancellation wipeout + full caller precision (28 and 50 digits)
+    G_cancel_third = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(1, 3)}),
+            (2, 3, {"weight": Decimal("-1E+2000")}),
+            (3, 4, {"weight": Decimal("1")}),  # sets dec_min_lo=0 (was 17-digit bug)
+        ]
+    )
+    for prec in (28, 50):
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            ctx.traps[decimal.FloatOperation] = True
+            d_c = nx.floyd_warshall(G_cancel_third)
+            assert d_c[0][3] == Decimal(1) / Decimal(3)
+            assert len(d_c[0][3].as_tuple().digits) == prec
+            assert d_c[0][4] == Decimal(4) / Decimal(3)
+    a_c = nx.floyd_warshall_numpy(G_cancel_third, nodelist=[0, 1, 2, 3, 4])
+    assert a_c[0, 3] == 1.0 / 3.0
+    assert a_c[0, 4] == 4.0 / 3.0
+
+    # Pure 3-edge cancellation without dec_min_lo=0 anchor
+    G_cancel_pure = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(1, 3)}),
+            (2, 3, {"weight": Decimal("-1E+2000")}),
+        ]
+    )
+    assert nx.floyd_warshall(G_cancel_pure)[0][3] == Decimal(1) / Decimal(3)
+    assert nx.floyd_warshall_numpy(G_cancel_pure, nodelist=[0, 1, 2, 3])[0, 3] == (
+        1.0 / 3.0
+    )
+
+    # Direct huge Decimal + cancelling non-terminating huge Fraction
+    G_cancel_cross = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(-3 * 10**2000 + 1, 3)}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx.floyd_warshall(G_cancel_cross)[0][2] == Decimal(1) / Decimal(3)
+        assert nx.floyd_warshall_numpy(G_cancel_cross, nodelist=[0, 1, 2])[0, 2] == (
+            1.0 / 3.0
+        )
+
+
+def test_floyd_warshall_huge_dec_frac_terminating_traps_and_narrow_emax():
+    import decimal
+
+    pytest.importorskip("numpy")
+
+    # Terminating Fraction(1, 2) cancellation & exact digits with ALL traps ON
+    G_cancel_half = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(1, 2)}),
+            (2, 3, {"weight": Decimal("-1E+2000")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        for name in _ALL_DEC_TRAPS:
+            ctx.traps[getattr(decimal, name)] = True
+        d_h = nx.floyd_warshall(G_cancel_half)
+        assert d_h[0][2] == Decimal("1" + "0" * 2000 + ".5")
+        assert d_h[0][3] == Decimal("0.5")
+        a_h = nx.floyd_warshall_numpy(G_cancel_half, nodelist=[0, 1, 2, 3])
+        assert a_h[0, 3] == 0.5
+
+    # Huge Fraction(10**3000, 1) and Fraction(10**3000, 3) under narrow Emax=500
+    G_emax = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(10**3000, 1)}),
+            (2, 3, {"weight": Decimal("-1E+2000")}),
+            (3, 4, {"weight": Fraction(-(10**3000) + 7, 1)}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 500
+        ctx.Emin = -500
+        for name in _ALL_DEC_TRAPS:
+            ctx.traps[getattr(decimal, name)] = True
+        d_e = nx.floyd_warshall(G_emax)
+        assert d_e[0][2] == Decimal(10**3000 + 10**2000)
+        assert d_e[0][3] == Decimal(10**3000)
+        assert d_e[0][4] == Decimal(7)
+        a_e = nx.floyd_warshall_numpy(G_emax, nodelist=[0, 1, 2, 3, 4])
+        assert a_e[0, 4] == 7.0
+
+    G_emax_nt = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Fraction(10**3000, 3)}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 500
+        ctx.Emin = -500
+        ctx.traps[decimal.Overflow] = True
+        ctx.traps[decimal.FloatOperation] = True
+        d_ent = nx.floyd_warshall(G_emax_nt)
+        assert d_ent[0][2] == Decimal("3.333333333333333333333333333E+2999")
+
+
+def test_floyd_warshall_huge_dec_frac_ultra_scale_and_neg_inf():
+    import decimal
+
+    G_hi = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+10000000")}),
+            (1, 2, {"weight": Fraction(1, 3)}),
+            (6, 7, {"weight": Decimal("-Infinity")}),
+            (7, 8, {"weight": Fraction(1, 2)}),
+            (6, 9, {"weight": Decimal("1E+10000000")}),
+            (9, 8, {"weight": Decimal("-Infinity")}),
+        ]
+    )
+    G_lo = nx.DiGraph(
+        [
+            (3, 4, {"weight": Decimal("1E-10000000")}),
+            (4, 5, {"weight": Fraction(1, 3)}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        d_hi = nx.floyd_warshall(G_hi)
+        assert d_hi[0][2] == Decimal("1.000000000000000000000000000E+10000000")
+        assert d_hi[6][8] == Decimal("-Infinity")
+        d_lo = nx.floyd_warshall(G_lo)
+        assert d_lo[3][5] == Decimal(1) / Decimal(3)
+
+
+def test_floyd_warshall_numpy_small_signed_decimal_float_dag_typeerror():
+    pytest.importorskip("numpy")
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1.5")}),
+            (1, 2, {"weight": -0.5}),
+        ]
+    )
+    with pytest.raises(TypeError):
+        nx.floyd_warshall_numpy(G, nodelist=[0, 1, 2])
+    with pytest.raises(TypeError):
+        nx.floyd_warshall(G)
+
+
+def test_floyd_warshall_huge_decimal_zero_exponent_normalization():
+    import decimal
+
+    G = nx.DiGraph(
+        [
+            (0, 1, {"weight": Decimal("1E+2000")}),
+            (1, 2, {"weight": Decimal("0E-2000")}),
+        ]
+    )
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ctx.traps[decimal.Rounded] = True
+        ctx.traps[decimal.Inexact] = True
+        d = nx.floyd_warshall(G)
+        assert d[1][2] == Decimal(0)
+        assert d[1][2].as_tuple().exponent == 0
+        assert d[0][2] == Decimal("1E+2000")
+        assert d[0][2].as_tuple().exponent == 2000
