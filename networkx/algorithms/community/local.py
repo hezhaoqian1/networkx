@@ -29,7 +29,9 @@ def _clauset_greedy_source_expansion(G, *, source, cutoff=None):
     C = {source}
     B = {source}
     U = G[source].keys() - C
-    T = {frozenset([node, nbr]) for node in B for nbr in G.neighbors(node)}
+    T = {
+        frozenset([node, nbr]) for node in B for nbr in G.neighbors(node) if nbr != node
+    }
     I = {edge for edge in T if all(node in C for node in edge)}
 
     R_value = 0
@@ -51,6 +53,9 @@ def _clauset_greedy_source_expansion(G, *, source, cutoff=None):
                 best_node_B = B_tmp
                 best_node_T = T_tmp
                 best_node_I = I_tmp
+
+        if best_node is None:
+            break
 
         C = C | {best_node}
         U.update(G[best_node].keys() - C)
@@ -101,25 +106,34 @@ def _calculate_local_modularity_for_candidate(G, v, C, B, T, I):
     I_tmp = I.copy()
     removed_B_nodes = set()
 
-    # Update boundary nodes and edges
+    # Update boundary nodes and edges (excluding self-loops)
+    v_in_B = any(nbr not in C_tmp for nbr in G[v])
+    if v_in_B:
+        B_tmp.add(v)
+
     for nbr in G[v]:
+        if nbr == v:
+            continue
         if nbr not in C_tmp:
-            # v has nbrs not in the community, so it remains a boundary node
-            B_tmp.add(v)
             # Add edge between v and nbr to boundary edges
             T_tmp.add(frozenset([v, nbr]))
+        else:
+            if nbr in B:
+                # Check if nbr should be removed from boundary nodes
+                # Go through nbrs nbrs to see if it is still a boundary node
+                nbr_still_in_B = any(nbr_nbr not in C_tmp for nbr_nbr in G[nbr])
+                if not nbr_still_in_B:
+                    B_tmp.remove(nbr)
+                    removed_B_nodes.add(nbr)
 
-        if nbr in B:
-            # Check if nbr should be removed from boundary nodes
-            # Go through nbrs nbrs to see if it is still a boundary node
-            nbr_still_in_B = any(nbr_nbr not in C_tmp for nbr_nbr in G[nbr])
-            if not nbr_still_in_B:
-                B_tmp.remove(nbr)
-                removed_B_nodes.add(nbr)
-
-        if nbr in C_tmp:
-            # Add edge between v and nbr to internal edges
-            I_tmp.add(frozenset([v, nbr]))
+            edge = frozenset([v, nbr])
+            if v_in_B:
+                # v is in the boundary, so its edges into C_tmp are in T_tmp and I_tmp
+                T_tmp.add(edge)
+                I_tmp.add(edge)
+            elif edge in T_tmp:
+                # Add edge between v and nbr to internal edges
+                I_tmp.add(edge)
 
     # Remove edges no longer in the boundary
     for removed_node in removed_B_nodes:

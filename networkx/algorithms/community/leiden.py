@@ -400,9 +400,11 @@ def leiden_partitions(
                 yield partition
                 return
             gamma = resolution / m
+            sign = 1 if m > 0 else -1
 
             # Note: delta_func uses objects in defining namespace:
             # - gamma
+            # - sign
             # - in_degrees
             # - out_degrees
             # - edge_wts
@@ -435,11 +437,11 @@ def leiden_partitions(
                         C_out = sum(out_degrees[u] for u in community)
                         E = sum(wt for v, wt in edge_wts[u].items() if v in community)
 
-                # Note: this function returns (m * modularity_delta) to avoid
-                # extra division by m. The choice of best change is not affected.
+                # Note: this function returns (|m| * modularity_delta) to avoid
+                # extra division by m while preserving the sign when m < 0.
                 # Usual formula would be:
-                # E / m - (resolution/ m**2) * (A_in * C_out + A_out * C_in)
-                return E - gamma * (A_in * C_out + A_out * C_in)
+                # E / m - (resolution / m**2) * (A_in * C_out + A_out * C_in)
+                return sign * (E - gamma * (A_in * C_out + A_out * C_in))
 
         else:
             # Setup for undirected modularity
@@ -451,9 +453,11 @@ def leiden_partitions(
                 yield partition
                 return
             gamma = resolution / two_m
+            sign = 1 if two_m > 0 else -1
 
             # Note: delta_func uses objects in defining namespace:
             # - gamma
+            # - sign
             # - degrees
             # - edge_wts
             def delta_func(nodes_to_add, community):
@@ -479,11 +483,11 @@ def leiden_partitions(
                         comm_size = sum(degrees[u] for u in community)
                         E = sum(wt for v, wt in edge_wts[u].items() if v in community)
 
-                # Note: this function returns (m * modularity_delta) to avoid
-                # extra division by m. The choice of best change is not affected.
+                # Note: this function returns (|m| * modularity_delta) to avoid
+                # extra division by m while preserving the sign when m < 0.
                 # Usual formula would be:
-                # E / m - (resolution * 2/ (2*m)**2) * nodes_size * comm_size
-                return E - gamma * nodes_size * comm_size
+                # E / m - (resolution * 2 / (2 * m)**2) * nodes_size * comm_size
+                return sign * (E - gamma * nodes_size * comm_size)
 
     elif metric == "barber_modularity":
         # Setup for undirected bipartite barber modularity (not fully implemented)
@@ -551,6 +555,7 @@ def leiden_partitions(
     Q = metric_function(G, partition)
 
     improvement_made = True
+    yielded = False
     node2com = {node: i for i, node in enumerate(G)}
 
     while improvement_made:
@@ -565,6 +570,10 @@ def leiden_partitions(
 
         # Stop when overall change is close to zero.
         Q_new = metric_function(G, P_refined_flat)
+        if Q_new < Q:
+            if not yielded:
+                yield [nodes.copy() for _, nodes in G.nodes(data="nodes")]
+            break
         improvement_made = (Q_new - Q) > 0.0000001
         Q = Q_new
 
@@ -577,6 +586,7 @@ def leiden_partitions(
         # held in G.nodes(data="nodes").
         # Yield a copy to protect this data structure for later stages.
         yield [nodes.copy() for _, nodes in G.nodes(data="nodes")]
+        yielded = True
 
         # unpack node data of new G to this namespace so delta_func() can use it
         edge_wts = G.graph["edge_wts"]

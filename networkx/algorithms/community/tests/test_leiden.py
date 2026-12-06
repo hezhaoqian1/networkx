@@ -532,3 +532,86 @@ def test_narrow_numpy_weights_no_overflow(metric):
     )
     part = comm.leiden_communities(G_f32, metric=metric, seed=1)
     assert comm.is_partition(G_f32, part)
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_modularity_negative_total_weight(graph_cls):
+    if graph_cls in (nx.MultiGraph, nx.MultiDiGraph):
+        edges = [
+            (0, 1, {"weight": -3}),
+            (0, 1, {"weight": -2}),
+            (1, 2, {"weight": 1}),
+            (2, 3, {"weight": 1}),
+        ]
+    else:
+        edges = [
+            (0, 1, {"weight": -5}),
+            (1, 2, {"weight": 1}),
+            (2, 3, {"weight": 1}),
+        ]
+    G = graph_cls(edges)
+    singletons = [{u} for u in G]
+    Q_init = comm.modularity(G, singletons)
+
+    for seed in (0, 1, 2, 42):
+        parts = list(comm.leiden_partitions(G, metric="modularity", seed=seed))
+        assert len(parts) >= 1
+        Qs = [comm.modularity(G, P) for P in parts]
+        for P in parts:
+            assert comm.is_partition(G, P)
+        assert Qs[0] >= Q_init
+        for q_prev, q_curr in zip(Qs, Qs[1:]):
+            assert q_curr >= q_prev
+        assert Qs[-1] > Q_init
+        assert comm.leiden_communities(G, metric="modularity", seed=seed) == parts[-1]
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+def test_modularity_negative_weight_selfloops_disconnected_and_zero(graph_cls):
+    # Negative total weight with self-loop
+    G_loop = graph_cls(
+        [
+            (0, 0, {"weight": -5}),
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1}),
+        ]
+    )
+    # Disconnected components with negative total weight, zero-weight edge, isolated node
+    G_disc = graph_cls(
+        [
+            (0, 1, {"weight": -5}),
+            (1, 2, {"weight": 1}),
+            (3, 4, {"weight": 1}),
+            (4, 5, {"weight": 0}),
+        ]
+    )
+    G_disc.add_node(6)
+    # Non-zero edge weights summing to zero (m == 0)
+    G_zero = graph_cls(
+        [
+            (0, 1, {"weight": -2}),
+            (1, 2, {"weight": 2}),
+        ]
+    )
+
+    for G in (G_loop, G_disc, G_zero):
+        singletons = [{u} for u in G]
+        Q_init = comm.modularity(G, singletons)
+        parts = list(comm.leiden_partitions(G, metric="modularity", seed=0))
+        assert len(parts) >= 1
+        Qs = [comm.modularity(G, P) for P in parts]
+        for P in parts:
+            assert comm.is_partition(G, P)
+        assert Qs[0] >= Q_init
+        for q_prev, q_curr in zip(Qs, Qs[1:]):
+            assert q_curr >= q_prev
+
+    assert comm.leiden_communities(G_zero, metric="modularity", seed=0) == [
+        {0},
+        {1},
+        {2},
+    ]
