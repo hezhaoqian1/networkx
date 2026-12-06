@@ -1099,6 +1099,47 @@ class TestBellmanFordAndGoldbergRadzik(WeightedTestBase):
             nx.all_shortest_paths(G, "s", "d", weight="weight", method="bellman-ford")
         ) == [["s", "a", "b", "c", "d"], ["s", "e", "c", "d"]]
 
+    def test_bellman_ford_skipped_node_no_premature_reenqueue_tie_order(self):
+        # An equal-distance edge from an unrelated predecessor (b1 -> v) must
+        # not prematurely re-enqueue a skipped node v before its queued
+        # predecessor (a) expands, preserving SPFA queue and tie-breaking order.
+        G = nx.DiGraph(
+            [
+                ("s", "a", {"weight": 10}),
+                ("s", "b0", {"weight": 0}),
+                ("s", "p", {"weight": 1}),
+                ("a", "e", {"weight": 1}),
+                ("a", "v", {"weight": 1}),
+                ("b0", "b1", {"weight": 0}),
+                ("b1", "v", {"weight": 11}),
+                ("p", "a", {"weight": 1}),
+                ("e", "t", {"weight": 1}),
+                ("v", "t", {"weight": 1}),
+            ]
+        )
+        pred, dist = nx.bellman_ford_predecessor_and_distance(G, "s")
+        assert dist == {
+            "s": 0,
+            "a": 2,
+            "b0": 0,
+            "p": 1,
+            "e": 3,
+            "v": 3,
+            "b1": 0,
+            "t": 4,
+        }
+        assert pred == {
+            "s": [],
+            "a": ["p"],
+            "b0": ["s"],
+            "p": ["s"],
+            "e": ["a"],
+            "v": ["a"],
+            "b1": ["b0"],
+            "t": ["e", "v"],
+        }
+        assert nx.bellman_ford_path(G, "s", "t") == ["s", "p", "a", "e", "t"]
+
     @staticmethod
     def _assert_exact_negative_cycle(G, cycle, weight="weight"):
         assert len(cycle) >= 2

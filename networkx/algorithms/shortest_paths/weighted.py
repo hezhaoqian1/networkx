@@ -2864,7 +2864,7 @@ def _inner_bellman_ford(
 
                 elif u != v and dist_v == old_v:
                     s = pred_sets.get(v)
-                    if prev_dist_u is not None:
+                    if s is None and prev_dist_u is not None:
                         try:
                             prev_same = prev_dist_u + w_e == dist_v
                         except InvalidOperation:
@@ -2872,21 +2872,15 @@ def _inner_bellman_ford(
                         except OverflowError:
                             needs_exact = True
                             break
-                    else:
-                        prev_same = False
-                    if prev_same:
-                        if s is None:
+                        if prev_same:
                             s = set(pred[v])
                             pred_sets[v] = s
-                        if u not in s:
-                            s.add(u)
-                            pred[v].append(u)
-                    elif s is None:
+                    if s is None:
                         pred[v].append(u)
                     elif u not in s:
                         s.add(u)
                         pred[v].append(u)
-                    if v in skipped and v not in in_q:
+                    elif v in skipped and v not in in_q:
                         q.append(v)
                         in_q.add(v)
             if needs_exact:
