@@ -1203,3 +1203,364 @@ def test_group_betweenness_sigma_overflow():
         assert math.isfinite(got_multi)
         assert got_single == pytest.approx(exp_single)
         assert got_multi == pytest.approx(exp_multi)
+
+
+def _add_weighted_path(graph_cls, weights):
+    G = graph_cls()
+    for u, w in enumerate(weights):
+        G.add_edge(u, u + 1, weight=w)
+    return G
+
+
+@pytest.mark.parametrize(
+    "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+)
+@pytest.mark.parametrize(
+    ("weights", "groups", "ks"),
+    [
+        ([0.1, 0.2, 0.3], [[1, 3], [3, 1], [0, 2], [1]], (2,)),
+        ([0.1, 0.2, 0.3, 0.4], [[1, 3], [1, 4], [1, 2, 4], [2]], (2, 3)),
+    ],
+)
+def test_group_betweenness_float_non_associativity_paths(
+    graph_cls, weights, groups, ks
+):
+    G = _add_weighted_path(graph_cls, weights)
+    G_ref = nx.path_graph(len(weights) + 1, create_using=graph_cls)
+
+    def callable_w(u, v, d):
+        if G.is_multigraph():
+            return min(attr["weight"] for attr in d.values())
+        return d["weight"]
+
+    for endpoints in (False, True):
+        for normalized in (False, True):
+            for w in ("weight", callable_w):
+                got_list = nx.group_betweenness_centrality(
+                    G, groups, weight=w, normalized=normalized, endpoints=endpoints
+                )
+                exp_list = nx.group_betweenness_centrality(
+                    G_ref, groups, normalized=normalized, endpoints=endpoints
+                )
+                assert got_list == pytest.approx(exp_list)
+                if normalized:
+                    assert all(0.0 <= val <= 1.0 for val in got_list)
+
+                single_got = nx.group_betweenness_centrality(
+                    G, groups[0], weight=w, normalized=normalized, endpoints=endpoints
+                )
+                assert single_got == pytest.approx(exp_list[0])
+
+            for k in ks:
+                for greedy in (False, True):
+                    exp_b, _ = nx.prominent_group(
+                        G_ref,
+                        k,
+                        normalized=normalized,
+                        endpoints=endpoints,
+                        greedy=greedy,
+                    )
+                    for w in ("weight", callable_w):
+                        got_b, got_g = nx.prominent_group(
+                            G,
+                            k,
+                            weight=w,
+                            normalized=normalized,
+                            endpoints=endpoints,
+                            greedy=greedy,
+                        )
+                        assert got_b == pytest.approx(exp_b)
+                        if normalized:
+                            assert 0.0 <= got_b <= 1.0
+                        assert nx.group_betweenness_centrality(
+                            G,
+                            got_g,
+                            weight=w,
+                            normalized=normalized,
+                            endpoints=endpoints,
+                        ) == pytest.approx(got_b)
+
+
+def test_group_betweenness_float_disconnected_selfloops_and_excluded():
+    G = _add_weighted_path(nx.Graph, [0.1, 0.2, 0.3])
+    G.add_edge(1, 1, weight=0.05)
+    G.add_edge(2, 2, weight=0.1)
+    G.add_node(4)
+    G.add_weighted_edges_from([(5, 6, 0.1), (6, 7, 0.2), (7, 8, 0.3)])
+
+    G_ref = nx.path_graph(4)
+    G_ref.add_node(4)
+    nx.add_path(G_ref, [5, 6, 7, 8])
+
+    for endpoints in (False, True):
+        for normalized in (False, True):
+            for group in ([1, 3], [1, 3, 6, 8]):
+                got = nx.group_betweenness_centrality(
+                    G,
+                    group,
+                    weight="weight",
+                    normalized=normalized,
+                    endpoints=endpoints,
+                )
+                exp = nx.group_betweenness_centrality(
+                    G_ref, group, normalized=normalized, endpoints=endpoints
+                )
+                assert got == pytest.approx(exp)
+
+            for greedy in (False, True):
+                for excluded in (None, {2, 6}):
+                    exp_b, _ = nx.prominent_group(
+                        G_ref,
+                        2,
+                        C=excluded,
+                        normalized=normalized,
+                        endpoints=endpoints,
+                        greedy=greedy,
+                    )
+                    got_b, got_g = nx.prominent_group(
+                        G,
+                        2,
+                        weight="weight",
+                        C=excluded,
+                        normalized=normalized,
+                        endpoints=endpoints,
+                        greedy=greedy,
+                    )
+                    assert got_b == pytest.approx(exp_b)
+                    assert nx.group_betweenness_centrality(
+                        G,
+                        got_g,
+                        weight="weight",
+                        normalized=normalized,
+                        endpoints=endpoints,
+                    ) == pytest.approx(got_b)
+
+    # Mixed int-weighted component (processed first) + isolated node + float component
+    # exercises the late switch from exact-int preprocessing to DAG evaluation.
+    G_mix = nx.Graph()
+    G_mix.add_weighted_edges_from([(0, 1, 1), (1, 2, 2), (2, 3, 3)])
+    G_mix.add_node(4)
+    G_mix.add_weighted_edges_from([(5, 6, 0.1), (6, 7, 0.2), (7, 8, 0.3)])
+    for endpoints in (False, True):
+        for normalized in (False, True):
+            got_mix = nx.group_betweenness_centrality(
+                G_mix,
+                [[], [1], [6], [1, 3], [6, 8], [1, 3, 6, 8]],
+                weight="weight",
+                normalized=normalized,
+                endpoints=endpoints,
+            )
+            exp_mix = nx.group_betweenness_centrality(
+                G_ref,
+                [[], [1], [6], [1, 3], [6, 8], [1, 3, 6, 8]],
+                normalized=normalized,
+                endpoints=endpoints,
+            )
+            assert got_mix == pytest.approx(exp_mix)
+            exp_b, _ = nx.prominent_group(
+                G_ref, 2, normalized=normalized, endpoints=endpoints
+            )
+            got_b, got_g = nx.prominent_group(
+                G_mix, 2, weight="weight", normalized=normalized, endpoints=endpoints
+            )
+            assert got_b == pytest.approx(exp_b)
+            assert nx.group_betweenness_centrality(
+                G_mix,
+                got_g,
+                weight="weight",
+                normalized=normalized,
+                endpoints=endpoints,
+            ) == pytest.approx(got_b)
+
+
+def test_group_betweenness_float_tied_and_subpath_inconsistent():
+    # Tied float paths with non-associative prefix/suffix:
+    # 0-1 (0.1), 1-2 (0.2), 1-3 (0.2), 2-4 (0.3), 3-4 (0.3).
+    G_tie = nx.Graph(
+        [
+            (0, 1, {"weight": 0.1}),
+            (1, 2, {"weight": 0.2}),
+            (1, 3, {"weight": 0.2}),
+            (2, 4, {"weight": 0.3}),
+            (3, 4, {"weight": 0.3}),
+        ]
+    )
+    G_tie_ref = nx.Graph([(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)])
+    for group in ([1, 4], [2, 4], [1, 2, 4], [2, 3]):
+        for endpoints in (False, True):
+            for normalized in (False, True):
+                assert nx.group_betweenness_centrality(
+                    G_tie,
+                    group,
+                    weight="weight",
+                    normalized=normalized,
+                    endpoints=endpoints,
+                ) == pytest.approx(
+                    nx.group_betweenness_centrality(
+                        G_tie_ref, group, normalized=normalized, endpoints=endpoints
+                    )
+                )
+
+    # Bellman subpath-optimality violation under IEEE-754 float64:
+    # From s=1: 1->2->4 (0.2+0.3 == 0.5) ties 1->3->4 (0.25+0.25 == 0.5).
+    # From s=0: (0.1+0.2)+0.3 == 0.6000000000000001 > 0.6 == (0.1+0.25)+0.25,
+    # so only 0->1->3->4->5 is in P[0].
+    DG = nx.DiGraph(
+        [
+            (0, 1, {"weight": 0.1}),
+            (1, 2, {"weight": 0.2}),
+            (2, 4, {"weight": 0.3}),
+            (1, 3, {"weight": 0.25}),
+            (3, 4, {"weight": 0.25}),
+            (4, 5, {"weight": 0.1}),
+        ]
+    )
+    # All reachable ordered non-group pairs for C={1, 2, 4} are (0, 3), (0, 5), (3, 5).
+    # All 3 have their unique shortest path passing through {1, 2, 4}.
+    perms = list(itertools.permutations([1, 2, 4]))
+    vals = [
+        nx.group_betweenness_centrality(DG, p, weight="weight", normalized=False)
+        for p in perms
+    ]
+    assert vals == pytest.approx([3.0] * len(perms))
+    vals_ep = [
+        nx.group_betweenness_centrality(
+            DG, p, weight="weight", normalized=False, endpoints=True
+        )
+        for p in perms
+    ]
+    assert vals_ep == pytest.approx([14.0] * len(perms))
+    # For C={2, 5}, only (1, 4) has a shortest path passing through 2 (1 of 2 paths);
+    # (0, 4) uniquely traverses 0->1->3->4 and avoids 2.
+    assert nx.group_betweenness_centrality(
+        DG, [2, 5], weight="weight", normalized=False
+    ) == pytest.approx(0.5)
+
+    # Singleton groups match betweenness_centrality exactly.
+    bc = nx.betweenness_centrality(DG, weight="weight", normalized=False)
+    assert nx.group_betweenness_centrality(
+        DG, [[n] for n in DG], weight="weight", normalized=False
+    ) == pytest.approx([bc[n] for n in DG])
+
+    # prominent_group matches brute-force over group_betweenness_centrality.
+    for k in (1, 2, 3):
+        for endpoints in (False, True):
+            for normalized in (False, True):
+                b_exp, g_exp = brute_force_prominent(
+                    DG, k, wt="weight", norm=normalized, ep=endpoints
+                )
+                b, g = nx.prominent_group(
+                    DG, k, weight="weight", normalized=normalized, endpoints=endpoints
+                )
+                check_prominent(
+                    b_exp,
+                    g_exp,
+                    b,
+                    g,
+                    DG,
+                    k,
+                    weight="weight",
+                    normalized=normalized,
+                    endpoints=endpoints,
+                )
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+def test_group_betweenness_absorbed_float_weight_int_distances(graph_cls):
+    # All settled shortest-path distances D[s][v] are exact ints, yet edge (1, 2)
+    # has float weight 10 * (0.1 + 0.2) == 3.0000000000000004 absorbed into a
+    # tied relaxation from s=0 (5 + 3.0000000000000004 == 8.0 == D[0][2]),
+    # breaking Bellman subpath optimality for Puzis's distance-sum checks.
+    G = graph_cls(
+        [
+            (0, 1, {"weight": 5}),
+            (0, 2, {"weight": 8}),
+            (1, 2, {"weight": 10 * (0.1 + 0.2)}),
+            (1, 3, {"weight": 1}),
+            (3, 2, {"weight": 2}),
+        ]
+    )
+
+    def callable_w(u, v, d):
+        if G.is_multigraph():
+            return min(attr["weight"] for attr in d.values())
+        return d["weight"]
+
+    for w in ("weight", callable_w):
+        assert nx.group_betweenness_centrality(
+            G, [1, 2], weight=w, normalized=True
+        ) == pytest.approx(1.0)
+        assert nx.group_betweenness_centrality(
+            G, [1, 2, 3], weight=w, normalized=False
+        ) == pytest.approx(0.0)
+        assert nx.group_betweenness_centrality(
+            G, [1, 2], weight=w, normalized=True, endpoints=True
+        ) == pytest.approx(1.0)
+        b, g = nx.prominent_group(G, 2, weight=w, normalized=True)
+        assert b == pytest.approx(1.0)
+        assert g == [1, 2]
+
+
+def test_prominent_group_absorbed_float_weight_argmax():
+    # Int-only component (10, 11, 13) precedes the absorbed-float component so
+    # callable weights also exercise late switching from exact-int to DAG mode.
+    DG = nx.DiGraph(
+        [
+            (10, 11, {"weight": 1}),
+            (11, 13, {"weight": 1}),
+            (10, 13, {"weight": 2}),
+            (0, 1, {"weight": 5}),
+            (0, 2, {"weight": 8}),
+            (1, 2, {"weight": 10 * (0.1 + 0.2)}),
+            (1, 3, {"weight": 1}),
+            (3, 2, {"weight": 2}),
+            (2, 4, {"weight": 1}),
+        ]
+    )
+
+    def callable_w(u, v, d):
+        return d["weight"]
+
+    for w in ("weight", callable_w):
+        assert nx.group_betweenness_centrality(
+            DG, [2, 1], weight=w, normalized=False
+        ) == pytest.approx(3.0)
+        assert nx.group_betweenness_centrality(
+            DG, [2, 11], weight=w, normalized=False
+        ) == pytest.approx(3.5)
+        for greedy in (False, True):
+            b, g = nx.prominent_group(DG, 2, weight=w, normalized=False, greedy=greedy)
+            assert b == pytest.approx(3.5)
+            assert g == [2, 11]
+
+
+@pytest.mark.parametrize("graph_cls", [nx.Graph, nx.MultiGraph])
+def test_group_betweenness_mixed_large_int_and_float_weight(graph_cls):
+    # 2**55 + 3.0 == float(2**55) == 2**55 in IEEE-754 float64, so edge (1, 2)
+    # is absorbed into D[0][2] == 2**55 (int) while 1-3-2 (weight 2) beats it
+    # from s=1, leaving every settled D[s][v] as an exact int.
+    G = graph_cls(
+        [
+            (0, 1, {"weight": 2**55}),
+            (0, 2, {"weight": 2**55}),
+            (1, 2, {"weight": 3.0}),
+            (1, 3, {"weight": 1}),
+            (3, 2, {"weight": 1}),
+            (2, 4, {"weight": 1}),
+        ]
+    )
+
+    def callable_w(u, v, d):
+        if G.is_multigraph():
+            return min(attr["weight"] for attr in d.values())
+        return d["weight"]
+
+    for w in ("weight", callable_w):
+        raw = nx.group_betweenness_centrality(G, [1, 2], weight=w, normalized=False)
+        norm = nx.group_betweenness_centrality(G, [1, 2], weight=w, normalized=True)
+        assert raw == pytest.approx(3.0)
+        assert norm == pytest.approx(1.0)
+        assert norm <= 1.0
+        b, _ = nx.prominent_group(G, 2, weight=w, normalized=True)
+        assert b == pytest.approx(1.0)
+        assert b <= 1.0

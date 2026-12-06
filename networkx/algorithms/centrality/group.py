@@ -6,11 +6,13 @@ from copy import deepcopy
 
 import networkx as nx
 from networkx.algorithms.centrality.betweenness import (
+    _accumulate_basic,
     _accumulate_endpoints,
     _single_source_dijkstra_path_basic,
     _single_source_shortest_path_basic,
 )
 from networkx.algorithms.shortest_paths.generic import _reversed_weight
+from networkx.algorithms.shortest_paths.weighted import _unwrap_check_cost
 from networkx.utils.decorators import not_implemented_for
 
 __all__ = [
@@ -151,10 +153,22 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
         raise nx.NodeNotFound(f"The node(s) {set_v - G.nodes} are in C but not in G.")
 
     is_directed = G.is_directed()
-
-    # pre-process dict-of-dicts: path btwn(PB), short path counts(sigma), distances(D)
-    PB, sigma, D = _group_preprocessing(G, set_v, weight)
     N = len(G)
+
+    if weight is not None:
+        raw_gbc, puzis_data = _group_betweenness_weighted(
+            G, C, set_v, weight, endpoints
+        )
+        if raw_gbc is not None:
+            GBC = [
+                _scale_gbc(val, N, len(group), endpoints, normalized, is_directed)
+                for val, group in zip(raw_gbc, C)
+            ]
+            return GBC if list_of_groups else GBC[0]
+        PB, sigma, D = puzis_data
+    else:
+        # pre-process dict-of-dicts: path btwn(PB), short path counts(sigma), distances(D)
+        PB, sigma, D = _group_preprocessing(G, set_v, None)
     connected = all(len(d) == N for d in D.values())
 
     # Run the algorithm for each group
@@ -167,23 +181,304 @@ def group_betweenness_centrality(G, C, normalized=True, weight=None, endpoints=F
             # main point of this whole loop!
             GBC_group += PB_m[v][v]
             _update_pb_sigma(PB_m, sigma_m, D, v, group)
-        # endpoints
-        if endpoints:
-            Nscale = N
-        else:  # No endpoints -- usual case
-            Nscale = N - len(group)
+        if not endpoints:  # No endpoints -- usual case
             GBC_group -= _endpoint_extra(G, D, group, N, connected, is_directed, weight)
 
-        # scale down for normalized or by 2 for undirected
-        if normalized:
-            GBC_group /= Nscale * (Nscale - 1) if Nscale > 1 else 1
-        elif not is_directed:
-            GBC_group /= 2
-
-        GBC.append(GBC_group)
+        GBC.append(
+            _scale_gbc(GBC_group, N, len(group), endpoints, normalized, is_directed)
+        )
     if list_of_groups:
         return GBC
     return GBC[0]
+
+
+def _scale_gbc(val, N, group_size, endpoints, normalized, is_directed):
+    """Apply normalization or undirected halving to a raw GBC sum."""
+    Nscale = N if endpoints else N - group_size
+    if normalized:
+        return val / (Nscale * (Nscale - 1) if Nscale > 1 else 1)
+    if not is_directed:
+        return val / 2
+    return val
+
+
+def _source_dag_gbc(S, P, sigma, D, s, group, endpoints):
+    """Return source `s`'s shortest-path DAG contribution to raw GBC of `group`."""
+    if s in group:
+        return float(len(S) - 1) if endpoints else 0.0
+    if D.keys().isdisjoint(group):
+        return 0.0
+    total = 0.0
+    avoid = {}
+    seen_group = False
+    for w in S:
+        if w in group:
+            avoid[w] = 0
+            seen_group = True
+            if endpoints:
+                total += 1.0
+        elif not seen_group:
+            avoid[w] = sigma[w]
+        else:
+            aw = 0
+            for p in P[w]:
+                aw += avoid[p]
+            avoid[w] = aw
+            if aw == 0:
+                total += 1.0
+            else:
+                sw = sigma[w]
+                if aw != sw:
+                    total += (sw - aw) / sw
+    return total
+
+
+def _accumulate_source_dag(
+    S, P, sigma, D, s, multi_groups, raw_gbc, betweenness, endpoints
+):
+    """Accumulate source `s`'s DAG contributions for multi-node and singleton groups."""
+    for idx, group in multi_groups:
+        raw_gbc[idx] += _source_dag_gbc(S, P, sigma, D, s, group, endpoints)
+    if betweenness is not None:
+        if endpoints:
+            _accumulate_endpoints(betweenness, S, P, sigma, s)
+        else:
+            _accumulate_basic(betweenness, S, P, sigma, s)
+
+
+def _is_non_int_cost(wt):
+    """Return True if an active edge weight is not an exact ``int``."""
+    t = type(wt)
+    if t is int:
+        return False
+    if t is float:
+        return wt == wt  # ignore NaN (skipped by Dijkstra)
+    if wt is None:
+        return False
+    uw = _unwrap_check_cost(wt)
+    return uw is not None and type(uw) is not int
+
+
+def _has_non_int_edge_weight(G, weight):
+    """Return True if any active non-callable edge weight is not an exact ``int``."""
+    if G.is_multigraph():
+        for nbrs in G._adj.values():
+            for edgedata in nbrs.values():
+                for attr in edgedata.values():
+                    if _is_non_int_cost(attr.get(weight, 1)):
+                        return True
+        return False
+    for nbrs in G._adj.values():
+        for edgedata in nbrs.values():
+            if _is_non_int_cost(edgedata.get(weight, 1)):
+                return True
+    return False
+
+
+def _group_betweenness_weighted(G, C, set_v, weight, endpoints):
+    """Run weighted preprocessing, using exact DAG streaming for non-int weights.
+
+    Returns ``(raw_gbc, None)`` when any active edge weight is not an exact
+    ``int`` (avoiding floating-point non-associativity and subpath-optimality
+    violations in Puzis's distance-sum checks), or ``(None, (PB, sigma, D))``
+    when all active edge weights are exact ``int`` values.
+    """
+    if not callable(weight):
+        if not _has_non_int_edge_weight(G, weight):
+            return None, _group_preprocessing(G, set_v, weight)
+        raw_gbc = [0.0] * len(C)
+        multi_groups = [(i, g) for i, g in enumerate(C) if len(g) >= 2]
+        singletons = [(i, next(iter(g))) for i, g in enumerate(C) if len(g) == 1]
+        dag_betweenness = dict.fromkeys(G, 0.0) if singletons else None
+        for s in G:
+            S, P, sig_s, D_s = _single_source_dijkstra_path_basic(G, s, weight)
+            _accumulate_source_dag(
+                S, P, sig_s, D_s, s, multi_groups, raw_gbc, dag_betweenness, endpoints
+            )
+        if dag_betweenness is not None:
+            for i, node in singletons:
+                raw_gbc[i] = dag_betweenness[node]
+        return raw_gbc, None
+
+    saw_non_int = False
+
+    def tracked_weight(u, v, d):
+        nonlocal saw_non_int
+        wt = weight(u, v, d)
+        if not saw_non_int and _is_non_int_cost(wt):
+            saw_non_int = True
+        return wt
+
+    active_weight = tracked_weight
+    sigma = {}
+    delta = {}
+    D = {}
+    betweenness = dict.fromkeys(G, 0.0)
+    prev_sources = []
+    all_int = True
+    raw_gbc = None
+    multi_groups = None
+    singletons = None
+    dag_betweenness = None
+
+    for s in G:
+        S, P, sig_s, D_s = _single_source_dijkstra_path_basic(G, s, active_weight)
+        if all_int and not saw_non_int:
+            sigma[s] = sig_s
+            D[s] = D_s
+            betweenness, delta[s] = _accumulate_endpoints(betweenness, S, P, sig_s, s)
+            for i in delta[s]:  # add the paths from s to i and rescale sigma
+                if s != i:
+                    delta[s][i] += 1
+                sig_s[i] //= 2
+            prev_sources.append(s)
+            continue
+
+        if all_int:
+            all_int = False
+            active_weight = weight
+            raw_gbc = [0.0] * len(C)
+            multi_groups = [(i, g) for i, g in enumerate(C) if len(g) >= 2]
+            singletons = [(i, next(iter(g))) for i, g in enumerate(C) if len(g) == 1]
+            dag_betweenness = dict.fromkeys(G, 0.0) if singletons else None
+            for ps in prev_sources:
+                if len(D[ps]) > 1:
+                    pS, pP, psig, pD = _single_source_dijkstra_path_basic(G, ps, weight)
+                    _accumulate_source_dag(
+                        pS,
+                        pP,
+                        psig,
+                        pD,
+                        ps,
+                        multi_groups,
+                        raw_gbc,
+                        dag_betweenness,
+                        endpoints,
+                    )
+            sigma.clear()
+            delta.clear()
+            D.clear()
+            prev_sources.clear()
+
+        _accumulate_source_dag(
+            S, P, sig_s, D_s, s, multi_groups, raw_gbc, dag_betweenness, endpoints
+        )
+
+    if not all_int:
+        if dag_betweenness is not None and singletons is not None:
+            for i, node in singletons:
+                raw_gbc[i] = dag_betweenness[node]
+        return raw_gbc, None
+    return None, (_build_pb(G, set_v, sigma, delta, D), sigma, D)
+
+
+def _dag_marginals(dags, D, grp_set):
+    """Return exact marginal endpoint-inclusive GBC gains over `dags` given `grp_set`."""
+    marginals = dict.fromkeys(dags, 0.0)
+    for s, (S_s, P_s, sig_s) in dags.items():
+        if s in grp_set:
+            continue
+        if D[s].keys().isdisjoint(grp_set):
+            avoid = sig_s
+        else:
+            avoid = {}
+            seen_group = False
+            for w in S_s:
+                if w in grp_set:
+                    avoid[w] = 0
+                    seen_group = True
+                elif not seen_group:
+                    avoid[w] = sig_s[w]
+                else:
+                    aw = 0
+                    for p in P_s[w]:
+                        aw += avoid[p]
+                    avoid[w] = aw
+        delta = dict.fromkeys(S_s, 0.0)
+        for w in reversed(S_s):
+            aw = avoid[w]
+            if not aw:
+                continue
+            dw = delta[w]
+            if w != s:
+                dw += 1.0 if aw == sig_s[w] else aw / sig_s[w]
+                marginals[w] += dw
+                for p in P_s[w]:
+                    ap = avoid[p]
+                    if ap:
+                        delta[p] += (ap / aw) * dw
+            else:
+                marginals[s] += dw
+    return marginals
+
+
+def _prominent_preprocessing(G, set_v, weight):
+    """Return ``(PB, sigma, D, dags)``; ``dags`` is set only for non-int weights."""
+    if weight is None or (
+        not callable(weight) and not _has_non_int_edge_weight(G, weight)
+    ):
+        PB, sigma, D = _group_preprocessing(G, set_v, weight)
+        return PB, sigma, D, None
+
+    if not callable(weight):
+        D = {}
+        dags = {}
+        for s in G:
+            S, P, sig_s, D_s = _single_source_dijkstra_path_basic(G, s, weight)
+            D[s] = D_s
+            dags[s] = (S, {w: P[w] for w in S}, {w: sig_s[w] for w in S})
+        return None, None, D, dags
+
+    saw_non_int = False
+
+    def tracked_weight(u, v, d):
+        nonlocal saw_non_int
+        wt = weight(u, v, d)
+        if not saw_non_int and _is_non_int_cost(wt):
+            saw_non_int = True
+        return wt
+
+    active_weight = tracked_weight
+    sigma = {}
+    delta = {}
+    D = {}
+    betweenness = dict.fromkeys(G, 0.0)
+    prev_sources = []
+    all_int = True
+    dags = None
+
+    for s in G:
+        S, P, sig_s, D_s = _single_source_dijkstra_path_basic(G, s, active_weight)
+        D[s] = D_s
+        if all_int and not saw_non_int:
+            sigma[s] = sig_s
+            betweenness, delta[s] = _accumulate_endpoints(betweenness, S, P, sig_s, s)
+            for i in delta[s]:
+                if s != i:
+                    delta[s][i] += 1
+                sig_s[i] //= 2
+            prev_sources.append(s)
+            continue
+
+        if all_int:
+            all_int = False
+            active_weight = weight
+            dags = {}
+            for ps in prev_sources:
+                if len(D[ps]) <= 1:
+                    dags[ps] = ([ps], {ps: []}, {ps: 2})
+                else:
+                    pS, pP, psig, _ = _single_source_dijkstra_path_basic(G, ps, weight)
+                    dags[ps] = (pS, {w: pP[w] for w in pS}, {w: psig[w] for w in pS})
+            sigma.clear()
+            delta.clear()
+            prev_sources.clear()
+
+        dags[s] = (S, {w: P[w] for w in S}, {w: sig_s[w] for w in S})
+
+    if not all_int:
+        return None, None, D, dags
+    return _build_pb(G, set_v, sigma, delta, D), sigma, D, None
 
 
 def _update_pb_sigma(PB, sigma, D, v, active_nodes):
@@ -251,6 +546,25 @@ def _endpoint_extra(G, D, group, N, connected, is_directed, weight):
     return sum((1 if v in group else 2) for u, v in reachables)
 
 
+def _build_pb(G, set_v, sigma, delta, D):
+    """Build the path betweenness matrix `PB` restricted to `set_v`."""
+    PB = {x: dict.fromkeys(set_v, 0.0) for x in set_v}
+    for s in G:
+        Ds = D[s]
+        delta_s = delta[s]
+        sig_s = sigma[s]
+        s_descendants = set_v & Ds.keys()
+        for x in s_descendants:
+            Dx = D[x]
+            Dsx = Ds[x]
+            sig_x = sigma[x]
+            sig_sx = sig_s[x]
+            for y in s_descendants & Dx.keys():
+                if Ds[y] == Dsx + Dx[y]:
+                    PB[x][y] += delta_s[y] * ((sig_sx * sig_x[y]) / sig_s[y])
+    return PB
+
+
 def _group_preprocessing(G, set_v, weight):
     sigma = {}
     delta = {}
@@ -268,24 +582,7 @@ def _group_preprocessing(G, set_v, weight):
             if weight is not None:
                 sigma[s][i] //= 2
 
-    # building the path betweenness matrix only for nodes that appear in the group
-    PB = dict.fromkeys(set_v)
-    for x in set_v:
-        PB[x] = dict.fromkeys(set_v, 0.0)
-    for s in G:
-        Ds = D[s]
-        delta_s = delta[s]
-        sig_s = sigma[s]
-        s_descendants = set_v & Ds.keys()
-        for x in s_descendants:
-            Dx = D[x]
-            Dsx = Ds[x]
-            sig_x = sigma[x]
-            sig_sx = sig_s[x]
-            for y in s_descendants & Dx.keys():
-                if Ds[y] == Dsx + Dx[y]:
-                    PB[x][y] += delta_s[y] * ((sig_sx * sig_x[y]) / sig_s[y])
-    return PB, sigma, D
+    return _build_pb(G, set_v, sigma, delta, D), sigma, D
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -417,10 +714,15 @@ def prominent_group(
 
     is_directed = G.is_directed()
 
-    PB, sigma, D = _group_preprocessing(G, set(nodes), weight)
+    PB, sigma, D, dags = _prominent_preprocessing(G, set(nodes), weight)
     N = len(G)
     connected = all(len(d) == N for d in D.values())
     track_extra = not endpoints and not connected
+    marg = (
+        _dag_marginals(dags, D, set())
+        if dags is not None
+        else {n: PB[n][n] for n in nodes}
+    )
     if track_extra:
         Df = {v: D[v].keys() - {v} for v in nodes}
         R = {v: set() for v in nodes}
@@ -428,61 +730,57 @@ def prominent_group(
             for v in Ds.keys() & R.keys():
                 if s != v:
                     R[v].add(s)
-        tops = sorted(nodes, key=lambda n: PB[n][n] - (len(Df[n]) + len(R[n])))
-        heu = _track_extra_heu(PB, tops, Df, R, set(), k, 0.0)
+        tops = sorted(nodes, key=lambda n: marg[n] - (len(Df[n]) + len(R[n])))
+        heu = _track_extra_heu(marg, tops, Df, R, set(), k, 0.0)
     else:
         Df = R = None
         # top remaining nodes sorted by partial betweenness (PB)
-        tops = sorted(nodes, key=lambda n: PB[n][n])
-        heu = sum(PB[node][node] for node in tops[-k:])
+        tops = sorted(nodes, key=lambda n: marg[n])
+        heu = sum(marg[node] for node in tops[-k:])
     info = {
-        "GBC": 0,
+        "GBC": 0.0,
         "extra": 0,
         "Grp": [],
         "tops": tops,
         "PB": PB,
         "sigma": sigma,
+        "marg": marg,
         "heu": heu,
     }
 
     # the algorithm
-    max_GBC, max_group = _prominent(k, info, D, nodes, greedy, Df, R)
+    max_GBC, max_group = _prominent(k, info, D, nodes, greedy, Df, R, dags)
 
-    # endpoints
-    if endpoints:
-        Nscale = N
-    else:
-        Nscale = N - k
-        if connected:
-            max_GBC -= _endpoint_extra(
-                G, D, set(max_group), N, connected, is_directed, weight
-            )
+    if dags is not None:
+        max_set = set(max_group)
+        max_GBC = sum(
+            _source_dag_gbc(S_s, P_s, sig_s, D[s], s, max_set, endpoints)
+            for s, (S_s, P_s, sig_s) in dags.items()
+        )
+    elif not endpoints and connected:
+        max_GBC -= _endpoint_extra(
+            G, D, set(max_group), N, connected, is_directed, weight
+        )
 
-    # normalize
-    if normalized:
-        max_GBC /= Nscale * (Nscale - 1) if Nscale > 1 else 1
-    # If undirected then count only the undirected edges
-    elif not is_directed:
-        max_GBC /= 2
-    return max_GBC, max_group
+    return _scale_gbc(max_GBC, N, k, endpoints, normalized, is_directed), max_group
 
 
-def _track_extra_heu(PB, tops, Df, R, grp_set, top_few, score):
+def _track_extra_heu(marg, tops, Df, R, grp_set, top_few, score):
     """Return an admissible upper bound on ``score(Grp | T) - score(Grp)``."""
     r = min(top_few, len(tops))
     if r <= 0:
         return 0
-    pb_bound = sum(sorted((PB[n][n] for n in tops), reverse=True)[:r])
+    pb_bound = sum(sorted((marg[n] for n in tops), reverse=True)[:r])
     gain_bound = sum(
         sorted(
-            (PB[n][n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)) for n in tops),
+            (marg[n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)) for n in tops),
             reverse=True,
         )[:r]
     ) + min(r * (r - 1), max(0.0, score))
     return min(pb_bound, gain_bound)
 
 
-def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
+def _prominent(k, info, D, nodes, greedy, Df=None, R=None, dags=None):
     """Return the GBC and the group of k nodes with the biggest GBC value"""
     max_GBC = -math.inf
     max_group = []
@@ -513,56 +811,90 @@ def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
             continue
 
         # add to the queue
-        new_info = deepcopy(info)
+        if dags is not None:
+            new_info = {
+                "GBC": GBC,
+                "extra": extra,
+                "Grp": list(Grp),
+                "tops": list(tops),
+                "PB": None,
+                "sigma": None,
+                "marg": info["marg"],
+                "heu": heu,
+            }
+        else:
+            new_info = deepcopy(info)
 
-        sigma = new_info["sigma"]
-        PB = new_info["PB"]
         tops = new_info["tops"]
         v = tops.pop()
+        grp_set = set(new_info["Grp"])
         if track_extra:
-            grp_set = set(new_info["Grp"])
             new_info["extra"] += len(Df[v] - grp_set) + len(R[v] - grp_set)
-            grp_set.add(v)
+        grp_set.add(v)
         new_info["Grp"].append(v)
         # Key step in updating GBC
-        new_info["GBC"] += PB[v][v]
+        new_info["GBC"] += new_info["marg"][v]
 
-        # loop over all pairs of nodes (x, y); update PB and sigma
-        _update_pb_sigma(PB, sigma, D, v, nodes)
-
-        # update tops and heu
+        # update tops, marginal gains, and heu
         top_few = k - len(new_info["Grp"])
-        if track_extra:
-            new_info["tops"] = tops = sorted(
-                tops,
-                key=lambda n: PB[n][n] - (len(Df[n] - grp_set) + len(R[n] - grp_set)),
-            )
-            new_info["heu"] = _track_extra_heu(
-                PB,
-                tops,
-                Df,
-                R,
-                grp_set,
-                top_few,
-                new_info["GBC"] - new_info["extra"],
-            )
+        if not top_few:
+            new_info["marg"] = {}
+            new_info["heu"] = 0
         else:
-            new_info["tops"] = tops = sorted(tops, key=lambda n: PB[n][n])
-            new_info["heu"] = sum(PB[n][n] for n in tops[-top_few:]) if top_few else 0
+            if dags is not None:
+                marg = _dag_marginals(dags, D, grp_set)
+            else:
+                sigma = new_info["sigma"]
+                PB = new_info["PB"]
+                _update_pb_sigma(PB, sigma, D, v, nodes)
+                marg = {n: PB[n][n] for n in tops}
+            new_info["marg"] = marg
+
+            if track_extra:
+                new_info["tops"] = tops = sorted(
+                    tops,
+                    key=lambda n: (
+                        marg[n] - (len(Df[n] - grp_set) + len(R[n] - grp_set))
+                    ),
+                )
+                new_info["heu"] = _track_extra_heu(
+                    marg,
+                    tops,
+                    Df,
+                    R,
+                    grp_set,
+                    top_few,
+                    new_info["GBC"] - new_info["extra"],
+                )
+            else:
+                new_info["tops"] = tops = sorted(tops, key=lambda n: marg[n])
+                new_info["heu"] = sum(marg[n] for n in tops[-top_few:])
 
         if greedy or len(info["tops"]) <= k - len(Grp):
             queue.append(new_info)
             continue
 
         # not greedy: add the "minus" version and the new_info (plus version)
-        m_info = deepcopy(info)
+        if dags is not None:
+            m_info = {
+                "GBC": GBC,
+                "extra": extra,
+                "Grp": list(Grp),
+                "tops": list(info["tops"]),
+                "PB": None,
+                "sigma": None,
+                "marg": info["marg"],
+                "heu": heu,
+            }
+        else:
+            m_info = deepcopy(info)
         top_few = k - len(m_info["Grp"])
         m_tops = m_info["tops"]
         m_tops.pop()
-        PB = m_info["PB"]
+        m_marg = m_info["marg"]
         if track_extra:
             m_info["heu"] = _track_extra_heu(
-                PB,
+                m_marg,
                 m_tops,
                 Df,
                 R,
@@ -571,7 +903,7 @@ def _prominent(k, info, D, nodes, greedy, Df=None, R=None):
                 score,
             )
         else:
-            m_info["heu"] = sum(PB[n][n] for n in m_tops[-top_few:]) if top_few else 0
+            m_info["heu"] = sum(m_marg[n] for n in m_tops[-top_few:]) if top_few else 0
 
         if (
             new_info["GBC"] - new_info["extra"] + new_info["heu"]
