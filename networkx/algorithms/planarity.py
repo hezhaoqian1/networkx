@@ -907,6 +907,8 @@ class PlanarEmbedding(nx.DiGraph):
         get_data
 
         """
+        if nx.is_frozen(self):
+            raise nx.NetworkXError("Frozen graph can't be modified")
         for v in data:
             self.add_node(v)
             ref = None
@@ -1061,6 +1063,8 @@ class PlanarEmbedding(nx.DiGraph):
         --------
         connect_components
         """
+        if nx.is_frozen(self):
+            raise nx.NetworkXError("Frozen graph can't be modified")
 
         succs = self._succ.get(start_node)
         if succs:
@@ -1115,6 +1119,7 @@ class PlanarEmbedding(nx.DiGraph):
         * Edges go in both directions (because the edge attributes differ).
         * Every edge has a 'cw' and 'ccw' attribute which corresponds to a
           correct planar embedding.
+        * The embedding has no self-loops.
 
         Running this method verifies that the underlying Graph must be planar.
 
@@ -1137,6 +1142,9 @@ class PlanarEmbedding(nx.DiGraph):
                 msg = "Bad embedding. Edge orientations not set correctly."
                 raise nx.NetworkXException(msg)
             nbrs = self[v]
+            if v in nbrs:
+                msg = "Bad embedding. Self-loops are not allowed."
+                raise nx.NetworkXException(msg)
             for w in nbrs:
                 # Check if opposite half-edge exists
                 if not self.has_edge(w, v):
@@ -1339,6 +1347,8 @@ class PlanarEmbedding(nx.DiGraph):
         --------
         add_half_edge
         """
+        if nx.is_frozen(self):
+            raise nx.NetworkXError("Frozen graph can't be modified")
         if v in self._succ and self._succ[v]:
             ref = next(reversed(self._succ[v]))
         else:
@@ -1366,6 +1376,8 @@ class PlanarEmbedding(nx.DiGraph):
         add_half_edge
         connect_components
         """
+        if nx.is_frozen(self):
+            raise nx.NetworkXError("Frozen graph can't be modified")
         succs = self._succ.get(start_node)
         # the leftmost neighbor is the last entry in the
         # self._succ[start_node] dict

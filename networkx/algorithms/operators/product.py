@@ -515,7 +515,7 @@ def rooted_product(G, H, root):
     return R
 
 
-@nx._dispatchable(graphs=_G_H, returns_graph=True)
+@nx._dispatchable(graphs=_G_H, preserve_edge_attrs=True, returns_graph=True)
 def corona_product(G, H):
     r"""Returns the Corona product of G and H.
 
@@ -570,7 +570,7 @@ def corona_product(G, H):
 
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(G)
-    GH.add_edges_from(G.edges)
+    GH.add_edges_from(G.edges.data())
 
     for G_node in G:
         # copy nodes of H in GH, call it H_i
@@ -602,8 +602,9 @@ def modular_product(G, H):
 
     More formally::
 
-        E(M) = {((u, v), (x, y)) | ((u, x) in E(G) and (v, y) in E(H)) or
-                                   ((u, x) not in E(G) and (v, y) not in E(H))}
+        E(M) = {((u, v), (x, y)) | u != x and v != y and
+                                   (((u, x) in E(G) and (v, y) in E(H)) or
+                                    ((u, x) not in E(G) and (v, y) not in E(H)))}
 
     Parameters
     ----------
@@ -666,17 +667,28 @@ def modular_product(G, H):
     GH = _init_product_graph(G, H)
     GH.add_nodes_from(_node_product(G, H))
 
-    for u, v, c in G.edges(data=True):
-        for x, y, d in H.edges(data=True):
-            GH.add_edge((u, x), (v, y), **_dict_product(c, d))
-            GH.add_edge((v, x), (u, y), **_dict_product(c, d))
+    def _modular_edges(g, h, *, with_data=False):
+        if with_data:
+            for u, v, c in g.edges(data=True):
+                if u == v:
+                    continue
+                for x, y, d in h.edges(data=True):
+                    if x == y:
+                        continue
+                    attr = _dict_product(c, d)
+                    yield (u, x), (v, y), attr
+                    yield (v, x), (u, y), attr
+        else:
+            for u, v in g.edges():
+                if u == v:
+                    continue
+                for x, y in h.edges():
+                    if x == y:
+                        continue
+                    yield (u, x), (v, y)
+                    yield (v, x), (u, y)
 
-    G = nx.complement(G)
-    H = nx.complement(H)
-
-    for u, v, c in G.edges(data=True):
-        for x, y, d in H.edges(data=True):
-            GH.add_edge((u, x), (v, y), **_dict_product(c, d))
-            GH.add_edge((v, x), (u, y), **_dict_product(c, d))
+    GH.add_edges_from(_modular_edges(G, H, with_data=True))
+    GH.add_edges_from(_modular_edges(nx.complement(G), nx.complement(H)))
 
     return GH

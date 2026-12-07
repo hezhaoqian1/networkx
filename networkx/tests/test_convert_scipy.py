@@ -521,3 +521,63 @@ def test_to_scipy_sparse_array_float16_decimal_fraction(graph_cls, sparse_format
     assert A_cb.toarray()[0, 1] == pytest.approx(1.5 + 0j)
     assert A_cb.toarray()[1, 2] == pytest.approx(1j)
     assert A_cb.toarray()[2, 3] == pytest.approx(1.0 + 0j)
+
+
+@pytest.mark.parametrize("sparse_format", ("csr", "csc", "coo", "lil", "dok", "bsr"))
+def test_to_scipy_sparse_array_planar_embedding(sparse_format):
+    G = nx.complete_graph(4)
+    is_planar, P = nx.check_planarity(G)
+    assert is_planar
+
+    nodelist = list(G)
+    A_G = nx.to_scipy_sparse_array(G, nodelist=nodelist, format=sparse_format)
+    A_P = nx.to_scipy_sparse_array(P, nodelist=nodelist, format=sparse_format)
+    np.testing.assert_array_equal(A_P.toarray(), A_G.toarray())
+    if sparse_format == "coo":
+        assert A_P.nnz == A_G.nnz
+
+    # Views and subset nodelists must not double-count
+    A_view = nx.to_scipy_sparse_array(
+        P.copy(as_view=True), nodelist=nodelist, format=sparse_format
+    )
+    np.testing.assert_array_equal(A_view.toarray(), A_G.toarray())
+
+    sub = [0, 1, 2]
+    np.testing.assert_array_equal(
+        nx.to_scipy_sparse_array(P, nodelist=sub, format=sparse_format).toarray(),
+        nx.to_scipy_sparse_array(G, nodelist=sub, format=sparse_format).toarray(),
+    )
+
+    # weight=None and adjacency/laplacian matrices must match Graph
+    np.testing.assert_array_equal(
+        nx.to_scipy_sparse_array(
+            P, nodelist=nodelist, weight=None, format=sparse_format
+        ).toarray(),
+        A_G.toarray(),
+    )
+    np.testing.assert_array_equal(
+        nx.adjacency_matrix(P, nodelist=nodelist).toarray(),
+        nx.adjacency_matrix(G, nodelist=nodelist).toarray(),
+    )
+    np.testing.assert_array_equal(
+        nx.laplacian_matrix(P, nodelist=nodelist).toarray(),
+        nx.laplacian_matrix(G, nodelist=nodelist).toarray(),
+    )
+
+    # Half-edge weights (symmetric and asymmetric) must not be doubled or summed across twins
+    _, P_w = nx.check_planarity(nx.path_graph(3))
+    P_w[0][1]["w"] = 3
+    P_w[1][0]["w"] = 5
+    A_w = nx.to_scipy_sparse_array(
+        P_w, nodelist=[0, 1, 2], weight="w", format=sparse_format
+    )
+    expected_w = np.array([[0, 3, 0], [5, 0, 1], [0, 1, 0]])
+    np.testing.assert_array_equal(A_w.toarray(), expected_w)
+
+    # Edgeless PlanarEmbedding
+    P_empty = nx.PlanarEmbedding()
+    P_empty.add_nodes_from([0, 1])
+    np.testing.assert_array_equal(
+        nx.to_scipy_sparse_array(P_empty, format=sparse_format).toarray(),
+        np.zeros((2, 2)),
+    )

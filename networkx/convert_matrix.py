@@ -30,6 +30,7 @@ import itertools
 from collections import defaultdict
 
 import networkx as nx
+from networkx.classes.reportviews import EdgeView, MultiEdgeView, OutEdgeView
 
 __all__ = [
     "from_pandas_adjacency",
@@ -41,6 +42,19 @@ __all__ = [
     "from_numpy_array",
     "to_numpy_array",
 ]
+
+
+def _symmetrize_edges(G):
+    """Return True if ``G.edges`` yields each undirected edge only once."""
+    if G.is_directed():
+        return False
+    # DiGraph subclasses overriding is_directed() to False (e.g. PlanarEmbedding)
+    # inherit OutEdgeView and already yield both (u, v) and (v, u) half-edges.
+    edges = G.edges
+    return not (
+        isinstance(edges, OutEdgeView)
+        and not isinstance(edges, EdgeView | MultiEdgeView)
+    )
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -710,7 +724,7 @@ def to_scipy_sparse_array(G, nodelist=None, dtype=None, weight="weight", format=
         if weight is None
         else G.edges(data=weight, default=1)
     )
-    if G.is_directed():
+    if not _symmetrize_edges(G):
         coefficients = zip(*((index[u], index[v], wt) for u, v, wt in edges))
         try:
             row, col, data = coefficients
@@ -1247,12 +1261,13 @@ def to_numpy_array(
                 i.append(idx[u])
                 j.append(idx[v])
                 wts.append(data)
+            symmetrize = _symmetrize_edges(G)
             # Map each attribute to the appropriate named field in the
             # structured dtype
             for attr in edge_attrs:
                 attr_data = [wt.get(attr, 1.0) for wt in wts]
                 A[attr][i, j] = attr_data
-                if not G.is_directed():
+                if symmetrize:
                     A[attr][j, i] = attr_data
             return A
 
@@ -1268,7 +1283,7 @@ def to_numpy_array(
 
     # Set array values with advanced indexing
     A[i, j] = wts
-    if not G.is_directed():
+    if _symmetrize_edges(G):
         A[j, i] = wts
 
     return A

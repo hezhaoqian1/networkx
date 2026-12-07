@@ -113,8 +113,8 @@ def generic_graph_view(G, create_using=None):
     newG.graph = G.graph
 
     newG._node = G._node
-    if newG.is_directed():
-        if G.is_directed():
+    if newG.is_directed() or hasattr(newG, "_pred"):
+        if G.is_directed() or hasattr(G, "_pred"):
             newG._succ = G._succ
             newG._pred = G._pred
             # newG._adj is synced with _succ
@@ -122,7 +122,7 @@ def generic_graph_view(G, create_using=None):
             newG._succ = G._adj
             newG._pred = G._adj
             # newG._adj is synced with _succ
-    elif G.is_directed():
+    elif G.is_directed() or hasattr(G, "_pred"):
         if G.is_multigraph():
             newG._adj = UnionMultiAdjacency(G._succ, G._pred)
         else:
@@ -224,7 +224,7 @@ def subgraph_view(G, *, filter_node=no_filter, filter_edge=no_filter):
         def reverse_edge(u, v, k=None):
             return filter_edge(v, u)
 
-    if G.is_directed():
+    if G.is_directed() or (hasattr(newG, "_pred") and hasattr(G, "_pred")):
         newG._succ = Adj(G._succ, filter_node, filter_edge)
         newG._pred = Adj(G._pred, filter_node, reverse_edge)
         # newG._adj is synced with _succ

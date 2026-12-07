@@ -99,6 +99,15 @@ class TestNumberOfWalks:
         assert walks == {0: {0: 1 << 70}}
         assert type(walks[0][0]) is int
 
+    def test_planar_embedding(self):
+        for G in (nx.path_graph(4), nx.complete_graph(4)):
+            is_planar, P = nx.check_planarity(G)
+            assert is_planar
+            for k in (0, 1, 2, 3, 5):
+                expected = nx.number_of_walks(G, k)
+                assert nx.number_of_walks(P, k) == expected
+                assert nx.number_of_walks(P.copy(as_view=True), k) == expected
+
 
 def test_random_walk_unweighted_reproducible():
     """Two runs with the same seed should produce identical unweighted walks."""

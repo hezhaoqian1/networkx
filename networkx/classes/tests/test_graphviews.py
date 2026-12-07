@@ -347,3 +347,75 @@ class TestChainsOfViews:
             assert SG.my_method() == "me"
             assert H.my_method() == "me"
             assert 3 not in H or 3 in SG
+
+
+def test_planar_embedding_views_sync_pred():
+    """DiGraph subclasses reporting is_directed() == False must keep _pred synced."""
+    _, P = nx.check_planarity(nx.complete_graph(4))
+    P[0][1]["w"] = 3
+    P[1][0]["w"] = 5
+
+    cases = [
+        (nx.graphviews.generic_graph_view(P), 12, {0: 3, 1: 3, 2: 3, 3: 3}),
+        (P.subgraph([0, 1, 2]), 6, {0: 2, 1: 2, 2: 2}),
+        (nx.induced_subgraph(P, [0, 1, 2]), 6, {0: 2, 1: 2, 2: 2}),
+        (
+            nx.subgraph_view(P, filter_node=lambda n: n in {0, 1, 2}),
+            6,
+            {0: 2, 1: 2, 2: 2},
+        ),
+        (
+            nx.restricted_view(P, [3], [(0, 2)]),
+            4,
+            {0: 1, 1: 2, 2: 1},
+        ),
+        (P.edge_subgraph([(0, 1), (1, 0)]), 2, {0: 1, 1: 1}),
+        (P.subgraph([0, 1, 2]).copy(as_view=True), 6, {0: 2, 1: 2, 2: 2}),
+    ]
+    for view, expected_edges, expected_in_deg in cases:
+        assert nx.is_frozen(view)
+        assert view.number_of_edges() == expected_edges
+        assert dict(view.in_degree) == expected_in_deg
+        assert dict(view.degree) == {n: 2 * d for n, d in expected_in_deg.items()}
+        assert set(view.pred) == set(view.nodes)
+        for u, v in view.edges:
+            assert view.succ[u][v] is view.pred[v][u]
+
+    # Asymmetric edge filter in subgraph_view reverses filter_edge for _pred
+    asym = nx.subgraph_view(P, filter_edge=lambda u, v: u < v)
+    assert asym.number_of_edges() == 6
+    assert dict(asym.in_degree) == {0: 0, 1: 1, 2: 2, 3: 3}
+    assert dict(asym.out_degree) == {0: 3, 1: 2, 2: 1, 3: 0}
+    assert asym.succ[0][1] is asym.pred[1][0]
+    assert asym.pred[1][0]["w"] == 3
+    assert 0 not in asym.succ[1]
+    assert 1 not in asym.pred[0]
+
+    # to_directed(as_view=True) must preserve half-edge orientation without swapping
+    PD = P.to_directed(as_view=True)
+    assert PD.is_directed()
+    for u, v in PD.edges:
+        assert PD.succ[u][v] is PD.pred[v][u]
+    assert PD.succ[0][1]["w"] == 3
+    assert PD.pred[1][0]["w"] == 3
+    assert PD.succ[1][0]["w"] == 5
+    assert PD.pred[0][1]["w"] == 5
+
+    # generic_graph_view between Graph and PlanarEmbedding
+    G_to_P = nx.graphviews.generic_graph_view(
+        nx.path_graph(3), create_using=nx.PlanarEmbedding
+    )
+    assert dict(G_to_P.in_degree) == {0: 1, 1: 2, 2: 1}
+    assert dict(G_to_P.degree) == {0: 2, 1: 4, 2: 2}
+    assert G_to_P.number_of_edges() == 4
+    assert G_to_P.succ[0][1] is G_to_P.pred[1][0]
+
+    # Viewing an unpaired half-edge PlanarEmbedding as Graph stays symmetric via UnionAdjacency
+    P_partial = nx.PlanarEmbedding()
+    P_partial.add_half_edge(0, 1)
+    U = nx.graphviews.generic_graph_view(P_partial, create_using=nx.Graph)
+    assert not U.is_directed()
+    assert 1 in U[0] and 0 in U[1]
+    assert U[0][1] is U[1][0]
+    assert dict(U.degree) == {0: 1, 1: 1}
+    assert U.number_of_edges() == 1

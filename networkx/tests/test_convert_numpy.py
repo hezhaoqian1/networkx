@@ -867,3 +867,74 @@ def test_structured_nonedge_nonfinite_float_int_field_raises_valueerror(nonedge)
     A[0, 1] = (1.0, 2)
     with pytest.raises(ValueError, match="cannot convert non-finite float to integer"):
         nx.from_numpy_array(A, create_using=nx.DiGraph, nonedge=nonedge)
+
+
+def test_to_numpy_array_planar_embedding():
+    G = nx.path_graph(3)
+    is_planar, P = nx.check_planarity(G)
+    assert is_planar
+
+    nodelist = [0, 1, 2]
+    npt.assert_array_equal(
+        nx.to_numpy_array(P, nodelist=nodelist),
+        nx.to_numpy_array(G, nodelist=nodelist),
+    )
+    npt.assert_array_equal(
+        nx.to_numpy_array(P.copy(as_view=True), nodelist=nodelist),
+        nx.to_numpy_array(G, nodelist=nodelist),
+    )
+    npt.assert_array_equal(
+        nx.to_numpy_array(P, nodelist=[0, 1]),
+        nx.to_numpy_array(G, nodelist=[0, 1]),
+    )
+
+    # Views of PlanarEmbedding must also convert cleanly without KeyError
+    view_cases = [
+        (nx.graphviews.generic_graph_view(P), G, nodelist),
+        (P.subgraph([0, 1, 2]), G, nodelist),
+        (P.subgraph([0, 1]), G.subgraph([0, 1]), [0, 1]),
+        (
+            nx.subgraph_view(P, filter_node=lambda n: n in {0, 1, 2}),
+            G,
+            nodelist,
+        ),
+        (
+            nx.restricted_view(P, [], [(1, 2)]),
+            nx.restricted_view(G, [], [(1, 2)]),
+            nodelist,
+        ),
+        (P.edge_subgraph([(0, 1), (1, 0)]), G.edge_subgraph([(0, 1)]), [0, 1]),
+        (P.subgraph([0, 1, 2]).copy(as_view=True), G, nodelist),
+    ]
+    for view, ref, nl in view_cases:
+        npt.assert_array_equal(
+            nx.to_numpy_array(view, nodelist=nl),
+            nx.to_numpy_array(ref, nodelist=nl),
+        )
+
+    # Asymmetric half-edge attributes must stay in their own (u, v) slot, not be swapped
+    P[0][1]["w"] = 3.0
+    P[1][0]["w"] = 5.0
+    expected = np.array([[0.0, 3.0, 0.0], [5.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    npt.assert_array_equal(
+        nx.to_numpy_array(P, nodelist=nodelist, weight="w"), expected
+    )
+    npt.assert_array_equal(
+        nx.to_numpy_array(P.to_directed(as_view=True), nodelist=nodelist, weight="w"),
+        expected,
+    )
+    npt.assert_array_equal(
+        nx.to_numpy_array(
+            P.subgraph([0, 1, 2]).copy(as_view=True), nodelist=nodelist, weight="w"
+        ),
+        expected,
+    )
+
+    # Structured dtype must preserve each half-edge's own cw/ccw attributes
+    _, P_k4 = nx.check_planarity(nx.complete_graph(4))
+    nodes_k4 = [0, 1, 2, 3]
+    dt = np.dtype([("cw", int), ("ccw", int)])
+    A_struct = nx.to_numpy_array(P_k4, nodelist=nodes_k4, dtype=dt, weight=None)
+    for u, v, d in P_k4.edges(data=True):
+        assert A_struct["cw"][u, v] == d["cw"]
+        assert A_struct["ccw"][u, v] == d["ccw"]

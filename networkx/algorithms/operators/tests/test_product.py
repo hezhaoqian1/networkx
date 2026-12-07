@@ -836,3 +836,78 @@ def test_products_kronecker_adjacency_identities(directed):
                     prod_nodes,
                 ),
             )
+
+
+def test_modular_product_selfloops_and_reserved_edge_attrs():
+    # Self-loops in G, H, or both must not produce same-coordinate edges or self-loops
+    G_base = nx.path_graph(3)
+    H_base = nx.Graph([(0, 1), (2, 2)])
+    H_loopless = nx.Graph()
+    H_loopless.add_nodes_from([0, 1, 2])
+    H_loopless.add_edge(0, 1)
+
+    G_loop = G_base.copy()
+    G_loop.add_edge(0, 0)
+    G_loop.add_edge(2, 2)
+
+    expected = nx.modular_product(G_base, H_loopless)
+    for g_in, h_in in [
+        (G_loop, H_loopless),
+        (G_base, H_base),
+        (G_loop, H_base),
+    ]:
+        M = nx.modular_product(g_in, h_in)
+        assert nx.utils.graphs_equal(M, expected)
+        for u, x in M:
+            for v, y in M:
+                should_have = (
+                    u != v and x != y and (g_in.has_edge(u, v) == h_in.has_edge(x, y))
+                )
+                assert M.has_edge((u, x), (v, y)) is should_have
+
+    # Edge attributes colliding with Graph.add_edge parameter names or non-string keys
+    Ga = nx.Graph()
+    Ga.add_edge(0, 1)
+    Ga[0][1].update({"u_of_edge": "g_u", "v_of_edge": "g_v", 0: "g_int"})
+    Ha = nx.Graph()
+    Ha.add_edge("a", "b")
+    Ha["a"]["b"].update({"u_of_edge": "h_u", "weight": 2})
+
+    Ma = nx.modular_product(Ga, Ha)
+    expected_attr = {
+        "u_of_edge": ("g_u", "h_u"),
+        "v_of_edge": ("g_v", None),
+        "weight": (None, 2),
+        0: ("g_int", None),
+    }
+    assert Ma[(0, "a")][(1, "b")] == expected_attr
+    assert Ma[(1, "a")][(0, "b")] == expected_attr
+    assert Ma[(0, "a")][(1, "b")] is not Ma[(1, "a")][(0, "b")]
+
+
+def test_corona_product_preserves_edge_attrs():
+    G = nx.Graph()
+    G.add_edge(0, 1, weight=7, color="red")
+    G[0][1]["u_of_edge"] = "g_u"
+    G.add_node(2)
+
+    H = nx.Graph()
+    H.add_edge("a", "b", weight=3, tag="h")
+    H["a"]["b"]["v_of_edge"] = "h_v"
+
+    C = nx.corona_product(G, H)
+    assert nx.corona_product.preserve_edge_attrs is True
+    assert C[0][1] == {"weight": 7, "color": "red", "u_of_edge": "g_u"}
+    assert C[0][1] is not G[0][1]
+
+    for g_node in G:
+        assert C[(g_node, "a")][(g_node, "b")] == {
+            "weight": 3,
+            "tag": "h",
+            "v_of_edge": "h_v",
+        }
+        assert C[(g_node, "a")][(g_node, "b")] is not H["a"]["b"]
+        for h_node in H:
+            assert C[g_node][(g_node, h_node)] == {}
+
+    assert C[(0, "a")][(0, "b")] is not C[(1, "a")][(1, "b")]

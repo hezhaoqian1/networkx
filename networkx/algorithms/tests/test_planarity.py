@@ -847,6 +847,156 @@ class TestPlanarEmbeddingClass:
             pos = nx.planar_layout(G)
             assert set(pos) == set(G)
 
+    def test_frozen_and_views_cannot_mutate_embedding(self):
+        _, P = nx.check_planarity(nx.path_graph(3))
+        orig_data = P.get_data()
+        orig_edges = list(P.edges)
+
+        frozen_copy = nx.freeze(P.copy())
+        views = [
+            frozen_copy,
+            P.copy(as_view=True),
+            nx.graphviews.generic_graph_view(P),
+            P.subgraph([0, 1, 2]),
+            nx.induced_subgraph(P, [0, 1, 2]),
+            nx.subgraph_view(P, filter_node=lambda n: n in {0, 1, 2}),
+            nx.restricted_view(P, [], []),
+            P.edge_subgraph([(0, 1), (1, 0)]),
+            P.subgraph([0, 1, 2]).copy(as_view=True),
+        ]
+        msg = "Frozen graph can't be modified"
+        for target in views:
+            assert nx.is_frozen(target)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_half_edge(0, 2, cw=1)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_half_edge(99, 100)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_half_edge_cw(0, 2, 1)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_half_edge_ccw(0, 2, 1)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_half_edge_first(0, 2)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.connect_components(0, 2)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.set_data({10: [11], 11: [10]})
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.set_data({})
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_node(99)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_nodes_from([99])
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.remove_node(0)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.remove_nodes_from([0])
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_edge(0, 2)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_edges_from([(0, 2)])
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.add_weighted_edges_from([(0, 2, 1)])
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.remove_edge(0, 1)
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.remove_edges_from([(0, 1)])
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.clear()
+            with pytest.raises(nx.NetworkXError, match=msg):
+                target.clear_edges()
+
+        # Underlying embedding must remain intact
+        assert P.get_data() == orig_data
+        assert list(P.edges) == orig_edges
+        P.check_structure()
+
+        # Copying a frozen embedding produces an unfrozen, mutable copy
+        unfrozen = frozen_copy.copy()
+        assert not nx.is_frozen(unfrozen)
+        unfrozen.add_half_edge(0, 2, cw=1)
+        unfrozen.add_half_edge(2, 0, cw=1)
+        unfrozen.check_structure()
+
+    def test_views_preserve_pred_and_directed_view(self):
+        G = nx.complete_graph(4)
+        _, P = nx.check_planarity(G)
+        P[0][1]["w"] = 3.0
+        P[1][0]["w"] = 5.0
+
+        PD = P.to_directed(as_view=True)
+        assert nx.is_frozen(PD)
+        assert PD.is_directed()
+        for u, v in PD.edges:
+            assert PD.succ[u][v] is PD.pred[v][u]
+        assert PD.succ[0][1]["w"] == PD.pred[1][0]["w"] == 3.0
+        assert PD.succ[1][0]["w"] == PD.pred[0][1]["w"] == 5.0
+
+        views = [
+            (nx.graphviews.generic_graph_view(P), G),
+            (P.subgraph([0, 1, 2]), G.subgraph([0, 1, 2])),
+            (
+                nx.subgraph_view(P, filter_node=lambda n: n in {0, 1, 2}),
+                G.subgraph([0, 1, 2]),
+            ),
+            (
+                nx.restricted_view(P, [3], [(0, 2)]),
+                nx.restricted_view(G, [3], [(0, 2)]),
+            ),
+            (
+                P.edge_subgraph([(0, 1), (1, 0)]),
+                G.edge_subgraph([(0, 1)]),
+            ),
+            (P.subgraph([0, 1, 2]).copy(as_view=True), G.subgraph([0, 1, 2])),
+        ]
+        for view, ref in views:
+            assert nx.is_frozen(view)
+            assert dict(view.in_degree) == dict(ref.degree)
+            assert dict(view.degree) == {n: 2 * d for n, d in ref.degree}
+            assert view.number_of_edges() == 2 * ref.number_of_edges()
+            for u, v in view.edges:
+                assert view.pred[v][u] is view.succ[u][v]
+
+    def test_check_structure_rejects_self_loops(self):
+        # Single node with a self-loop
+        emb_single = nx.PlanarEmbedding()
+        emb_single.add_half_edge(0, 0)
+        with pytest.raises(nx.NetworkXException, match="Self-loops"):
+            emb_single.check_structure()
+
+        # Two-node component with one self-loop (odd half-edge count)
+        emb_pair = nx.PlanarEmbedding()
+        emb_pair.add_half_edge(0, 0)
+        emb_pair.add_half_edge(0, 1, cw=0)
+        emb_pair.add_half_edge(1, 0)
+        with pytest.raises(nx.NetworkXException, match="Self-loops"):
+            emb_pair.check_structure()
+
+        # Two-node component with two self-loops (even half-edge count)
+        emb_two_loops = nx.PlanarEmbedding()
+        emb_two_loops.add_half_edge(0, 0)
+        emb_two_loops.add_half_edge(0, 1, cw=0)
+        emb_two_loops.add_half_edge(1, 1)
+        emb_two_loops.add_half_edge(1, 0, cw=1)
+        with pytest.raises(nx.NetworkXException, match="Self-loops"):
+            emb_two_loops.check_structure()
+
+        # Four-node path with a self-loop (would otherwise crash layout)
+        emb_path = nx.PlanarEmbedding()
+        emb_path.add_half_edge(0, 0)
+        emb_path.add_half_edge(0, 1, cw=0)
+        emb_path.add_half_edge(1, 0)
+        emb_path.add_half_edge(1, 2, cw=0)
+        emb_path.add_half_edge(2, 1)
+        emb_path.add_half_edge(2, 3, cw=1)
+        emb_path.add_half_edge(3, 2)
+        with pytest.raises(nx.NetworkXException, match="Self-loops"):
+            emb_path.check_structure()
+
+        # Removing the self-loop restores a valid embedding
+        emb_path.remove_edge(0, 0)
+        emb_path.check_structure()
+
     @staticmethod
     def get_star_embedding(n):
         embedding = nx.PlanarEmbedding()
