@@ -1312,3 +1312,42 @@ class TestTinoutUpdating:
         T1_tilde = set(SG)
         T2_tilde = set(FG)
         self.check_Ts(directed, s_info, T1, T1_in, T1_tilde, T2, T2_in, T2_tilde)
+
+    def test_restoring_selfloop_node_with_covered_neighbor(self, Gclass):
+        """Popping a self-looped node adjacent to a mapped node must not add it to Ti_tilde."""
+        # Add self-loop before non-loop edges so popped node visits itself first.
+        SG = Gclass([(0, 0), (1, 1), (0, 1), (2, 2), (2, 1)])
+        FG = nx.relabel_nodes(SG, {0: "a", 1: "b", 2: "c"})
+        directed = SG.is_directed()
+        restore_fn = _restore_Tinout_Di if directed else _restore_Tinout
+
+        g_info, s_info = _init_info(FG, SG, None, None, "ISO")
+        m, m_rev = s_info.mapping, s_info.rev_map
+
+        # Map node 1 -> "b", then 0 -> "a", then backtrack 0 -> "a".
+        m[1] = "b"
+        m_rev["b"] = 1
+        _update_Tinout(1, "b", g_info, s_info)
+
+        m[0] = "a"
+        m_rev["a"] = 0
+        _update_Tinout(0, "a", g_info, s_info)
+
+        m.pop(0)
+        m_rev.pop("a")
+        restore_fn(0, "a", g_info, s_info)
+
+        # Node 0 (and "a") has mapped successor 1 ("b"), so it belongs in T1_in (or T1),
+        # and must NOT appear in T1_tilde (or T2_tilde).
+        assert 0 not in s_info.T1_tilde
+        assert "a" not in s_info.T2_tilde
+        if directed:
+            assert s_info.T1 == set()
+            assert s_info.T1_in == {0, 2}
+            assert s_info.T2 == set()
+            assert s_info.T2_in == {"a", "c"}
+        else:
+            assert s_info.T1 == {0, 2}
+            assert s_info.T2 == {"a", "c"}
+        assert s_info.T1_tilde == set()
+        assert s_info.T2_tilde == set()

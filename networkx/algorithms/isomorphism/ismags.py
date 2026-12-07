@@ -261,15 +261,18 @@ def color_degree_by_node_no_multi(G, n_colors, e_colors):
     # undirected colored degree
     if not G.is_directed():
         return {
-            u: (n_colors[u], Counter((e_colors[u, v], n_colors[v]) for v in nbrs))
+            u: (
+                n_colors[u],
+                Counter((e_colors[u, v], n_colors[v], v == u) for v in nbrs),
+            )
             for u, nbrs in G.adjacency()
         }
     # directed colored out and in degree
     return {
         u: (
             n_colors[u],
-            Counter((e_colors[u, v], n_colors[v]) for v in nbrs),
-            Counter((e_colors[v, u], n_colors[v]) for v in G._pred[u]),
+            Counter((e_colors[u, v], n_colors[v], v == u) for v in nbrs),
+            Counter((e_colors[v, u], n_colors[v], v == u) for v in G._pred[u]),
         )
         for u, nbrs in G.adjacency()
     }
@@ -284,18 +287,20 @@ def color_degree_by_node(G, n_colors, e_colors):
 
     The returned dict is keyed by node to a 2-tuple of node color and degree
     dict. The degree dict holds counts for each edge-key which is a
-    3-tuple: (edge color, number of multiedges, nbr color). For example,
-    ``{0: (1, {(0, 1, 2): 5})}`` means that node ``0`` has node color 1 and
-    has 5 edges of color 0 that have 1 multiedge to nodes of color 2.
+    4-tuple: (edge color, number of multiedges, nbr color, is_selfloop). For
+    example, ``{0: (1, {(0, 1, 2, False): 5})}`` means that node ``0`` has node
+    color 1 and has 5 non-loop edges of color 0 that have 1 multiedge to nodes
+    of color 2.
     This dict is a measure of degree (edge count) by color of edge, number of
-    multiedges and color of the node on the other side of that edge.
+    multiedges, color of the node on the other side of that edge, and whether
+    the edge is a self-loop.
 
     For directed graphs the degree counts are a 2-tuple of 2 dicts indicating
-    (in, out) degree counts respectively.
+    (out, in) degree counts respectively.
 
     When both graph and subgraph are not multigraphs, the multiedge indicator
     is not relevant. Use `color_degree_by_node_no_multi` to make the keys of
-    the inner dict 2-tuples with edge color and nbr node color.
+    the inner dict 3-tuples with edge color, nbr node color, and self-loop flag.
 
     TODO: if edge_match is None, this could get simplified to just the node
     color on the other end of the edge. Similarly if node_match is None then only
@@ -314,12 +319,18 @@ def color_degree_by_node(G, n_colors, e_colors):
             return {
                 u: (
                     n_colors[u],
-                    Counter((e_colors[u, v], len(G[u][v]), n_colors[v]) for v in nbrs),
+                    Counter(
+                        (e_colors[u, v], len(G[u][v]), n_colors[v], v == u)
+                        for v in nbrs
+                    ),
                 )
                 for u, nbrs in G.adjacency()
             }
         return {
-            u: (n_colors[u], Counter((e_colors[u, v], 1, n_colors[v]) for v in nbrs))
+            u: (
+                n_colors[u],
+                Counter((e_colors[u, v], 1, n_colors[v], v == u) for v in nbrs),
+            )
             for u, nbrs in G.adjacency()
         }
     # directed colored out and in degree
@@ -327,9 +338,11 @@ def color_degree_by_node(G, n_colors, e_colors):
         return {
             u: (
                 n_colors[u],
-                Counter((e_colors[u, v], len(G[u][v]), n_colors[v]) for v in nbrs),
                 Counter(
-                    (e_colors[v, u], len(kd), n_colors[v])
+                    (e_colors[u, v], len(G[u][v]), n_colors[v], v == u) for v in nbrs
+                ),
+                Counter(
+                    (e_colors[v, u], len(kd), n_colors[v], v == u)
                     for v, kd in G._pred[u].items()
                 ),
             )
@@ -338,8 +351,8 @@ def color_degree_by_node(G, n_colors, e_colors):
     return {
         u: (
             n_colors[u],
-            Counter((e_colors[u, v], 1, n_colors[v]) for v in nbrs),
-            Counter((e_colors[v, u], 1, n_colors[v]) for v in G._pred[u]),
+            Counter((e_colors[u, v], 1, n_colors[v], v == u) for v in nbrs),
+            Counter((e_colors[v, u], 1, n_colors[v], v == u) for v in G._pred[u]),
         )
         for u, nbrs in G.adjacency()
     }
@@ -1395,54 +1408,64 @@ class ISMAGS:
         )
 
     def _refine_opp(cls, graph, top, bottom, edge_colors):
-        def equal_color(node1, node2):
-            return color_degree[node1] == color_degree[node2]
+        def _deg_key(deg):
+            n_color, *counts = deg
+            return (n_color, *(tuple(sorted(c.items())) for c in counts))
 
-        top = cls._refine_node_partition(graph, top, edge_colors)
+        while True:
+            if len(top) != len(bottom):
+                return
+            top_colors = node_to_part_ID_dict(top)
+            bot_colors = node_to_part_ID_dict(bottom)
+            top_deg = color_degree_by_node(graph, top_colors, edge_colors)
+            bot_deg = color_degree_by_node(graph, bot_colors, edge_colors)
 
-        possible_bottoms = [bottom]
-        while possible_bottoms:
-            bottom = possible_bottoms.pop()
-            node_colors = node_to_part_ID_dict(bottom)
-            color_degree = color_degree_by_node(graph, node_colors, edge_colors)
-            if all(are_all_equal(color_degree[n] for n in p) for p in bottom):
-                if len(top) == len(bottom):
-                    yield top, bottom
-                # else Non-isomorphic OPP (pruned here)
-                # either way continue to next possible bottom
-                continue
-            # refine bottom partition
-            more_bottoms = [[]]
-            for part in bottom:
-                if len(part) == 1 or are_all_equal(color_degree[node] for node in part):
-                    for new_bottom in more_bottoms:
-                        new_bottom.append(part)
+            new_top = []
+            new_bot = []
+            refined = False
+            for t_part, b_part in zip(top, bottom):
+                if len(t_part) != len(b_part):
+                    return
+                if not t_part:
+                    new_top.append(t_part)
+                    new_bot.append(b_part)
+                    continue
+                if len(t_part) == 1:
+                    u = next(iter(t_part))
+                    v = next(iter(b_part))
+                    if top_deg[u] != bot_deg[v]:
+                        return
+                    new_top.append(t_part)
+                    new_bot.append(b_part)
+                    continue
+
+                t_groups = defaultdict(set)
+                for u in t_part:
+                    t_groups[_deg_key(top_deg[u])].add(u)
+                b_groups = defaultdict(set)
+                for v in b_part:
+                    b_groups[_deg_key(bot_deg[v])].add(v)
+
+                if t_groups.keys() != b_groups.keys():
+                    return
+
+                if len(t_groups) == 1:
+                    new_top.append(t_part)
+                    new_bot.append(b_part)
                 else:
-                    # This part needs to be refined
-                    refined_part = make_partition(part, equal_color, check=False)
-                    R = len(refined_part)
-                    if R == 1 or R == len({len(p) for p in refined_part}):
-                        # no two parts have same length -- simple case
-                        for n_p in more_bottoms:
-                            n_p.extend(sorted(refined_part, key=len))
-                    else:
-                        # Any part might match any other part with the same size.
-                        # Before refinement they were the same color. So we need to
-                        # include all possible orderings/colors within each size.
-                        permutations = cls._get_permutations_by_length(refined_part)
-                        # Add all permutations of the refined parts to each possible
-                        # bottom. So the number of new possible bottoms is multiplied
-                        # by the number of permutations of the refined parts.
-                        new_partitions = []
-                        for new_partition in more_bottoms:
-                            for p in permutations:
-                                # p is tuple-of-tuples-of-sets. Flatten to list-of-sets
-                                flat_p = [s for tup in p for s in tup]
-                                new_partitions.append(new_partition + flat_p)
-                        more_bottoms = new_partitions
+                    refined = True
+                    for key in sorted(t_groups, key=lambda k: (len(t_groups[k]), k)):
+                        tg = t_groups[key]
+                        bg = b_groups[key]
+                        if len(tg) != len(bg):
+                            return
+                        new_top.append(tg)
+                        new_bot.append(bg)
 
-            # reverse more_bottoms to keep the "finding identity" bottom first
-            possible_bottoms.extend(more_bottoms[::-1])
+            if not refined:
+                yield top, bottom
+                return
+            top, bottom = new_top, new_bot
 
     @staticmethod
     def _find_permutations(top_partition, bottom_partition):

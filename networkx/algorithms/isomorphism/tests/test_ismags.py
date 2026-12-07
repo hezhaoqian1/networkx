@@ -1014,3 +1014,101 @@ def test_largest_common_subgraph_noncomparable_nodes():
     lcs_obj = list(iso.ISMAGS(g_obj1, g_obj2).largest_common_subgraph())
     assert len(lcs_obj) == 2
     assert all(len(m) == 3 for m in lcs_obj)
+
+
+def test_refine_opp_lockstep_symmetry():
+    """Lockstep OPP refinement must not emit bogus symmetries on regular graphs."""
+    import math
+
+    cases = [
+        ("frucht", nx.frucht_graph(), 1),
+        ("chvatal", nx.chvatal_graph(), 8),
+        ("rrg_3_8_0", nx.random_regular_graph(3, 8, seed=0), 4),
+        (
+            "digraph_5node",
+            nx.DiGraph(
+                [
+                    (0, 1),
+                    (0, 2),
+                    (1, 2),
+                    (1, 0),
+                    (2, 3),
+                    (2, 4),
+                    (3, 4),
+                    (3, 1),
+                    (4, 0),
+                    (4, 3),
+                ]
+            ),
+            2,
+        ),
+    ]
+
+    for _, g, expected_aut in cases:
+        n = len(g)
+        # Relabel with canonical node insertion order 0..n-1 shifted by +1 mod n
+        # so node 0 of g cannot map to node index 0 of h when 0 has trivial orbit.
+        h = g.__class__()
+        h.add_nodes_from(range(n))
+        h.add_edges_from(((u + 1) % n, (v + 1) % n) for u, v in g.edges())
+
+        matcher = iso.ISMAGS(h, g)
+        cosets = matcher.analyze_subgraph_symmetry()
+        assert math.prod((len(c) for c in cosets.values()), start=1) == expected_aut
+
+        iso_sym = list(matcher.isomorphisms_iter(symmetry=True))
+        iso_nosym = list(matcher.isomorphisms_iter(symmetry=False))
+        assert len(iso_nosym) == expected_aut
+        assert len(iso_sym) == 1
+
+        sub_sym = list(matcher.subgraph_isomorphisms_iter(symmetry=True))
+        mono_sym = list(matcher.monomorphisms_iter(symmetry=True))
+        lcs_sym = list(matcher.largest_common_subgraph(symmetry=True))
+        assert len(sub_sym) == 1
+        assert len(mono_sym) == 1
+        assert len(lcs_sym) == 1
+        assert len(lcs_sym[0]) == n
+
+
+@pytest.mark.parametrize("graph_class", graph_classes)
+def test_selfloop_distinguished_in_color_degree_and_symmetry(graph_class):
+    """Self-loop nodes must not share initial color degree with degree-1 non-loop nodes."""
+    if graph_class in (nx.DiGraph, nx.MultiDiGraph):
+        g1 = graph_class([(0, 0), (1, 2), (2, 1)])
+        g2 = graph_class([(0, 1), (1, 0), (2, 2)])
+    else:
+        g1 = graph_class([(0, 0), (1, 2)])
+        g2 = graph_class([(0, 1), (2, 2)])
+
+    matcher = iso.ISMAGS(g1, g2)
+    refined = matcher._refine_node_partition(
+        g2, matcher._sgn_partition, matcher._sge_colors
+    )
+    assert {frozenset(p) for p in refined} == {frozenset({2}), frozenset({0, 1})}
+
+    cosets = matcher.analyze_subgraph_symmetry()
+    assert all(2 not in cs or cs == {2} for cs in cosets.values())
+
+    assert matcher.is_isomorphic(symmetry=True)
+    iso_sym = list(matcher.isomorphisms_iter(symmetry=True))
+    assert len(iso_sym) == 1
+    assert iso_sym[0][0] == 2
+
+    sub_sym = list(matcher.subgraph_isomorphisms_iter(symmetry=True))
+    mono_sym = list(matcher.monomorphisms_iter(symmetry=True))
+    lcs_sym = list(matcher.largest_common_subgraph(symmetry=True))
+    assert len(sub_sym) == 1
+    assert len(mono_sym) == 1
+    assert len(lcs_sym) == 1
+    assert len(lcs_sym[0]) == 3
+
+    if graph_class in (nx.MultiGraph, nx.MultiDiGraph):
+        if graph_class is nx.MultiDiGraph:
+            mg1 = graph_class([(0, 0), (0, 0), (1, 2), (1, 2), (2, 1), (2, 1)])
+            mg2 = graph_class([(0, 1), (0, 1), (1, 0), (1, 0), (2, 2), (2, 2)])
+        else:
+            mg1 = graph_class([(0, 0), (0, 0), (1, 2), (1, 2)])
+            mg2 = graph_class([(0, 1), (0, 1), (2, 2), (2, 2)])
+        mm = iso.ISMAGS(mg1, mg2)
+        assert mm.is_isomorphic(symmetry=True)
+        assert len(list(mm.isomorphisms_iter(symmetry=True))) == 1

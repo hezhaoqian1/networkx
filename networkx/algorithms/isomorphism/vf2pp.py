@@ -952,6 +952,8 @@ def _restore_Tinout(popped_node1, popped_node2, graph_info, state_info):
 
     is_added = False
     for neighbor in SG[popped_node1]:
+        if neighbor == popped_node1:
+            continue
         if neighbor in mapping:
             # if a neighbor of the excluded node1 is in the mapping, keep node1 in T1
             is_added = True
@@ -971,6 +973,8 @@ def _restore_Tinout(popped_node1, popped_node2, graph_info, state_info):
 
     is_added = False
     for neighbor in FG[popped_node2]:
+        if neighbor == popped_node2:
+            continue
         if neighbor in rev_map:
             is_added = True
             T2.add(popped_node2)
@@ -991,6 +995,8 @@ def _restore_Tinout_Di(popped_node1, popped_node2, graph_info, state_info):
 
     is_added = False
     for successor in SG[popped_node1]:
+        if successor == popped_node1:
+            continue
         if successor in mapping:
             # if a neighbor of the excluded node1 is in the mapping, keep node1 in T1
             is_added = True
@@ -1009,6 +1015,8 @@ def _restore_Tinout_Di(popped_node1, popped_node2, graph_info, state_info):
                     T1_tilde.add(successor)
 
     for predecessor in SG.pred[popped_node1]:
+        if predecessor == popped_node1:
+            continue
         if predecessor in mapping:
             # if a neighbor of the excluded node1 is in the mapping, keep node1 in T1
             is_added = True
@@ -1032,6 +1040,8 @@ def _restore_Tinout_Di(popped_node1, popped_node2, graph_info, state_info):
 
     is_added = False
     for successor in FG[popped_node2]:
+        if successor == popped_node2:
+            continue
         if successor in rev_map:
             is_added = True
             T2_in.add(popped_node2)
@@ -1047,6 +1057,8 @@ def _restore_Tinout_Di(popped_node1, popped_node2, graph_info, state_info):
                     T2_tilde.add(successor)
 
     for predecessor in FG.pred[popped_node2]:
+        if predecessor == popped_node2:
+            continue
         if predecessor in rev_map:
             # if a neighbor of the excluded node1 is in the mapping, keep node1 in T1
             is_added = True

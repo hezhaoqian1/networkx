@@ -1775,3 +1775,57 @@ def test_vf2pp_multidigraph_morphisms_with_loops_and_parallel_edges():
     SG_bad = nx.MultiDiGraph([(1, 0), (1, 0), (1, 0), (1, 0), (2, 0)])
     assert not nx.vf2pp_is_monomorphic(FG, SG_bad)
     assert not nx.vf2pp_subgraph_is_isomorphic(FG, SG_bad)
+
+
+@pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
+def test_vf2pp_digraph_selfloop_backtrack(graph_cls):
+    """Backtracking on directed graphs with self-loops must not corrupt T1_tilde/T2_tilde."""
+    d = graph_cls([(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)])
+    assert len(list(vf2pp_all_isomorphisms(d, d))) == 2
+
+    # K_4 with self-loops added in different orders (loops first vs loops last).
+    k4_a = graph_cls([(i, i) for i in range(4)])
+    k4_a.add_edges_from((i, j) for i in range(4) for j in range(4) if i != j)
+    k4_b = graph_cls((i, j) for i in range(4) for j in range(4) if i != j)
+    k4_b.add_edges_from([(i, i) for i in range(4)])
+    assert len(list(vf2pp_all_isomorphisms(k4_a, k4_b))) == 24
+    assert len(list(vf2pp_all_isomorphisms(k4_b, k4_a))) == 24
+
+    # Isomorphic 5-node directed graphs with self-loops that previously returned False.
+    g = graph_cls(
+        [
+            (0, 0),
+            (0, 2),
+            (0, 4),
+            (1, 1),
+            (1, 2),
+            (2, 2),
+            (2, 0),
+            (2, 4),
+            (3, 0),
+            (4, 4),
+            (4, 1),
+            (4, 3),
+        ]
+    )
+    h = graph_cls(
+        [
+            (0, 3),
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 3),
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (3, 4),
+            (3, 3),
+            (4, 0),
+            (4, 4),
+        ]
+    )
+    assert vf2pp_is_isomorphic(g, h)
+    assert vf2pp_is_isomorphic(h, g)
+    assert len(list(vf2pp_all_isomorphisms(g, h))) == 1
+    assert len(list(nx.vf2pp_all_subgraph_isomorphisms(g, h))) == 1
+    assert len(list(nx.vf2pp_all_monomorphisms(g, h))) == 1
