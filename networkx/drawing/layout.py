@@ -1126,13 +1126,28 @@ def spectral_layout(G, weight="weight", scale=1, center=None, dim=2, store_pos_a
         A = nx.to_scipy_sparse_array(G, weight=weight, dtype="d")
         # Symmetrize directed graphs
         if G.is_directed():
+            half_max = np.finfo(float).max / 2
+            if A.nnz and np.any(np.isfinite(A.data) & (np.abs(A.data) > half_max)):
+                coo = A.tocoo()
+                off = coo.row != coo.col
+                if np.any(
+                    np.isfinite(coo.data[off]) & (np.abs(coo.data[off]) > half_max)
+                ):
+                    A.data *= 0.5
             A = A + np.transpose(A)
         pos = _sparse_spectral(A, dim)
+    except np.linalg.LinAlgError:
+        raise
     except (ImportError, ValueError):
         # Dense matrix
         A = nx.to_numpy_array(G, weight=weight)
         # Symmetrize directed graphs
         if G.is_directed():
+            np.fill_diagonal(A, 0.0)
+            if not np.all(np.isfinite(A)):
+                raise np.linalg.LinAlgError("Array must not contain infs or NaNs")
+            if np.max(np.abs(A)) > np.finfo(float).max / 2:
+                A *= 0.5
             A += A.T
         pos = _spectral(A, dim)
 
@@ -1148,6 +1163,53 @@ def spectral_layout(G, weight="weight", scale=1, center=None, dim=2, store_pos_a
     return pos
 
 
+def _select_spectral_eigenvectors(eigenvalues, eigenvectors, dim):
+    import numpy as np
+
+    nnodes, m = eigenvectors.shape
+    if dim <= 0 or m == 0:
+        return np.zeros((nnodes, 0), dtype=float)
+
+    order = np.argsort(eigenvalues, kind="mergesort")
+    k = min(m, dim + 1)
+    vecs = np.real(eigenvectors[:, order[:k]]).astype(float, copy=False)
+
+    # Exclude the trivial constant Laplacian eigenvector (1 / sqrt(n)) even when
+    # negative edge weights shift it above index 0 or lambda = 0 is repeated.
+    const = np.full(nnodes, 1.0 / np.sqrt(nnodes), dtype=float)
+    proj = const @ vecs
+    if float(np.dot(proj, proj)) >= 0.25:
+        drop = int(np.argmax(np.abs(proj)))
+        keep_idx = [j for j in range(k) if j != drop][:dim]
+    else:
+        keep_idx = list(range(min(k, dim)))
+
+    basis = [const]
+    selected = []
+    for j in keep_idx:
+        v = vecs[:, j].copy()
+        # Two-pass Modified Gram-Schmidt for orthogonality to const and prior axes.
+        for _ in range(2):
+            for b in basis:
+                v -= np.dot(b, v) * b
+        norm = float(np.linalg.norm(v))
+        if norm > 1e-12:
+            v /= norm
+            abs_v = np.abs(v)
+            max_abs = float(abs_v.max())
+            if max_abs > 0:
+                # Deterministic sign: orient the last max-magnitude entry positive.
+                sign_idx = int(np.flatnonzero(abs_v >= (1.0 - 1e-12) * max_abs)[-1])
+                if v[sign_idx] < 0:
+                    v = -v
+            basis.append(v)
+            selected.append(v)
+
+    if not selected:
+        return np.zeros((nnodes, 0), dtype=float)
+    return np.column_stack(selected)
+
+
 def _spectral(A, dim=2):
     # Input adjacency matrix A
     # Uses dense eigenvalue solver from numpy
@@ -1159,14 +1221,23 @@ def _spectral(A, dim=2):
         msg = "spectral() takes an adjacency matrix as input"
         raise nx.NetworkXError(msg) from err
 
-    # form Laplacian matrix where D is diagonal of degrees
-    D = np.identity(nnodes, dtype=A.dtype) * np.sum(A, axis=1)
-    L = D - A
+    # form Laplacian matrix where D is diagonal of degrees (ignoring self-loops)
+    A_off = np.array(A, dtype=float, copy=True)
+    np.fill_diagonal(A_off, 0.0)
+    if not np.all(np.isfinite(A_off)):
+        raise np.linalg.LinAlgError("Array must not contain infs or NaNs")
+    if not np.any(A_off):
+        return np.zeros((nnodes, dim), dtype=float)
 
-    eigenvalues, eigenvectors = np.linalg.eig(L)
-    # sort and keep smallest nonzero
-    index = np.argsort(eigenvalues)[1 : dim + 1]  # 0 index is zero eigenvalue
-    return np.real(eigenvectors[:, index])
+    max_w = float(np.max(np.abs(A_off)))
+    if max_w != 1.0:
+        A_off /= max_w
+
+    L = -A_off
+    np.fill_diagonal(L, A_off.sum(axis=1))
+
+    eigenvalues, eigenvectors = np.linalg.eigh(L)
+    return _select_spectral_eigenvectors(eigenvalues, eigenvectors, dim)
 
 
 def _sparse_spectral(A, dim=2):
@@ -1182,23 +1253,108 @@ def _sparse_spectral(A, dim=2):
         msg = "sparse_spectral() takes an adjacency matrix as input"
         raise nx.NetworkXError(msg) from err
 
-    # form Laplacian matrix
-    D = sp.sparse.dia_array((A.sum(axis=1), 0), shape=(nnodes, nnodes)).tocsr()
-    L = D - A
-    if sp.sparse.issparse(L):
-        L.eliminate_zeros()
-        if L.nnz == 0:
-            return np.zeros((nnodes, dim))
-    elif not np.any(L):
-        return np.zeros((nnodes, dim))
+    if dim <= 0:
+        return np.zeros((nnodes, 0), dtype=float)
+
+    # form Laplacian matrix ignoring self-loops
+    if sp.sparse.issparse(A):
+        coo = A.tocoo()
+        mask = coo.row != coo.col
+        A_off = sp.sparse.csr_array(
+            (coo.data[mask], (coo.row[mask], coo.col[mask])),
+            shape=(nnodes, nnodes),
+            dtype=float,
+        )
+        A_off.sum_duplicates()
+        if not np.all(np.isfinite(A_off.data)):
+            raise np.linalg.LinAlgError("Array must not contain infs or NaNs")
+        A_off.eliminate_zeros()
+        if A_off.nnz == 0:
+            return np.zeros((nnodes, dim), dtype=float)
+        max_w = float(np.max(np.abs(A_off.data)))
+        if max_w != 1.0:
+            A_off.data /= max_w
+        is_psd = not np.any(A_off.data < 0)
+        D = sp.sparse.dia_array((A_off.sum(axis=1), 0), shape=(nnodes, nnodes)).tocsr()
+        L = D - A_off
+    else:
+        A_off_dense = np.array(A, dtype=float, copy=True)
+        np.fill_diagonal(A_off_dense, 0.0)
+        if not np.all(np.isfinite(A_off_dense)):
+            raise np.linalg.LinAlgError("Array must not contain infs or NaNs")
+        if not np.any(A_off_dense):
+            return np.zeros((nnodes, dim), dtype=float)
+        max_w = float(np.max(np.abs(A_off_dense)))
+        if max_w != 1.0:
+            A_off_dense /= max_w
+        is_psd = not np.any(A_off_dense < 0)
+        L_dense = -A_off_dense
+        np.fill_diagonal(L_dense, A_off_dense.sum(axis=1))
+        L = sp.sparse.csr_array(L_dense, dtype=float)
+
+    L.sum_duplicates()
+    L.eliminate_zeros()
+    if L.nnz == 0:
+        return np.zeros((nnodes, dim), dtype=float)
 
     k = dim + 1
-    # number of Lanczos vectors for ARPACK solver.What is the right scaling?
-    ncv = max(2 * k + 1, int(np.sqrt(nnodes)))
-    # return smallest k eigenvalues and eigenvectors
-    eigenvalues, eigenvectors = sp.sparse.linalg.eigsh(L, k, which="SM", ncv=ncv)
-    index = np.argsort(eigenvalues)[1:k]  # 0 index is zero eigenvalue
-    return np.real(eigenvectors[:, index])
+    if k >= nnodes:
+        eigenvalues, eigenvectors = np.linalg.eigh(L.toarray())
+        return _select_spectral_eigenvectors(eigenvalues, eigenvectors, dim)
+
+    # number of Lanczos vectors for ARPACK solver
+    ncv = min(nnodes, max(2 * k + 1, int(np.sqrt(nnodes))))
+    maxiter = max(200, 10 * k)
+
+    # Try unshifted Lanczos first to keep O(m) memory and avoid SuperLU fill-in.
+    eigenvalues = None
+    eigenvectors = None
+    try:
+        eigenvalues, eigenvectors = sp.sparse.linalg.eigsh(
+            L, k, which="SA", ncv=ncv, maxiter=maxiter
+        )
+    except sp.sparse.linalg.ArpackNoConvergence:
+        pass
+
+    if eigenvalues is None or eigenvectors is None:
+        # Normalize L so ||L||_inf == 1 for scale-invariant shift-invert conditioning.
+        L_csc = L.tocsc()
+        row_abs = np.asarray(np.abs(L_csc).sum(axis=1)).ravel()
+        l_norm = float(np.max(row_abs))
+        if np.isfinite(l_norm) and l_norm > 0 and l_norm != 1.0:
+            L_csc.data /= l_norm
+            row_abs /= l_norm
+
+        if is_psd:
+            shifts = (-1e-6, -1e-3)
+        else:
+            # Gershgorin lower bound <= lambda_min(L) so shift-invert which="LM"
+            # targets the k smallest algebraic eigenvalues, matching dense eigh.
+            diag = L_csc.diagonal()
+            shift = float(np.min(diag - (row_abs - np.abs(diag))))
+            shifts = (shift - 1e-6,)
+
+        for sigma in shifts:
+            try:
+                eigenvalues, eigenvectors = sp.sparse.linalg.eigsh(
+                    L_csc, k, sigma=sigma, which="LM", ncv=ncv
+                )
+                break
+            except (sp.sparse.linalg.ArpackError, RuntimeError):
+                continue
+
+        if eigenvalues is None or eigenvectors is None:
+            try:
+                eigenvalues, eigenvectors = sp.sparse.linalg.eigsh(
+                    L_csc, k, which="SA", ncv=ncv
+                )
+            except (sp.sparse.linalg.ArpackError, RuntimeError):
+                if nnodes <= 2000:
+                    eigenvalues, eigenvectors = np.linalg.eigh(L_csc.toarray())
+                else:
+                    raise
+
+    return _select_spectral_eigenvectors(eigenvalues, eigenvectors, dim)
 
 
 def planar_layout(G, scale=1, center=None, dim=2, store_pos_as=None):

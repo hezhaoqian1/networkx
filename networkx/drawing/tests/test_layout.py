@@ -1328,3 +1328,380 @@ def test_forceatlas2_layout_sustained_zero_swing_no_overflow():
             max_iter=2000,
         )
     assert all(np.all(np.isfinite(v)) for v in pos.values())
+
+
+def _assert_orthogonal_full_rank(pos_dict, nodes, expected_rank, dim):
+    arr = np.array([pos_dict[n] for n in nodes], dtype=float)
+    assert arr.shape == (len(nodes), dim)
+    assert np.all(np.isfinite(arr))
+    assert np.allclose(arr.mean(axis=0), 0.0, atol=1e-12)
+    assert np.linalg.matrix_rank(arr, tol=1e-9) == expected_rank
+    for i in range(expected_rank):
+        for j in range(i + 1, expected_rank):
+            cos = abs(
+                np.dot(arr[:, i], arr[:, j])
+                / (np.linalg.norm(arr[:, i]) * np.linalg.norm(arr[:, j]))
+            )
+            assert cos < 1e-10
+
+
+def test_spectral_layout_symmetric_rank_and_orthogonality():
+    # Repeated Laplacian eigenvalues previously collapsed rank or gave skewed axes
+    # under non-symmetric np.linalg.eig.
+    for G, dim in [
+        (nx.cycle_graph(77), 2),
+        (nx.cycle_graph(77, create_using=nx.DiGraph), 2),
+        (nx.complete_graph(12), 3),
+        (nx.petersen_graph(), 2),
+    ]:
+        pos = nx.spectral_layout(G, dim=dim)
+        _assert_orthogonal_full_rank(pos, G, expected_rank=dim, dim=dim)
+
+    for n in range(4, 40):
+        pos = nx.spectral_layout(nx.cycle_graph(n))
+        _assert_orthogonal_full_rank(pos, range(n), expected_rank=2, dim=2)
+
+    # Disconnected cliques: 3 zero eigenvalues -> 2 orthogonal component axes.
+    k3x4 = nx.disjoint_union_all([nx.complete_graph(4)] * 3)
+    pos_k3x4 = nx.spectral_layout(k3x4)
+    _assert_orthogonal_full_rank(pos_k3x4, k3x4, expected_rank=2, dim=2)
+    for c in range(3):
+        pts = np.array([pos_k3x4[4 * c + i] for i in range(4)])
+        assert np.allclose(pts, pts[0], atol=1e-12)
+
+
+@pytest.mark.parametrize("base_weight", [1e-12, 1.0, 100.0, 1e12])
+def test_spectral_layout_sparse_weighted_path_convergence(base_weight):
+    G = nx.path_graph(500)
+    for u, v in G.edges():
+        G[u][v]["weight"] = base_weight if u < 250 else 100.0 * base_weight
+    pos = nx.spectral_layout(G)
+    _assert_orthogonal_full_rank(pos, G, expected_rank=2, dim=2)
+
+
+def test_spectral_layout_sparse_cancelling_and_structured_graphs():
+    mg_all_cancel = nx.MultiGraph()
+    mg_all_cancel.add_nodes_from(range(500))
+    for i in range(499):
+        mg_all_cancel.add_edge(i, i + 1, weight=2.5)
+        mg_all_cancel.add_edge(i, i + 1, weight=-2.5)
+    pos_cancel = nx.spectral_layout(mg_all_cancel)
+    assert len(pos_cancel) == 500
+    assert all(np.allclose(v, [0.0, 0.0]) for v in pos_cancel.values())
+
+    mg_part_cancel = nx.MultiGraph()
+    mg_part_cancel.add_nodes_from(range(500))
+    for i in range(499):
+        mg_part_cancel.add_edge(i, i + 1, weight=1.0)
+    mg_part_cancel.add_edge(0, 1, weight=-1.0)
+    _assert_orthogonal_full_rank(
+        nx.spectral_layout(mg_part_cancel), mg_part_cancel, expected_rank=2, dim=2
+    )
+
+    for G in (nx.grid_2d_graph(25, 20), nx.complete_graph(500)):
+        _assert_orthogonal_full_rank(nx.spectral_layout(G), G, expected_rank=2, dim=2)
+
+    # Direct _sparse_spectral boundary cases: k >= nnodes and dense ndarray input.
+    a4 = nx.to_scipy_sparse_array(nx.path_graph(4), dtype="d")
+    assert nx.drawing.layout._sparse_spectral(a4, dim=2).shape == (4, 2)
+    assert nx.drawing.layout._sparse_spectral(a4, dim=3).shape == (4, 3)
+    assert nx.drawing.layout._sparse_spectral(a4, dim=5).shape == (4, 3)
+    a6_dense = nx.to_numpy_array(nx.path_graph(6))
+    assert nx.drawing.layout._sparse_spectral(a6_dense, dim=2).shape == (6, 2)
+
+
+def test_spectral_layout_negative_weights_and_constant_mode_exclusion():
+    mg_neg = nx.MultiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 1, {"weight": -2}),
+            (1, 2, {"weight": 2}),
+            (2, 3, {"weight": 1}),
+        ]
+    )
+    dg_neg = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 0, {"weight": -2}),
+            (1, 2, {"weight": 2}),
+            (2, 3, {"weight": 1}),
+        ]
+    )
+    mdg_neg = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 1, {"weight": -3}),
+            (1, 0, {"weight": 1}),
+            (1, 2, {"weight": 2}),
+            (2, 3, {"weight": 1}),
+        ]
+    )
+    for G in (mg_neg, dg_neg, mdg_neg):
+        _assert_orthogonal_full_rank(nx.spectral_layout(G), G, expected_rank=2, dim=2)
+
+    p5_2neg = nx.path_graph(5)
+    p5_2neg[0][1]["weight"] = -2.0
+    p5_2neg[3][4]["weight"] = -1.5
+    for dim in (2, 3):
+        _assert_orthogonal_full_rank(
+            nx.spectral_layout(p5_2neg, dim=dim), p5_2neg, expected_rank=dim, dim=dim
+        )
+
+    k4_neg = nx.complete_graph(4)
+    for u, v in k4_neg.edges():
+        k4_neg[u][v]["weight"] = -1.0
+    for dim, exp_rank in ((2, 2), (3, 3), (4, 3)):
+        _assert_orthogonal_full_rank(
+            nx.spectral_layout(k4_neg, dim=dim), k4_neg, expected_rank=exp_rank, dim=dim
+        )
+
+    # Multiple zero eigenvalues alongside a negative eigenvalue.
+    k2_neg_k3 = nx.disjoint_union(nx.path_graph(2), nx.complete_graph(3))
+    k2_neg_k3[0][1]["weight"] = -1.0
+    for dim in (2, 3):
+        _assert_orthogonal_full_rank(
+            nx.spectral_layout(k2_neg_k3, dim=dim),
+            k2_neg_k3,
+            expected_rank=dim,
+            dim=dim,
+        )
+
+    # Sparse 500-node disconnected graph with negative edge and repeated zero mode.
+    k2_neg = nx.path_graph(2)
+    k2_neg[0][1]["weight"] = -1.0
+    disc_500 = nx.disjoint_union_all(
+        [k2_neg, nx.path_graph(100), nx.path_graph(100), nx.path_graph(298)]
+    )
+    _assert_orthogonal_full_rank(
+        nx.spectral_layout(disc_500), disc_500, expected_rank=2, dim=2
+    )
+
+
+def test_spectral_layout_dense_sparse_consistency_at_500():
+    # PSD weighted path at n=500.
+    p500 = nx.path_graph(500)
+    for u, v in p500.edges():
+        p500[u][v]["weight"] = 1.0 if u < 250 else 100.0
+    dense_p = nx.drawing.layout._spectral(nx.to_numpy_array(p500), dim=2)
+    sparse_p = nx.drawing.layout._sparse_spectral(
+        nx.to_scipy_sparse_array(p500, dtype="d"), dim=2
+    )
+    assert np.allclose(dense_p, sparse_p, atol=1e-6)
+
+    # Indefinite weighted path at n=500: smallest algebraic ordering agrees.
+    p500[0][1]["weight"] = -1.0
+    dense_pn = nx.drawing.layout._spectral(nx.to_numpy_array(p500), dim=2)
+    sparse_pn = nx.drawing.layout._sparse_spectral(
+        nx.to_scipy_sparse_array(p500, dtype="d"), dim=2
+    )
+    assert np.allclose(dense_pn, sparse_pn, atol=1e-6)
+
+    # Indefinite K_499 + pendant(-0.5) at n=500.
+    k499_pend = nx.complete_graph(499)
+    k499_pend.add_edge(498, 499, weight=-0.5)
+    pos_kp = nx.spectral_layout(k499_pend)
+    _assert_orthogonal_full_rank(pos_kp, k499_pend, expected_rank=2, dim=2)
+    a_dense = nx.to_numpy_array(k499_pend)
+    a_sparse = nx.to_scipy_sparse_array(k499_pend, dtype="d")
+    dense_kp = nx.drawing.layout._spectral(a_dense, dim=2)
+    sparse_kp = nx.drawing.layout._sparse_spectral(a_sparse, dim=2)
+    lap = np.diag(a_dense.sum(axis=1)) - a_dense
+    rq_dense = [float(dense_kp[:, i] @ lap @ dense_kp[:, i]) for i in range(2)]
+    rq_sparse = [float(sparse_kp[:, i] @ lap @ sparse_kp[:, i]) for i in range(2)]
+    assert np.allclose(rq_dense, rq_sparse, atol=1e-7)
+    assert np.allclose(dense_kp, sparse_kp, atol=1e-7)
+
+
+def test_spectral_layout_self_loops_and_zero_weights():
+    base = nx.path_graph(4)
+    with_loops = nx.path_graph(4)
+    with_loops.add_edge(0, 0, weight=1e20)
+    with_loops.add_edge(2, 2, weight=-1e20)
+    pos_base = nx.spectral_layout(base)
+    pos_loops = nx.spectral_layout(with_loops)
+    for n in base:
+        assert np.allclose(pos_loops[n], pos_base[n], atol=1e-14)
+
+    loops_only = nx.Graph(
+        [(0, 0, {"weight": 5.0}), (1, 1, {"weight": -3.0}), (2, 2, {"weight": 1.0})]
+    )
+    pos_lo = nx.spectral_layout(loops_only)
+    assert all(np.allclose(v, [0.0, 0.0]) for v in pos_lo.values())
+
+    p500_neg_loop = nx.path_graph(500)
+    p500_neg_loop.add_edge(0, 0, weight=-1e20)
+    _assert_orthogonal_full_rank(
+        nx.spectral_layout(p500_neg_loop), p500_neg_loop, expected_rank=2, dim=2
+    )
+
+    all_zero_small = nx.Graph(
+        [(0, 1, {"weight": 0.0}), (1, 2, {"weight": 0.0}), (2, 3, {"weight": 0.0})]
+    )
+    pos_az = nx.spectral_layout(all_zero_small)
+    assert all(np.allclose(v, [0.0, 0.0]) for v in pos_az.values())
+
+    mixed_zero = nx.Graph(
+        [(0, 1, {"weight": 1.0}), (1, 2, {"weight": 0.0}), (2, 3, {"weight": 1.0})]
+    )
+    _assert_orthogonal_full_rank(
+        nx.spectral_layout(mixed_zero), mixed_zero, expected_rank=2, dim=2
+    )
+
+
+def test_spectral_layout_extreme_finite_weights_no_overflow():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        for G_base, w, atol in [
+            (nx.path_graph(6), 1e308, 1e-14),
+            (nx.path_graph(6), 5e-324, 1e-14),
+            (nx.complete_graph(50), 1e307, 1e-14),
+            (nx.path_graph(500), 1e308, 1e-10),
+            (nx.path_graph(500), 5e-324, 1e-10),
+        ]:
+            G_scaled = G_base.copy()
+            for u, v in G_scaled.edges():
+                G_scaled[u][v]["weight"] = w
+            pos_base = nx.spectral_layout(G_base)
+            pos_scaled = nx.spectral_layout(G_scaled)
+            for n in G_base:
+                assert np.all(np.isfinite(pos_scaled[n]))
+                assert np.allclose(pos_scaled[n], pos_base[n], atol=atol)
+
+        # Complete graph at n=500 (repeated eigenvalue 500 -> exact eigenspace check).
+        k500 = nx.complete_graph(500)
+        for u, v in k500.edges():
+            k500[u][v]["weight"] = 1e306
+        pos_k500 = nx.spectral_layout(k500)
+        _assert_orthogonal_full_rank(pos_k500, k500, expected_rank=2, dim=2)
+
+        # Directed reciprocal 1e308 weights (dense and sparse) do not overflow on A + A.T.
+        for n, atol in ((6, 1e-14), (500, 1e-10)):
+            dg_base = nx.path_graph(n).to_directed()
+            dg_big = dg_base.copy()
+            for u, v in dg_big.edges():
+                dg_big[u][v]["weight"] = 1e308
+            pos_db = nx.spectral_layout(dg_base)
+            pos_d = nx.spectral_layout(dg_big)
+            for node in dg_base:
+                assert np.all(np.isfinite(pos_d[node]))
+                assert np.allclose(pos_d[node], pos_db[node], atol=atol)
+
+        # Directed graph with 1e308 self-loop preserves subnormal 5e-324 off-diagonal edges.
+        for n, atol in ((6, 1e-14), (500, 1e-10)):
+            dg_sub_base = nx.path_graph(n, create_using=nx.DiGraph)
+            dg_sub = dg_sub_base.copy()
+            for u, v in dg_sub.edges():
+                dg_sub[u][v]["weight"] = 5e-324
+            dg_sub.add_edge(0, 0, weight=1e308)
+            pos_sb = nx.spectral_layout(dg_sub_base)
+            pos_s = nx.spectral_layout(dg_sub)
+            for node in dg_sub_base:
+                assert np.allclose(pos_s[node], pos_sb[node], atol=atol)
+
+
+@pytest.mark.parametrize("bad_weight", [np.nan, np.inf, -np.inf])
+def test_spectral_layout_nonfinite_weights(bad_weight, monkeypatch):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Off-diagonal non-finite weight raises LinAlgError on dense path.
+        p6 = nx.path_graph(6)
+        p6[0][1]["weight"] = bad_weight
+        with pytest.raises(np.linalg.LinAlgError):
+            nx.spectral_layout(p6)
+
+        # Non-finite self-loops are ignored cleanly on both dense and sparse paths.
+        p6_loop = nx.path_graph(6)
+        pos_p6 = nx.spectral_layout(p6_loop)
+        p6_loop.add_edge(0, 0, weight=bad_weight)
+        pos_p6_loop = nx.spectral_layout(p6_loop)
+        for n in p6_loop:
+            assert np.allclose(pos_p6_loop[n], pos_p6[n], atol=1e-14)
+
+        p500_loop = nx.path_graph(500)
+        p500_loop.add_edge(0, 0, weight=bad_weight)
+        _assert_orthogonal_full_rank(
+            nx.spectral_layout(p500_loop), p500_loop, expected_rank=2, dim=2
+        )
+
+        # Off-diagonal non-finite weight on sparse path raises immediately without
+        # falling back to nx.to_numpy_array.
+        pytest.importorskip("scipy")
+
+        def _forbid_dense(*args, **kwargs):
+            raise AssertionError("to_numpy_array must not be called on LinAlgError")
+
+        monkeypatch.setattr(nx, "to_numpy_array", _forbid_dense)
+        p500 = nx.path_graph(500)
+        p500[0][1]["weight"] = bad_weight
+        with pytest.raises(np.linalg.LinAlgError):
+            nx.spectral_layout(p500)
+
+        # Direct _sparse_spectral dense ndarray input also rejects non-finite edges.
+        a_bad = np.array(
+            [[0.0, bad_weight, 0.0], [bad_weight, 0.0, 1.0], [0.0, 1.0, 0.0]]
+        )
+        with pytest.raises(np.linalg.LinAlgError):
+            nx.drawing.layout._sparse_spectral(a_bad, dim=2)
+
+
+def test_spectral_layout_cancelling_inf_parallel_and_directed_edges():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        mg = nx.MultiGraph(
+            [
+                (0, 1, {"weight": np.inf}),
+                (0, 1, {"weight": -np.inf}),
+                (1, 2, {"weight": 1.0}),
+                (2, 3, {"weight": 1.0}),
+            ]
+        )
+        with pytest.raises(np.linalg.LinAlgError):
+            nx.spectral_layout(mg)
+
+        dg = nx.DiGraph(
+            [
+                (0, 1, {"weight": np.inf}),
+                (1, 0, {"weight": -np.inf}),
+                (1, 2, {"weight": 1.0}),
+                (2, 3, {"weight": 1.0}),
+            ]
+        )
+        with pytest.raises(np.linalg.LinAlgError):
+            nx.spectral_layout(dg)
+
+
+def test_spectral_layout_sparse_prefers_unshifted_sa_before_shift_invert(monkeypatch):
+    sp = pytest.importorskip("scipy")
+    calls = []
+    real_eigsh = sp.sparse.linalg.eigsh
+
+    def _spy_eigsh(*args, **kwargs):
+        calls.append((kwargs.get("which"), kwargs.get("sigma")))
+        return real_eigsh(*args, **kwargs)
+
+    monkeypatch.setattr(sp.sparse.linalg, "eigsh", _spy_eigsh)
+
+    for G in (nx.erdos_renyi_graph(600, 0.02, seed=42), nx.complete_graph(500)):
+        calls.clear()
+        pos = nx.spectral_layout(G)
+        _assert_orthogonal_full_rank(pos, G, expected_rank=2, dim=2)
+        assert calls == [("SA", None)]
+
+    p500 = nx.path_graph(500)
+    for u, v in p500.edges():
+        p500[u][v]["weight"] = 1.0 if u < 250 else 100.0
+    calls.clear()
+    pos_p500 = nx.spectral_layout(p500)
+    _assert_orthogonal_full_rank(pos_p500, p500, expected_rank=2, dim=2)
+    assert calls[0] == ("SA", None)
+    assert len(calls) >= 2
+    assert calls[1][0] == "LM" and calls[1][1] is not None
