@@ -758,7 +758,7 @@ def get_node_attributes(G, name, default=None):
 
 @nx._dispatchable(preserve_node_attrs=True, mutates_input=True)
 def remove_node_attributes(G, *attr_names, nbunch=None):
-    """Remove node attributes from all nodes in the graph.
+    """Remove node attributes from nodes in the graph.
 
     Parameters
     ----------
@@ -767,8 +767,11 @@ def remove_node_attributes(G, *attr_names, nbunch=None):
     *attr_names : List of Strings
         The attribute names to remove from the graph.
 
-    nbunch : List of Nodes
-        Remove the node attributes only from the nodes in this list.
+    nbunch : single node, container, or all nodes (default= all nodes)
+        Remove the node attributes only from the nodes in `nbunch`.
+        As in :meth:`Graph.nbunch_iter <networkx.Graph.nbunch_iter>`, elements
+        of an iterable `nbunch` that are not in `G` are silently ignored, while
+        a single non-iterable value not in `G` raises :exc:`NetworkXError`.
 
     Examples
     --------
@@ -783,16 +786,11 @@ def remove_node_attributes(G, *attr_names, nbunch=None):
     if not attr_names:
         return
 
-    if nbunch is None:
-        nbunch = G.nodes()
-
-    for attr in attr_names:
-        for n, d in G.nodes(data=True):
-            if n in nbunch:
-                try:
-                    del d[attr]
-                except KeyError:
-                    pass
+    nodes = G.nodes
+    for n in G.nbunch_iter(nbunch):
+        d = nodes[n]
+        for attr in attr_names:
+            d.pop(attr, None)
     nx._clear_cache(G)
 
 
@@ -980,7 +978,7 @@ def get_edge_attributes(G, name, default=None):
 
 @nx._dispatchable(preserve_edge_attrs=True, mutates_input=True)
 def remove_edge_attributes(G, *attr_names, ebunch=None):
-    """Remove edge attributes from all edges in the graph.
+    """Remove edge attributes from edges in the graph.
 
     Parameters
     ----------
@@ -989,13 +987,21 @@ def remove_edge_attributes(G, *attr_names, ebunch=None):
     *attr_names : List of Strings
         The attribute names to remove from the graph.
 
+    ebunch : container of edges, optional (default=None)
+        Remove the edge attributes only from the edges in `ebunch`.
+        Each edge can be a 2-tuple ``(u, v)`` (or, for multigraphs, a
+        3-tuple ``(u, v, key)`` to target a specific parallel edge; a 2-tuple
+        removes attributes from all parallel edges between `u` and `v`).
+        Edges not present in `G` are silently ignored. If None, remove the
+        attributes from all edges in `G`.
+
     Examples
     --------
     >>> G = nx.path_graph(3)
     >>> nx.set_edge_attributes(G, {(u, v): u + v for u, v in G.edges()}, name="weight")
     >>> nx.get_edge_attributes(G, "weight")
     {(0, 1): 1, (1, 2): 3}
-    >>> remove_edge_attributes(G, "weight")
+    >>> nx.remove_edge_attributes(G, "weight")
     >>> nx.get_edge_attributes(G, "weight")
     {}
     """
@@ -1003,18 +1009,51 @@ def remove_edge_attributes(G, *attr_names, ebunch=None):
         return
 
     if ebunch is None:
-        ebunch = G.edges(keys=True) if G.is_multigraph() else G.edges()
-
-    for attr in attr_names:
-        edges = (
-            G.edges(keys=True, data=True) if G.is_multigraph() else G.edges(data=True)
-        )
-        for *e, d in edges:
-            if tuple(e) in ebunch:
+        for _, _, d in G.edges(data=True):
+            for attr in attr_names:
+                d.pop(attr, None)
+    elif G.is_multigraph():
+        cleared_pairs = None
+        is_directed = G.is_directed()
+        for e in ebunch:
+            u, v, *rest = e
+            if rest:
+                keydict = G.get_edge_data(u, v)
+                if keydict is None:
+                    continue
                 try:
-                    del d[attr]
+                    d = keydict[rest[0]]
                 except KeyError:
-                    pass
+                    continue
+                for attr in attr_names:
+                    d.pop(attr, None)
+            else:
+                pair = (u, v)
+                if cleared_pairs:
+                    try:
+                        if pair in cleared_pairs:
+                            continue
+                    except TypeError:
+                        pass
+                keydict = G.get_edge_data(u, v)
+                if keydict is not None or (u in G and v in G):
+                    if cleared_pairs is None:
+                        cleared_pairs = set()
+                    cleared_pairs.add(pair)
+                    if not is_directed:
+                        cleared_pairs.add((v, u))
+                if keydict is None:
+                    continue
+                for d in keydict.values():
+                    for attr in attr_names:
+                        d.pop(attr, None)
+    else:
+        for e in ebunch:
+            u, v, *_ = e
+            d = G.get_edge_data(u, v)
+            if d is not None:
+                for attr in attr_names:
+                    d.pop(attr, None)
     nx._clear_cache(G)
 
 
@@ -1153,6 +1192,33 @@ def common_neighbors(G, u, v):
     return G._adj[u].keys() & G._adj[v].keys() - {u, v}
 
 
+def _get_edge_attr_dicts(G, edge):
+    if G.is_multigraph():
+        u, v, *rest = edge
+        if len(rest) > 1:
+            raise ValueError(f"Edge {edge!r} must be a 2-tuple or 3-tuple.")
+        keydict = G.get_edge_data(u, v)
+        if keydict is None:
+            raise nx.NetworkXError(f"Edge {edge!r} does not exist.")
+        if rest:
+            (key,) = rest
+            try:
+                return (keydict[key],)
+            except KeyError:
+                raise nx.NetworkXError(f"Edge {edge!r} does not exist.") from None
+        it = iter(keydict.values())
+        try:
+            first = next(it)
+        except StopIteration:
+            raise nx.NetworkXError(f"Edge {edge!r} does not exist.") from None
+        return chain((first,), it)
+    u, v = edge
+    data = G.get_edge_data(u, v)
+    if data is None:
+        raise nx.NetworkXError(f"Edge {edge!r} does not exist.")
+    return (data,)
+
+
 @nx._dispatchable(preserve_edge_attrs=True)
 def is_weighted(G, edge=None, weight="weight"):
     """Returns True if `G` has weighted edges.
@@ -1163,8 +1229,10 @@ def is_weighted(G, edge=None, weight="weight"):
         A NetworkX graph.
 
     edge : tuple, optional
-        A 2-tuple specifying the only edge in `G` that will be tested. If
-        None, then every edge in `G` is tested.
+        A 2-tuple ``(u, v)`` (or 3-tuple ``(u, v, key)`` for multigraphs)
+        specifying the edge in `G` that will be tested. For multigraphs, a
+        2-tuple tests all parallel edges between `u` and `v`. If None, then
+        every edge in `G` is tested.
 
     weight : string, optional
         The attribute name used to query for edge weights.
@@ -1194,11 +1262,7 @@ def is_weighted(G, edge=None, weight="weight"):
 
     """
     if edge is not None:
-        data = G.get_edge_data(*edge)
-        if data is None:
-            msg = f"Edge {edge!r} does not exist."
-            raise nx.NetworkXError(msg)
-        return weight in data
+        return all(weight in data for data in _get_edge_attr_dicts(G, edge))
 
     if is_empty(G):
         # Special handling required since: all([]) == True
@@ -1217,8 +1281,10 @@ def is_negatively_weighted(G, edge=None, weight="weight"):
         A NetworkX graph.
 
     edge : tuple, optional
-        A 2-tuple specifying the only edge in `G` that will be tested. If
-        None, then every edge in `G` is tested.
+        A 2-tuple ``(u, v)`` (or 3-tuple ``(u, v, key)`` for multigraphs)
+        specifying the edge in `G` that will be tested. For multigraphs, a
+        2-tuple tests all parallel edges between `u` and `v`. If None, then
+        every edge in `G` is tested.
 
     weight : string, optional
         The attribute name used to query for edge weights.
@@ -1252,11 +1318,10 @@ def is_negatively_weighted(G, edge=None, weight="weight"):
 
     """
     if edge is not None:
-        data = G.get_edge_data(*edge)
-        if data is None:
-            msg = f"Edge {edge!r} does not exist."
-            raise nx.NetworkXError(msg)
-        return weight in data and data[weight] < 0
+        return any(
+            weight in data and data[weight] < 0
+            for data in _get_edge_attr_dicts(G, edge)
+        )
 
     return any(weight in data and data[weight] < 0 for u, v, data in G.edges(data=True))
 
@@ -1605,12 +1670,13 @@ def _create_describe_info_dict(G):
             "Number of edges": G.number_of_edges(),
             "Directed": G.is_directed(),
             "Multigraph": G.is_multigraph(),
-            "Tree": nx.is_tree(G),
-            "Bipartite": nx.is_bipartite(G),
         }
     )
     if len(G) == 0:
         return info
+
+    info["Tree"] = nx.is_tree(G)
+    info["Bipartite"] = nx.is_bipartite(G)
 
     degree_values = dict(nx.degree(G)).values()
     avg_degree = sum(degree_values) / len(G)

@@ -1150,3 +1150,665 @@ def test_restricted_view_multi(G):
     H = nx.restricted_view(G, [0, 2, 5], [(1, 2, 0), (3, 4, 0)])
     assert set(H.nodes()) == {1, 3, 4}
     assert set(H.edges()) == {(1, 1)}
+
+
+@pytest.mark.parametrize("graph_type", (nx.Graph, nx.DiGraph))
+def test_is_weighted_and_negatively_weighted_simple_edge_cases(graph_type):
+    G = graph_type()
+    G.add_edge(0, 1, weight=0)
+    G.add_edge(1, 2, weight=-0.0)
+    G.add_edge(2, 2, weight=-3.5)
+    G.add_edge(3, 4, weight=float("nan"))
+
+    assert nx.is_weighted(G)
+    assert nx.is_weighted(G, (0, 1))
+    assert nx.is_weighted(G, (2, 2))
+    assert not nx.is_negatively_weighted(G, (0, 1))
+    assert not nx.is_negatively_weighted(G, (1, 2))
+    assert not nx.is_negatively_weighted(G, (3, 4))
+    assert nx.is_negatively_weighted(G, (2, 2))
+    assert nx.is_negatively_weighted(G)
+
+    if G.is_directed():
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(G, (1, 0))
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(G, (1, 0))
+    else:
+        assert nx.is_weighted(G, (1, 0))
+        assert not nx.is_negatively_weighted(G, (1, 0))
+
+    # 3-tuples are invalid on non-multigraphs (both existing and non-existing)
+    for bad_edge in ((0, 1, 0), (9, 10, "weight"), (0,)):
+        with pytest.raises(ValueError):
+            nx.is_weighted(G, bad_edge)
+        with pytest.raises(ValueError):
+            nx.is_negatively_weighted(G, bad_edge)
+
+
+@pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.MultiDiGraph))
+def test_is_weighted_multigraph(graph_type):
+    G = graph_type()
+    assert not nx.is_weighted(G)
+    G.add_nodes_from([0, 1, 2])
+    assert not nx.is_weighted(G)
+
+    # All parallel edges weighted (including zero, negative, self-loop)
+    G.add_edge(0, 1, key="a", weight=0)
+    G.add_edge(0, 1, key="b", weight=-2.5)
+    G.add_edge(2, 2, key="loop", weight=1.0)
+    assert nx.is_weighted(G)
+    assert nx.is_weighted(G, (0, 1))
+    assert nx.is_weighted(G, (0, 1, "a"))
+    assert nx.is_weighted(G, (0, 1, "b"))
+    assert nx.is_weighted(G, (2, 2))
+    assert nx.is_weighted(G, (2, 2, "loop"))
+
+    # Reversed edge lookup respects directedness
+    if G.is_directed():
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(G, (1, 0))
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(G, (1, 0, "a"))
+    else:
+        assert nx.is_weighted(G, (1, 0))
+        assert nx.is_weighted(G, (1, 0, "a"))
+
+    # Mixed weighted/unweighted parallel edges: 2-tuple agrees with graph-level all()
+    G.add_edge(0, 1, key="c")
+    assert not nx.is_weighted(G)
+    assert not nx.is_weighted(G, (0, 1))
+    assert nx.is_weighted(G, (0, 1, "a"))
+    assert not nx.is_weighted(G, (0, 1, "c"))
+
+    # Edge key matching the weight attribute name must not count as a weight attr
+    H = graph_type()
+    H.add_edge(0, 1, key="weight")
+    assert not nx.is_weighted(H)
+    assert not nx.is_weighted(H, (0, 1))
+    assert not nx.is_weighted(H, (0, 1, "weight"))
+
+    # Custom weight attribute name
+    H.add_edge(0, 1, key="cost_edge", cost=0)
+    assert nx.is_weighted(H, (0, 1, "cost_edge"), weight="cost")
+    assert not nx.is_weighted(H, (0, 1), weight="cost")
+
+    # Non-existent edges / keys (including key=None) raise NetworkXError
+    for missing in ((0, 99), (0, 1, "missing"), (0, 1, None), (99, 100, "a")):
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(G, missing)
+
+    # Invalid tuple arity raises ValueError
+    for bad_edge in ((0,), (0, 1, "a", {})):
+        with pytest.raises(ValueError):
+            nx.is_weighted(G, bad_edge)
+
+    # Filtered views and reverse view
+    view_only_weighted = nx.restricted_view(G, [], [(0, 1, "c")])
+    assert nx.is_weighted(view_only_weighted)
+    assert nx.is_weighted(view_only_weighted, (0, 1))
+    with pytest.raises(nx.NetworkXError):
+        nx.is_weighted(view_only_weighted, (0, 1, "c"))
+
+    view_no_01 = nx.restricted_view(G, [], [(0, 1, "a"), (0, 1, "b"), (0, 1, "c")])
+    with pytest.raises(nx.NetworkXError):
+        nx.is_weighted(view_no_01, (0, 1))
+
+    if G.is_directed():
+        rev = G.reverse(copy=False)
+        assert nx.is_weighted(rev, (1, 0, "a"))
+        assert not nx.is_weighted(rev, (1, 0))
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(rev, (0, 1))
+
+
+@pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.MultiDiGraph))
+def test_is_negatively_weighted_multigraph(graph_type):
+    G = graph_type()
+    assert not nx.is_negatively_weighted(G)
+    G.add_nodes_from([0, 1, 2])
+    assert not nx.is_negatively_weighted(G)
+
+    # Non-negative / NaN / unweighted parallel edges
+    G.add_edge(0, 1, key="zero", weight=0)
+    G.add_edge(0, 1, key="negzero", weight=-0.0)
+    G.add_edge(0, 1, key="pos", weight=3.5)
+    G.add_edge(0, 1, key="nan", weight=float("nan"))
+    G.add_edge(0, 1, key="unweighted")
+    assert not nx.is_negatively_weighted(G)
+    assert not nx.is_negatively_weighted(G, (0, 1))
+    assert not nx.is_negatively_weighted(G, (0, 1, "zero"))
+    assert not nx.is_negatively_weighted(G, (0, 1, "nan"))
+    assert not nx.is_negatively_weighted(G, (0, 1, "unweighted"))
+
+    # One negative parallel edge: 2-tuple agrees with graph-level any()
+    G.add_edge(0, 1, key="neg", weight=-1.5)
+    assert nx.is_negatively_weighted(G)
+    assert nx.is_negatively_weighted(G, (0, 1))
+    assert nx.is_negatively_weighted(G, (0, 1, "neg"))
+    assert not nx.is_negatively_weighted(G, (0, 1, "pos"))
+
+    # Self-loop with negative weight
+    G.add_edge(2, 2, key="loop_pos", weight=1)
+    G.add_edge(2, 2, key="loop_neg", weight=-4)
+    assert nx.is_negatively_weighted(G, (2, 2))
+    assert nx.is_negatively_weighted(G, (2, 2, "loop_neg"))
+    assert not nx.is_negatively_weighted(G, (2, 2, "loop_pos"))
+
+    # Reversed edge lookup respects directedness
+    if G.is_directed():
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(G, (1, 0))
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(G, (1, 0, "neg"))
+    else:
+        assert nx.is_negatively_weighted(G, (1, 0))
+        assert nx.is_negatively_weighted(G, (1, 0, "neg"))
+
+    # Edge key literally equal to weight name must not raise TypeError
+    H = graph_type()
+    H.add_edge(0, 1, key="weight")
+    assert not nx.is_negatively_weighted(H, (0, 1))
+    assert not nx.is_negatively_weighted(H, (0, 1, "weight"))
+    H.add_edge(0, 1, key="weight", weight=-2)
+    assert nx.is_negatively_weighted(H, (0, 1))
+    assert nx.is_negatively_weighted(H, (0, 1, "weight"))
+
+    # Custom weight attribute
+    H.add_edge(1, 2, key="k", cost=-1)
+    assert nx.is_negatively_weighted(H, (1, 2), weight="cost")
+    assert nx.is_negatively_weighted(H, (1, 2, "k"), weight="cost")
+    assert not nx.is_negatively_weighted(H, (1, 2))
+
+    # Non-existent edges / keys (including key=None) raise NetworkXError
+    for missing in ((0, 99), (0, 1, "missing"), (0, 1, None), (99, 100, "neg")):
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(G, missing)
+
+    # Invalid tuple arity raises ValueError
+    for bad_edge in ((0,), (0, 1, "neg", {})):
+        with pytest.raises(ValueError):
+            nx.is_negatively_weighted(G, bad_edge)
+
+    # Filtered views and reverse view
+    view_no_neg = nx.restricted_view(G, [], [(0, 1, "neg")])
+    assert not nx.is_negatively_weighted(view_no_neg, (0, 1))
+    with pytest.raises(nx.NetworkXError):
+        nx.is_negatively_weighted(view_no_neg, (0, 1, "neg"))
+
+    if G.is_directed():
+        rev = G.reverse(copy=False)
+        assert nx.is_negatively_weighted(rev, (1, 0))
+        assert nx.is_negatively_weighted(rev, (1, 0, "neg"))
+        assert not nx.is_negatively_weighted(rev, (1, 0, "pos"))
+
+
+@pytest.mark.parametrize(
+    "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_remove_node_attributes_nbunch_edge_cases(graph_type):
+    # Single-pass iterator with multiple attributes (and first graph node excluded)
+    G = nx.path_graph(4, create_using=graph_type)
+    nx.set_node_attributes(G, {n: {"a": 1, "b": 2, "c": 3} for n in G})
+    nx.remove_node_attributes(G, "a", "b", nbunch=(n for n in [1, 3, 999]))
+    assert G.nodes[0] == {"a": 1, "b": 2, "c": 3}
+    assert G.nodes[1] == {"c": 3}
+    assert G.nodes[2] == {"a": 1, "b": 2, "c": 3}
+    assert G.nodes[3] == {"c": 3}
+
+    # Single-pass iterator with single attribute when node 0 is not in nbunch
+    G = nx.path_graph(3, create_using=graph_type)
+    nx.set_node_attributes(G, 1, "a")
+    nx.remove_node_attributes(G, "a", nbunch=iter([1, 2]))
+    assert "a" in G.nodes[0]
+    assert "a" not in G.nodes[1]
+    assert "a" not in G.nodes[2]
+
+    # Single non-iterable node: present node is updated, missing node raises
+    G = nx.path_graph(3, create_using=graph_type)
+    nx.set_node_attributes(G, 1, "a")
+    nx.remove_node_attributes(G, "a", nbunch=0)
+    assert "a" not in G.nodes[0]
+    assert "a" in G.nodes[1]
+    assert "a" in G.nodes[2]
+    with pytest.raises(nx.NetworkXError):
+        nx.remove_node_attributes(G, "a", nbunch=999)
+
+    # Single node (including string node without iterating its characters)
+    S = graph_type()
+    S.add_nodes_from(["a", "b", "ab"], x=1, y=2)
+    nx.remove_node_attributes(S, "x", "y", nbunch="ab")
+    assert S.nodes["ab"] == {}
+    assert S.nodes["a"] == {"x": 1, "y": 2}
+    assert S.nodes["b"] == {"x": 1, "y": 2}
+
+    # Filtered view does not mutate hidden nodes
+    H = nx.restricted_view(S, ["a"], [])
+    nx.remove_node_attributes(H, "x", nbunch=["a", "b"])
+    assert S.nodes["a"] == {"x": 1, "y": 2}
+    assert S.nodes["b"] == {"y": 2}
+
+    # Single non-iterable node hidden by a view raises NetworkXError
+    H_int = nx.restricted_view(G, [1], [])
+    with pytest.raises(nx.NetworkXError):
+        nx.remove_node_attributes(H_int, "a", nbunch=1)
+
+
+def test_remove_edge_attributes_undirected_and_generator():
+    G = nx.path_graph(4)
+    G.add_edge(0, 0)
+    nx.set_edge_attributes(G, {e: {"a": 1, "b": 2, "c": 3} for e in G.edges()})
+
+    # Reversed undirected edges + self-loop + missing edge in single-pass generator
+    ebunch = (e for e in [(1, 0), (2, 1), (0, 0), (99, 100), (0, 1)])
+    nx.remove_edge_attributes(G, "a", "b", ebunch=ebunch)
+    assert G[0][1] == {"c": 3}
+    assert G[1][2] == {"c": 3}
+    assert G[0][0] == {"c": 3}
+    assert G[2][3] == {"a": 1, "b": 2, "c": 3}
+
+    # 3-tuples (u, v, data) from edges(data=True)
+    nx.remove_edge_attributes(G, "c", ebunch=[(3, 2, {"c": 3})])
+    assert G[2][3] == {"a": 1, "b": 2}
+
+    # Filtered view does not mutate hidden edges
+    H = nx.restricted_view(G, [], [(2, 3)])
+    nx.remove_edge_attributes(H, "a", ebunch=[(2, 3), (3, 2)])
+    assert G[2][3] == {"a": 1, "b": 2}
+
+
+def test_remove_edge_attributes_directed_and_generator():
+    G = nx.DiGraph()
+    G.add_edge(0, 1, a=1, b=2, c=3)
+    G.add_edge(1, 0, a=10, b=20, c=30)
+    G.add_edge(1, 2, a=1, b=2, c=3)
+    G.add_edge(2, 2, a=1, b=2, c=3)
+
+    # Reversed edge (2, 1) does not affect (1, 2); generator exhausts only once
+    nx.remove_edge_attributes(G, "a", "b", ebunch=iter([(1, 0), (2, 1), (2, 2)]))
+    assert G[0][1] == {"a": 1, "b": 2, "c": 3}
+    assert G[1][0] == {"c": 30}
+    assert G[1][2] == {"a": 1, "b": 2, "c": 3}
+    assert G[2][2] == {"c": 3}
+
+    # Reverse view respects reversed edge orientation
+    R = G.reverse(copy=False)
+    nx.remove_edge_attributes(R, "a", ebunch=[(1, 0)])
+    assert G[0][1] == {"b": 2, "c": 3}
+    nx.remove_edge_attributes(R, "b", ebunch=[(1, 2)])
+    assert G[1][2] == {"a": 1, "b": 2, "c": 3}
+
+
+def test_remove_edge_attributes_multigraph_ebunch():
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key="k1", a=1, b=2, c=3)
+    MG.add_edge(0, 1, key="k2", a=1, b=2, c=3)
+    MG.add_edge(1, 2, key="m1", a=1, b=2, c=3)
+    MG.add_edge(1, 2, key="m2", a=1, b=2, c=3)
+    MG.add_edge(0, 0, key="s1", a=1, b=2, c=3)
+    MG.add_edge(0, 0, key="s2", a=1, b=2, c=3)
+
+    # Reversed 3-tuple targets only key "k1"; reversed 2-tuple targets all (1, 2, *)
+    # (0, 1, None) and missing keys are silently ignored (must not clear all keys!)
+    ebunch = (
+        e
+        for e in [
+            (1, 0, "k1"),
+            (2, 1),
+            (0, 0, "s1"),
+            (0, 1, None),
+            (0, 1, "missing"),
+            (9, 10, "k1"),
+        ]
+    )
+    nx.remove_edge_attributes(MG, "a", "b", ebunch=ebunch)
+    assert MG[0][1]["k1"] == {"c": 3}
+    assert MG[0][1]["k2"] == {"a": 1, "b": 2, "c": 3}
+    assert MG[1][2]["m1"] == {"c": 3}
+    assert MG[1][2]["m2"] == {"c": 3}
+    assert MG[0][0]["s1"] == {"c": 3}
+    assert MG[0][0]["s2"] == {"a": 1, "b": 2, "c": 3}
+
+    # 4-tuple (u, v, key, data) targets only specified key
+    nx.remove_edge_attributes(MG, "a", ebunch=[(1, 0, "k2", {"a": 1})])
+    assert MG[0][1]["k2"] == {"b": 2, "c": 3}
+
+    # Filtered view hides parallel edge from 2-tuple removal
+    H = nx.restricted_view(MG, [], [(0, 1, "k2")])
+    nx.remove_edge_attributes(H, "c", ebunch=[(0, 1)])
+    assert MG[0][1]["k1"] == {}
+    assert MG[0][1]["k2"] == {"b": 2, "c": 3}
+
+    # Unhashable edge key raises TypeError when (u, v) exists
+    with pytest.raises(TypeError):
+        nx.remove_edge_attributes(MG, "b", ebunch=[(0, 1, [])])
+
+    # Empty keydict is handled as missing edge for queries and no-op for removal
+    MG_empty = nx.MultiGraph()
+    MG_empty.add_edge(0, 1, key="k", weight=1)
+    MG_empty._adj[0][1].clear()
+    with pytest.raises(nx.NetworkXError):
+        nx.is_weighted(MG_empty, (0, 1))
+    with pytest.raises(nx.NetworkXError):
+        nx.is_negatively_weighted(MG_empty, (0, 1))
+    with pytest.raises(nx.NetworkXError):
+        nx.is_weighted(MG_empty, (0, 1, "k"))
+    nx.remove_edge_attributes(MG_empty, "weight", ebunch=[(0, 1), (0, 1, "k")])
+
+
+@pytest.mark.parametrize("graph_type", (nx.MultiGraph, nx.MultiDiGraph))
+def test_remove_edge_attributes_multigraph_unhashable_endpoints(graph_type):
+    G = graph_type()
+    G.add_edge(0, 1, key="k1", a=1, b=2, c=3)
+    G.add_edge(0, 1, key="k2", a=1, b=2, c=3)
+    G.add_edge(1, 2, key="m1", a=1, b=2, c=3)
+
+    # Missing hashable u with unhashable v is ignored regardless of order
+    # (matching G.get_edge_data(999, []) is None) and still clears graph cache.
+    nx.remove_edge_attributes(G, "a", ebunch=[(999, []), (0, 1)])
+    assert G[0][1]["k1"] == {"b": 2, "c": 3}
+    assert G[0][1]["k2"] == {"b": 2, "c": 3}
+
+    G.__networkx_cache__ = {"sentinel": True}
+    nx.remove_edge_attributes(G, "b", ebunch=[(0, 1), (999, [])])
+    assert G[0][1]["k1"] == {"c": 3}
+    assert G[0][1]["k2"] == {"c": 3}
+    assert not G.__networkx_cache__
+
+    # Missing hashable pair followed by missing u with unhashable v is a no-op
+    nx.remove_edge_attributes(G, "c", ebunch=[(999, 1000), (999, [])])
+    assert G[0][1]["k1"] == {"c": 3}
+    assert G[0][1]["k2"] == {"c": 3}
+
+    # Subgraph view hiding node 0 treats (0, []) as missing regardless of order
+    view = nx.subgraph_view(G, filter_node=lambda n: n != 0)
+    nx.remove_edge_attributes(view, "a", ebunch=[(1, 2), (0, [])])
+    assert G[1][2]["m1"] == {"b": 2, "c": 3}
+    assert G[0][1]["k1"] == {"c": 3}
+
+    nx.remove_edge_attributes(view, "b", ebunch=[(0, []), (1, 2)])
+    assert G[1][2]["m1"] == {"c": 3}
+    assert G[0][1]["k1"] == {"c": 3}
+
+    # Present u with unhashable v, or unhashable u, still raise TypeError
+    for bad_ebunch in (
+        [(0, [])],
+        [([], 999)],
+        [(0, 1), (0, [])],
+        [(0, 1), ([], 999)],
+    ):
+        with pytest.raises(TypeError):
+            nx.remove_edge_attributes(G, "c", ebunch=bad_ebunch)
+
+
+def test_multigraph_views_avoid_atlas_len(monkeypatch):
+    from networkx.classes.coreviews import FilterAtlas, UnionAtlas
+
+    k = 10
+    MG = nx.MultiGraph()
+    MDG = nx.MultiDiGraph()
+    for i in range(k):
+        MG.add_edge(0, 1, key=i, a=i, weight=i)
+        MDG.add_edge(0, 1, key=i, a=i, weight=i)
+        if i % 2 == 0:
+            MDG.add_edge(1, 0, key=i, a=i, weight=i)
+
+    views = [
+        (nx.restricted_view(MG, [], [(0, 1, 0)]), 1, 0),
+        (nx.subgraph_view(MG, filter_edge=lambda u, v, key: key != 0), 1, 0),
+        (MG.edge_subgraph([(0, 1, i) for i in range(1, k)]), 1, 0),
+        (MDG.to_undirected(as_view=True), 0, 999),
+        (MDG.to_undirected(reciprocal=True, as_view=True), 2, 1),
+    ]
+
+    len_calls = 0
+
+    def forbid_len(self):
+        nonlocal len_calls
+        len_calls += 1
+        raise AssertionError(f"{type(self).__name__}.__len__ should not be called")
+
+    monkeypatch.setattr(FilterAtlas, "__len__", forbid_len)
+    monkeypatch.setattr(UnionAtlas, "__len__", forbid_len)
+
+    # Pass backend="networkx" so test-backend conversion/equality checks do not
+    # traverse views or call FilterAtlas.__len__ outside the functions under test.
+    for view, present_key, missing_key in views:
+        assert nx.is_weighted(view, (0, 1, present_key), backend="networkx")
+        assert nx.is_weighted(view, (0, 1), backend="networkx")
+        assert not nx.is_negatively_weighted(
+            view, (0, 1, present_key), backend="networkx"
+        )
+        assert not nx.is_negatively_weighted(view, (0, 1), backend="networkx")
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(view, (0, 1, missing_key), backend="networkx")
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(view, (0, 1, missing_key), backend="networkx")
+        with pytest.raises(nx.NetworkXError):
+            nx.is_weighted(view, (0, 99), backend="networkx")
+        with pytest.raises(nx.NetworkXError):
+            nx.is_negatively_weighted(view, (0, 99), backend="networkx")
+
+        nx.remove_edge_attributes(
+            view,
+            "a",
+            ebunch=[
+                (0, 1, present_key),
+                (0, 1, present_key, {}),
+                (0, 1, missing_key),
+                (0, 99, present_key),
+                (0, 1),
+                (0, 99),
+            ],
+            backend="networkx",
+        )
+
+    assert len_calls == 0
+
+
+def test_multigraph_view_short_circuit_and_single_lookup():
+    k = 100
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, key=0, a=0)  # unweighted first edge
+    for i in range(1, k):
+        MG.add_edge(0, 1, key=i, a=i, weight=1)
+
+    filter_calls = 0
+
+    def filter_edge(u, v, key):
+        nonlocal filter_calls
+        filter_calls += 1
+        return True
+
+    view = nx.subgraph_view(MG, filter_edge=filter_edge)
+
+    # is_weighted on 2-tuple short-circuits on the first unweighted edge
+    filter_calls = 0
+    assert not nx.is_weighted(view, (0, 1), backend="networkx")
+    assert filter_calls <= 4
+
+    # is_negatively_weighted on 2-tuple short-circuits on the first negative edge
+    MG[0][1][0]["weight"] = -1
+    filter_calls = 0
+    assert nx.is_negatively_weighted(view, (0, 1), backend="networkx")
+    assert filter_calls <= 4
+
+    # 3-tuple queries and removal perform a single key lookup (not O(k) or double lookup)
+    filter_calls = 0
+    assert nx.is_weighted(view, (0, 1, 50), backend="networkx")
+    assert filter_calls == 2  # 1 in FilterMultiInner.__getitem__, 1 in FilterAtlas[50]
+
+    filter_calls = 0
+    nx.remove_edge_attributes(view, "a", ebunch=[(0, 1, 50)], backend="networkx")
+    assert "a" not in MG[0][1][50]
+    assert filter_calls == 2
+
+    # Hidden parallel edge pair passed k times via MG.edges() is scanned once, not k^2
+    hidden_calls = 0
+
+    def hide_all(u, v, key):
+        nonlocal hidden_calls
+        hidden_calls += 1
+        return False
+
+    hidden_view = nx.subgraph_view(MG, filter_edge=hide_all)
+    nx.remove_edge_attributes(hidden_view, "a", ebunch=MG.edges(), backend="networkx")
+    assert hidden_calls == k
+    assert "a" in MG[0][1][0]
+
+
+def test_remove_edge_attributes_multigraph_duplicate_two_tuples():
+    class CountingDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pop_calls = 0
+
+        def pop(self, *args):
+            self.pop_calls += 1
+            return super().pop(*args)
+
+    k = 20
+
+    # Undirected MultiGraph: MG.edges() yields (0, 1) k times; each attr dict popped once
+    MG = nx.MultiGraph()
+    MG.edge_attr_dict_factory = CountingDict
+    for i in range(k):
+        MG.add_edge(0, 1, key=i, a=i, b=i)
+    nx.remove_edge_attributes(MG, "a", ebunch=MG.edges())
+    assert all("a" not in MG[0][1][i] and "b" in MG[0][1][i] for i in range(k))
+    assert all(MG[0][1][i].pop_calls == 1 for i in range(k))
+
+    # Undirected reversed duplicate 2-tuples [(0, 1), (1, 0)] only visit once
+    nx.remove_edge_attributes(MG, "b", ebunch=[(0, 1), (1, 0), (0, 1)])
+    assert all("b" not in MG[0][1][i] for i in range(k))
+    assert all(MG[0][1][i].pop_calls == 2 for i in range(k))
+
+    # Mixed 3-tuple before 2-tuple still clears all parallel edges
+    MG2 = nx.MultiGraph()
+    MG2.add_edge(0, 1, key=0, a=1, b=2)
+    MG2.add_edge(0, 1, key=1, a=1, b=2)
+    nx.remove_edge_attributes(MG2, "a", ebunch=[(0, 1, 0), (0, 1)])
+    assert MG2[0][1][0] == {"b": 2}
+    assert MG2[0][1][1] == {"b": 2}
+    nx.remove_edge_attributes(MG2, "b", ebunch=[(0, 1), (0, 1, 0)])
+    assert MG2[0][1][0] == {}
+    assert MG2[0][1][1] == {}
+
+    # Directed MultiDiGraph: (0, 1) and (1, 0) are distinct, duplicates of each skipped
+    MDG = nx.MultiDiGraph()
+    MDG.edge_attr_dict_factory = CountingDict
+    for i in range(k):
+        MDG.add_edge(0, 1, key=i, a=i)
+        MDG.add_edge(1, 0, key=i, a=i)
+    nx.remove_edge_attributes(MDG, "a", ebunch=[(0, 1), (1, 0), (0, 1), (1, 0)])
+    assert all("a" not in MDG[0][1][i] for i in range(k))
+    assert all("a" not in MDG[1][0][i] for i in range(k))
+    assert all(MDG[0][1][i].pop_calls == 1 for i in range(k))
+    assert all(MDG[1][0][i].pop_calls == 1 for i in range(k))
+
+
+def test_remove_edge_attributes_multidigraph_ebunch():
+    MDG = nx.MultiDiGraph()
+    MDG.add_edge(0, 1, key="k1", a=1, b=2, c=3)
+    MDG.add_edge(0, 1, key="k2", a=1, b=2, c=3)
+    MDG.add_edge(1, 0, key="k1", a=10, b=20, c=30)
+
+    # Reversed edge (1, 0, "k1") only touches directed (1, 0, "k1"), not (0, 1, "k1")
+    nx.remove_edge_attributes(MDG, "a", "b", ebunch=iter([(1, 0, "k1")]))
+    assert MDG[0][1]["k1"] == {"a": 1, "b": 2, "c": 3}
+    assert MDG[0][1]["k2"] == {"a": 1, "b": 2, "c": 3}
+    assert MDG[1][0]["k1"] == {"c": 30}
+
+    # 2-tuple (0, 1) removes from all parallel (0, 1, *) edges only
+    nx.remove_edge_attributes(MDG, "a", "c", ebunch=iter([(0, 1)]))
+    assert MDG[0][1]["k1"] == {"b": 2}
+    assert MDG[0][1]["k2"] == {"b": 2}
+    assert MDG[1][0]["k1"] == {"c": 30}
+
+
+@pytest.mark.parametrize(
+    "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_describe_empty_graph(graph_type, capsys):
+    G = graph_type()
+    info = nx.classes.function._create_describe_info_dict(G)
+    assert info == {
+        "Number of nodes": 0,
+        "Number of edges": 0,
+        "Directed": G.is_directed(),
+        "Multigraph": G.is_multigraph(),
+    }
+    nx.describe(G)
+    out = capsys.readouterr().out
+    assert "Number of nodes : 0" in out
+    assert "Number of edges : 0" in out
+    assert f"Directed        : {G.is_directed()}" in out
+    assert f"Multigraph      : {G.is_multigraph()}" in out
+
+    # Named empty graph with describe_hook
+    G_named = graph_type(name="Empty")
+    nx.describe(G_named, describe_hook=lambda g: {"Custom": 42})
+    out_named = capsys.readouterr().out
+    assert "Name of Graph   : Empty" in out_named
+    assert "Custom          : 42" in out_named
+
+    # Empty subgraph view of a non-empty graph
+    H = graph_type()
+    H.add_edge(0, 1)
+    empty_view = nx.subgraph_view(H, filter_node=lambda n: False)
+    view_info = nx.classes.function._create_describe_info_dict(empty_view)
+    assert view_info["Number of nodes"] == 0
+    assert view_info["Number of edges"] == 0
+    nx.describe(empty_view)
+    assert "Number of nodes : 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "graph_type", (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph)
+)
+def test_describe_topologies(graph_type, capsys):
+    # Edgeless graph (n > 0, m == 0)
+    G_edgeless = graph_type()
+    G_edgeless.add_nodes_from([0, 1, 2])
+    info = nx.classes.function._create_describe_info_dict(G_edgeless)
+    assert info["Number of nodes"] == 3
+    assert info["Number of edges"] == 0
+    assert info["Tree"] is False
+    assert info["Bipartite"] is True
+    assert info["Average degree (min, max)"] == "0.00 (0, 0)"
+    assert info["Density"] == 0
+    if G_edgeless.is_directed():
+        assert info["Number of strongly connected components"] == 3
+        assert info["Number of weakly connected components"] == 3
+    else:
+        assert info["Number of connected components"] == 3
+
+    # Singleton without self-loop vs with self-loop
+    G_single = graph_type()
+    G_single.add_node(0)
+    info_single = nx.classes.function._create_describe_info_dict(G_single)
+    assert info_single["Tree"] is True
+    assert info_single["Bipartite"] is True
+    assert info_single["Average degree (min, max)"] == "0.00 (0, 0)"
+    assert info_single["Density"] == 0
+
+    G_single.add_edge(0, 0)
+    info_loop = nx.classes.function._create_describe_info_dict(G_single)
+    assert info_loop["Tree"] is False
+    assert info_loop["Bipartite"] is False
+    assert info_loop["Average degree (min, max)"] == "2.00 (2, 2)"
+    assert info_loop["Density"] == 0
+
+    # Disconnected graph with parallel edges (if multigraph) and self-loop
+    G_disc = graph_type()
+    G_disc.add_edges_from([(0, 1), (0, 1), (2, 2)])
+    G_disc.add_node(3)
+    nx.describe(G_disc)
+    out = capsys.readouterr().out
+    assert "Number of nodes" in out
+    assert "Density" in out
+    if G_disc.is_directed():
+        assert "Number of strongly connected components" in out
+        assert "Number of weakly connected components" in out
+    else:
+        assert "Number of connected components" in out
