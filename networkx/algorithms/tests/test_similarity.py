@@ -1581,3 +1581,385 @@ class TestSimilarity:
         )
         with pytest.raises(ValueError, match="NaN"):
             list(nx.generate_random_paths(G_inf, 2, path_length=2, source=0, seed=42))
+
+    @pytest.mark.parametrize(
+        "graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph]
+    )
+    def test_graph_edit_distance_deletion_branch_explores_substitutions(
+        self, graph_cls
+    ):
+        def nsc_metric(a, b):
+            return 0 if a.get("c") == b.get("c") else 2
+
+        # m == n: 2-node edge graph where hub/endpoint label differs (subst=2 == del+ins)
+        G1 = graph_cls([(0, 1)])
+        G2 = graph_cls([(0, 1)])
+        G1.nodes[0]["c"], G1.nodes[1]["c"] = "a", "b"
+        G2.nodes[0]["c"], G2.nodes[1]["c"] = "x", "b"
+        assert graph_edit_distance(G1, G2, node_subst_cost=nsc_metric) == 2.0
+        assert (
+            list(optimize_graph_edit_distance(G1, G2, node_subst_cost=nsc_metric))[-1]
+            == 2.0
+        )
+
+        # Star graph (3 nodes): invariant under node ordering / relabeling
+        S1 = graph_cls([(0, 1), (0, 2)])
+        S2 = graph_cls([(0, 1), (0, 2)])
+        S1.nodes[0]["c"], S2.nodes[0]["c"] = "a", "b"
+        S1_leaf_first = graph_cls()
+        S1_leaf_first.add_node(1)
+        S1_leaf_first.add_node(0, c="a")
+        S1_leaf_first.add_node(2)
+        S1_leaf_first.add_edges_from([(0, 1), (0, 2)])
+        assert graph_edit_distance(S1, S2, node_subst_cost=nsc_metric) == 2.0
+        assert graph_edit_distance(S1_leaf_first, S2, node_subst_cost=nsc_metric) == 2.0
+        assert (
+            graph_edit_distance(S1, S2, node_subst_cost=nsc_metric, roots=(1, 1)) == 2.0
+        )
+
+        # Asymmetric sizes (m < n and m > n) and disconnected + self-loop
+        A = graph_cls([(0, 0), (0, 1)])
+        A.nodes[0]["c"], A.nodes[1]["c"] = "a", "b"
+        B = graph_cls([(0, 0), (0, 1)])
+        B.add_node(2, c="c")
+        B.nodes[0]["c"], B.nodes[1]["c"] = "x", "b"
+        assert graph_edit_distance(A, B, node_subst_cost=nsc_metric) == 3.0
+        assert graph_edit_distance(B, A, node_subst_cost=nsc_metric) == 3.0
+
+        # Empty graph
+        assert graph_edit_distance(G1, graph_cls(), node_subst_cost=nsc_metric) == 3.0
+        assert graph_edit_distance(graph_cls(), G1, node_subst_cost=nsc_metric) == 3.0
+
+        # Parallel edges on multigraphs
+        if G1.is_multigraph():
+            MG1 = graph_cls([(0, 1), (0, 1)])
+            MG2 = graph_cls([(0, 1), (0, 1)])
+            MG1.nodes[0]["c"], MG2.nodes[0]["c"] = "a", "b"
+            assert graph_edit_distance(MG1, MG2, node_subst_cost=nsc_metric) == 2.0
+
+        # Non-metric subst=5 prefers delete+insert (cost 2) on isolated single node,
+        # while with 2 incident edges subst=5 beats deleting node+2 edges+reinserting (6).
+        def nsc_nonmetric(a, b):
+            return 0 if a.get("c") == b.get("c") else 5
+
+        K1a = graph_cls()
+        K1a.add_node(0, c="a")
+        K1b = graph_cls()
+        K1b.add_node(0, c="b")
+        assert graph_edit_distance(K1a, K1b, node_subst_cost=nsc_nonmetric) == 2.0
+        assert graph_edit_distance(S1, S2, node_subst_cost=nsc_nonmetric) == 5.0
+
+        # optimal_edit_paths includes substitution [(0, 0)] and emits no duplicate vmaps
+        paths, cost = optimal_edit_paths(K1a, K1b, node_subst_cost=nsc_metric)
+        assert cost == 2.0
+        vmaps = [frozenset(vp) for vp, _ in paths]
+        assert len(vmaps) == len(set(vmaps))
+        assert set(vmaps) == {
+            frozenset([(0, 0)]),
+            frozenset([(0, None), (None, 0)]),
+        }
+
+        # optimal_edit_paths on edge graph: unique vertex mappings, preserves attrs
+        p_edge, c_edge = optimal_edit_paths(
+            G1, G2, node_subst_cost=nsc_metric, edge_match=lambda a, b: a == b
+        )
+        assert c_edge == 2.0
+        edge_vmaps = [frozenset(vp) for vp, _ in p_edge]
+        assert len(edge_vmaps) == len(set(edge_vmaps))
+        assert frozenset([(0, 0), (1, 1)]) in edge_vmaps
+
+        # Zero and fractional float costs
+        assert (
+            graph_edit_distance(
+                G1,
+                G2,
+                node_subst_cost=lambda a, b: 0.0,
+                node_del_cost=lambda a: 0.0,
+                node_ins_cost=lambda b: 0.0,
+                edge_del_cost=lambda a: 0.0,
+                edge_ins_cost=lambda b: 0.0,
+            )
+            == 0.0
+        )
+        assert graph_edit_distance(
+            G1,
+            G2,
+            node_subst_cost=lambda a, b: 0.0 if a.get("c") == b.get("c") else 1.5,
+            node_del_cost=lambda a: 0.75,
+            node_ins_cost=lambda b: 0.75,
+            edge_del_cost=lambda a: 0.5,
+            edge_ins_cost=lambda b: 0.5,
+        ) == pytest.approx(1.5)
+
+    @pytest.mark.parametrize("penalty", (1e16, 1e17, 1e308))
+    @pytest.mark.parametrize("strictly_decreasing", (True, False))
+    def test_graph_edit_distance_large_penalties(self, penalty, strictly_decreasing):
+        G1 = nx.empty_graph(1)
+        G0 = nx.empty_graph(0)
+        res = list(
+            nx.optimize_edit_paths(
+                G1,
+                G0,
+                node_del_cost=lambda _: penalty,
+                strictly_decreasing=strictly_decreasing,
+            )
+        )
+        assert len(res) == 1
+        assert res[0][2] == penalty
+        assert (
+            graph_edit_distance(
+                G1, G0, node_del_cost=lambda _: penalty, upper_bound=float("inf")
+            )
+            == penalty
+        )
+        assert (
+            graph_edit_distance(
+                G1, G0, node_del_cost=lambda _: penalty, upper_bound=penalty
+            )
+            == penalty
+        )
+
+    @pytest.mark.parametrize("strictly_decreasing", (True, False))
+    def test_graph_edit_distance_large_penalty_no_invalid_edge_match(
+        self, strictly_decreasing
+    ):
+        # Directed reversed edge must not be matched even when del_cost >= 2**53
+        D1 = nx.DiGraph([(0, 1)])
+        D2 = nx.DiGraph([(1, 0)])
+        d_res = list(
+            nx.optimize_edit_paths(
+                D1,
+                D2,
+                edge_del_cost=lambda _: 1e17,
+                edge_ins_cost=lambda _: 1.0,
+                roots=(0, 0),
+                strictly_decreasing=strictly_decreasing,
+            )
+        )
+        assert len(d_res) >= 1
+        for _, edge_path, _ in d_res:
+            assert all(g is None or h is None for g, h in edge_path)
+
+        # Self-loop must not be matched to a non-loop edge
+        G_loop = nx.Graph([(0, 0)])
+        G_loop.add_node(1)
+        G_edge = nx.Graph([(0, 1)])
+        u_res = list(
+            nx.optimize_edit_paths(
+                G_loop,
+                G_edge,
+                edge_del_cost=lambda _: 1e17,
+                edge_ins_cost=lambda _: 1.0,
+                strictly_decreasing=strictly_decreasing,
+            )
+        )
+        assert len(u_res) >= 1
+        for _, edge_path, _ in u_res:
+            assert all(g is None or h is None for g, h in edge_path)
+
+    def test_graph_edit_distance_infinite_penalties(self):
+        inf = float("inf")
+        assert (
+            graph_edit_distance(
+                nx.empty_graph(1), nx.empty_graph(0), node_del_cost=lambda _: inf
+            )
+            is None
+        )
+        assert (
+            graph_edit_distance(
+                nx.empty_graph(1),
+                nx.empty_graph(0),
+                node_del_cost=lambda _: inf,
+                upper_bound=inf,
+            )
+            is None
+        )
+        assert optimal_edit_paths(
+            nx.empty_graph(1), nx.empty_graph(0), node_del_cost=lambda _: inf
+        ) == ([], None)
+        assert (
+            graph_edit_distance(
+                nx.empty_graph(2),
+                nx.empty_graph(1),
+                node_del_cost=lambda _: inf,
+                node_ins_cost=lambda _: inf,
+            )
+            is None
+        )
+        # Infeasible forced root substitution and forced root self-loop deletion
+        assert (
+            graph_edit_distance(
+                nx.empty_graph(1),
+                nx.empty_graph(1),
+                roots=(0, 0),
+                node_subst_cost=lambda a, b: inf,
+            )
+            is None
+        )
+        assert (
+            graph_edit_distance(
+                nx.Graph([(0, 0)]),
+                nx.empty_graph(1),
+                roots=(0, 0),
+                edge_del_cost=lambda _: inf,
+            )
+            is None
+        )
+        with pytest.raises(nx.NetworkXError):
+            graph_edit_distance(
+                nx.Graph([(0, 0)]),
+                nx.empty_graph(1),
+                roots=(0, 0),
+                edge_del_cost=lambda _: inf,
+                timeout=0,
+            )
+        # Infeasible directed edge match under forced roots
+        assert (
+            graph_edit_distance(
+                nx.DiGraph([(0, 1)]),
+                nx.DiGraph([(1, 0)]),
+                roots=(0, 0),
+                edge_del_cost=lambda _: inf,
+                edge_ins_cost=lambda _: inf,
+            )
+            is None
+        )
+        # Partially forbidden substitution leaves a unique finite optimal bijection
+        G1 = nx.Graph()
+        G1.add_node(0, id=0)
+        G1.add_node(1, id=1)
+        G2 = nx.Graph()
+        G2.add_node(0, id=0)
+        G2.add_node(1, id=1)
+
+        def allow_only_swap(a, b):
+            if a["id"] == 0 and b["id"] == 0:
+                return 0.0
+            if a["id"] == 0 and b["id"] == 1:
+                return 1.0
+            if a["id"] == 1 and b["id"] == 0:
+                return 1.0
+            return inf
+
+        paths, cost = optimal_edit_paths(
+            G1,
+            G2,
+            node_subst_cost=allow_only_swap,
+            node_del_cost=lambda _: inf,
+            node_ins_cost=lambda _: inf,
+        )
+        assert cost == 2.0
+        assert [frozenset(vp) for vp, _ in paths] == [frozenset([(0, 1), (1, 0)])]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        (
+            {"delta": 1.0},
+            {"eps": 2.0},
+            {"c": 0.01},
+            {"eps": 1e200},
+            {"delta": 5e-324, "eps": 100.0},
+        ),
+    )
+    def test_panther_coarse_sample_size_clamped_to_one(self, kwargs):
+        G = nx.path_graph(2)
+        sim = nx.panther_similarity(G, 0, k=1, path_length=2, seed=42, **kwargs)
+        assert sim == {1: 1.0}
+        vec = nx.panther_vector_similarity(
+            G, 0, D=2, k=1, path_length=2, seed=42, **kwargs
+        )
+        assert vec == {1: 1.0}
+
+    def test_panther_zero_k_returns_empty_dict(self):
+        G = nx.path_graph(3)
+        assert nx.panther_similarity(G, 0, k=0, path_length=2, seed=42) == {}
+        assert (
+            nx.panther_vector_similarity(G, 0, D=2, k=0, path_length=2, seed=42) == {}
+        )
+        G_loop = nx.Graph([(0, 0)])
+        assert nx.panther_similarity(G_loop, 0, k=0, path_length=2, seed=42) == {}
+        assert (
+            nx.panther_vector_similarity(G_loop, 0, D=1, k=0, path_length=2, seed=42)
+            == {}
+        )
+
+    @pytest.mark.parametrize(
+        "param,bad_vals",
+        (
+            ("c", (0, -0.5, float("nan"), float("inf"), float("-inf"), True, False)),
+            (
+                "delta",
+                (0, -0.1, 1.5, float("nan"), float("inf"), float("-inf"), True, False),
+            ),
+            ("eps", (0, -0.1, float("nan"), float("inf"), float("-inf"), True, False)),
+            ("k", (-1, -5, float("nan"), True, False)),
+        ),
+    )
+    def test_panther_invalid_parameters(self, param, bad_vals):
+        G = nx.path_graph(3)
+        for val in bad_vals:
+            kw = {param: val}
+            if param != "k":
+                kw["k"] = 1
+            with pytest.raises(ValueError):
+                nx.panther_similarity(G, 0, path_length=2, seed=42, **kw)
+            with pytest.raises(ValueError):
+                nx.panther_vector_similarity(G, 0, D=2, path_length=2, seed=42, **kw)
+
+        with pytest.raises(ValueError):
+            nx.panther_similarity(G, 0, k=1, c=np.bool_(True), path_length=2, seed=42)
+
+        for bad_D in (0, -1, float("nan"), True, False, np.bool_(True)):
+            with pytest.raises(ValueError):
+                nx.panther_vector_similarity(G, 0, D=bad_D, k=1, path_length=2, seed=42)
+
+    def test_simrank_honors_strict_tolerance(self):
+        C5 = nx.cycle_graph(5)
+        sr_np = nx.simrank_similarity(C5, source=0, target=1, tolerance=1e-10)
+        sr_py = nx.algorithms.similarity._simrank_similarity_python(
+            C5, source=0, target=1, tolerance=1e-10
+        )
+        assert sr_np == pytest.approx(sr_py, abs=1e-9)
+
+        # Verify actual fixed-point step change is <= tolerance
+        S = nx.algorithms.similarity._simrank_similarity_numpy(C5, tolerance=1e-10)
+        A = nx.to_numpy_array(C5, dtype=np.float64)
+        A /= A.sum(axis=0)
+        S_next = 0.9 * ((A.T @ S) @ A)
+        np.fill_diagonal(S_next, 1.0)
+        assert np.max(np.abs(S_next - S)) <= 1e-10
+
+        D = nx.DiGraph([(0, 1), (0, 2), (1, 3), (2, 4), (4, 2), (3, 0)])
+        d_np = nx.simrank_similarity(
+            D, source=0, target=2, importance_factor=0.8, tolerance=1e-10
+        )
+        d_py = nx.algorithms.similarity._simrank_similarity_python(
+            D, source=0, target=2, importance_factor=0.8, tolerance=1e-10
+        )
+        assert d_np == pytest.approx(d_py, abs=1e-9)
+
+    @pytest.mark.parametrize("graph_cls", (nx.MultiGraph, nx.MultiDiGraph))
+    def test_generate_random_paths_rejects_mixed_sign_parallel_edges(self, graph_cls):
+        MG = graph_cls(
+            [
+                (0, 1, {"weight": 5.0}),
+                (0, 1, {"weight": -1.0}),
+                (1, 2, {"weight": 1.0}),
+                (2, 0, {"weight": 1.0}),
+            ]
+        )
+        with pytest.raises(ValueError, match="not non-negative"):
+            list(nx.generate_random_paths(MG, 2, path_length=2, source=0, seed=42))
+
+    def test_generate_random_paths_missing_source_zero_sample_and_empty_graph(self):
+        G = nx.path_graph(2)
+        gen = nx.generate_random_paths(G, sample_size=0, source=99)
+        with pytest.raises(nx.NodeNotFound, match="Initial node.*not in G"):
+            list(gen)
+
+        empty = nx.Graph()
+        assert list(nx.generate_random_paths(empty, sample_size=0, seed=42)) == []
+        with pytest.raises(nx.NodeNotFound, match="Initial node.*not in G"):
+            list(nx.generate_random_paths(empty, sample_size=0, source=0))
+        with pytest.raises(nx.NetworkXPointlessConcept):
+            list(nx.generate_random_paths(empty, sample_size=2, seed=42))

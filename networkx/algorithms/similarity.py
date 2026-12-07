@@ -207,7 +207,9 @@ def graph_edit_distance(
     return bestcost
 
 
-@nx._dispatchable(graphs={"G1": 0, "G2": 1})
+@nx._dispatchable(
+    graphs={"G1": 0, "G2": 1}, preserve_edge_attrs=True, preserve_node_attrs=True
+)
 def optimal_edit_paths(
     G1,
     G2,
@@ -383,7 +385,9 @@ def optimal_edit_paths(
     return paths, bestcost
 
 
-@nx._dispatchable(graphs={"G1": 0, "G2": 1})
+@nx._dispatchable(
+    graphs={"G1": 0, "G2": 1}, preserve_edge_attrs=True, preserve_node_attrs=True
+)
 def optimize_graph_edit_distance(
     G1,
     G2,
@@ -697,7 +701,17 @@ def optimize_edit_paths(
 
     def make_CostMatrix(C, m, n):
         # assert(C.shape == (m + n, m + n))
-        lsa_row_ind, lsa_col_ind = sp.optimize.linear_sum_assignment(C)
+        try:
+            lsa_row_ind, lsa_col_ind = sp.optimize.linear_sum_assignment(C)
+        except ValueError as err:
+            if "infeasible" in str(err):
+                return CostMatrix(
+                    C,
+                    np.empty(0, dtype=int),
+                    np.empty(0, dtype=int),
+                    math.inf,
+                )
+            raise
 
         # Fixup dummy assignments:
         # each substitution i<->j should have dummy assignment m+j<->n+i
@@ -796,7 +810,6 @@ def optimize_edit_paths(
             # assert C.shape == (m + n, m + n)
 
             # Forbid structurally invalid matches
-            # NOTE: inf remembered from Ce construction
             for k, i in enumerate(g_ind):
                 g = pending_g[i][:2]
                 for l, j in enumerate(h_ind):
@@ -817,7 +830,7 @@ def optimize_edit_paths(
                         g == (p, p) and h == (q, q) for p, q in matched_uv
                     ):
                         continue
-                    C[k, l] = inf
+                    C[k, l] = math.inf
 
             localCe = make_CostMatrix(C, m, n)
             ij = [
@@ -892,18 +905,21 @@ def optimize_edit_paths(
             pass
         else:
             # get reduced Cv efficiently
+            red_C = reduce_C(Cv.C, (i,), (j,), m, n)
+            red_row_ind = reduce_ind(Cv.lsa_row_ind, (i, m + j))
+            red_col_ind = reduce_ind(Cv.lsa_col_ind, (j, n + i))
             Cv_ij = CostMatrix(
-                reduce_C(Cv.C, (i,), (j,), m, n),
-                reduce_ind(Cv.lsa_row_ind, (i, m + j)),
-                reduce_ind(Cv.lsa_col_ind, (j, n + i)),
-                Cv.ls - Cv.C[i, j],
+                red_C,
+                red_row_ind,
+                red_col_ind,
+                red_C[red_row_ind, red_col_ind].sum(),
             )
             yield (i, j), Cv_ij, xy, Ce_xy, Cv.C[i, j] + localCe.ls
 
         # 2) other candidates, sorted by lower-bound cost estimate
         other = []
         fixed_i, fixed_j = i, j
-        if m <= n:
+        if fixed_j < n and (m <= n or fixed_i >= m):
             candidates = (
                 (t, fixed_j)
                 for t in range(m + n)
@@ -1117,12 +1133,11 @@ def optimize_edit_paths(
     else:
         ins_costs = [1] * len(pending_v)
     # assert not n or min(ins_costs) >= 0
-    inf = C[0:m, 0:n].sum() + sum(del_costs) + sum(ins_costs) + 1
     C[0:m, n : n + m] = np.array(
-        [del_costs[i] if i == j else inf for i in range(m) for j in range(m)]
+        [del_costs[i] if i == j else math.inf for i in range(m) for j in range(m)]
     ).reshape(m, m)
     C[m : m + n, 0:n] = np.array(
-        [ins_costs[i] if i == j else inf for i in range(n) for j in range(n)]
+        [ins_costs[i] if i == j else math.inf for i in range(n) for j in range(n)]
     ).reshape(n, n)
     Cv = make_CostMatrix(C, m, n)
 
@@ -1163,12 +1178,11 @@ def optimize_edit_paths(
     else:
         ins_costs = [1] * len(pending_h)
     # assert not n or min(ins_costs) >= 0
-    inf = C[0:m, 0:n].sum() + sum(del_costs) + sum(ins_costs) + 1
     C[0:m, n : n + m] = np.array(
-        [del_costs[i] if i == j else inf for i in range(m) for j in range(m)]
+        [del_costs[i] if i == j else math.inf for i in range(m) for j in range(m)]
     ).reshape(m, m)
     C[m : m + n, 0:n] = np.array(
-        [ins_costs[i] if i == j else inf for i in range(n) for j in range(n)]
+        [ins_costs[i] if i == j else math.inf for i in range(n) for j in range(n)]
     ).reshape(n, n)
     Ce = make_CostMatrix(C, m, n)
 
@@ -1193,9 +1207,9 @@ def optimize_edit_paths(
                 pending_g.pop(x)
             for y in sorted((y for _, y in xy if y < len_h), reverse=True):
                 pending_h.pop(y)
-            initial_cost += localCe.ls
+        initial_cost += localCe.ls
 
-    maxcost_value = initial_cost + Cv.C.sum() + Ce.C.sum() + 1
+    maxcost_value = math.inf
 
     if timeout is not None:
         if timeout <= 0:
@@ -1206,6 +1220,8 @@ def optimize_edit_paths(
         if timeout is not None:
             if time.perf_counter() - start > timeout:
                 return True
+        if cost == math.inf:
+            return True
         if upper_bound is not None:
             if cost > upper_bound:
                 return True
@@ -1540,7 +1556,7 @@ def _simrank_similarity_numpy(
         newsim = importance_factor * ((adjacency_matrix.T @ prevsim) @ adjacency_matrix)
         np.fill_diagonal(newsim, 1.0)
 
-        if np.allclose(prevsim, newsim, atol=tolerance):
+        if np.allclose(prevsim, newsim, rtol=0.0, atol=tolerance):
             break
     else:
         raise nx.ExceededMaxIterations(
@@ -1612,6 +1628,24 @@ def _prepare_panther_paths(
     if path_length < 2:
         raise ValueError(f"path_length must be at least 2, got {path_length}.")
 
+    if isinstance(c, (bool, np.bool_)) or not math.isfinite(c) or c <= 0:
+        raise ValueError(f"c must be finite and greater than 0, got {c}.")
+
+    if (
+        isinstance(delta, (bool, np.bool_))
+        or not math.isfinite(delta)
+        or not (0 < delta <= 1)
+    ):
+        raise ValueError(f"delta must be finite and in (0, 1], got {delta}.")
+
+    if eps is not None and (
+        isinstance(eps, (bool, np.bool_)) or not math.isfinite(eps) or eps <= 0
+    ):
+        raise ValueError(f"eps must be finite and greater than 0, got {eps}.")
+
+    if k is not None and (isinstance(k, (bool, np.bool_)) or not (k >= 0)):
+        raise ValueError(f"k must be non-negative, got {k}.")
+
     isolates = set(nx.isolates(G))
 
     if source in isolates:
@@ -1641,7 +1675,13 @@ def _prepare_panther_paths(
     # Calculate the sample size ``R`` for how many paths
     # to randomly generate
     t_choose_2 = math.comb(path_length, 2)
-    sample_size = int((c / eps**2) * (np.log2(t_choose_2) + 1 + np.log(1 / delta)))
+    sample_size = max(
+        1,
+        int(
+            ((float(c) / float(eps)) / float(eps))
+            * (math.log2(t_choose_2) + 1 - math.log(float(delta)))
+        ),
+    )
     index_map = {}
 
     # Check for isolated nodes before generating random paths
@@ -1951,6 +1991,9 @@ def panther_vector_similarity(
     import numpy as np
     import scipy as sp
 
+    if isinstance(D, (bool, np.bool_)) or not (D >= 1):
+        raise ValueError(f"D must be at least 1, got {D}.")
+
     # Use helper method to prepare common data structures but keep isolates in the graph
     G, inv_node_map, index_map, inv_sample_size, eps = _prepare_panther_paths(
         G,
@@ -2126,6 +2169,13 @@ def generate_random_paths(
     node_map = list(G)
     num_nodes = len(node_map)
     node_to_idx = {node: i for i, node in enumerate(node_map)}
+    if source is not None:
+        if source not in G:
+            raise nx.NodeNotFound(f"Initial node {source} not in G")
+    elif num_nodes == 0 and sample_size > 0:
+        raise nx.NetworkXPointlessConcept(
+            "Cannot generate random paths from an empty graph."
+        )
     is_multigraph = G.is_multigraph()
     transition_probabilities = np.zeros((num_nodes, num_nodes), dtype=np.float64)
 
@@ -2150,27 +2200,28 @@ def generate_random_paths(
                 row[:] = np.nan
         else:
             raw_entries = []
-            max_abs = 0.0
+            max_w = 0.0
             all_finite = True
             for v, ed in nbrs.items():
                 v_idx = node_to_idx[v]
                 for d in ed.values() if is_multigraph else (ed,):
                     w = float(d.get(weight, 1.0))
+                    if w < 0:
+                        raise ValueError(f"Edge weights are not non-negative, got {w}.")
                     if not math.isfinite(w):
                         all_finite = False
                         break
-                    abs_w = abs(w)
-                    if abs_w > max_abs:
-                        max_abs = abs_w
+                    if w > max_w:
+                        max_w = w
                     raw_entries.append((v_idx, w))
                 if not all_finite:
                     break
 
-            if not all_finite or max_abs == 0.0:
+            if not all_finite or max_w == 0.0:
                 row[:] = np.nan
                 continue
 
-            _, exp = math.frexp(max_abs)
+            _, exp = math.frexp(max_w)
             for v_idx, w in raw_entries:
                 row[v_idx] += math.ldexp(w, -exp)
 
@@ -2186,11 +2237,8 @@ def generate_random_paths(
             node_index = randint_fn(num_nodes)
             node = node_map[node_index]
         else:
-            if source not in node_map:
-                raise nx.NodeNotFound(f"Initial node {source} not in G")
-
             node = source
-            node_index = node_map.index(node)
+            node_index = node_to_idx[source]
 
         # Add v into p_r and add p_r into the path set
         # of v, i.e., P_v
