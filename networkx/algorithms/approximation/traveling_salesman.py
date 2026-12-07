@@ -355,6 +355,8 @@ def christofides(G, weight="weight", tree=None):
        the travelling salesman problem." No. RR-388. Carnegie-Mellon Univ
        Pittsburgh Pa Management Sciences Research Group, 1976.
     """
+    if len(G) < 2:
+        raise nx.NetworkXError("G must have at least two nodes.")
     if G.is_multigraph():
         H = nx.Graph()
         H.add_nodes_from(G)
@@ -532,24 +534,24 @@ def traveling_salesman_problem(
             if u not in G:
                 raise nx.NodeNotFound(f"Node {u} is not in G")
 
-    dist = {}
-    path = {}
-    for n, (d, p) in nx.all_pairs_dijkstra(G, weight=weight):
-        dist[n] = d
-        path[n] = p
+    if len(nodes) == 0:
+        return []
+    if len(nodes) == 1:
+        return list(nodes)
 
     if G.is_directed():
-        # If the graph is not strongly connected, raise an exception
-        if not nx.is_strongly_connected(G):
+        # If visiting all nodes, G must be strongly connected
+        if len(nodes) == len(G) and not nx.is_strongly_connected(G):
             raise nx.NetworkXError("G is not strongly connected")
         GG = nx.DiGraph()
     else:
         GG = nx.Graph()
 
-    if len(nodes) == 0:
-        return []
-    if len(nodes) == 1:
-        return list(nodes)
+    dist = {}
+    path = {}
+    for n, (d, p) in nx.all_pairs_dijkstra(G, weight=weight):
+        dist[n] = d
+        path[n] = p
 
     weight_key = weight if isinstance(weight, str) else "weight"
     for u in nodes:
@@ -776,6 +778,35 @@ def asadpour_atsp(G, weight="weight", seed=None, source=None):
                 if _is_finite(w):
                     if not flow_G.has_edge(u, v) or w < flow_G[u][v]["weight"]:
                         flow_G.add_edge(u, v, weight=w)
+
+    # Scale finite IEEE-754 float costs to exact Python ints via dyadic scaling
+    # so network_simplex does not suffer floating-point pivoting instability.
+    has_float = False
+    all_int_float = True
+    for _, _, d in flow_G.edges(data=True):
+        w = d["weight"]
+        if isinstance(w, float) and math.isfinite(w):
+            has_float = True
+        elif not isinstance(w, int):
+            all_int_float = False
+    if has_float and all_int_float:
+        ratios = {}
+        max_shift = 0
+        for u, v, d in flow_G.edges(data=True):
+            w = d["weight"]
+            if isinstance(w, float):
+                num, den = w.as_integer_ratio()
+                shift = den.bit_length() - 1
+                ratios[(u, v)] = (num, shift)
+                if shift > max_shift:
+                    max_shift = shift
+        for u, v, d in flow_G.edges(data=True):
+            w = d["weight"]
+            if isinstance(w, float):
+                num, shift = ratios[(u, v)]
+                d["weight"] = num << (max_shift - shift)
+            else:
+                d["weight"] = w << max_shift
 
     # Find the min_cost_flow
     flow_dict = nx.min_cost_flow(flow_G, demand="demand", weight="weight")
@@ -2156,12 +2187,16 @@ def greedy_tsp(G, weight="weight", source=None):
     """
     # Check that G is a complete graph
     N = len(G) - 1
+    if N < 1:
+        raise nx.NetworkXError("G must have at least two nodes.")
     # This check ignores selfloops which is what we want here.
     if any(len(nbrdict) - (n in nbrdict) != N for n, nbrdict in G.adj.items()):
         raise nx.NetworkXError("G must be a complete graph.")
 
     if source is None:
         source = nx.utils.arbitrary_element(G)
+    elif source not in G:
+        raise nx.NetworkXError("Given source node not in G.")
 
     if G.number_of_nodes() == 2:
         neighbor = next(n for n in G.neighbors(source) if n != source)
@@ -2353,6 +2388,8 @@ def simulated_annealing_tsp(
     For more information and how the algorithm is inspired see:
     http://en.wikipedia.org/wiki/Simulated_annealing
     """
+    if len(G) < 2:
+        raise nx.NetworkXError("G must have at least two nodes.")
     if move == "1-1":
         move = swap_two_nodes
     elif move == "1-0":
@@ -2365,6 +2402,8 @@ def simulated_annealing_tsp(
 
     else:
         cycle = list(init_cycle)
+        if not cycle:
+            raise nx.NetworkXError("init_cycle must not be empty.")
         if source is None:
             source = cycle[0]
         elif source != cycle[0]:
@@ -2588,6 +2627,8 @@ def threshold_accepting_tsp(
     simulated_annealing_tsp
 
     """
+    if len(G) < 2:
+        raise nx.NetworkXError("G must have at least two nodes.")
     if move == "1-1":
         move = swap_two_nodes
     elif move == "1-0":
@@ -2600,6 +2641,8 @@ def threshold_accepting_tsp(
 
     else:
         cycle = list(init_cycle)
+        if not cycle:
+            raise nx.NetworkXError("init_cycle must not be empty.")
         if source is None:
             source = cycle[0]
         elif source != cycle[0]:

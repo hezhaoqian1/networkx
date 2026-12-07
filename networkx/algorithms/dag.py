@@ -881,9 +881,41 @@ def transitive_closure(G, reflexive=False):
             TC.add_edges_from(
                 (v, u) for u in nx.descendants(G, v) | {v} if u not in TC[v]
             )
-    else:
+    elif G.is_directed():
         for v in G:
             TC.add_edges_from((v, e[1]) for e in nx.edge_bfs(G, v) if e[1] not in TC[v])
+    else:
+        for comp in nx.connected_components(G):
+            nodes = list(comp)
+            for i, u in enumerate(nodes):
+                adj_u = TC[u]
+                TC.add_edges_from((u, v) for v in nodes[i + 1 :] if v not in adj_u)
+
+        if G.is_multigraph():
+            sentinel = object()
+            simple = nx.Graph()
+            simple.add_nodes_from(G)
+            cyclic_nodes = set()
+            for u, nbrs in G.adj.items():
+                for v, keydict in nbrs.items():
+                    if u == v:
+                        continue
+                    it = iter(keydict)
+                    if next(it, sentinel) is sentinel:
+                        continue
+                    simple.add_edge(u, v)
+                    if next(it, sentinel) is not sentinel:
+                        cyclic_nodes.add(u)
+                        cyclic_nodes.add(v)
+        else:
+            simple = G
+            cyclic_nodes = set()
+
+        for edge_chain in nx.chain_decomposition(simple):
+            for u, v in edge_chain:
+                cyclic_nodes.add(u)
+                cyclic_nodes.add(v)
+        TC.add_edges_from((v, v) for v in cyclic_nodes if v not in TC[v])
 
     return TC
 

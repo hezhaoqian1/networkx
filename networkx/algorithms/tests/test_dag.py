@@ -1510,3 +1510,125 @@ def test_transitive_reduction_multidigraph_and_edge_cases():
             tracemalloc.stop()
 
     assert (multi_peak - multi_base) < 4 * (di_peak - di_base)
+
+
+def test_transitive_closure_undirected_cycles():
+    # Simple undirected cycles: reflexive=False (default & 0) adds cycle self-loops
+    for n in (3, 4):
+        C = nx.cycle_graph(n)
+        complete_edges = [(u, v) for u in range(n) for v in range(u + 1, n)]
+        loop_edges = [(v, v) for v in range(n)]
+        for ref in (False, 0):
+            tc = nx.transitive_closure(C, reflexive=ref)
+            assert edges_equal(tc.edges(), complete_edges + loop_edges)
+        assert edges_equal(
+            nx.transitive_closure(C).edges(), complete_edges + loop_edges
+        )
+        assert edges_equal(
+            nx.transitive_closure(C, reflexive=True).edges(),
+            complete_edges + loop_edges,
+        )
+        assert edges_equal(
+            nx.transitive_closure(C, reflexive=None).edges(), complete_edges
+        )
+
+    # Pure path (all bridges): no self-loops when reflexive=False
+    P = nx.path_graph(4)
+    assert list(nx.selfloop_edges(nx.transitive_closure(P, reflexive=False))) == []
+
+    # Lollipop (triangle 0-1-2 with pendant tail 2-3-4): loops only on {0, 1, 2}
+    L = nx.Graph([(0, 1), (1, 2), (2, 0), (2, 3), (3, 4)])
+    tc_L = nx.transitive_closure(L, reflexive=False)
+    expected_L = [(u, v) for u in range(5) for v in range(u + 1, 5)] + [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+    ]
+    assert edges_equal(tc_L.edges(), expected_L)
+
+    # Barbell with intermediate bridge vertex 6: loops on both triangles, not on 6
+    B = nx.Graph([(0, 1), (1, 2), (2, 0), (2, 6), (6, 3), (3, 4), (4, 5), (5, 3)])
+    tc_B = nx.transitive_closure(B, reflexive=False)
+    assert set(nx.nodes_with_selfloops(tc_B)) == {0, 1, 2, 3, 4, 5}
+    assert tc_B.number_of_edges() == 7 * 6 // 2 + 6
+
+    # MultiGraph parallel edges form 2-cycles; pendant vertex gets no self-loop
+    MG = nx.MultiGraph()
+    MG.add_edge(0, 1, tag="a")
+    MG.add_edge(0, 1, tag="b")
+    MG.add_edge(1, 2, tag="c")
+    tc_MG = nx.transitive_closure(MG, reflexive=False)
+    assert set(nx.nodes_with_selfloops(tc_MG)) == {0, 1}
+    assert tc_MG.number_of_edges(0, 1) == 2
+    assert {d["tag"] for d in tc_MG[0][1].values()} == {"a", "b"}
+    assert tc_MG.number_of_edges(0, 2) == 1
+    assert tc_MG.number_of_edges(1, 2) == 1
+    assert (
+        set(nx.nodes_with_selfloops(nx.transitive_closure(MG, reflexive=None))) == set()
+    )
+    assert set(nx.nodes_with_selfloops(nx.transitive_closure(MG, reflexive=True))) == {
+        0,
+        1,
+        2,
+    }
+
+    # MultiGraph with triangle + parallel bridge to node 3 + single edge to node 4
+    MG2 = nx.MultiGraph([(0, 1), (1, 2), (2, 0), (2, 3), (2, 3), (3, 4)])
+    tc_MG2 = nx.transitive_closure(MG2, reflexive=False)
+    assert set(nx.nodes_with_selfloops(tc_MG2)) == {0, 1, 2, 3}
+
+    # MultiGraph parallel edges with distinct falsy keys (0 and "")
+    MG_falsy = nx.MultiGraph()
+    MG_falsy.add_edge(0, 1, key=0)
+    MG_falsy.add_edge(0, 1, key="")
+    assert MG_falsy.number_of_edges(0, 1) == 2
+    assert set(nx.nodes_with_selfloops(nx.transitive_closure(MG_falsy))) == {0, 1}
+
+    # Existing self-loops are preserved without duplicating
+    MG_loop = nx.MultiGraph([(0, 1), (1, 2), (2, 0)])
+    MG_loop.add_edge(0, 0, tag="orig")
+    tc_loop = nx.transitive_closure(MG_loop, reflexive=False)
+    assert tc_loop.number_of_edges(0, 0) == 1
+    assert next(iter(tc_loop[0][0].values())) == {"tag": "orig"}
+    assert tc_loop.number_of_edges(1, 1) == 1
+    assert tc_loop.number_of_edges(2, 2) == 1
+
+    # Self-loop on path node does not leak self-loops to non-cyclic neighbors
+    P_loop = nx.Graph([(0, 0), (0, 1), (1, 2)])
+    assert set(nx.nodes_with_selfloops(nx.transitive_closure(P_loop))) == {0}
+
+    # Disconnected components: cycle + path + isolated node
+    D = nx.Graph([(0, 1), (1, 2), (2, 0), (3, 4)])
+    D.add_node(5)
+    tc_D = nx.transitive_closure(D, reflexive=False)
+    assert edges_equal(
+        tc_D.edges(), [(0, 1), (1, 2), (0, 2), (0, 0), (1, 1), (2, 2), (3, 4)]
+    )
+    assert set(tc_D.nodes()) == {0, 1, 2, 3, 4, 5}
+
+    # Empty undirected graphs
+    for cls in (nx.Graph, nx.MultiGraph):
+        tc_empty = nx.transitive_closure(cls(), reflexive=False)
+        assert len(tc_empty) == 0 and tc_empty.number_of_edges() == 0
+
+    # Filtered views on Graph and MultiGraph
+    C3 = nx.cycle_graph(3)
+    broken_cycle = nx.subgraph_view(C3, filter_edge=lambda u, v: {u, v} != {0, 2})
+    assert list(nx.selfloop_edges(nx.transitive_closure(broken_cycle))) == []
+
+    MG3 = nx.MultiGraph()
+    MG3.add_edge(0, 1, key=0)
+    MG3.add_edge(0, 1, key=1)
+    MG3.add_edge(0, 1, key=2)
+    MG3.add_edge(1, 2, key=0)
+    one_edge = nx.subgraph_view(
+        MG3, filter_edge=lambda u, v, k: {u, v} != {0, 1} or k == 0
+    )
+    assert list(nx.selfloop_edges(nx.transitive_closure(one_edge))) == []
+    two_edges = nx.subgraph_view(
+        MG3, filter_edge=lambda u, v, k: {u, v} != {0, 1} or k in (0, 1)
+    )
+    assert set(nx.nodes_with_selfloops(nx.transitive_closure(two_edges))) == {0, 1}
+    no_edges = nx.subgraph_view(MG3, filter_edge=lambda u, v, k: {u, v} != {0, 1})
+    tc_no = nx.transitive_closure(no_edges)
+    assert edges_equal(tc_no.edges(), [(1, 2)])

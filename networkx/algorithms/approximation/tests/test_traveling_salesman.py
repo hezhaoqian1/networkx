@@ -2656,3 +2656,226 @@ def test_tsp_local_search_mixed_decimal_alpha_and_large_scale():
     assert tsp._sa_accept_prob(-1000.0, 1.0) == math.inf
     assert tsp._decay_param(Fraction(big, 1), 0.5) == Fraction(big, 2)
     assert tsp._decay_param(100.0, Fraction(1, 4)) == Fraction(75, 1)
+
+
+def test_asadpour_float_weights_dyadic_scaling():
+    import networkx.algorithms.approximation.traveling_salesman as tsp
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    base = _asymmetric_fractional_metric_graph()
+
+    # Scaling by non-dyadic floats (0.1 and 1/3) previously caused network_simplex
+    # inside asadpour_atsp to loop indefinitely or return corrupt flows.
+    for scale, seeds in ((0.1, range(15)), (1 / 3.0, range(10))):
+        G = nx.DiGraph()
+        for u, v, d in base.edges(data=True):
+            G.add_edge(u, v, weight=d["weight"] * scale)
+        orig_edges = {(u, v): dict(d) for u, v, d in G.edges(data=True)}
+        for seed in seeds:
+            tour = nx_app.asadpour_atsp(G, source=0, seed=seed)
+            assert tour[0] == 0 and tour[-1] == 0
+            assert len(tour) == len(G) + 1
+            assert set(tour) == set(G)
+            cost = sum(G[u][v]["weight"] for u, v in pairwise(tour))
+            assert math.isfinite(cost)
+            assert cost <= 304 * scale * 3.1
+        assert {(u, v): dict(d) for u, v, d in G.edges(data=True)} == orig_edges
+
+    # traveling_salesman_problem with custom weight="cost" and decoy "weight"
+    for scale in (0.1, 1 / 3.0):
+        G_cost = nx.DiGraph()
+        for u, v, d in base.edges(data=True):
+            c = d["weight"] * scale
+            G_cost.add_edge(u, v, cost=c, weight=(500 - d["weight"]) * scale)
+        tour = nx_app.traveling_salesman_problem(
+            G_cost, weight="cost", method=nx_app.asadpour_atsp, source=0, seed=2
+        )
+        assert tour[0] == 0 and tour[-1] == 0
+        assert set(tour) == set(G_cost)
+        cost = sum(G_cost[u][v]["cost"] for u, v in pairwise(tour))
+        assert cost <= 304 * scale * 3.1
+
+    # Mixed int + float weights on a fractional Held-Karp instance
+    G_mixed = nx.DiGraph()
+    for u, v, d in base.edges(data=True):
+        raw = d["weight"]
+        w = raw // 10 if raw % 10 == 0 else raw * 0.1
+        G_mixed.add_edge(u, v, weight=w)
+    _, z_mixed = tsp.held_karp_ascent(G_mixed)
+    assert isinstance(z_mixed, dict)
+    for seed in (1, 2, 8, 13):
+        tour = nx_app.asadpour_atsp(G_mixed, source=0, seed=seed)
+        assert tour[0] == 0 and tour[-1] == 0
+        assert len(tour) == len(G_mixed) + 1
+        assert set(tour) == set(G_mixed)
+
+    # Wide dynamic range (1e300 decoy edge alongside 1e-300 edges) in flow_G
+    G_wide = nx.DiGraph()
+    for u, v, d in base.edges(data=True):
+        G_wide.add_edge(u, v, weight=d["weight"] * 1e-300)
+    G_wide[0][3]["weight"] = 1e300
+    _, z_wide = tsp.held_karp_ascent(G_wide)
+    assert isinstance(z_wide, dict)
+    tour_wide = nx_app.asadpour_atsp(G_wide, source=0, seed=2)
+    assert tour_wide[0] == 0 and tour_wide[-1] == 0
+    assert len(tour_wide) == len(G_wide) + 1
+    assert set(tour_wide) == set(G_wide)
+    assert (0, 3) not in list(pairwise(tour_wide))
+
+    # MultiDiGraph with parallel float/int weights and missing default weight=1
+    MG = nx.MultiDiGraph()
+    for u, v, d in base.edges(data=True):
+        raw = d["weight"]
+        if raw == 1:
+            MG.add_edge(u, v)  # defaults to int 1
+            MG.add_edge(u, v, weight=0.1)
+        else:
+            MG.add_edge(u, v, weight=raw * 0.1)
+    tour_mg = nx_app.asadpour_atsp(MG, source=0, seed=2)
+    assert tour_mg[0] == 0 and tour_mg[-1] == 0
+    assert len(tour_mg) == len(MG) + 1
+    assert set(tour_mg) == set(MG)
+
+
+def test_tsp_small_graphs_and_missing_source():
+    for cls in (nx.Graph, nx.MultiGraph):
+        for n in (0, 1):
+            G = nx.complete_graph(n, create_using=cls)
+            with pytest.raises(nx.NetworkXError, match="at least two nodes"):
+                nx_app.christofides(G)
+            if n == 1:
+                G_loop = G.copy()
+                G_loop.add_edge(0, 0, weight=1)
+                with pytest.raises(nx.NetworkXError, match="at least two nodes"):
+                    nx_app.christofides(G_loop)
+
+    for cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        for n in (0, 1):
+            G = nx.complete_graph(n, create_using=cls)
+            graphs = [G]
+            if n == 1:
+                G_loop = G.copy()
+                G_loop.add_edge(0, 0, weight=1)
+                graphs.append(G_loop)
+            init = [] if n == 0 else [0, 0]
+            for g in graphs:
+                with pytest.raises(nx.NetworkXError, match="at least two nodes"):
+                    nx_app.greedy_tsp(g)
+                for solver in (
+                    nx_app.simulated_annealing_tsp,
+                    nx_app.threshold_accepting_tsp,
+                ):
+                    with pytest.raises(nx.NetworkXError, match="at least two nodes"):
+                        solver(g, "greedy")
+                    with pytest.raises(nx.NetworkXError, match="at least two nodes"):
+                        solver(g, init)
+
+    # Missing (including unhashable) source raises NetworkXError for all n >= 2
+    for cls in (nx.Graph, nx.DiGraph):
+        for n in (2, 3, 5):
+            G = nx.complete_graph(n, create_using=cls)
+            for bad_source in (99, []):
+                with pytest.raises(nx.NetworkXError, match="source"):
+                    nx_app.greedy_tsp(G, source=bad_source)
+                for solver in (
+                    nx_app.simulated_annealing_tsp,
+                    nx_app.threshold_accepting_tsp,
+                ):
+                    with pytest.raises(nx.NetworkXError, match="source"):
+                        solver(G, "greedy", source=bad_source)
+
+    # Empty init_cycle raises NetworkXError (not IndexError) on valid graphs
+    G3 = nx.complete_graph(3)
+    for solver in (nx_app.simulated_annealing_tsp, nx_app.threshold_accepting_tsp):
+        with pytest.raises(nx.NetworkXError, match="empty"):
+            solver(G3, [])
+        with pytest.raises(nx.NetworkXError, match="empty"):
+            solver(G3, (x for x in ()))
+
+
+def test_tsp_empty_digraph_and_single_scc_subset():
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
+    # Empty directed graphs match empty undirected graphs and return []
+    for cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        for cycle in (True, False):
+            assert nx_app.traveling_salesman_problem(cls(), cycle=cycle) == []
+            assert nx_app.traveling_salesman_problem(cls(), nodes=[], cycle=cycle) == []
+
+    # Non-strongly-connected DiGraph with 0 or 1 requested nodes
+    D_path = nx.path_graph(3, create_using=nx.DiGraph)
+    for cycle in (True, False):
+        assert nx_app.traveling_salesman_problem(D_path, nodes=[], cycle=cycle) == []
+        assert nx_app.traveling_salesman_problem(D_path, nodes=[0], cycle=cycle) == [0]
+    with pytest.raises(nx.NodeNotFound):
+        nx_app.traveling_salesman_problem(D_path, nodes=[99])
+
+    # Strict subset inside a single SCC succeeds even when full DiGraph is not SC
+    D = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 2}),
+            (2, 0, {"weight": 5}),
+            (2, 3, {"weight": 1}),  # sink outside subset
+        ]
+    )
+    D.add_node(4)  # isolated node outside subset
+    cyc = nx_app.traveling_salesman_problem(D, nodes=[0, 1, 2], cycle=True, seed=0)
+    assert cyc[0] == cyc[-1]
+    assert set(cyc) == {0, 1, 2}
+    path = nx_app.traveling_salesman_problem(D, nodes=[0, 1, 2], cycle=False, seed=0)
+    assert path == [0, 1, 2]
+    # Duplicate nodes in strict subset
+    path_dup = nx_app.traveling_salesman_problem(
+        D, nodes=[0, 1, 2, 0], cycle=False, seed=0
+    )
+    assert path_dup == [0, 1, 2]
+
+    # Shortest path connecting subset detours through node 3 outside `nodes`
+    D_detour = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (1, 2, {"weight": 1}),
+            (2, 3, {"weight": 2}),
+            (3, 0, {"weight": 2}),
+            (3, 4, {"weight": 1}),
+        ]
+    )
+    cyc_det = nx_app.traveling_salesman_problem(
+        D_detour, nodes=[0, 1, 2], cycle=True, seed=0
+    )
+    assert cyc_det[0] == cyc_det[-1]
+    assert {0, 1, 2, 3}.issubset(cyc_det)
+    path_det = nx_app.traveling_salesman_problem(
+        D_detour, nodes=[0, 1, 2], cycle=False, seed=0
+    )
+    assert path_det == [0, 1, 2]
+
+    # MultiDiGraph with parallel edges and self-loops
+    MD = nx.MultiDiGraph()
+    MD.add_edge(0, 1, weight=10)
+    MD.add_edge(0, 1, weight=1)
+    MD.add_edge(1, 2, weight=1)
+    MD.add_edge(2, 0, weight=5)
+    MD.add_edge(0, 0, weight=0)
+    MD.add_edge(2, 3, weight=1)
+    md_cyc = nx_app.traveling_salesman_problem(MD, nodes=[0, 1, 2], cycle=True, seed=0)
+    assert md_cyc[0] == md_cyc[-1] and set(md_cyc) == {0, 1, 2}
+    assert nx_app.traveling_salesman_problem(
+        MD, nodes=[0, 1, 2], cycle=False, seed=0
+    ) == [0, 1, 2]
+
+    # Unreachable strict subsets and full non-SC DiGraph still raise NetworkXError
+    with pytest.raises(nx.NetworkXError, match="not strongly connected"):
+        nx_app.traveling_salesman_problem(D)
+    with pytest.raises(nx.NetworkXError, match="not strongly connected"):
+        nx_app.traveling_salesman_problem(D, nodes=[0, 3])
+    with pytest.raises(nx.NetworkXError, match="not strongly connected"):
+        nx_app.traveling_salesman_problem(D, nodes=[0, 4])
+    D_hidden = D.copy()
+    D_hidden[2][0]["weight"] = None
+    with pytest.raises(nx.NetworkXError, match="not strongly connected"):
+        nx_app.traveling_salesman_problem(D_hidden, nodes=[0, 1, 2])
