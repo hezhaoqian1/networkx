@@ -156,6 +156,14 @@ def rich_club_coefficient(G, normalized=True, Q=100, seed=None, *, n_samples=1):
         E = G.number_of_edges()
         try:
             nswap = Q * E
+            large_decimal = (
+                isinstance(nswap, Decimal)
+                and nswap.is_finite()
+                and nswap > 0
+                and nswap.adjusted() > 1000
+            )
+            if large_decimal:
+                nswap = nswap.to_integral_value(rounding=decimal.ROUND_CEILING)
             max_tries = nswap * 10
         except (decimal.Overflow, OverflowError):
             raise ValueError(
@@ -163,6 +171,9 @@ def rich_club_coefficient(G, normalized=True, Q=100, seed=None, *, n_samples=1):
             ) from None
         if not _is_valid_q(nswap) or not _is_valid_q(max_tries):
             raise ValueError("Q * E must be finite and >= 0 if 'normalized' = True")
+        if not large_decimal:
+            nswap = math.ceil(nswap)
+            max_tries = nswap * 10
 
         for _ in range(n_samples):
             R = G.copy()

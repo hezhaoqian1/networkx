@@ -3,6 +3,10 @@
 from itertools import chain
 
 import networkx as nx
+from networkx.algorithms.shortest_paths.weighted import (
+    _unwrap_check_cost,
+    _weight_function,
+)
 from networkx.utils import not_implemented_for
 
 __all__ = ["bridges", "has_bridges", "local_bridges"]
@@ -175,6 +179,10 @@ def local_bridges(G, with_span=True, weight=None):
     NetworkXNotImplemented
         If `G` is a directed graph or multigraph.
 
+    ValueError
+        If `with_span` is True, `weight` is not None, and a non-self-loop
+        edge has a negative weight.
+
     Examples
     --------
     A cycle graph has every edge a local bridge with span N-1.
@@ -194,13 +202,21 @@ def local_bridges(G, with_span=True, weight=None):
                 return 1
 
         else:
-            wt = nx.weighted._weight_function(G, weight)
+            wt = _weight_function(G, weight)
+            for u, nbrs in G.adj.items():
+                for v, d in nbrs.items():
+                    if u != v:
+                        w = _unwrap_check_cost(wt(u, v, d))
+                        if w is not None and w < 0:
+                            raise ValueError(
+                                "Contradictory paths found: negative weights?"
+                            )
         for u, v in G.edges:
             if u != v and not ((set(G[u]) & set(G[v])) - {u, v}):
                 enodes = {u, v}
 
                 def hide_edge(n, nbr, d):
-                    if n not in enodes or nbr not in enodes:
+                    if n != nbr and (n not in enodes or nbr not in enodes):
                         return wt(n, nbr, d)
                     return None
 

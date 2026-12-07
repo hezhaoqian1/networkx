@@ -493,6 +493,34 @@ class TestTransitivity:
         G.remove_edge(1, 2)
         assert nx.transitivity(G) == 0.875
 
+    def test_directed_and_multigraph_not_implemented(self):
+        DG = nx.DiGraph([(0, 1), (0, 2), (1, 2), (2, 1)])
+        DG_cycle = nx.cycle_graph(3, create_using=nx.DiGraph)
+        MG = nx.MultiGraph([(0, 1), (1, 2), (2, 0)])
+        MDG = nx.MultiDiGraph([(0, 1), (1, 2), (2, 0)])
+        for invalid in (
+            nx.DiGraph(),
+            DG,
+            DG.reverse(),
+            DG.reverse(copy=False),
+            DG.subgraph([0, 1, 2]),
+            DG_cycle,
+            nx.MultiGraph(),
+            MG,
+            MG.subgraph([0, 1, 2]),
+            nx.MultiDiGraph(),
+            MDG,
+            MDG.reverse(copy=False),
+        ):
+            with pytest.raises(nx.NetworkXNotImplemented):
+                nx.transitivity(invalid)
+
+        # Undirected views and self-loops remain supported
+        assert nx.transitivity(DG.to_undirected(as_view=True)) == 1.0
+        G = nx.complete_graph(4)
+        G.add_edge(0, 0)
+        assert nx.transitivity(G.subgraph([0, 1, 2])) == 1.0
+
 
 class TestSquareClustering:
     def test_clustering(self):

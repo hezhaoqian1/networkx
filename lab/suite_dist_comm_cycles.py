@@ -1784,23 +1784,15 @@ def _check_clustering_triangles(
                 )
                 return
 
-    # --- 3C. transitivity, clustering, average_clustering (simple Graph & DiGraph) ---
-    if is_multi:
-        for name, call in (
-            ("transitivity", lambda: nx.transitivity(G)),
-            ("clustering", lambda: nx.clustering(G)),
-            ("average_clustering", lambda: nx.average_clustering(G)),
-        ):
-            try:
-                out = call()
-                diffs.append(
-                    _make_discrepancy(
-                        case, f"{name}_multigraph", "NetworkXNotImplemented", out
-                    )
-                )
-                return
-            except nx.NetworkXNotImplemented:
-                pass
+    # --- 3C. transitivity (simple Graph) and clustering, average_clustering (simple Graph & DiGraph) ---
+    if is_dir or is_multi:
+        label = "transitivity_multigraph" if is_multi else "transitivity_directed"
+        try:
+            out = nx.transitivity(G)
+            diffs.append(_make_discrepancy(case, label, "NetworkXNotImplemented", out))
+            return
+        except nx.NetworkXNotImplemented:
+            pass
     else:
         tri_sum = 0
         triad_sum = 0
@@ -1817,6 +1809,22 @@ def _check_clustering_triangles(
             diffs.append(_make_discrepancy(case, "transitivity", ref_trans, got_trans))
             return
 
+    if is_multi:
+        for name, call in (
+            ("clustering", lambda: nx.clustering(G)),
+            ("average_clustering", lambda: nx.average_clustering(G)),
+        ):
+            try:
+                out = call()
+                diffs.append(
+                    _make_discrepancy(
+                        case, f"{name}_multigraph", "NetworkXNotImplemented", out
+                    )
+                )
+                return
+            except nx.NetworkXNotImplemented:
+                pass
+    else:
         if not isinstance(G, nx.DiGraph):
             ref_c_unw: dict[Any, float] = {}
             for v in nodes:

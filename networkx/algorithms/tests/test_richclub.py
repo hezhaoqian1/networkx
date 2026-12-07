@@ -382,6 +382,106 @@ def test_rich_club_zero_division_error():
     assert len(rc) > 0
 
 
+def test_rich_club_fractional_q(monkeypatch):
+    import decimal
+    from decimal import Decimal
+    from fractions import Fraction
+
+    C6 = nx.cycle_graph(6)
+    # Previously failed on seed=0 (59/100 seeds) due to max_tries = 0.6 < 1
+    for seed in range(20):
+        expected = nx.rich_club_coefficient(
+            C6, normalized=True, Q=Fraction(1, 6), seed=seed
+        )
+        assert (
+            nx.rich_club_coefficient(C6, normalized=True, Q=0.01, seed=seed) == expected
+        )
+
+    assert nx.rich_club_coefficient(
+        C6, normalized=True, Q=Fraction(1, 100), seed=0
+    ) == {0: 1.0, 1: 1.0}
+    assert nx.rich_club_coefficient(C6, normalized=True, Q=5e-324, seed=0) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        assert nx.rich_club_coefficient(
+            C6, normalized=True, Q=Decimal("0.01"), seed=0
+        ) == {0: 1.0, 1: 1.0}
+
+    # Subgraph view and MultiDiGraph guard
+    sub = nx.disjoint_union(C6, nx.path_graph(2)).subgraph(range(6))
+    assert nx.rich_club_coefficient(sub, normalized=True, Q=0.01, seed=0) == {
+        0: 1.0,
+        1: 1.0,
+    }
+    with pytest.raises(nx.NetworkXNotImplemented):
+        nx.rich_club_coefficient(nx.MultiDiGraph())
+
+    # Petersen graph across 50 seeds with fractional Q=0.01
+    P = nx.petersen_graph()
+    for seed in range(50):
+        rc_p = nx.rich_club_coefficient(P, normalized=True, Q=0.01, seed=seed)
+        assert rc_p == {0: 1.0, 1: 1.0, 2: 1.0}
+
+    # Large finite Q still hits double_edge_swap validation without overflow or hang
+    with pytest.raises(nx.NetworkXError, match="Graph has fewer than four nodes"):
+        nx.rich_club_coefficient(nx.path_graph(3), normalized=True, Q=1e306, seed=0)
+
+    with decimal.localcontext() as ctx:
+        for trap in (
+            decimal.FloatOperation,
+            decimal.Inexact,
+            decimal.Rounded,
+            decimal.Subnormal,
+        ):
+            ctx.traps[trap] = True
+        with pytest.raises(nx.NetworkXError, match="Graph has fewer than four nodes"):
+            nx.rich_club_coefficient(
+                nx.path_graph(3), normalized=True, Q=Decimal("1e999997"), seed=0
+            )
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2000
+        ctx.traps[decimal.FloatOperation] = True
+        ctx.traps[decimal.Inexact] = True
+        q_large_frac = Decimal("1" + "0" * 1001 + ".5")
+        with pytest.raises(nx.NetworkXError, match="Graph has fewer than four nodes"):
+            nx.rich_club_coefficient(
+                nx.path_graph(2), normalized=True, Q=q_large_frac, seed=0
+            )
+
+    # Verify exact integer (nswap, max_tries) passed to double_edge_swap
+    recorded = []
+    orig_swap = nx.double_edge_swap
+
+    def spy_swap(G, nswap=1, max_tries=100, seed=None):
+        recorded.append((type(nswap), nswap, type(max_tries), max_tries))
+        return orig_swap(G, nswap, max_tries=max_tries, seed=seed)
+
+    monkeypatch.setattr(nx, "double_edge_swap", spy_swap)
+    nx.rich_club_coefficient(C6, normalized=True, Q=0, seed=0)
+    nx.rich_club_coefficient(C6, normalized=True, Q=0.0, seed=0)
+    nx.rich_club_coefficient(C6, normalized=True, Q=0.01, seed=0)
+    nx.rich_club_coefficient(
+        nx.cycle_graph(5), normalized=True, Q=Fraction(3, 2), seed=0
+    )
+    assert recorded == [
+        (int, 0, int, 0),
+        (int, 0, int, 0),
+        (int, 1, int, 10),
+        (int, 8, int, 80),
+    ]
+
+    np = pytest.importorskip("numpy")
+    for q_np in (np.float32(0.01), np.float16(0.01)):
+        assert nx.rich_club_coefficient(C6, normalized=True, Q=q_np, seed=0) == {
+            0: 1.0,
+            1: 1.0,
+        }
+
+
 # def test_richclub2_normalized():
 #    T = nx.balanced_tree(2,10)
 #    rcNorm = nx.richclub.rich_club_coefficient(T,Q=2)

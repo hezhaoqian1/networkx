@@ -781,6 +781,7 @@ def clustering(G, nodes=None, weight=None):
     return clusterc
 
 
+@not_implemented_for("directed")
 @nx._dispatchable
 def transitivity(G):
     r"""Compute graph transitivity, the fraction of all possible triangles
@@ -803,6 +804,11 @@ def transitivity(G):
     -------
     out : float
        Transitivity
+
+    Raises
+    ------
+    NetworkXNotImplemented
+        If `G` is directed or a multigraph.
 
     Notes
     -----
