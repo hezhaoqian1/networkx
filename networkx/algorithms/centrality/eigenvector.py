@@ -18,6 +18,19 @@ def _to_finite_float(value, msg="Edge weights must be finite numbers."):
     return float(value)
 
 
+def _scaled_l2_norm(values):
+    """Return ``(norm, scale)`` with ``norm * scale == ||values||_2`` without overflow."""
+    norm = math.hypot(*values)
+    if math.isfinite(norm):
+        return norm, 1.0
+    max_v = max(abs(v) for v in values)
+    if not math.isfinite(max_v):
+        return math.inf, math.inf
+    if max_v == 0.0:
+        return 0.0, 1.0
+    return math.hypot(*(v / max_v for v in values)), max_v
+
+
 @not_implemented_for("multigraph")
 @nx._dispatchable(edge_attrs="weight")
 def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None):
@@ -96,7 +109,9 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
         If the graph G is the null graph.
 
     NetworkXError
-        If each value in `nstart` is zero.
+        If each value in `nstart` is zero, if `nstart` does not have a value
+        for every node in `G`, or if edge weights or `nstart` values are not
+        finite numbers.
 
     PowerIterationFailedConvergence
         If the algorithm fails to converge to the specified tolerance
@@ -133,10 +148,11 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
     * tol`` or after ``max_iter`` iterations, but in the second case it
     raises an exception.
 
-    This implementation uses $(A + I)$ rather than the adjacency matrix
-    $A$ because the change preserves eigenvectors, but it shifts the
-    spectrum, thus guaranteeing convergence even for networks with
-    negative eigenvalues of maximum modulus.
+    This implementation uses a shifted matrix $(A + s I)$ rather than the
+    adjacency matrix $A$ (with $s > 0$ scaled proportionally to
+    $\|x^T A\|_2 / \|x\|_2$) because the shift preserves eigenvectors and
+    weight-scale invariance while guaranteeing convergence even for networks
+    with negative eigenvalues of maximum modulus.
 
     References
     ----------
@@ -177,9 +193,13 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
     if nstart is None:
         nstart = {v: 1.0 for v in G}
     else:
+        if not hasattr(nstart, "items") or set(nstart) != set(G):
+            raise nx.NetworkXError("nstart dictionary must have a value for every node")
         nstart = {
-            k: _to_finite_float(v, "initial vector values must be finite numbers")
-            for k, v in nstart.items()
+            k: _to_finite_float(
+                nstart[k], "initial vector values must be finite numbers"
+            )
+            for k in G
         }
     if all(v == 0 for v in nstart.values()):
         raise nx.NetworkXError("initial vector cannot have all zero values")
@@ -190,6 +210,10 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
     if nstart_sum == 0:
         raise nx.NetworkXError("initial vector cannot have zero sum")
     x = {k: v / nstart_sum for k, v in nstart.items()}
+    if not all(math.isfinite(v) for v in x.values()):
+        max_nstart = max(abs(v) for v in nstart.values())
+        denom = math.copysign(max_nstart, nstart_sum)
+        x = {k: v / denom for k, v in nstart.items()}
     if weight is not None:
         adj = {
             n: [
@@ -202,7 +226,7 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
             (abs(w) for nbrs in adj.values() for _, w in nbrs),
             default=0.0,
         )
-        if max_abs > 0.0 and (max_abs < 1e-3 or max_abs > 1e150):
+        if max_abs > 0.0 and (max_abs < 1e-150 or max_abs > 1e150):
             scale_exp = 1 - math.frexp(max_abs)[1]
             adj = {
                 n: [(nbr, math.ldexp(w, scale_exp)) for nbr, w in nbrs]
@@ -212,18 +236,39 @@ def eigenvector_centrality(G, max_iter=100, tol=1.0e-6, nstart=None, weight=None
     # make up to max_iter iterations
     for _ in range(max_iter):
         xlast = x
-        x = xlast.copy()  # Start with xlast times I to iterate with (A+I)
+        x_in = xlast
+        max_xlast = max(abs(v) for v in xlast.values())
+        if max_xlast > 1e150 or (0.0 < max_xlast < 1e-150):
+            x_shift = -math.frexp(max_xlast)[1]
+            x_in = {k: math.ldexp(v, x_shift) for k, v in xlast.items()}
         # do the multiplication y^T = x^T A (left eigenvector)
+        y = dict.fromkeys(x_in, 0.0)
         if weight is None:
-            for n in x:
-                xn = xlast[n]
+            for n in x_in:
+                xn = x_in[n]
                 for nbr in G[n]:
-                    x[nbr] += xn
+                    y[nbr] += xn
         else:
-            for n in x:
-                xn = xlast[n]
+            for n in x_in:
+                xn = x_in[n]
                 for nbr, w in adj[n]:
-                    x[nbr] += xn * w
+                    y[nbr] += xn * w
+        x_norm = math.hypot(*x_in.values())
+        y_norm, y_scale = _scaled_l2_norm(y.values())
+        if not math.isfinite(y_norm):
+            raise nx.PowerIterationFailedConvergence(max_iter)
+        if y_scale != 1.0:
+            y = {k: v / y_scale for k, v in y.items()}
+        elif y_norm > 1e150 or (0.0 < y_norm < 1e-150):
+            y_shift = -math.frexp(y_norm)[1]
+            y = {k: math.ldexp(v, y_shift) for k, v in y.items()}
+            y_norm = math.ldexp(y_norm, y_shift)
+        # Apply a scale-invariant positive shift (A + s I) with s = 0.25 * ||y||_2 / ||x||_2
+        if y_norm > 0.0:
+            shift = 0.25 * (y_norm / x_norm)
+            x = {n: y[n] + shift * x_in[n] for n in x_in}
+        else:
+            x = x_in.copy()
         # Normalize the vector. If all entries collapsed to zero or became
         # non-finite, power iteration cannot converge to a valid eigenvector.
         norm = math.hypot(*x.values())
@@ -329,6 +374,9 @@ def eigenvector_centrality_numpy(G, weight=None, max_iter=50, tol=0):
     AmbiguousSolution
         If `G` is not connected.
 
+    NetworkXError
+        If edge weights are non-finite or net negative.
+
     See Also
     --------
     :func:`scipy.sparse.linalg.eigs`
@@ -410,6 +458,10 @@ def eigenvector_centrality_numpy(G, weight=None, max_iter=50, tol=0):
     if not np.all(np.isfinite(M.data)):
         raise nx.NetworkXError("Edge weights must be finite numbers.")
     M.eliminate_zeros()
+    if np.any(M.data < 0):
+        raise nx.NetworkXError(
+            "Eigenvector centrality is not defined for graphs with negative edge weights."
+        )
     if len(G) > 1:
         n_components = sp.sparse.csgraph.connected_components(
             M, directed=G.is_directed(), connection="strong", return_labels=False

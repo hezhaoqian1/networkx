@@ -2812,7 +2812,7 @@ def _ref_voterank(G: nx.Graph) -> list[Any]:
     total_deg = (
         sum(d for _, d in G.out_degree())
         if isinstance(G, nx.DiGraph)
-        else sum(d for _, d in G.degree())
+        else sum(d for _, d in G.degree()) - nx.number_of_selfloops(G)
     )
     if total_deg == 0:
         return []
@@ -2826,7 +2826,7 @@ def _ref_voterank(G: nx.Graph) -> list[Any]:
         score: dict[Any, Fraction] = {u: Fraction(0) for u in nodes}
         for u, v in edge_list:
             score[u] += ability[v]
-            if not is_dir:
+            if not is_dir and u != v:
                 score[v] += ability[u]
         for u in elected_set:
             score[u] = Fraction(0)

@@ -629,3 +629,67 @@ def test_trophic_levels_multidigraph_extreme_parallel_weights():
         G_basal = nx.DiGraph()
         G_basal.add_nodes_from([0, 1])
         assert nx.trophic_levels(G_basal) == {0: 1, 1: 1}
+
+
+def test_trophic_levels_rejects_negative_net_weights():
+    # Cancelled non-basal node (in-weights +1 and -1) must raise rather than
+    # misclassifying node 2 as basal.
+    G_cancel_node = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 2, {"weight": 1}),
+            (1, 2, {"weight": -1}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_levels(G_cancel_node)
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_differences(G_cancel_node)
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_incoherence_parameter(G_cancel_node)
+
+    # Negative edge weight producing trophic level < 1
+    G_neg_level = nx.DiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 2, {"weight": 1}),
+            (1, 2, {"weight": -0.8}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_levels(G_neg_level)
+
+    # MultiDiGraph with net-negative parallel edges
+    MG_neg = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 1}),
+            (0, 1, {"weight": -2}),
+            (0, 2, {"weight": 1}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_levels(MG_neg)
+
+    # Tiny negative net bundle alongside huge positive bundle must not underflow to -0.0
+    MG_neg_tiny = nx.MultiDiGraph(
+        [
+            (0, 2, {"weight": 1e300}),
+            (1, 2, {"weight": -1e-200}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError, match="negative"):
+        nx.trophic_levels(MG_neg_tiny)
+
+    # MultiDiGraph with mixed-sign parallel edges summing to strictly positive succeeds
+    MG_pos = nx.MultiDiGraph(
+        [
+            (0, 1, {"weight": 3}),
+            (0, 1, {"weight": -1}),
+            (1, 2, {"weight": 1}),
+        ]
+    )
+    assert nx.trophic_levels(MG_pos) == {
+        0: 1,
+        1: pytest.approx(2.0, abs=1e-12),
+        2: pytest.approx(3.0, abs=1e-12),
+    }

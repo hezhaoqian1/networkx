@@ -420,11 +420,27 @@ def test_lpa_decimal_and_special_weights():
         ]
     )
     res_asyn = list(nx.community.asyn_lpa_communities(G_neg, weight="weight", seed=1))
-    res_fast = list(
-        nx.community.fast_label_propagation_communities(G_neg, weight="weight", seed=1)
-    )
     assert nx.community.is_partition(G_neg, res_asyn)
-    assert nx.community.is_partition(G_neg, res_fast)
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                G_neg, weight="weight", seed=1
+            )
+        )
+
+    G_zero_loop = nx.Graph(
+        [
+            (0, 1, {"weight": 0.0}),
+            (1, 2, {"weight": -0.0}),
+            (2, 2, {"weight": 1.0}),
+        ]
+    )
+    res_fast = list(
+        nx.community.fast_label_propagation_communities(
+            G_zero_loop, weight="weight", seed=1
+        )
+    )
+    assert nx.community.is_partition(G_zero_loop, res_fast)
 
     # Unweighted (weight=None) ignores NaN attributes
     G_unw = nx.Graph([(0, 1, {"weight": float("nan")}), (1, 2, {"weight": 1})])
@@ -628,3 +644,126 @@ def test_lpa_multiscale_components_preserve_local_weights(heavy_scale, small_sca
         }
         assert got_fast == expected
         assert got_asyn == expected
+
+
+def test_fast_lpa_rejects_negative_weights():
+    from decimal import Decimal
+
+    # Minimal 4-node graph that previously hung in a deterministic infinite loop
+    G_hang = nx.Graph(
+        [
+            (0, 1, {"weight": -1.0}),
+            (0, 2, {"weight": -2.0}),
+            (0, 3, {"weight": -1.0}),
+            (1, 2, {"weight": -2.0}),
+            (1, 3, {"weight": -2.0}),
+        ]
+    )
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                G_hang, weight="weight", seed=1
+            )
+        )
+
+    # All 4 graph classes reject negative edge weights (including Decimal & self-loops)
+    for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+        for bad_w in (-1.0, Decimal("-0.5")):
+            G = graph_cls([(0, 1, {"weight": 2.0}), (0, 1, {"weight": bad_w})])
+            with pytest.raises(nx.NetworkXError, match="non-negative"):
+                list(
+                    nx.community.fast_label_propagation_communities(
+                        G, weight="weight", seed=1
+                    )
+                )
+        G_loop = graph_cls([(0, 0, {"weight": -1.0}), (0, 1, {"weight": 1.0})])
+        with pytest.raises(nx.NetworkXError, match="non-negative"):
+            list(
+                nx.community.fast_label_propagation_communities(
+                    G_loop, weight="weight", seed=1
+                )
+            )
+
+    # Unweighted (weight=None) ignores negative edge attributes
+    res_unw = list(
+        nx.community.fast_label_propagation_communities(G_hang, weight=None, seed=1)
+    )
+    assert nx.community.is_partition(G_hang, res_unw)
+
+    # Subnormal-underflowing negative Decimal is still rejected; Decimal("-0.0") is allowed
+    G_tiny_neg = nx.Graph([(0, 1, {"weight": Decimal("-1e-400")})])
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                G_tiny_neg, weight="weight", seed=1
+            )
+        )
+    G_neg_zero_dec = nx.Graph([(0, 1, {"weight": Decimal("-0.0")})])
+    assert nx.community.is_partition(
+        G_neg_zero_dec,
+        list(
+            nx.community.fast_label_propagation_communities(
+                G_neg_zero_dec, weight="weight", seed=1
+            )
+        ),
+    )
+
+    # Undirected views (UnionAdjacency / UnionMultiAdjacency) expose asymmetric
+    # reverse edge weights via G.adj / G.edges(node) even though G.edges() only
+    # yields one direction. Reverse negative edges must fail fast (no bypass/hang).
+    D_min = nx.DiGraph([(0, 1, {"weight": 2.0}), (1, 0, {"weight": -2.0})])
+    U_min = D_min.to_undirected(as_view=True)
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                U_min, weight="weight", seed=1
+            )
+        )
+
+    MD_min = nx.MultiDiGraph()
+    MD_min.add_edge(0, 1, key=0, weight=2.0)
+    MD_min.add_edge(1, 0, key=0, weight=-2.0)
+    UM_min = MD_min.to_undirected(as_view=True)
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                UM_min, weight="weight", seed=1
+            )
+        )
+
+    # Multi-edge view with separate reverse negative key in an isolated component
+    MD_iso = nx.MultiDiGraph()
+    MD_iso.add_edge(0, 1, key=0, weight=1.0)
+    MD_iso.add_edge(2, 3, key=0, weight=2.0)
+    MD_iso.add_edge(3, 2, key=1, weight=-3.0)
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(
+                MD_iso.to_undirected(as_view=True), weight="weight", seed=1
+            )
+        )
+
+    # Asymmetric 4-node undirected view mirroring G_hang on reverse edges must not hang
+    Dc = nx.DiGraph()
+    for u, v, d in G_hang.edges(data=True):
+        Dc.add_edge(u, v, weight=1.0)
+        Dc.add_edge(v, u, weight=d["weight"])
+    Uc = Dc.to_undirected(as_view=True)
+    with pytest.raises(nx.NetworkXError, match="non-negative"):
+        list(
+            nx.community.fast_label_propagation_communities(Uc, weight="weight", seed=1)
+        )
+
+    # Direct _fast_label_count helper enforces non-negative weights in both paths
+    from networkx.algorithms.community.label_propagation import _fast_label_count
+
+    comms = {0: 0, 1: 1}
+    for needs_scaling in (False, True):
+        with pytest.raises(nx.NetworkXError, match="non-negative"):
+            _fast_label_count(
+                U_min, comms, 1, weight="weight", needs_scaling=needs_scaling
+            )
+        with pytest.raises(nx.NetworkXError, match="non-negative"):
+            _fast_label_count(
+                UM_min, comms, 1, weight="weight", needs_scaling=needs_scaling
+            )

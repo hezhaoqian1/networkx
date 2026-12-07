@@ -64,8 +64,9 @@ def voterank(G, number_of_nodes=None):
         # For directed graphs compute total out-degree (avg out-degree * N)
         total_deg = sum(deg for _, deg in G.out_degree())
     else:
-        # For undirected graphs compute total degree (avg degree * N)
-        total_deg = sum(deg for _, deg in G.degree())
+        # For undirected graphs compute total degree (avg degree * N),
+        # counting each self-loop once to match G.to_directed().out_degree()
+        total_deg = sum(deg for _, deg in G.degree()) - nx.number_of_selfloops(G)
     if total_deg == 0:
         return influential_nodes
     # step 1 - initiate all nodes to (0, total_deg) (scaled score, voting ability)
@@ -80,7 +81,7 @@ def voterank(G, number_of_nodes=None):
         for n, nbr in G.edges():
             # In directed graphs nodes only vote for their in-neighbors
             vote_rank[n][0] += vote_rank[nbr][1]
-            if not G.is_directed():
+            if not G.is_directed() and n != nbr:
                 vote_rank[nbr][0] += vote_rank[n][1]
         for n in influential_nodes:
             vote_rank[n][0] = 0

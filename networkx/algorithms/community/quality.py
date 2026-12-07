@@ -1095,6 +1095,11 @@ def constant_potts_model(
     Q : float
         The Constant Potts Model value of the partition.
 
+    Raises
+    ------
+    NotAPartition
+        If `communities` is not a partition of the nodes of `G`.
+
     Notes
     -----
 
@@ -1126,6 +1131,11 @@ def constant_potts_model(
        resolution-limit-free community detection"
        <https://arxiv.org/abs/1104.3083>
     """
+    if not isinstance(communities, list):
+        communities = list(communities)
+    if not is_partition(G, communities):
+        raise NotAPartition(G, communities)
+
     is_directed = G.is_directed()
     resolution = _to_native_weight(resolution)
 

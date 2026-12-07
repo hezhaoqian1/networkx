@@ -98,7 +98,7 @@ def katz_centrality(
     ------
     NetworkXError
        If the parameter `beta` is not a scalar but lacks a value for at least
-       one node
+       one node, or if `nstart` does not have a value for every node in `G`.
 
     PowerIterationFailedConvergence
         If the algorithm fails to converge to the specified tolerance
@@ -166,9 +166,11 @@ def katz_centrality(
         # choose starting vector with entries of 0
         x = dict.fromkeys(G, 0.0)
     else:
+        if not hasattr(nstart, "items") or set(nstart) != set(G):
+            raise nx.NetworkXError("nstart dictionary must have a value for every node")
         x = {
-            n: _to_finite_float(v, "nstart values must be finite numbers.")
-            for n, v in nstart.items()
+            n: _to_finite_float(nstart[n], "nstart values must be finite numbers.")
+            for n in G
         }
 
     try:

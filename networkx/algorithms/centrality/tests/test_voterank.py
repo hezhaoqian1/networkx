@@ -185,3 +185,35 @@ class TestVoteRankCentrality:
         assert nx.voterank(nx.empty_graph(4)) == []
         assert nx.voterank(nx.empty_graph(4, create_using=nx.DiGraph)) == []
         assert nx.voterank(G, number_of_nodes=0) == []
+
+    def test_voterank_undirected_selfloop_no_double_vote(self):
+        # Node 0 has 1 self-loop (1 vote), node 1 has 2 neighbors (2 votes).
+        # Self-loops must not double-vote in undirected graphs.
+        G = nx.Graph([(0, 0), (1, 2), (1, 3)])
+        assert nx.voterank(G) == [1, 0]
+        assert nx.voterank(G) == nx.voterank(G.to_directed())
+
+        # MultiGraph with parallel self-loops: node 0 has 3 incident edges
+        # (2 self-loops + 1 edge to 1), node 1 has 4 incident edges.
+        MG = nx.MultiGraph([(0, 0), (0, 0), (0, 1), (1, 2), (1, 2), (1, 3)])
+        assert nx.voterank(MG) == [1, 0]
+        assert nx.voterank(MG) == nx.voterank(MG.to_directed())
+
+        # Single self-loop-only node still receives 1 positive vote
+        assert nx.voterank(nx.Graph([(0, 0)])) == [0]
+        assert nx.voterank(nx.DiGraph([(0, 0)])) == [0]
+
+        # Undirected total_deg must count each self-loop once (not twice) to
+        # match G.to_directed().out_degree() when decrementing voting ability.
+        G_deg = nx.Graph()
+        G_deg.add_nodes_from([0, 1, 2, 3])
+        G_deg.add_edges_from([(0, 0), (0, 1), (1, 1)])
+        assert nx.voterank(G_deg) == [0]
+        assert nx.voterank(G_deg) == nx.voterank(G_deg.to_directed())
+
+        # MultiGraph parallel self-loop total_deg parity with MG.to_directed()
+        MG_deg = nx.MultiGraph()
+        MG_deg.add_nodes_from([0, 1, 2, 3, 4, 5])
+        MG_deg.add_edges_from([(0, 0), (0, 0), (0, 1), (1, 1), (1, 1)])
+        assert nx.voterank(MG_deg) == [0]
+        assert nx.voterank(MG_deg) == nx.voterank(MG_deg.to_directed())

@@ -4,7 +4,10 @@ from functools import partial
 
 import networkx as nx
 from networkx.algorithms.shortest_paths.generic import _reversed_weight
-from networkx.algorithms.shortest_paths.weighted import _weight_function
+from networkx.algorithms.shortest_paths.weighted import (
+    _unwrap_check_cost,
+    _weight_function,
+)
 
 __all__ = ["harmonic_centrality"]
 
@@ -24,7 +27,20 @@ def _unwrap_weight(G, weight):
     weight_fn = _weight_function(G, weight)
 
     def _wrapped(u, v, d):
-        return _unwrap_scalar(weight_fn(u, v, d))
+        w = weight_fn(u, v, d)
+        tw = type(w)
+        if tw is float:
+            if w != w:
+                return None
+        elif tw is not int:
+            if w is None:
+                return None
+            w = _unwrap_check_cost(w)
+            if w is None:
+                return None
+        if w < 0:
+            raise ValueError("Contradictory paths found: negative weights?")
+        return w
 
     if not callable(weight):
         setattr(_wrapped, "_nx_internal_weight", True)
@@ -72,6 +88,11 @@ def harmonic_centrality(G, nbunch=None, distance=None, sources=None):
     nodes : dictionary
       Dictionary of nodes with harmonic centrality as the value.
 
+    Raises
+    ------
+    ValueError
+      If `distance` is not None and any traversed edge has a negative weight.
+
     See Also
     --------
     betweenness_centrality, load_centrality, eigenvector_centrality,
@@ -90,9 +111,13 @@ def harmonic_centrality(G, nbunch=None, distance=None, sources=None):
     """
 
     nbunch = set(G.nbunch_iter(nbunch) if nbunch is not None else G.nodes)
-    sources = set(G.nbunch_iter(sources) if sources is not None else G.nodes)
-
     centrality = {u: 0 for u in nbunch}
+    if not nbunch:
+        return centrality
+
+    sources = set(G.nbunch_iter(sources) if sources is not None else G.nodes)
+    if not sources:
+        return centrality
 
     transposed = False
     if len(nbunch) < len(sources):

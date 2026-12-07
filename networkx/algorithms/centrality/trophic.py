@@ -101,6 +101,10 @@ def trophic_levels(G, weight="weight"):
                     s_uv, pair_shift = _sum_shifted_weights(ws)
                     if s_uv == 0.0:
                         continue
+                    if s_uv < 0.0:
+                        raise nx.NetworkXError(
+                            "Trophic levels are not defined for graphs with negative edge weights."
+                        )
                     true_exp = math.frexp(abs(s_uv))[1] - pair_shift
                     if row_max_exp is None or true_exp > row_max_exp:
                         row_max_exp = true_exp
@@ -136,6 +140,10 @@ def trophic_levels(G, weight="weight"):
 
     if not np.all(np.isfinite(a)):
         raise nx.NetworkXError("Edge weights must be finite numbers.")
+    if np.any(a < 0):
+        raise nx.NetworkXError(
+            "Trophic levels are not defined for graphs with negative edge weights."
+        )
 
     row_max = np.max(np.abs(a), axis=1)
     mask = (row_max > 1e150) | ((row_max > 0) & (row_max < 1e-150))

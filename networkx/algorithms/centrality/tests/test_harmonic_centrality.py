@@ -345,3 +345,170 @@ class TestClosenessCentrality:
         assert harmonic_centrality(G_df, nbunch=[0], distance="weight")[
             0
         ] == pytest.approx(2.5, abs=1e-12)
+
+    def test_harmonic_centrality_negative_weights_consistent_across_nbunch(self):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        np = pytest.importorskip("numpy")
+
+        # Negative-weight graphs that previously differed between full vs
+        # transposed subset nbunch (one direction crashed while the other
+        # returned negative centrality) must consistently raise ValueError
+        # whenever the negative edge is traversed.
+        DG_a = nx.DiGraph([(0, 1, {"w": 2}), (0, 2, {"w": 1}), (1, 2, {"w": -2})])
+        DG_a_rev = DG_a.reverse(copy=True)
+        DG_c = nx.DiGraph([(0, 2, {"w": 1}), (0, 1, {"w": -2}), (1, 2, {"w": 2})])
+        DG_simple = nx.DiGraph([(0, 1, {"w": -1}), (1, 2, {"w": 1})])
+        G_undir = nx.Graph([(0, 1, {"w": -1}), (1, 2, {"w": 2})])
+        DG_loop = nx.DiGraph([(0, 0, {"w": -1}), (0, 1, {"w": 1})])
+        MG_neg = nx.MultiGraph(
+            [
+                (0, 1, {"w": float("nan")}),
+                (0, 1, {"w": -1}),
+                (1, 2, {"w": 2}),
+            ]
+        )
+        MDG_neg = nx.MultiDiGraph(
+            [
+                (0, 1, {"w": 5}),
+                (0, 1, {"w": -1}),
+                (1, 2, {"w": 2}),
+            ]
+        )
+        for G in (DG_a, DG_a_rev, DG_c, DG_simple, G_undir, DG_loop, MG_neg, MDG_neg):
+            with pytest.raises(ValueError, match="negative"):
+                harmonic_centrality(G, distance="w")
+
+        # DG_a and its transpose: targets with reachable incoming negative edge raise;
+        # targets with no incoming negative edge succeed cleanly.
+        with pytest.raises(ValueError, match="negative"):
+            harmonic_centrality(DG_a, nbunch=[2], distance="w")
+        with pytest.raises(ValueError, match="negative"):
+            harmonic_centrality(DG_a, nbunch=[2], sources=[0], distance="w")
+        with pytest.raises(ValueError, match="negative"):
+            harmonic_centrality(DG_a, sources=[0], distance="w")
+        assert harmonic_centrality(DG_a, nbunch=[1], distance="w") == pytest.approx(
+            {1: 0.5}
+        )
+        assert harmonic_centrality(DG_a, nbunch=[0], distance="w") == {0: 0}
+
+        for target in (0, 1):
+            with pytest.raises(ValueError, match="negative"):
+                harmonic_centrality(DG_a_rev, nbunch=[target], distance="w")
+        with pytest.raises(ValueError, match="negative"):
+            harmonic_centrality(DG_a_rev, sources=[2], distance="w")
+        assert harmonic_centrality(DG_a_rev, nbunch=[2], distance="w") == {2: 0}
+
+        for G in (DG_c, DG_simple, MDG_neg):
+            for target in (1, 2):
+                with pytest.raises(ValueError, match="negative"):
+                    harmonic_centrality(G, nbunch=[target], distance="w")
+            with pytest.raises(ValueError, match="negative"):
+                harmonic_centrality(G, sources=[0], distance="w")
+            assert harmonic_centrality(G, nbunch=[0], distance="w") == {0: 0}
+
+        for G in (G_undir, DG_loop, MG_neg):
+            for n in G:
+                with pytest.raises(ValueError, match="negative"):
+                    harmonic_centrality(G, nbunch=[n], distance="w")
+            with pytest.raises(ValueError, match="negative"):
+                harmonic_centrality(G, sources=[0], distance="w")
+
+        # Callable distance returning negative values (including exact & NumPy types)
+        for neg_val in (-1, -0.5, Decimal("-1"), Fraction(-1, 2), np.int8(-1)):
+            for graph_cls in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+                GC = graph_cls([(0, 1), (1, 2)])
+
+                def neg_dist(u, v, d, nv=neg_val):
+                    return nv if (u, v) == (1, 2) else 1
+
+                with pytest.raises(ValueError, match="negative"):
+                    harmonic_centrality(GC, distance=neg_dist)
+                with pytest.raises(ValueError, match="negative"):
+                    harmonic_centrality(GC, nbunch=[2], distance=neg_dist)
+                if GC.is_directed():
+                    assert harmonic_centrality(GC, nbunch=[0], distance=neg_dist) == {
+                        0: 0
+                    }
+                    assert harmonic_centrality(
+                        GC, nbunch=[1], distance=neg_dist
+                    ) == pytest.approx({1: 1.0})
+                else:
+                    for n in (0, 1):
+                        with pytest.raises(ValueError, match="negative"):
+                            harmonic_centrality(GC, nbunch=[n], distance=neg_dist)
+
+        # Callable returning None (hidden edge) or NaN (skipped) alongside positive edges
+        G_hide = nx.DiGraph([(0, 1, {"w": 2}), (1, 2, {"w": 3}), (0, 2, {"w": 10})])
+
+        for skip_val in (None, float("nan"), Decimal("NaN")):
+
+            def hide_dist(u, v, d, sv=skip_val):
+                if (u, v) == (0, 2):
+                    return sv
+                return d["w"]
+
+            full_hide = harmonic_centrality(G_hide, distance=hide_dist)
+            for n in G_hide:
+                assert harmonic_centrality(G_hide, nbunch=[n], distance=hide_dist)[
+                    n
+                ] == pytest.approx(full_hide[n])
+
+        # Unweighted (distance=None) ignores negative edge attributes
+        assert harmonic_centrality(DG_a, distance=None) == pytest.approx(
+            {0: 0, 1: 1.0, 2: 2.0}
+        )
+
+    def test_harmonic_centrality_lazy_distance_validation(self):
+        # (a) Unreachable edge missing the attribute accessed by callable distance
+        G_missing = nx.Graph([(0, 1, {"cost": 2}), (2, 3)])
+        assert harmonic_centrality(
+            G_missing,
+            nbunch=[0],
+            sources=[0, 1],
+            distance=lambda u, v, d: d["cost"],
+        ) == pytest.approx({0: 0.5})
+
+        # (b) Unreachable negative edge in disconnected component does not raise
+        DG_disc = nx.DiGraph([(0, 1, {"w": 2}), (2, 3, {"w": -5})])
+        assert harmonic_centrality(
+            DG_disc, nbunch=[1], sources=[0], distance="w"
+        ) == pytest.approx({1: 0.5})
+        assert harmonic_centrality(
+            DG_disc, nbunch=[1], sources=[0, 1], distance="w"
+        ) == pytest.approx({1: 0.5})
+
+        # (c) Empty nbunch / sources return immediately without scanning edges
+        def fail_if_called(u, v, d):
+            raise AssertionError("distance callable must not run for empty queries")
+
+        assert harmonic_centrality(DG_disc, nbunch=[], distance="w") == {}
+        assert harmonic_centrality(DG_disc, nbunch=[], distance=fail_if_called) == {}
+        assert harmonic_centrality(
+            DG_disc, nbunch=[0, 1], sources=[], distance="w"
+        ) == {
+            0: 0,
+            1: 0,
+        }
+        assert harmonic_centrality(
+            DG_disc, nbunch=[0, 1], sources=[], distance=fail_if_called
+        ) == {0: 0, 1: 0}
+        assert harmonic_centrality(DG_disc, sources=[], distance="w") == {
+            u: 0 for u in DG_disc
+        }
+
+        # (d) Callable is only evaluated on traversed edges (no upfront full-graph scan)
+        G_big = nx.disjoint_union(nx.path_graph(2), nx.complete_graph(20))
+        calls = 0
+
+        def counting_dist(u, v, d):
+            nonlocal calls
+            calls += 1
+            return 1
+
+        got = harmonic_centrality(
+            G_big, nbunch=[0], sources=[0, 1], distance=counting_dist
+        )
+        assert got == pytest.approx({0: 1.0})
+        assert calls == 2

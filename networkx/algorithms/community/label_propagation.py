@@ -35,6 +35,20 @@ def _to_finite_float(w):
     return float(w)
 
 
+def _to_nonnegative_float(w):
+    fw = _to_finite_float(w)
+    if fw < 0.0:
+        raise nx.NetworkXError("Edge weights must be non-negative numbers.")
+    if fw == 0.0 and type(w) not in (int, float):
+        try:
+            is_neg = w < 0
+        except TypeError:
+            is_neg = False
+        if is_neg:
+            raise nx.NetworkXError("Edge weights must be non-negative numbers.")
+    return fw
+
+
 @py_random_state("seed")
 @nx._dispatchable(edge_attrs="weight")
 def fast_label_propagation_communities(G, *, weight=None, seed=None):
@@ -73,6 +87,11 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
     communities : iterable
         Iterable of communities given as sets of nodes.
 
+    Raises
+    ------
+    NetworkXError
+        If any edge weight is non-finite or negative.
+
     Notes
     -----
     Edge directions are ignored for directed graphs.
@@ -89,12 +108,23 @@ def fast_label_propagation_communities(G, *, weight=None, seed=None):
     if weight is not None:
         max_abs = 0.0
         min_pos_abs = math.inf
-        for _, _, w in G.edges(data=weight, default=1):
-            aw = abs(_to_finite_float(w))
-            if aw > max_abs:
-                max_abs = aw
-            if 0.0 < aw < min_pos_abs:
-                min_pos_abs = aw
+        if G.is_multigraph():
+            for _, nbrs in G.adj.items():
+                for keydict in nbrs.values():
+                    for data in keydict.values():
+                        fw = _to_nonnegative_float(data.get(weight, 1))
+                        if fw > max_abs:
+                            max_abs = fw
+                        if 0.0 < fw < min_pos_abs:
+                            min_pos_abs = fw
+        else:
+            for _, nbrs in G.adj.items():
+                for data in nbrs.values():
+                    fw = _to_nonnegative_float(data.get(weight, 1))
+                    if fw > max_abs:
+                        max_abs = fw
+                    if 0.0 < fw < min_pos_abs:
+                        min_pos_abs = fw
         needs_scaling = max_abs > 1e150 or (0.0 < min_pos_abs < 1e-150)
 
     # Queue of nodes to be processed.
@@ -168,13 +198,13 @@ def _fast_label_count(G, comms, node, weight=None, needs_scaling=False):
         label_freqs = defaultdict(float)
         if needs_scaling:
             incident = [
-                (nbr, _to_finite_float(w))
+                (nbr, _to_nonnegative_float(w))
                 for _, nbr, w in G.edges(node, data=weight, default=1)
             ]
             if G.is_directed():
                 for nbr, _, w in G.in_edges(node, data=weight, default=1):
                     if nbr != node:
-                        incident.append((nbr, _to_finite_float(w)))
+                        incident.append((nbr, _to_nonnegative_float(w)))
             local_max = max((abs(w) for _, w in incident), default=0.0)
             local_shift = (
                 -math.frexp(local_max)[1]
@@ -189,13 +219,13 @@ def _fast_label_count(G, comms, node, weight=None, needs_scaling=False):
                     label_freqs[comms[nbr]] += w
         else:
             for _, nbr, w in G.edges(node, data=weight, default=1):
-                label_freqs[comms[nbr]] += _to_finite_float(w)
+                label_freqs[comms[nbr]] += _to_nonnegative_float(w)
 
             # Weighted directed simple/multigraph.
             if G.is_directed():
                 for nbr, _, w in G.in_edges(node, data=weight, default=1):
                     if nbr != node:
-                        label_freqs[comms[nbr]] += _to_finite_float(w)
+                        label_freqs[comms[nbr]] += _to_nonnegative_float(w)
 
     return label_freqs
 

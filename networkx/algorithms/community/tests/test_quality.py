@@ -1202,3 +1202,33 @@ def test_quality_decimal_float_operation_trap():
                 assert overlapping_modularity(
                     G_mix, cover, weight="w"
                 ) == pytest.approx(exp_ov_m)
+
+
+def test_constant_potts_model_not_a_partition_and_generator():
+    G = nx.barbell_graph(3, 0)
+    missing_node = [{0, 1, 2}, {3, 4}]
+    overlapping = [{0, 1, 2, 3}, {3, 4, 5}]
+    extra_node = [{0, 1, 2}, {3, 4, 5, 99}]
+    unknown_node = [{0, 1, 2}, {3, 4, 99}]
+    duplicated = [[0, 0, 1, 2], [3, 4, 5]]
+    for communities in (
+        missing_node,
+        overlapping,
+        extra_node,
+        unknown_node,
+        duplicated,
+    ):
+        with pytest.raises(nx.community.quality.NotAPartition):
+            constant_potts_model(G, communities)
+
+    # Single-use generator must not be exhausted by partition validation
+    partition = [{0, 1, 2}, {3, 4, 5}]
+    gen = (c for c in partition)
+    assert constant_potts_model(G, gen, resolution=0.5) == constant_potts_model(
+        G, partition, resolution=0.5
+    )
+
+    # Empty graph accepts [] and rejects non-empty communities
+    assert constant_potts_model(nx.Graph(), []) == 0
+    with pytest.raises(nx.community.quality.NotAPartition):
+        constant_potts_model(nx.Graph(), [{0}])

@@ -638,3 +638,23 @@ def test_katz_centrality_numpy_extreme_beta_and_alpha_overflow():
         for bad_alpha in (1e200, complex(1e200, 1e200)):
             with pytest.raises(nx.NetworkXError):
                 nx.katz_centrality_numpy(G_over, alpha=bad_alpha, weight="weight")
+
+
+def test_katz_centrality_nstart_validation():
+    # Missing isolated node must raise NetworkXError rather than silently dropping it
+    G_iso = nx.Graph([(0, 1)])
+    G_iso.add_node(2)
+    with pytest.raises(nx.NetworkXError, match="nstart"):
+        nx.katz_centrality(G_iso, alpha=0.1, nstart={0: 1, 1: 1})
+
+    # Missing connected node, extra node, and non-mapping must raise NetworkXError
+    P2 = nx.path_graph(2)
+    for bad_nstart in ({0: 1}, {0: 1, 1: 1, 99: 1}, [1, 1], 1.0):
+        with pytest.raises(nx.NetworkXError, match="nstart"):
+            nx.katz_centrality(P2, alpha=0.1, nstart=bad_nstart)
+
+    # Reordered keys succeed and preserve G's node order
+    P3 = nx.path_graph(3)
+    got = nx.katz_centrality(P3, alpha=0.1, nstart={2: 1.0, 0: 1.0, 1: 1.0})
+    assert list(got) == list(P3)
+    assert got == pytest.approx(nx.katz_centrality(P3, alpha=0.1), abs=1e-5)
