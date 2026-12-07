@@ -338,6 +338,15 @@ def sigma(G, niter=100, nrand=10, seed=None):
     """
     import numpy as np
 
+    if nrand < 1:
+        raise nx.NetworkXError("nrand must be at least 1.")
+    if len(G) < 4:
+        raise nx.NetworkXError("Graph has fewer than four nodes.")
+    if len(G.edges) < 2:
+        raise nx.NetworkXError("Graph has fewer that 2 edges")
+    if not nx.is_connected(G):
+        raise nx.NetworkXError("Graph is not connected.")
+
     # Compute the mean clustering coefficient and average shortest path length
     # for an equivalent random graph
     randMetrics = {"C": [], "L": []}
@@ -350,6 +359,17 @@ def sigma(G, niter=100, nrand=10, seed=None):
     L = nx.average_shortest_path_length(G)
     Cr = np.mean(randMetrics["C"])
     Lr = np.mean(randMetrics["L"])
+
+    if Cr == 0:
+        raise nx.NetworkXError(
+            "Small-world coefficient sigma is undefined when reference "
+            "clustering coefficient Cr is zero."
+        )
+    if L == 0 or Lr == 0:
+        raise nx.NetworkXError(
+            "Small-world coefficient sigma is undefined when average "
+            "shortest path length is zero."
+        )
 
     sigma = (C / Cr) / (L / Lr)
 
@@ -413,6 +433,15 @@ def omega(G, niter=5, nrand=10, seed=None):
     """
     import numpy as np
 
+    if nrand < 1:
+        raise nx.NetworkXError("nrand must be at least 1.")
+    if len(G) < 4:
+        raise nx.NetworkXError("Graph has fewer than four nodes.")
+    if len(G.edges) < 2:
+        raise nx.NetworkXError("Graph has fewer that 2 edges")
+    if not nx.is_connected(G):
+        raise nx.NetworkXError("Graph is not connected.")
+
     # Compute the mean clustering coefficient and average shortest path length
     # for an equivalent random graph
     randMetrics = {"C": [], "L": []}
@@ -442,6 +471,17 @@ def omega(G, niter=5, nrand=10, seed=None):
     C = nx.average_clustering(G)
     L = nx.average_shortest_path_length(G)
     Lr = np.mean(randMetrics["L"])
+
+    if Cl == 0:
+        raise nx.NetworkXError(
+            "Small-world coefficient omega is undefined when lattice "
+            "reference clustering coefficient Cl is zero."
+        )
+    if L == 0:
+        raise nx.NetworkXError(
+            "Small-world coefficient omega is undefined when average "
+            "shortest path length L is zero."
+        )
 
     omega = (Lr / L) - (C / Cl)
 

@@ -382,3 +382,50 @@ def test_sparse_disconnected_rewires_when_connectivity_false():
     Gl_conn = lattice_reference(G, niter=5, connectivity=True, seed=42)
     assert dict(Gr_conn.degree()) == dict(G.degree())
     assert dict(Gl_conn.degree()) == dict(G.degree())
+
+
+@pytest.mark.parametrize("func", (sigma, omega))
+@pytest.mark.parametrize("bad_nrand", (0, -1, -5))
+def test_sigma_omega_invalid_nrand(func, bad_nrand):
+    with pytest.raises(nx.NetworkXError, match="nrand must be at least 1"):
+        func(nx.complete_graph(4), niter=1, nrand=bad_nrand, seed=0)
+
+
+@pytest.mark.parametrize(
+    "G",
+    (
+        nx.cycle_graph(4),
+        nx.path_graph(4),
+        nx.star_graph(4),
+    ),
+)
+def test_sigma_omega_zero_reference_clustering_raises(G):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(nx.NetworkXError, match="undefined"):
+            sigma(G, niter=1, nrand=1, seed=0)
+        with pytest.raises(nx.NetworkXError, match="undefined"):
+            omega(G, niter=1, nrand=1, seed=0)
+
+
+def test_sigma_omega_zero_reference_clustering_additional_graphs():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        # tadpole_graph(3, 3) has C > 0, rewires to triangle-free Gr (Cr == 0).
+        with pytest.raises(nx.NetworkXError, match="undefined"):
+            sigma(nx.tadpole_graph(3, 3), niter=10, nrand=1, seed=0)
+        # K_{3,3} with seed=0, niter=1 has Cl == 0 for omega, Cr > 0 for sigma.
+        K33 = nx.complete_bipartite_graph(3, 3)
+        with pytest.raises(nx.NetworkXError, match="undefined"):
+            omega(K33, niter=1, nrand=1, seed=0)
+        assert sigma(K33, niter=1, nrand=1, seed=0) == 0.0
+
+
+@pytest.mark.parametrize("func", (sigma, omega))
+def test_sigma_omega_disconnected_and_small_graphs(func):
+    with pytest.raises(nx.NetworkXError, match="Graph is not connected"):
+        func(nx.Graph([(0, 1), (2, 3)]), niter=1, nrand=1, seed=0)
+    with pytest.raises(nx.NetworkXError, match="Graph has fewer than four nodes"):
+        func(nx.complete_graph(3), niter=1, nrand=1, seed=0)
+    with pytest.raises(nx.NetworkXError, match="Graph has fewer that 2 edges"):
+        func(nx.empty_graph(4), niter=1, nrand=1, seed=0)

@@ -422,35 +422,8 @@ def to_vertex_cover(G, matching, top_nodes=None):
 maximum_matching = hopcroft_karp_matching
 
 
-def _exact_linear_sum_assignment(weights, min_exp):
-    """Exact rectangular linear sum assignment via dyadic-scaled integers.
-
-    Every finite IEEE-754 float ``w`` equals ``iw * 2**(min_exp - 53)`` for an
-    exact Python ``int`` ``iw``.  Minimizing ``sum(iw)`` with exact integer
-    shortest augmenting paths eliminates floating-point absorption and
-    catastrophic cancellation on multi-scale weight matrices.
-    """
-    nr, nc = weights.shape
-    transposed = nr > nc
-    if transposed:
-        weights = weights.T
-        nr, nc = nc, nr
-
-    row_edges = []
-    for i in range(nr):
-        edges = []
-        for j, w in enumerate(weights[i].tolist()):
-            if math.isfinite(w):
-                if w == 0.0:
-                    iw = 0
-                else:
-                    mant, exp = math.frexp(w)
-                    iw = int(math.ldexp(mant, 53)) << (exp - min_exp)
-                edges.append((j, iw))
-        if not edges:
-            raise ValueError("cost matrix is infeasible")
-        row_edges.append(edges)
-
+def _solve_exact_lsap(row_edges, nr, nc, transposed):
+    """Solve rectangular linear sum assignment on exact integer row adjacency lists."""
     u = [0] * nr
     v = [0] * nc
     col4row = [-1] * nr
@@ -517,6 +490,77 @@ def _exact_linear_sum_assignment(weights, min_exp):
     if transposed:
         return col4row, list(range(nr))
     return list(range(nr)), col4row
+
+
+def _exact_linear_sum_assignment(weights, min_exp, large_ints=None):
+    """Exact rectangular linear sum assignment via dyadic-scaled integers.
+
+    Every finite IEEE-754 float ``w`` equals ``iw * 2**bit_exp`` for an exact
+    Python ``int`` ``iw`` (with ``bit_exp = min_exp - 53``, or
+    ``min(0, min_exp - 53)`` when exact large integers are present).
+    Minimizing ``sum(iw)`` with exact integer shortest augmenting paths
+    eliminates floating-point absorption, precision loss, and catastrophic
+    cancellation.
+    """
+    nr, nc = weights.shape
+    transposed = nr > nc
+    if transposed:
+        weights = weights.T
+        nr, nc = nc, nr
+
+    bit_exp = min(0, min_exp - 53) if large_ints else min_exp - 53
+    row_edges = []
+    for i in range(nr):
+        edges = []
+        for j, w in enumerate(weights[i].tolist()):
+            if math.isfinite(w):
+                key = (j, i) if transposed else (i, j)
+                if large_ints and key in large_ints:
+                    iw = large_ints[key] << (-bit_exp)
+                elif w == 0.0:
+                    iw = 0
+                else:
+                    mant, exp = math.frexp(w)
+                    iw = int(math.ldexp(mant, 53)) << (exp - 53 - bit_exp)
+                edges.append((j, iw))
+        if not edges:
+            raise ValueError("cost matrix is infeasible")
+        row_edges.append(edges)
+
+    return _solve_exact_lsap(row_edges, nr, nc, transposed)
+
+
+def _exact_shift_rows(mat, np):
+    """Subtract each row's finite minimum when the subtraction is IEEE-754 exact.
+
+    Returns the maximum finite absolute value among shifted rows prior to shifting.
+    """
+    max_shifted_abs = 0.0
+    for i in range(mat.shape[0]):
+        row = mat[i]
+        mask = np.isfinite(row)
+        finite = row[mask]
+        if finite.size == 0:
+            raise ValueError("cost matrix is infeasible")
+        r = float(finite.min())
+        if r == 0.0:
+            continue
+        rmax = float(finite.max())
+        # Sterbenz's lemma (plus exact subnormal / lowest normal binade differences).
+        if (r > 0.0 and 0.5 * rmax <= r) or (r < 0.0 and rmax <= 0.5 * r):
+            row[mask] = finite - r
+            max_shifted_abs = max(max_shifted_abs, abs(r), abs(rmax))
+        elif 1e-150 <= abs(r) <= 1e150 and abs(rmax) <= 1e150:
+            abs_fin = np.abs(finite)
+            if bool(np.all((abs_fin == 0.0) | (abs_fin >= 1e-150))):
+                nb = -r
+                shifted = finite + nb
+                bb = shifted - finite
+                err = (finite - (shifted - bb)) + (nb - bb)
+                if bool(np.all(err == 0.0)):
+                    row[mask] = shifted
+                    max_shifted_abs = max(max_shifted_abs, abs(r), abs(rmax))
+    return max_shifted_abs
 
 
 @nx._dispatchable(edge_attrs="weight")
@@ -596,7 +640,7 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
 
     def _edge_weight(data):
         if weight is None:
-            return 1.0
+            return 1.0, None
         val = data.get(weight, 1)
         if val is None:
             raise ValueError(f"Edge weight for {weight!r} cannot be None.")
@@ -617,12 +661,35 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
                 raise ValueError("Edge weight overflows float.")
             if w < 0:
                 raise ValueError("Edge weight cannot be -inf.")
-        return w
+        exact_int = None
+        if isinstance(val, (int, np.integer)):
+            iv = int(val)
+            if abs(iv) >= (1 << 53):
+                exact_int = iv
+        return w, exact_int
 
     is_multigraph = G.is_multigraph()
     is_directed = G.is_directed()
     v_index = {v: j for j, v in enumerate(V)}
-    weights = np.full((len(U), len(V)), np.inf, dtype=float)
+    nr, nc = len(U), len(V)
+    k = min(nr, nc)
+    weights = np.full((nr, nc), np.inf, dtype=float)
+    large_ints = {}
+
+    def _update_min(i, j, w, exact_int):
+        if exact_int is None and (i, j) not in large_ints:
+            if w < weights[i, j]:
+                weights[i, j] = w
+            return
+        cur = large_ints.get((i, j), float(weights[i, j]))
+        cand = w if exact_int is None else exact_int
+        if cand < cur:
+            weights[i, j] = w
+            if exact_int is None:
+                large_ints.pop((i, j), None)
+            else:
+                large_ints[(i, j)] = exact_int
+
     for i, u in enumerate(U):
         adj_maps = (G.succ[u], G.pred[u]) if is_directed else (G.adj[u],)
         for adj_map in adj_maps:
@@ -630,25 +697,98 @@ def minimum_weight_full_matching(G, top_nodes=None, weight="weight"):
                 j = v_index[v]
                 if is_multigraph:
                     for data in edata.values():
-                        w = _edge_weight(data)
-                        if w < weights[i, j]:
-                            weights[i, j] = w
+                        w, exact_int = _edge_weight(data)
+                        _update_min(i, j, w, exact_int)
                 else:
-                    w = _edge_weight(edata)
-                    if w < weights[i, j]:
-                        weights[i, j] = w
+                    w, exact_int = _edge_weight(edata)
+                    _update_min(i, j, w, exact_int)
 
     finite_mask = np.isfinite(weights)
-    finite_weights = weights[finite_mask]
-    if finite_weights.size > 0:
+    if large_ints:
+        all_int = all(
+            (i, j) in large_ints or w.is_integer()
+            for i in range(nr)
+            for j, w in enumerate(weights[i].tolist())
+            if math.isfinite(w)
+        )
+        if all_int:
+            transposed = nr > nc
+            nr_s, nc_s = (nc, nr) if transposed else (nr, nc)
+            row_edges = []
+            for i in range(nr_s):
+                edges = []
+                for j in range(nc_s):
+                    orig_i, orig_j = (j, i) if transposed else (i, j)
+                    w = float(weights[orig_i, orig_j])
+                    if math.isfinite(w):
+                        iv = large_ints.get((orig_i, orig_j))
+                        edges.append((j, int(w) if iv is None else iv))
+                if not edges:
+                    raise ValueError("cost matrix is infeasible")
+                rmin = min(val for _, val in edges)
+                row_edges.append([(j, val - rmin) for j, val in edges])
+            if nr_s == nc_s:
+                col_mins_opt = [None] * nc_s
+                for edges in row_edges:
+                    for j, val in edges:
+                        cm = col_mins_opt[j]
+                        if cm is None or val < cm:
+                            col_mins_opt[j] = val
+                col_mins = []
+                for cm in col_mins_opt:
+                    if cm is None:
+                        raise ValueError("cost matrix is infeasible")
+                    col_mins.append(cm)
+                row_edges = [
+                    [(j, val - col_mins[j]) for j, val in edges] for edges in row_edges
+                ]
+            max_shifted = max(val for edges in row_edges for _, val in edges)
+            if (
+                max_shifted == 0
+                or max_shifted.bit_length() + (4 * k).bit_length() <= 52
+            ):
+                shifted_weights = np.full((nr_s, nc_s), np.inf, dtype=float)
+                for i, edges in enumerate(row_edges):
+                    for j, val in edges:
+                        shifted_weights[i, j] = float(val)
+                row_ind, col_ind = sp.optimize.linear_sum_assignment(shifted_weights)
+                left_matches = (col_ind, row_ind) if transposed else (row_ind, col_ind)
+            else:
+                left_matches = _solve_exact_lsap(row_edges, nr_s, nc_s, transposed)
+        else:
+            abs_weights = np.abs(weights[finite_mask])
+            min_pos = float(abs_weights[abs_weights > 0.0].min())
+            min_exp = math.frexp(min_pos)[1]
+            left_matches = _exact_linear_sum_assignment(
+                weights, min_exp, large_ints=large_ints
+            )
+    elif np.any(finite_mask):
+        max_shifted_abs = 0.0
+        if nr <= nc:
+            max_shifted_abs = max(max_shifted_abs, _exact_shift_rows(weights, np))
+        if nc <= nr:
+            max_shifted_abs = max(max_shifted_abs, _exact_shift_rows(weights.T, np))
+        finite_weights = weights[finite_mask]
         abs_weights = np.abs(finite_weights)
         max_abs = float(abs_weights.max())
         if max_abs > 0.0:
             min_pos = float(abs_weights[abs_weights > 0.0].min())
             max_exp = math.frexp(max_abs)[1]
             min_exp = math.frexp(min_pos)[1]
-            k = min(len(U), len(V))
-            if max_exp + (2 * k).bit_length() - min_exp >= 43:
+            use_exact = max_exp + (2 * k).bit_length() - min_exp >= 43
+            if (
+                not use_exact
+                and k > 1
+                and max_abs <= float(1 << 53)
+                and max_exp + (4 * k).bit_length() > 52
+                and bool(np.all(np.trunc(finite_weights) == finite_weights))
+                and (
+                    max_shifted_abs <= float(1 << 53)
+                    or bool(np.any(abs_weights % 2.0 == 1.0))
+                )
+            ):
+                use_exact = True
+            if use_exact:
                 left_matches = _exact_linear_sum_assignment(weights, min_exp)
             else:
                 if max_abs > 1e150 or max_abs < 1e-150:

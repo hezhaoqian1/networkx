@@ -71,7 +71,12 @@ def degree_centrality(G, nodes):
         https://dx.doi.org/10.4135/9781446294413.n28
     """
     top = set(nodes)
-    bottom = set(G) - top
+    all_nodes = set(G)
+    if not top.issubset(all_nodes):
+        raise nx.NodeNotFound(
+            f"The node(s) {top - all_nodes} are in nodes but not in G."
+        )
+    bottom = all_nodes - top
     s = 1.0 / len(bottom) if bottom else 0.0
     centrality = {n: d * s for n, d in G.degree(top)}
     s = 1.0 / len(top) if top else 0.0
@@ -161,7 +166,12 @@ def betweenness_centrality(G, nodes):
         https://dx.doi.org/10.4135/9781446294413.n28
     """
     top = set(nodes)
-    bottom = set(G) - top
+    all_nodes = set(G)
+    if not top.issubset(all_nodes):
+        raise nx.NodeNotFound(
+            f"The node(s) {top - all_nodes} are in nodes but not in G."
+        )
+    bottom = all_nodes - top
     n = len(top)
     m = len(bottom)
     betweenness = nx.betweenness_centrality(G, normalized=False, weight=None)

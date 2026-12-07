@@ -951,3 +951,330 @@ class TestMinimumWeightFullMatching:
             2: 0,
             3: 1,
         }
+
+    def test_minimum_weight_full_matching_large_ints_and_shared_float_offsets(self):
+        import numpy as np
+
+        # Plain Python ints >= 2**53 (and negative / huge 10**30 / 64-bit NumPy ints).
+        for base in (2**53, -(2**53) - 1, 10**30, -(10**30), 2**100):
+            G = nx.Graph(
+                [
+                    (0, 2, {"weight": base}),
+                    (0, 3, {"weight": base}),
+                    (1, 2, {"weight": base}),
+                    (1, 3, {"weight": base + 1}),
+                ]
+            )
+            m = minimum_weight_full_matching(G, top_nodes=[0, 1])
+            assert m == {0: 3, 1: 2, 3: 0, 2: 1}
+            assert G[0][m[0]]["weight"] + G[1][m[1]]["weight"] == 2 * base
+
+        # 64-bit NumPy signed/unsigned ints including INT64_MIN (no abs() overflow).
+        G_i64 = nx.Graph(
+            [
+                (0, 2, {"weight": np.int64(-(2**63))}),
+                (0, 3, {"weight": np.int64(-(2**63))}),
+                (1, 2, {"weight": np.int64(-(2**63))}),
+                (1, 3, {"weight": np.int64(-(2**63) + 1)}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_i64, top_nodes=[0, 1]) == {
+            0: 3,
+            1: 2,
+            3: 0,
+            2: 1,
+        }
+        G_u64 = nx.Graph(
+            [
+                (0, 2, {"weight": np.uint64(2**63)}),
+                (0, 3, {"weight": np.uint64(2**63)}),
+                (1, 2, {"weight": np.uint64(2**63)}),
+                (1, 3, {"weight": np.uint64(2**63 + 1)}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_u64, top_nodes=[0, 1]) == {
+            0: 3,
+            1: 2,
+            3: 0,
+            2: 1,
+        }
+
+        # Non-shiftable large int spread (shifted values still exceed 2**53).
+        G_spread = nx.Graph(
+            [
+                (0, 2, {"weight": 0}),
+                (0, 3, {"weight": 10**30 + 1}),
+                (1, 2, {"weight": 0}),
+                (1, 3, {"weight": 10**30}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_spread, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        # Mixed large int and fractional float weights.
+        G_mix = nx.Graph(
+            [
+                (0, 2, {"weight": 2**53 + 1}),
+                (0, 3, {"weight": 2**53 + 1}),
+                (1, 2, {"weight": 0.5}),
+                (1, 3, {"weight": 0.25}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_mix, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+        G_mix2 = nx.Graph(
+            [
+                (0, 2, {"weight": 0.5}),
+                (0, 3, {"weight": 2**53 + 1}),
+                (1, 2, {"weight": 0.0}),
+                (1, 3, {"weight": 2**53 + 1}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_mix2, top_nodes=[0, 1]) == {
+            0: 3,
+            1: 2,
+            3: 0,
+            2: 1,
+        }
+
+        # Parallel edges in MultiGraph differing by 1 above 2**53 in both orders.
+        for pair in ((2**53 + 1, 2**53), (2**53, 2**53 + 1)):
+            MG = nx.MultiGraph()
+            MG.add_edge(0, 2, weight=2**53 + 1)
+            MG.add_edge(0, 3, weight=2**53 + 1)
+            MG.add_edge(1, 2, weight=pair[0])
+            MG.add_edge(1, 2, weight=pair[1])
+            MG.add_edge(1, 3, weight=2**53 + 1)
+            assert minimum_weight_full_matching(MG, top_nodes=[0, 1]) == {
+                0: 3,
+                1: 2,
+                3: 0,
+                2: 1,
+            }
+
+        # Exact float64 weights sharing a large offset (positive and negative).
+        off = [[0, 1, 0], [2, 3, 3], [0, 2, 3]]
+        for base_f in (float(2**52), -float(2**52)):
+            G_f = nx.Graph()
+            for i in range(3):
+                for j in range(3):
+                    G_f.add_edge(i, 3 + j, weight=base_f + off[i][j])
+            m_f = minimum_weight_full_matching(G_f, top_nodes=[0, 1, 2])
+            assert sum(off[i][m_f[i] - 3] for i in range(3)) == 3
+
+        # Non-uniform float64 offset where row_min == 0.0 cannot remove 2**52.
+        base_f = float(2**52)
+        G_nu = nx.Graph(
+            [
+                (0, 3, {"weight": 0.0}),
+                (0, 4, {"weight": base_f + 1.0}),
+                (0, 5, {"weight": base_f + 2.0}),
+                (1, 3, {"weight": base_f + 2.0}),
+                (1, 4, {"weight": base_f + 3.0}),
+                (1, 5, {"weight": base_f + 3.0}),
+                (2, 3, {"weight": base_f + 0.0}),
+                (2, 4, {"weight": base_f + 2.0}),
+                (2, 5, {"weight": base_f + 3.0}),
+            ]
+        )
+        m_nu = minimum_weight_full_matching(G_nu, top_nodes=[0, 1, 2])
+        assert m_nu == {0: 3, 1: 5, 2: 4, 3: 0, 5: 1, 4: 2}
+
+        # Every row has 0.0 in col 0 (no row shift); rectangular 2x3 also skips col shift.
+        G_nu_all = nx.Graph(
+            [
+                (0, 3, {"weight": 0.0}),
+                (0, 4, {"weight": base_f + 1.0}),
+                (0, 5, {"weight": base_f + 0.0}),
+                (1, 3, {"weight": 0.0}),
+                (1, 4, {"weight": base_f + 3.0}),
+                (1, 5, {"weight": base_f + 3.0}),
+                (2, 3, {"weight": 0.0}),
+                (2, 4, {"weight": base_f + 2.0}),
+                (2, 5, {"weight": base_f + 3.0}),
+            ]
+        )
+        m_nu_all = minimum_weight_full_matching(G_nu_all, top_nodes=[0, 1, 2])
+        assert m_nu_all == {0: 5, 1: 3, 2: 4, 5: 0, 3: 1, 4: 2}
+        G_nu_rect = nx.Graph(
+            [
+                (0, 2, {"weight": 0.0}),
+                (0, 3, {"weight": base_f + 1.0}),
+                (0, 4, {"weight": base_f + 0.0}),
+                (1, 2, {"weight": 0.0}),
+                (1, 3, {"weight": base_f + 3.0}),
+                (1, 4, {"weight": base_f + 1.0}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_nu_rect, top_nodes=[0, 1]) == {
+            0: 4,
+            1: 2,
+            4: 0,
+            2: 1,
+        }
+        assert minimum_weight_full_matching(G_nu_rect, top_nodes=[2, 3, 4]) == {
+            0: 4,
+            1: 2,
+            4: 0,
+            2: 1,
+        }
+
+        # Non-uniform float64 where subtracting negative row_min would absorb 0.25.
+        G_absorb = nx.Graph(
+            [
+                (0, 2, {"weight": -0.25}),
+                (0, 3, {"weight": base_f + 1.0}),
+                (1, 2, {"weight": 0.0}),
+                (1, 3, {"weight": base_f + 1.0}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_absorb, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+        # Rectangular 2x3 and 3x2 for both large int and shifted float64 weights.
+        for base_r in (2**53, float(2**52)):
+            G_rect = nx.Graph(
+                [
+                    (0, 2, {"weight": base_r + 2}),
+                    (0, 3, {"weight": base_r + 1}),
+                    (0, 4, {"weight": base_r}),
+                    (1, 2, {"weight": base_r + 3}),
+                    (1, 3, {"weight": base_r}),
+                    (1, 4, {"weight": base_r}),
+                ]
+            )
+            expected_rect = {0: 4, 1: 3, 4: 0, 3: 1}
+            assert (
+                minimum_weight_full_matching(G_rect, top_nodes=[0, 1]) == expected_rect
+            )
+            assert (
+                minimum_weight_full_matching(G_rect, top_nodes=[2, 3, 4])
+                == expected_rect
+            )
+
+        # TwoSum-shiftable rectangular 2x3 float64 (no Sterbenz, distinct entries).
+        G_ts = nx.Graph(
+            [
+                (0, 2, {"weight": 0.0}),
+                (0, 3, {"weight": float(2**51 + 1)}),
+                (0, 4, {"weight": float(2**52)}),
+                (1, 2, {"weight": float(2**50)}),
+                (1, 3, {"weight": float(2**51 + 2**50 + 2)}),
+                (1, 4, {"weight": float(2**52)}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_ts, top_nodes=[0, 1]) == {
+            0: 3,
+            1: 2,
+            3: 0,
+            2: 1,
+        }
+        assert minimum_weight_full_matching(G_ts, top_nodes=[2, 3, 4]) == {
+            0: 3,
+            1: 2,
+            3: 0,
+            2: 1,
+        }
+
+        # Infeasible graphs with large ints and float64 offsets still raise ValueError.
+        G_inf_i = nx.Graph([(0, 2, {"weight": 2**53 + 1})])
+        G_inf_i.add_nodes_from([1, 3])
+        with pytest.raises(ValueError):
+            minimum_weight_full_matching(G_inf_i, top_nodes=[0, 1])
+        G_inf_col = nx.Graph(
+            [(0, 2, {"weight": 2**53 + 1}), (1, 2, {"weight": 2**53 + 2})]
+        )
+        G_inf_col.add_node(3)
+        with pytest.raises(ValueError):
+            minimum_weight_full_matching(G_inf_col, top_nodes=[0, 1])
+
+        # Extreme opposite-sign float64 row must not overflow on shift.
+        G_opp = nx.Graph(
+            [
+                (0, 2, {"weight": -1e300}),
+                (0, 3, {"weight": 1e300}),
+                (1, 2, {"weight": -1e300}),
+                (1, 3, {"weight": 0.0}),
+            ]
+        )
+        assert minimum_weight_full_matching(G_opp, top_nodes=[0, 1]) == {
+            0: 2,
+            1: 3,
+            2: 0,
+            3: 1,
+        }
+
+    def test_minimum_weight_full_matching_float64_offset_3x4_and_fast_path(
+        self, monkeypatch
+    ):
+        import numpy as np
+
+        from networkx.algorithms.bipartite import matching as matching_mod
+
+        # Exact float64 offset matrix spaced ~2**45 apart where SciPy picks [1, 2, 0]
+        # (cost = opt + 1) instead of optimal [2, 1, 0].
+        W = np.array(
+            [
+                [0.0, 4503599627370497.0, 4538783999459329.0, 4785074604081154.0],
+                [0.0, 4573968371548162.0, 4609152743636995.0, 4855443348258817.0],
+                [0.0, 4644337115725824.0, 4679521487814659.0, 4925812092436482.0],
+            ]
+        )
+        G_w = nx.Graph()
+        for i in range(3):
+            for j in range(4):
+                G_w.add_edge(i, 3 + j, weight=float(W[i, j]))
+        expected_w = {0: 5, 1: 4, 2: 3, 5: 0, 4: 1, 3: 2}
+        assert minimum_weight_full_matching(G_w, top_nodes=[0, 1, 2]) == expected_w
+        assert minimum_weight_full_matching(G_w, top_nodes=[3, 4, 5, 6]) == expected_w
+
+        # Continuous float64 matrices and ultra-large float64 scales must stay on
+        # SciPy's fast path without invoking the exact integer solver.
+        calls = 0
+        orig_exact = matching_mod._exact_linear_sum_assignment
+
+        def spy_exact(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_exact(*args, **kwargs)
+
+        monkeypatch.setattr(matching_mod, "_exact_linear_sum_assignment", spy_exact)
+
+        def _graph_from_matrix(mat):
+            nr, nc = mat.shape
+            G = nx.Graph()
+            G.add_weighted_edges_from(
+                (i, nr + j, float(mat[i, j])) for i in range(nr) for j in range(nc)
+            )
+            return G, list(range(nr))
+
+        rng = np.random.default_rng(12345)
+        u01 = rng.random((40, 40))
+        u01_close = u01.copy()
+        u01_close[0, 0] = 0.3
+        u01_close[0, 1] = 0.1 + 0.2
+        matrices = (
+            u01,
+            u01_close,
+            rng.uniform(10.0, 11.0, (40, 40)),
+            rng.standard_normal((40, 40)),
+            rng.uniform(0.0, 1e20, (40, 40)),
+            rng.uniform(1e16, 1.1e16, (40, 40)),
+        )
+        for mat in matrices:
+            G_m, top = _graph_from_matrix(mat)
+            m = minimum_weight_full_matching(G_m, top_nodes=top)
+            assert len(m) == 2 * len(top)
+        assert calls == 0

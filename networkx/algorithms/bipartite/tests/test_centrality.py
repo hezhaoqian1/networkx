@@ -263,3 +263,36 @@ class TestBipartiteCentrality:
         MG.add_edge(0, 1)
         assert bipartite.betweenness_centrality(MG, {0}) == expected_star
         assert bipartite.betweenness_centrality(MG.subgraph(MG), {0}) == expected_star
+
+    @pytest.mark.parametrize(
+        "func",
+        (bipartite.degree_centrality, bipartite.betweenness_centrality),
+    )
+    def test_centrality_missing_nodes_raises(self, func):
+        with pytest.raises(nx.NodeNotFound):
+            func(self.P4, [1, 3, 99])
+        # Passing parent top_nodes to a subgraph view missing a top node.
+        sub = self.P4.subgraph([0, 1, 2])
+        with pytest.raises(nx.NodeNotFound):
+            func(sub, [1, 3])
+        # Empty and single-node graphs with missing node in nodes.
+        with pytest.raises(nx.NodeNotFound):
+            func(nx.Graph(), {0})
+        with pytest.raises(nx.NodeNotFound):
+            func(nx.empty_graph(1), {99})
+
+    def test_centrality_allows_non_bipartition_subset(self):
+        # Non-bipartition subsets of G remain allowed (matches official doctests).
+        assert bipartite.degree_centrality(nx.wheel_graph(5), {0, 1, 2}) == {
+            0: 2.0,
+            1: 1.5,
+            2: 1.5,
+            3: 1.0,
+            4: 1.0,
+        }
+        assert bipartite.betweenness_centrality(self.C4, {1, 2}) == {
+            0: 0.25,
+            1: 0.25,
+            2: 0.25,
+            3: 0.25,
+        }
