@@ -287,11 +287,11 @@ class _DataEssentialsAndFunctions:
 
     def reduced_cost(self, i):
         """Returns the reduced cost of an edge i."""
-        c = (
-            self.edge_weights[i]
-            - self.node_potentials[self.edge_sources[i]]
-            + self.node_potentials[self.edge_targets[i]]
-        )
+        u = self.edge_sources[i]
+        v = self.edge_targets[i]
+        if self.parent_edge[u] == i or self.parent_edge[v] == i:
+            return 0
+        c = self.edge_weights[i] - self.node_potentials[u] + self.node_potentials[v]
         return c if self.edge_flow[i] == 0 else -c
 
     def find_entering_edges(self):

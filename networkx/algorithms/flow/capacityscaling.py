@@ -6,6 +6,7 @@ __all__ = ["capacity_scaling"]
 
 import math
 from decimal import Decimal
+from numbers import Integral, Rational
 
 import networkx as nx
 
@@ -35,6 +36,27 @@ def _is_nan(val):
     if isinstance(val, Decimal):
         return val.is_nan()
     return bool(val != val)
+
+
+def _is_integer(val):
+    t = type(val)
+    if t is int or t is bool:
+        return True
+    if t is float:
+        return val.is_integer()
+    if isinstance(val, Integral):
+        return True
+    if isinstance(val, Rational):
+        return val.denominator == 1
+    if isinstance(val, Decimal):
+        _, digits, exponent = val.as_tuple()
+        if not isinstance(exponent, int):
+            return False
+        return exponent >= 0 or all(d == 0 for d in digits[exponent:])
+    is_int = getattr(val, "is_integer", None)
+    if callable(is_int):
+        return bool(is_int())
+    return False
 
 
 def _detect_unboundedness(R):
@@ -78,6 +100,8 @@ def _build_residual_network(G, demand, capacity, weight):
             raise nx.NetworkXError(f"node {u!r} has invalid demand {d!r}")
         if d == f_inf or d == -f_inf:
             raise nx.NetworkXUnfeasible(f"node {u!r} has infinite demand")
+        if not _is_integer(d):
+            raise nx.NetworkXError(f"node {u!r} has non-integer demand {d!r}")
         demand_sum += d
         nodes.append((u, {"excess": -d, "potential": 0}))
     if demand_sum != 0:
@@ -101,6 +125,10 @@ def _build_residual_network(G, demand, capacity, weight):
             raise nx.NetworkXError(f"edge ({u!r}, {v!r}) has invalid capacity {cap!r}")
         if cap < 0:
             raise nx.NetworkXUnfeasible(f"edge ({u!r}, {v!r}) has negative capacity")
+        if cap != f_inf and not _is_integer(cap):
+            raise nx.NetworkXError(
+                f"edge ({u!r}, {v!r}) has non-integer capacity {cap!r}"
+            )
 
         w = _normalize_number(e.get(weight, 0))
         if w is None or _is_nan(w):

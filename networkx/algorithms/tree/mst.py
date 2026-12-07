@@ -1484,7 +1484,15 @@ def _reduced_laplacian(G, *, root=None, weight=None, scale_exp=0):
             deg = A.sum(axis=1)
     L = -A
     np.fill_diagonal(L, deg)
-    return L[1:, 1:]
+    if directed:
+        return L[1:, 1:]
+    with np.errstate(over="ignore", invalid="ignore"):
+        pivot = int(np.argmax(np.abs(A).sum(axis=1)))
+    if pivot == 0:
+        return L[1:, 1:]
+    mask = np.ones(n, dtype=bool)
+    mask[pivot] = False
+    return L[np.ix_(mask, mask)]
 
 
 def _det_reduced_laplacian(G, *, root=None, weight=None):

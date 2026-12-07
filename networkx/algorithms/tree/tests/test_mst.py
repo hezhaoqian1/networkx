@@ -1122,6 +1122,65 @@ class TestNumberSpanningTrees:
             # Unweighted K_200 overflows float64 cleanly to inf without RuntimeWarning
             assert nx.number_of_spanning_trees(nx.complete_graph(200)) == math.inf
 
+    def test_nst_and_random_spanning_tree_node_order_pivot_conditioning(self):
+        # Dropping nodelist[0] unconditionally lost small weights to float64
+        # absorption in heavy clusters, yielding 0 or negative spanning-tree
+        # counts and crashing random_spanning_tree depending on node order.
+        heavy_edges = [
+            (1, 2, 1.3),
+            (1, 3, 1.7),
+            (1, 4, 0.9),
+            (2, 3, 1.1),
+            (2, 4, 1.5),
+            (3, 4, 0.7),
+        ]
+        tiny_edges = [(0, 1, 1e-18), (0, 2, 2e-18)]
+
+        G_ref = nx.Graph()
+        G_ref.add_nodes_from([1, 2, 3, 4, 0])
+        G_ref.add_weighted_edges_from(heavy_edges + tiny_edges)
+        expected = nx.number_of_spanning_trees(G_ref, weight="weight")
+        assert expected > 0
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for node_order in ([0, 1, 2, 3, 4], [0, 4, 3, 2, 1], [3, 0, 1, 2, 4]):
+                G = nx.Graph()
+                G.add_nodes_from(node_order)
+                G.add_weighted_edges_from(heavy_edges + tiny_edges)
+                got = nx.number_of_spanning_trees(G, weight="weight")
+                assert got > 0
+                assert math.isclose(got, expected, rel_tol=1e-12)
+
+                for multiplicative in (True, False):
+                    t = nx.random_spanning_tree(
+                        G, weight="weight", multiplicative=multiplicative, seed=0
+                    )
+                    assert nx.is_tree(t)
+                    assert nodes_equal(t.nodes, G.nodes)
+
+            # Signed cancellation at a high-magnitude node: deg[0] == 0,
+            # while abs-degree is maximized at node 0.
+            G_signed = nx.Graph()
+            G_signed.add_nodes_from([3, 0, 1, 2])
+            G_signed.add_weighted_edges_from(
+                [
+                    (0, 1, 1e16),
+                    (0, 2, -1e16),
+                    (0, 3, 1.0),
+                    (1, 3, 1.0),
+                    (2, 3, 1.0),
+                ]
+            )
+            # Trees containing both (0,1) and (0,2):
+            # {(0,1),(0,2),(0,3)}, {(0,1),(0,2),(1,3)}, {(0,1),(0,2),(2,3)} => -3e32
+            # Remaining terms are O(1e16) and cancel symmetrically to 0.
+            assert math.isclose(
+                nx.number_of_spanning_trees(G_signed, weight="weight"),
+                -3e32,
+                rel_tol=1e-12,
+            )
+
 
 def test_boruvka_inf_bridge_and_disconnected_selfloop():
     G_min = nx.Graph()

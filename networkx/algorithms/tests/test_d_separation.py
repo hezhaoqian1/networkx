@@ -379,3 +379,65 @@ def test__reachable_linear_lookups():
     res = nx.algorithms.d_separation._reachable(G, {nodes[0]}, set(nodes), set())
     assert len(res) == n
     assert _CountingNode.eq_calls < 20 * n
+
+
+def test_is_d_separator_diamond_dag_linear_time():
+    """Verify is_d_separator runs in linear time on deep diamond DAGs."""
+    layers = 45
+    G = nx.DiGraph()
+    prev = "s"
+    for i in range(layers):
+        a, b, c = f"a{i}", f"b{i}", f"c{i}"
+        G.add_edges_from([(prev, a), (prev, b), (a, c), (b, c)])
+        prev = c
+    G.add_node("isolated")
+    G.add_edge("other_src", prev)
+
+    # Separated forward, backward, and with collider descendant in z
+    assert nx.is_d_separator(G, {"s"}, {"isolated"}, set())
+    assert nx.is_d_separator(G, {prev}, {"isolated"}, set())
+    assert nx.is_d_separator(G, {"s"}, {"isolated"}, {prev})
+
+    # Collider at bottom is closed without conditioning, opened when conditioned
+    assert nx.is_d_separator(G, {"s"}, {"other_src"}, set())
+    assert not nx.is_d_separator(G, {"s"}, {"other_src"}, {prev})
+
+    # Descendant of collider opens the path
+    G.add_edge(prev, "desc")
+    assert not nx.is_d_separator(G, {"s"}, {"other_src"}, {"desc"})
+
+
+def test_is_d_separator_matches_moral_ancestral_oracle():
+    """Cross-check is_d_separator against moralized ancestral graph separation."""
+    import random
+
+    def moral_oracle(G, x, y, z):
+        anc = set(x) | set(y) | set(z)
+        for u in list(anc):
+            anc.update(nx.ancestors(G, u))
+        H = nx.moral_graph(G.subgraph(anc))
+        H.remove_nodes_from(z)
+        return all(set(nx.node_connected_component(H, u)).isdisjoint(y) for u in x)
+
+    rng = random.Random(2026)
+    for trial in range(120):
+        n = rng.randint(3, 8)
+        p = rng.uniform(0.15, 0.65)
+        is_multi = trial % 4 == 0
+        G = nx.MultiDiGraph() if is_multi else nx.DiGraph()
+        G.add_nodes_from(range(n))
+        for u in range(n):
+            for v in range(u + 1, n):
+                if rng.random() < p:
+                    G.add_edge(u, v)
+                    if is_multi and rng.random() < 0.4:
+                        G.add_edge(u, v)
+        nodes = list(range(n))
+        rng.shuffle(nodes)
+        nx_sz = rng.randint(0, max(1, n // 3))
+        ny_sz = rng.randint(0, max(1, n // 3))
+        nz_sz = rng.randint(0, n - nx_sz - ny_sz)
+        x = set(nodes[:nx_sz])
+        y = set(nodes[nx_sz : nx_sz + ny_sz])
+        z = set(nodes[nx_sz + ny_sz : nx_sz + ny_sz + nz_sz])
+        assert nx.is_d_separator(G, x, y, z) == moral_oracle(G, x, y, z)

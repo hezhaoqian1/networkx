@@ -881,6 +881,88 @@ class TestMinCostFlow:
             with pytest.raises(nx.NetworkXUnbounded):
                 solver(G_unbounded)
 
+    def test_network_simplex_float_weights_no_tree_edge_reentry(self, monkeypatch):
+        """Spanning-tree edges must not re-enter the basis due to float rounding."""
+        import math
+        import random
+
+        self._cap_pivots(monkeypatch, limit=500)
+
+        # Minimal 2-node 1-edge reproducer (0.2 weight caused infinite loop)
+        G = nx.DiGraph()
+        G.add_node(0, demand=-1)
+        G.add_node(1, demand=1)
+        G.add_edge(0, 1, capacity=2, weight=0.2)
+        cost, flow = nx.network_simplex(G)
+        assert math.isclose(cost, 0.2, rel_tol=1e-12)
+        assert flow == {0: {1: 1}, 1: {}}
+
+        # max_flow_min_cost with float weight 0.4
+        G_mfmc = nx.DiGraph()
+        G_mfmc.add_edge(0, 1, capacity=2, weight=0.4)
+        flow_mfmc = nx.max_flow_min_cost(G_mfmc, 0, 1)
+        assert flow_mfmc == {0: {1: 2}, 1: {}}
+
+        # MultiDiGraph with parallel float-weight edges
+        MG = nx.MultiDiGraph()
+        MG.add_node(0, demand=-3)
+        MG.add_node(1, demand=3)
+        MG.add_edge(0, 1, key="cheap", capacity=2, weight=0.2)
+        MG.add_edge(0, 1, key="mid", capacity=2, weight=0.4)
+        MG.add_edge(0, 1, key="exp", capacity=2, weight=0.7)
+        mg_cost, mg_flow = nx.network_simplex(MG)
+        assert math.isclose(mg_cost, 0.8, rel_tol=1e-12)
+        assert mg_flow == {0: {1: {"cheap": 2, "mid": 1, "exp": 0}}, 1: {}}
+
+        # Float-weight negative cycles (finite and infinite capacity)
+        G_neg_fin = nx.DiGraph()
+        G_neg_fin.add_edge(0, 1, capacity=2, weight=-0.2)
+        G_neg_fin.add_edge(1, 0, capacity=2, weight=-0.1)
+        c_neg, f_neg = nx.network_simplex(G_neg_fin)
+        assert math.isclose(c_neg, -0.6, rel_tol=1e-12)
+        assert f_neg == {0: {1: 2}, 1: {0: 2}}
+
+        G_neg_inf = nx.DiGraph()
+        G_neg_inf.add_edge(0, 1, weight=-0.2)
+        G_neg_inf.add_edge(1, 0, weight=-0.1)
+        with pytest.raises(nx.NetworkXUnbounded):
+            nx.network_simplex(G_neg_inf)
+
+        # Deterministic batch cross-checked against exact integer-scaled network_simplex
+        rng = random.Random(2026)
+        for trial in range(60):
+            n = rng.randint(3, 8)
+            is_multi = trial % 3 == 0
+            H_flt = nx.MultiDiGraph() if is_multi else nx.DiGraph()
+            H_int = nx.MultiDiGraph() if is_multi else nx.DiGraph()
+            dems = [rng.randint(-4, 4) for _ in range(n - 1)]
+            dems.append(-sum(dems))
+            for u, dm in enumerate(dems):
+                H_flt.add_node(u, demand=dm)
+                H_int.add_node(u, demand=dm)
+            for u in range(n):
+                for v in range(n):
+                    if u != v and rng.random() < 0.35:
+                        copies = rng.randint(1, 2) if is_multi else 1
+                        for k in range(copies):
+                            cap = rng.randint(1, 8)
+                            wi = rng.randint(-15, 15)
+                            wf = wi / 10.0
+                            if is_multi:
+                                H_flt.add_edge(u, v, key=k, capacity=cap, weight=wf)
+                                H_int.add_edge(u, v, key=k, capacity=cap, weight=wi)
+                            else:
+                                H_flt.add_edge(u, v, capacity=cap, weight=wf)
+                                H_int.add_edge(u, v, capacity=cap, weight=wi)
+            try:
+                c_int, _ = nx.network_simplex(H_int)
+            except nx.NetworkXUnfeasible:
+                with pytest.raises(nx.NetworkXUnfeasible):
+                    nx.network_simplex(H_flt)
+            else:
+                c_flt, _ = nx.network_simplex(H_flt)
+                assert math.isclose(c_flt, c_int / 10.0, rel_tol=1e-11, abs_tol=1e-11)
+
 
 class TestCapacityScalingHardening:
     @pytest.mark.parametrize("graph_cls", [nx.DiGraph, nx.MultiDiGraph])
@@ -1052,9 +1134,72 @@ class TestCapacityScalingHardening:
     def test_fractional_capacity_below_one(self):
         G = nx.DiGraph()
         G.add_edge(0, 1, capacity=0.5, weight=1)
-        cost, flow = nx.capacity_scaling(G)
-        assert cost == 0
-        assert flow == {0: {1: 0}, 1: {}}
+        with pytest.raises(nx.NetworkXError, match="non-integer capacity"):
+            nx.capacity_scaling(G)
+
+    def test_non_integer_capacities_and_demands_rejected(self):
+        from fractions import Fraction
+
+        # Previously silently returned suboptimal 0 on capacity=0.5 negative cycle
+        G_half_cycle = nx.DiGraph()
+        G_half_cycle.add_edge(0, 1, capacity=0.5, weight=-1)
+        G_half_cycle.add_edge(1, 0, capacity=0.5, weight=-1)
+        with pytest.raises(nx.NetworkXError, match="non-integer capacity"):
+            nx.capacity_scaling(G_half_cycle)
+
+        # Previously raised false NetworkXUnfeasible on capacity=1.5 negative cycle
+        G_one_half_cycle = nx.DiGraph()
+        G_one_half_cycle.add_edge(0, 1, capacity=1.5, weight=-2)
+        G_one_half_cycle.add_edge(1, 0, capacity=1.5, weight=1)
+        with pytest.raises(nx.NetworkXError, match="non-integer capacity"):
+            nx.capacity_scaling(G_one_half_cycle)
+
+        # Non-integer finite capacities across numeric types and self-loops
+        for bad_cap in (0.5, 1.5, Decimal("1.5"), Fraction(3, 2)):
+            for edge in ((0, 1), (0, 0)):
+                G_cap = nx.DiGraph()
+                G_cap.add_edge(*edge, capacity=bad_cap, weight=-1)
+                with pytest.raises(nx.NetworkXError, match="non-integer capacity"):
+                    nx.capacity_scaling(G_cap)
+
+        # Non-integer finite demands across numeric types
+        for bad_dem in (0.5, 1.5, Decimal("0.5"), Fraction(1, 2)):
+            G_dem = nx.DiGraph()
+            G_dem.add_node(0, demand=-bad_dem)
+            G_dem.add_node(1, demand=bad_dem)
+            G_dem.add_edge(0, 1, capacity=5, weight=1)
+            with pytest.raises(nx.NetworkXError, match="non-integer demand"):
+                nx.capacity_scaling(G_dem)
+
+        # Exact integer floats, Decimal integers, Fraction integers, inf caps,
+        # and float weights must remain supported.
+        G_flt_int = nx.DiGraph()
+        G_flt_int.add_node(0, demand=-2.0)
+        G_flt_int.add_node(1, demand=2.0)
+        G_flt_int.add_edge(0, 1, capacity=2.0, weight=0.25)
+        G_flt_int.add_edge(0, 2, capacity=float("inf"), weight=1.5)
+        G_flt_int.add_edge(2, 1, capacity=0.0, weight=0.5)
+        cost, flow = nx.capacity_scaling(G_flt_int)
+        assert cost == 0.5
+        assert flow == {0: {1: 2, 2: 0}, 1: {}, 2: {1: 0}}
+
+        G_frac_int = nx.DiGraph()
+        G_frac_int.add_node(0, demand=Fraction(-4, 2))
+        G_frac_int.add_node(1, demand=Fraction(4, 2))
+        G_frac_int.add_edge(0, 1, capacity=Fraction(6, 2), weight=Fraction(1, 4))
+        cost_f, flow_f = nx.capacity_scaling(G_frac_int)
+        assert cost_f == Fraction(1, 2)
+        assert flow_f == {0: {1: 2}, 1: {}}
+
+        G_dec_int = nx.DiGraph()
+        G_dec_int.add_node(0, demand=Decimal("-2.00"))
+        G_dec_int.add_node(1, demand=Decimal("2.00"))
+        G_dec_int.add_edge(0, 1, capacity=Decimal("2.0"), weight=Decimal("0.25"))
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.FloatOperation] = True
+            cost_d, flow_d = nx.capacity_scaling(G_dec_int)
+        assert cost_d == Decimal("0.50")
+        assert flow_d == {0: {1: 2}, 1: {}}
 
     def test_disconnected_infeasible(self):
         G = nx.DiGraph()
