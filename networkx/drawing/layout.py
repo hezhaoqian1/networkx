@@ -425,7 +425,7 @@ def bipartite_layout(
     offset = (width / 2, height / 2)
 
     if nodes is None:
-        top, _ = nx.bipartite.sets(G)
+        top = {n for n, is_top in nx.bipartite.color(G).items() if is_top}
     else:
         top = set(G.nbunch_iter(nodes))  # remove nodes not in G
 
@@ -1455,10 +1455,7 @@ def multipartite_layout(
 
     try:
         # check if subset_key is dict-like
-        if len(G) != sum(len(nodes) for nodes in subset_key.values()):
-            raise nx.NetworkXError(
-                "all nodes must be in one subset of `subset_key` dict"
-            )
+        subset_items = subset_key.items()
     except AttributeError:
         # subset_key is not a dict, hence a string
         node_to_subset = nx.get_node_attributes(G, subset_key)
@@ -1467,6 +1464,17 @@ def multipartite_layout(
                 f"all nodes need a subset_key attribute: {subset_key}"
             )
         subset_key = nx.utils.groups(node_to_subset)
+    else:
+        subset_key = {k: list(v) for k, v in subset_items}
+        total = 0
+        seen = set()
+        for layer_nodes in subset_key.values():
+            total += len(layer_nodes)
+            seen.update(layer_nodes)
+        if total != len(G) or seen != set(G):
+            raise nx.NetworkXError(
+                "all nodes must be in one subset of `subset_key` dict"
+            )
 
     # Sort by layer, if possible
     try:
@@ -1749,9 +1757,9 @@ def forceatlas2_layout(
     mass = np.zeros(len(G))
     size = np.zeros(len(G))
 
-    # Only adjust for size when the users specifies size other than default (1)
+    # Only adjust for size when the user specifies non-empty node_size
     adjust_sizes = False
-    if node_size is None:
+    if not node_size:
         node_size = {}
     else:
         adjust_sizes = True
@@ -1762,6 +1770,11 @@ def forceatlas2_layout(
     for idx, node in enumerate(G):
         mass[idx] = node_mass.get(node, G.degree(node) + 1)
         size[idx] = node_size.get(node, 1)
+
+    if not np.all((mass > 0) & np.isfinite(mass)):
+        raise ValueError("node_mass values must be positive and finite.")
+    if adjust_sizes and not np.all((size >= 0) & np.isfinite(size)):
+        raise ValueError("node_size values must be non-negative and finite.")
 
     n = len(G)
     gravities = np.zeros((n, dim))
@@ -1814,7 +1827,7 @@ def forceatlas2_layout(
         other = min(max_jitter, opt_jitter * traction / n**2)
         jitter = jitter_tolerance * max(min_jitter, other)
 
-        if swing / traction > 2.0:
+        if swing > 2.0 * traction:
             if speed_efficiency > min_speed_efficiency:
                 speed_efficiency *= 0.5
             jitter = max(jitter, jitter_tolerance)
@@ -1830,21 +1843,34 @@ def forceatlas2_layout(
             speed_efficiency *= 1.3
 
         max_rise = 0.5
-        speed = speed + min(target_speed - speed, max_rise * speed)
+        max_speed = np.finfo(float).max / 2.0
+        speed = min(target_speed, (1.0 + max_rise) * min(speed, max_speed))
         return speed, speed_efficiency
 
-    speed = 1
-    speed_efficiency = 1
-    swing = 1
-    traction = 1
+    speed = 1.0
+    speed_efficiency = 1.0
+    prev_update = np.zeros((n, dim))
     for _ in range(max_iter):
         # compute pairwise difference
         diff = pos_arr[:, None] - pos_arr[None]
         # compute pairwise distance
         distance = np.linalg.norm(diff, axis=-1)
 
-        # linear attraction
-        if linlog:
+        # attraction
+        if adjust_sizes:
+            d_adj = distance - size[:, None] - size[None]
+            non_overlap = d_adj > 0
+            if linlog:
+                log_d = np.log1p(d_adj, out=np.zeros_like(d_adj), where=non_overlap)
+                att = np.divide(
+                    -log_d, distance, out=np.zeros_like(d_adj), where=non_overlap
+                )
+            else:
+                att = np.divide(
+                    -d_adj, distance, out=np.zeros_like(d_adj), where=non_overlap
+                )
+            attraction = np.einsum("ijk, ij -> ik", diff, att * A)
+        elif linlog:
             attraction = np.divide(
                 -np.log1p(distance),
                 distance,
@@ -1853,7 +1879,6 @@ def forceatlas2_layout(
             )
             attraction = np.einsum("ij, ij -> ij", attraction, A)
             attraction = np.einsum("ijk, ij -> ik", diff, attraction)
-
         else:
             attraction = -np.einsum("ijk, ij -> ik", diff, A)
 
@@ -1862,15 +1887,22 @@ def forceatlas2_layout(
 
         # repulsion
         tmp = mass[:, None] @ mass[None]
-        if adjust_sizes:
-            distance += -size[:, None] - size[None]
-
-        d2 = distance**2
         # remove self-interaction
         np.fill_diagonal(tmp, 0)
-        factor = (
-            np.divide(tmp, d2, out=np.zeros_like(tmp), where=d2 > 0) * scaling_ratio
-        )
+        if adjust_sizes:
+            denom = np.zeros_like(distance)
+            np.multiply(d_adj, distance, out=denom, where=non_overlap)
+            rep_non_overlap = non_overlap & (denom > 0)
+            factor = np.zeros_like(tmp)
+            np.divide(tmp, denom, out=factor, where=rep_non_overlap)
+            overlap = ~rep_non_overlap & (distance > 0)
+            np.divide(100.0 * tmp, distance, out=factor, where=overlap)
+            factor *= scaling_ratio
+        else:
+            d2 = distance**2
+            factor = (
+                np.divide(tmp, d2, out=np.zeros_like(tmp), where=d2 > 0) * scaling_ratio
+            )
         repulsion = np.einsum("ijk, ij -> ik", diff, factor)
 
         # gravity
@@ -1888,8 +1920,10 @@ def forceatlas2_layout(
         update = attraction + repulsion + gravities
 
         # compute total swing and traction
-        swing += (mass * np.linalg.norm(pos_arr - update, axis=-1)).sum()
-        traction += (0.5 * mass * np.linalg.norm(pos_arr + update, axis=-1)).sum()
+        node_swing = np.linalg.norm(update - prev_update, axis=-1)
+        swing = (mass * node_swing).sum()
+        traction = 0.5 * (mass * np.linalg.norm(update + prev_update, axis=-1)).sum()
+        prev_update = update
 
         speed, speed_efficiency = estimate_factor(
             n,
@@ -1901,16 +1935,15 @@ def forceatlas2_layout(
         )
 
         # update pos
+        swinging = mass * node_swing
         if adjust_sizes:
             df = np.linalg.norm(update, axis=-1)
-            swinging = mass * df
             factor = 0.1 * speed / (1 + np.sqrt(speed * swinging))
             factor = np.minimum(
                 factor,
                 np.divide(10.0, df, out=np.full_like(df, np.inf), where=df > 0),
             )
         else:
-            swinging = mass * np.linalg.norm(update, axis=-1)
             factor = speed / (1 + np.sqrt(speed * swinging))
 
         factored_update = update * factor[:, None]

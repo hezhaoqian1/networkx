@@ -1,6 +1,7 @@
 """Unit tests for layout functions."""
 
 import itertools
+import warnings
 
 import pytest
 
@@ -1005,3 +1006,325 @@ def test_shell_layout_empty_nlist():
 def test_spiral_layout_equidistant_nonpositive_resolution(resolution):
     with pytest.raises(ValueError, match="resolution"):
         nx.spiral_layout(nx.path_graph(4), equidistant=True, resolution=resolution)
+
+
+def test_forceatlas2_layout_node_size_anti_overlap():
+    G = nx.path_graph(10)
+    pos_none = nx.forceatlas2_layout(G, seed=42)
+    pos_empty = nx.forceatlas2_layout(G, node_size={}, seed=42)
+    assert all(np.array_equal(pos_none[n], pos_empty[n]) for n in G)
+
+    # Anti-overlap separates overlapping nodes (radius 5 -> min distance >= 10)
+    pos_sized = nx.forceatlas2_layout(
+        G, node_size=dict.fromkeys(G, 5.0), max_iter=200, seed=42
+    )
+    arr = np.array([pos_sized[n] for n in G], dtype=float)
+    dists = np.linalg.norm(arr[:, None] - arr[None], axis=-1)
+    np.fill_diagonal(dists, np.inf)
+    assert np.all(np.isfinite(arr))
+    assert dists.min() >= 10.0
+
+    # Zero sizes yield the exact same pairwise forces as node_size=None (0.1 speed cap)
+    G4 = nx.path_graph(4)
+    init4 = {0: [0.0, 0.0], 1: [1.5, 0.2], 2: [3.0, -0.1], 3: [4.2, 0.5]}
+    for linlog in (False, True):
+        p_none = nx.forceatlas2_layout(G4, pos=init4, max_iter=1, linlog=linlog)
+        p_zero = nx.forceatlas2_layout(
+            G4, pos=init4, max_iter=1, linlog=linlog, node_size=dict.fromkeys(G4, 0.0)
+        )
+        d_none = np.array([p_none[n] - init4[n] for n in G4])
+        d_zero = np.array([p_zero[n] - init4[n] for n in G4])
+        assert np.allclose(d_zero, 0.1 * d_none, atol=1e-14)
+
+    # Overlapping pairs have zero attraction and push apart identically with or without edge
+    init_ov = {0: [0.0, 0.0], 1: [1.0, 0.0]}
+    masses = {0: 2.0, 1: 2.0}
+    sizes = {0: 3.0, 1: 3.0}
+    for linlog in (False, True):
+        p_edge = nx.forceatlas2_layout(
+            nx.path_graph(2),
+            pos=init_ov,
+            node_mass=masses,
+            node_size=sizes,
+            gravity=0.0,
+            linlog=linlog,
+            max_iter=1,
+        )
+        p_no_edge = nx.forceatlas2_layout(
+            nx.empty_graph(2),
+            pos=init_ov,
+            node_mass=masses,
+            node_size=sizes,
+            gravity=0.0,
+            linlog=linlog,
+            max_iter=1,
+        )
+        assert np.allclose(p_edge[0], p_no_edge[0], atol=1e-14)
+        assert np.allclose(p_edge[1], p_no_edge[1], atol=1e-14)
+        assert p_edge[0][0] < 0.0 and p_edge[1][0] > 1.0
+
+    # Constant anti-overlap repulsion magnitude for 0 < dist <= s_i + s_j (incl. touching)
+    disps = []
+    for d in (0.1, 1.0, 6.0):
+        p_ov = nx.forceatlas2_layout(
+            nx.path_graph(2),
+            pos={0: [0.0, 0.0], 1: [d, 0.0]},
+            node_mass={0: 1.0, 1: 1.0},
+            node_size={0: 3.0, 1: 3.0},
+            gravity=0.0,
+            max_iter=1,
+        )
+        disps.append(p_ov[1][0] - d)
+        assert np.isclose(p_ov[0][0], -(p_ov[1][0] - d), atol=1e-14)
+    assert disps[0] > 0.0
+    assert np.allclose(disps, disps[0], atol=1e-14)
+
+    # Zero sizes converge to the same pairwise distance equilibrium as node_size=None
+    p_none_eq = nx.forceatlas2_layout(G, max_iter=300, seed=42)
+    p_zero_eq = nx.forceatlas2_layout(
+        G, node_size=dict.fromkeys(G, 0.0), max_iter=300, seed=42
+    )
+    a_none = np.array([p_none_eq[n] for n in G], dtype=float)
+    a_zero = np.array([p_zero_eq[n] for n in G], dtype=float)
+    d_none_eq = np.linalg.norm(a_none[:, None] - a_none[None], axis=-1)
+    d_zero_eq = np.linalg.norm(a_zero[:, None] - a_zero[None], axis=-1)
+    assert np.allclose(d_zero_eq, d_none_eq, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "graph_factory",
+    [
+        lambda: nx.complete_graph(5),
+        nx.karate_club_graph,
+        lambda: nx.Graph([(0, 0), (0, 1), (1, 2), (2, 2)]),
+        lambda: nx.Graph([(0, 1), (2, 3), (4, 5)]),
+        lambda: nx.DiGraph([(0, 1), (1, 2), (2, 0)]),
+        lambda: nx.MultiGraph([(0, 1), (0, 1), (1, 2)]),
+        lambda: nx.MultiDiGraph([(0, 1), (0, 1), (1, 0)]),
+        lambda: nx.path_graph(6).subgraph([0, 1, 2, 4, 5]),
+    ],
+)
+@pytest.mark.parametrize("linlog", [False, True])
+@pytest.mark.parametrize("distributed_action", [False, True])
+def test_forceatlas2_layout_node_size_graph_variants(
+    graph_factory, linlog, distributed_action
+):
+    G = graph_factory()
+    pos = nx.forceatlas2_layout(
+        G,
+        node_size=dict.fromkeys(G, 2.0),
+        linlog=linlog,
+        distributed_action=distributed_action,
+        dim=3,
+        max_iter=20,
+        seed=7,
+    )
+    assert set(pos) == set(G)
+    assert all(v.shape == (3,) and np.all(np.isfinite(v)) for v in pos.values())
+
+
+@pytest.mark.parametrize("linlog", [False, True])
+def test_forceatlas2_layout_coincident_and_touching_with_node_size(linlog):
+    G = nx.path_graph(3)
+    pos = nx.forceatlas2_layout(
+        G,
+        pos={0: [1.0, 1.0], 1: [1.0, 1.0], 2: [2.0, 1.0]},
+        node_size={0: 3.0, 1: 3.0, 2: 3.0},
+        linlog=linlog,
+        max_iter=20,
+    )
+    assert all(np.all(np.isfinite(v)) for v in pos.values())
+
+    pos_all_same = nx.forceatlas2_layout(
+        nx.path_graph(2),
+        pos={0: [1.0, 1.0], 1: [1.0, 1.0]},
+        node_size={0: 3.0, 1: 3.0},
+        linlog=linlog,
+        max_iter=20,
+    )
+    assert all(np.all(np.isfinite(v)) for v in pos_all_same.values())
+
+
+@pytest.mark.parametrize("gravity", [0.0, 1.0])
+@pytest.mark.parametrize("use_size", [False, True])
+def test_forceatlas2_layout_translation_invariance(gravity, use_size):
+    G = nx.path_graph(5)
+    shift = np.array([1e4, 1e4])
+    init = {i: np.array([float(i), 0.1 * (i % 2)]) for i in G}
+    init_shifted = {i: v + shift for i, v in init.items()}
+    node_size = dict.fromkeys(G, 1.5) if use_size else None
+
+    r1 = nx.forceatlas2_layout(G, pos=init, gravity=gravity, node_size=node_size)
+    r2 = nx.forceatlas2_layout(
+        G, pos=init_shifted, gravity=gravity, node_size=node_size
+    )
+    for n in G:
+        assert np.allclose(r2[n] - shift, r1[n], atol=1e-5)
+
+
+@pytest.mark.parametrize("bad_mass", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_forceatlas2_layout_invalid_node_mass(bad_mass):
+    G = nx.path_graph(3)
+    with pytest.raises(ValueError, match="node_mass"):
+        nx.forceatlas2_layout(G, node_mass={0: bad_mass})
+
+
+@pytest.mark.parametrize("bad_size", [-0.1, -5.0, np.nan, np.inf, -np.inf])
+def test_forceatlas2_layout_invalid_node_size(bad_size):
+    G = nx.path_graph(3)
+    with pytest.raises(ValueError, match="node_size"):
+        nx.forceatlas2_layout(G, node_size={0: bad_size})
+
+
+@pytest.mark.parametrize(
+    "G",
+    [
+        nx.Graph(),
+        nx.empty_graph(3),
+        nx.Graph([(0, 1), (2, 3)]),
+        nx.Graph([(0, 1), (2, 3), (4, 5)]).subgraph([0, 1, 2, 3]),
+        nx.DiGraph([(0, 1), (2, 3)]),
+        nx.MultiGraph([(0, 1), (0, 1), (2, 3)]),
+        nx.MultiDiGraph([(0, 1), (0, 1), (2, 3)]),
+    ],
+)
+def test_bipartite_layout_disconnected_and_graph_types(G):
+    pos = nx.bipartite_layout(G)
+    assert set(pos) == set(G)
+    assert all(np.all(np.isfinite(v)) for v in pos.values())
+    for u, v in G.edges():
+        assert pos[u][0] != pos[v][0]
+
+
+def test_bipartite_layout_connected_matches_sets_and_rejects_nonbipartite():
+    # Directed graph where sink precedes source in node order
+    DG = nx.DiGraph()
+    DG.add_nodes_from([1, 0, 3, 2])
+    DG.add_edges_from([(0, 1), (2, 3)])
+    dpos = nx.bipartite_layout(DG)
+    assert dpos[0][0] != dpos[1][0] and dpos[2][0] != dpos[3][0]
+
+    for G in [
+        nx.path_graph(5),
+        nx.complete_bipartite_graph(3, 4),
+        nx.cycle_graph(6),
+        nx.DiGraph([(1, 0), (1, 2), (3, 2)]),
+        nx.MultiGraph([(0, 1), (0, 1), (1, 2)]),
+    ]:
+        top, _ = nx.bipartite.sets(G)
+        p_default = nx.bipartite_layout(G)
+        p_explicit = nx.bipartite_layout(G, nodes=top)
+        assert list(p_default) == list(p_explicit)
+        assert all(np.array_equal(p_default[n], p_explicit[n]) for n in G)
+
+    for non_bip in [
+        nx.Graph([(0, 0)]),
+        nx.Graph([(0, 1), (2, 2)]),
+        nx.Graph([(0, 1), (2, 3), (3, 4), (4, 2)]),
+        nx.DiGraph([(0, 1), (1, 2), (2, 0)]),
+    ]:
+        with pytest.raises(nx.NetworkXError, match="Graph is not bipartite"):
+            nx.bipartite_layout(non_bip)
+
+
+@pytest.mark.parametrize(
+    "bad_subset_key",
+    [
+        {0: [0], 1: [0]},  # duplicate across layers, missing node 1
+        {0: [0, 0]},  # duplicate within a layer, missing node 1
+        {0: [99], 1: [100]},  # all foreign nodes
+        {0: [0], 1: [99]},  # foreign node replacing valid node
+        {0: [0]},  # missing node
+        {0: [0, 1], 1: [99]},  # extra foreign node
+        {0: [0, 1], 1: [0]},  # extra duplicate node
+    ],
+)
+def test_multipartite_layout_invalid_subset_key_dict(bad_subset_key):
+    G = nx.path_graph(2)
+    with pytest.raises(nx.NetworkXError, match="all nodes must be in one subset"):
+        nx.multipartite_layout(G, subset_key=bad_subset_key)
+
+
+@pytest.mark.parametrize("cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph])
+def test_multipartite_layout_valid_subset_key_variants(cls):
+    G = cls([(0, 1), (1, 2)])
+    # Single-pass generator values are not exhausted twice
+    gen_layers = {0: (x for x in [0]), 1: (x for x in [1, 2])}
+    pos = nx.multipartite_layout(G, subset_key=gen_layers)
+    assert set(pos) == {0, 1, 2}
+    assert pos[1][0] == pos[2][0] and pos[0][0] != pos[1][0]
+
+    # Empty layer alongside valid partition; caller dict is not mutated
+    layers = {0: [], 1: (0,), 2: [1, 2]}
+    snapshot = dict(layers)
+    pos_empty_layer = nx.multipartite_layout(G, subset_key=layers)
+    assert set(pos_empty_layer) == {0, 1, 2}
+    assert layers == snapshot
+
+    # Subgraph view validation rejects nodes from parent graph not in view
+    view = G.subgraph([0, 1])
+    with pytest.raises(nx.NetworkXError, match="all nodes must be in one subset"):
+        nx.multipartite_layout(view, subset_key={0: [0], 1: [2]})
+    assert set(nx.multipartite_layout(view, subset_key={0: [0], 1: [1]})) == {0, 1}
+
+
+def test_forceatlas2_layout_large_node_size_no_speed_cancellation():
+    def min_pair_dist(pos):
+        arr = np.array(list(pos.values()), dtype=float)
+        assert np.all(np.isfinite(arr))
+        dists = np.linalg.norm(arr[:, None] - arr[None], axis=-1)
+        np.fill_diagonal(dists, np.inf)
+        return dists.min()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        G_path = nx.path_graph(4)
+        pos_path = {i: [float(i), 0.0] for i in G_path}
+        p_path = nx.forceatlas2_layout(
+            G_path,
+            pos=pos_path,
+            node_size=dict.fromkeys(G_path, 1500.0),
+            max_iter=1000,
+        )
+        assert min_pair_dist(p_path) >= 3000.0
+
+        G_grid = nx.grid_2d_graph(2, 2)
+        pos_grid = {n: [float(n[0]), float(n[1])] for n in G_grid}
+        p_grid = nx.forceatlas2_layout(
+            G_grid,
+            pos=pos_grid,
+            node_size=dict.fromkeys(G_grid, 1500.0),
+            max_iter=1000,
+        )
+        assert min_pair_dist(p_grid) >= 3000.0
+
+        p_pair_big = nx.forceatlas2_layout(
+            nx.path_graph(2),
+            pos={0: [0.0, 0.0], 1: [1.0, 0.0]},
+            node_size={0: 5000.0, 1: 5000.0},
+            max_iter=1000,
+        )
+        assert min_pair_dist(p_pair_big) >= 10000.0
+
+        p_pair_eq = nx.forceatlas2_layout(
+            nx.path_graph(2),
+            pos={0: [0.0, 0.0], 1: [1.0, 0.0]},
+            node_size={0: 1050.0, 1: 1050.0},
+            max_iter=2000,
+        )
+        assert min_pair_dist(p_pair_eq) == pytest.approx(2102.0, rel=1e-3)
+
+
+def test_forceatlas2_layout_sustained_zero_swing_no_overflow():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        pos = nx.forceatlas2_layout(
+            nx.empty_graph(2),
+            pos={0: [-50000.0, 0.0], 1: [50000.0, 0.0]},
+            node_size={0: 1.0, 1: 1.0},
+            scaling_ratio=0.0,
+            gravity=1.0,
+            max_iter=2000,
+        )
+    assert all(np.all(np.isfinite(v)) for v in pos.values())
