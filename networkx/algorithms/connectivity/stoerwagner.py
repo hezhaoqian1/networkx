@@ -17,6 +17,20 @@ __all__ = ["stoer_wagner"]
 
 _EXACT_FLOAT_INT_LIMIT = 1 << 53
 _MAX_EXACT_DEC_EXP = 1000
+_MAX_SAFE_FLOAT_EXP_SPAN = 40
+
+
+def _has_float_span_loss(total, min_pos, m):
+    if min_pos >= math.inf or total <= 0.0:
+        return False
+    if total + min_pos == total:
+        return True
+    sum_exp = math.frexp(total)[1]
+    if sum_exp < -1020:
+        return False
+    min_exp = math.frexp(min_pos)[1]
+    max_span = min(_MAX_SAFE_FLOAT_EXP_SPAN, max(0, 53 - max(1, m.bit_length())))
+    return sum_exp - min_exp >= max_span
 
 
 @not_implemented_for("directed")
@@ -185,14 +199,14 @@ def stoer_wagner(G, weight="weight", heap=BinaryHeap):
             has_float_int_loss = (
                 not math.isfinite(combined)
                 or combined >= _EXACT_FLOAT_INT_LIMIT
-                or (min_pos_float < math.inf and combined + min_pos_float == combined)
+                or _has_float_span_loss(combined, min_pos_float, m)
             )
 
     has_float_loss = has_float and (
         not math.isfinite(float_sum)
         or has_float_int_loss
         or has_fraction
-        or (min_pos_float < math.inf and float_sum + min_pos_float == float_sum)
+        or _has_float_span_loss(float_sum, min_pos_float, m)
     )
 
     has_any_decimal = has_decimal or has_inf_decimal

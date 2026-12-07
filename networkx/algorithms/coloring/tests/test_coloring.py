@@ -716,6 +716,80 @@ class TestColoring:
         assert is_equitable(P6, col_custom, num_colors=k_custom)
         assert pad_graph(nx.path_graph(6), k_custom) == 2
 
+    def test_is_coloring_and_is_equitable_edge_cases(self):
+        from collections.abc import Mapping
+
+        class _CustomMapping(Mapping):
+            def __init__(self, data):
+                self._data = data
+
+            def __getitem__(self, key):
+                return self._data[key]
+
+            def __iter__(self):
+                return iter(self._data)
+
+            def __len__(self):
+                return len(self._data)
+
+        # is_coloring must require all nodes (including isolated nodes) to be colored.
+        assert is_coloring(nx.Graph(), {})
+        assert not is_coloring(nx.empty_graph(2), {})
+        assert not is_coloring(nx.empty_graph(2), {0: 0})
+        assert is_coloring(nx.empty_graph(2), {0: 0, 1: 0})
+        assert not is_coloring(nx.path_graph(2), {0: 0})
+        assert not is_coloring(nx.Graph([(0, 0)]), {0: 0})
+        assert is_coloring(nx.path_graph(2), _CustomMapping({0: 0, 1: 1}))
+        assert not is_coloring(nx.empty_graph(2), _CustomMapping({0: 0}))
+
+        # is_equitable on empty graph with num_colors=None, 0, >=1, huge, and negative.
+        G_empty = nx.Graph()
+        assert is_equitable(G_empty, {})
+        assert is_equitable(G_empty, {}, num_colors=0)
+        assert is_equitable(G_empty, {}, num_colors=1)
+        assert is_equitable(G_empty, {}, num_colors=3)
+        assert is_equitable(G_empty, {}, num_colors=10**18)
+        assert not is_equitable(G_empty, {}, num_colors=-1)
+
+        # Missing isolated node fails is_equitable.
+        assert not is_equitable(nx.empty_graph(2), {0: 0})
+        assert not is_equitable(nx.empty_graph(2), {0: 0}, num_colors=2)
+
+        # Non-empty graph with num_colors <= 0 or excess distinct colors fails.
+        P3 = nx.path_graph(3)
+        assert not is_equitable(P3, {0: 0, 1: 1, 2: 0}, num_colors=0)
+        assert not is_equitable(P3, {0: 0, 1: 1, 2: 0}, num_colors=-2)
+        assert not is_equitable(P3, {0: 0, 1: 1, 2: 2}, num_colors=2)
+        assert is_equitable(P3, {0: 0, 1: 1, 2: 2}, num_colors=3)
+        assert is_equitable(P3, {0: 0, 1: 1, 2: 2}, num_colors=4)
+
+        # Unused colors count as size 0, catching imbalance and huge num_colors in O(|V|).
+        P4 = nx.path_graph(4)
+        assert is_equitable(P4, {0: 0, 1: 1, 2: 0, 3: 1}, num_colors=2)
+        assert not is_equitable(P4, {0: 0, 1: 1, 2: 0, 3: 1}, num_colors=3)
+        assert not is_equitable(P4, {0: 0, 1: 1, 2: 0, 3: 1}, num_colors=10**18)
+        assert is_equitable(nx.path_graph(2), {0: 0, 1: 1}, num_colors=10**18)
+
+        # Arbitrary hashable (non-integer) labels work consistently with num_colors.
+        str_col = {0: "red", 1: "blue", 2: "red", 3: "blue"}
+        assert is_equitable(P4, str_col)
+        assert is_equitable(P4, str_col, num_colors=2)
+        assert not is_equitable(P4, str_col, num_colors=3)
+        assert not is_equitable(P4, str_col, num_colors=1)
+
+        # Extra non-graph keys in coloring do not distort graph color-class sizes.
+        G3_iso = nx.empty_graph(3)
+        extra_col = {0: 0, 1: 0, 2: 0, 99: 1, 100: 1}
+        assert is_equitable(G3_iso, extra_col)
+        assert is_equitable(G3_iso, extra_col, num_colors=1)
+        assert not is_equitable(G3_iso, extra_col, num_colors=2)
+
+        # Non-integer num_colors continues to raise TypeError.
+        with pytest.raises(TypeError):
+            is_equitable(P3, {0: 0, 1: 1, 2: 0}, num_colors=2.5)
+        with pytest.raises(TypeError):
+            is_equitable(P3, {0: 0, 1: 1, 2: 0}, num_colors=float("nan"))
+
 
 #  ############################  Utility functions ############################
 def verify_coloring(graph, coloring):

@@ -667,3 +667,88 @@ def test_float_int_mixed_no_fraction_return_leak(heap):
     cv_f, _ = nx.stoer_wagner(G_frac, heap=heap)
     assert type(cv_f) is Fraction
     assert cv_f == Fraction(11, 10)
+
+
+@pytest.mark.parametrize("heap", (nx.utils.BinaryHeap, nx.utils.PairingHeap))
+def test_partial_float_rounding_accumulation(heap):
+    # b = 2**53 has ULP 2.0, so adding ten 17.1 edges onto b rounds up by +0.9
+    # per edge (+9.0 total) in naive float64 even though float_sum + 17.1 != float_sum.
+    b = float(1 << 53)
+    G = nx.Graph()
+    for i in range(2, 12):
+        G.add_edge(1, i, weight=1.25 * b)
+    G.add_edge(0, 1, weight=b)
+    for i in range(2, 12):
+        G.add_edge(0, i, weight=17.1)
+    G.add_edge(99, 1, weight=b)
+    G.add_edge(99, 2, weight=176.0)
+
+    total_f = sum(d["weight"] for _, _, d in G.edges(data=True))
+    assert total_f + 17.1 != total_f
+
+    cv, part = nx.stoer_wagner(G, heap=heap)
+    assert type(cv) is float
+    assert cv == b + 171.0
+    assert {frozenset(p) for p in part} == {
+        frozenset({0}),
+        frozenset(set(G) - {0}),
+    }
+
+    # Mixed int + float with combined < 2**53 and combined + w != combined,
+    # where big_int = 2**48 (ULP 0.0625) rounds ten 0.29 edges up to 0.3125 each
+    # (+0.225 total: 3.125 vs exact 2.9, losing to {99} = 3.0 in naive float64).
+    G_mix = nx.Graph()
+    big_int = 1 << 48
+    for i in range(2, 12):
+        G_mix.add_edge(1, i, weight=big_int + 100)
+    G_mix.add_edge(0, 1, weight=big_int)
+    for i in range(2, 12):
+        G_mix.add_edge(0, i, weight=0.29)
+    G_mix.add_edge(99, 1, weight=big_int)
+    G_mix.add_edge(99, 2, weight=3.0)
+    combined_m = float(sum(d["weight"] for _, _, d in G_mix.edges(data=True)))
+    assert combined_m < (1 << 53)
+    assert combined_m + 0.29 != combined_m
+    cv_m, part_m = nx.stoer_wagner(G_mix, heap=heap)
+    assert type(cv_m) is float
+    assert {frozenset(p) for p in part_m} == {
+        frozenset({0}),
+        frozenset(set(G_mix) - {0}),
+    }
+    assert cv_m == float(Fraction(big_int) + 10 * Fraction(0.29))
+
+
+def test_ordinary_uniform_float_weights_stay_on_fast_path(monkeypatch):
+    import random
+
+    from networkx.algorithms.connectivity import stoerwagner as sw_mod
+
+    def _forbid_fraction(*args, **kwargs):
+        raise AssertionError("ordinary float graph should stay on fast float64 path")
+
+    monkeypatch.setattr(sw_mod, "Fraction", _forbid_fraction)
+
+    rng = random.Random(42)
+    G = nx.gnp_random_graph(50, 0.25, seed=42)
+    assert nx.is_connected(G)
+    for u, v in G.edges():
+        G[u][v]["weight"] = rng.uniform(0.0, 1.0)
+
+    for heap in (nx.utils.BinaryHeap, nx.utils.PairingHeap):
+        cv, part = nx.stoer_wagner(G, heap=heap)
+        assert type(cv) is float
+        assert len(part[0]) > 0 and len(part[1]) > 0
+        assert set(part[0]) | set(part[1]) == set(G)
+
+    # Subnormal-only weights have constant ULP 2**-1074 (exact addition).
+    tiny = 5e-324
+    G_sub = nx.Graph(
+        [
+            (0, 1, {"weight": 4 * tiny}),
+            (1, 2, {"weight": tiny}),
+            (0, 2, {"weight": tiny}),
+        ]
+    )
+    cv_s, part_s = nx.stoer_wagner(G_sub)
+    assert cv_s == 2 * tiny
+    assert {frozenset(p) for p in part_s} == {frozenset({2}), frozenset({0, 1})}

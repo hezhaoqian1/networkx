@@ -1446,7 +1446,7 @@ def test_mutual_weight_preserves_exact_int_and_float_types(graph_cls, monkeypatc
         G_mix = graph_cls([(0, 1, {"w": 1}), (0, 1, {"w": 1e-20}), (0, 1, {"w": -1.0})])
         mw_mix = mutual_weight(G_mix, 0, 1, weight="w")
         assert type(mw_mix) is float
-        assert mw_mix == pytest.approx(mult * 1e-20)
+        assert mw_mix == pytest.approx(mult * 1e-20, rel=1e-12, abs=0)
         assert fsum_calls == 2
     elif G.is_directed():
         G_exact = graph_cls([(0, 1, {"w": 1 << 53}), (1, 0, {"w": 1})])
@@ -1512,3 +1512,193 @@ def test_mutual_weight_exact_int_interop_with_decimal_and_fraction(
     )
     assert type(nmw_frac_sum) is Fraction
     assert nmw_frac_sum == Fraction(big, big + 1)
+
+
+def test_signed_weight_cancellation_and_order_invariance(monkeypatch):
+    from networkx.algorithms import structuralholes as sh_mod
+
+    # 1. local_constraint: direct (+1e18) cancels with indirect (-1e18) leaving 0.5 -> 0.25.
+    G_lc = nx.DiGraph(
+        [
+            (0, 1, {"w": 10**18}),
+            (0, 2, {"w": -(10**18)}),
+            (0, 3, {"w": 1}),
+            (2, 1, {"w": 1}),
+            (2, 5, {"w": 10**18}),
+            (3, 1, {"w": 1}),
+        ]
+    )
+    assert nx.local_constraint(G_lc, 0, 1, weight="w") == pytest.approx(
+        0.25, rel=1e-12, abs=0
+    )
+    _assert_structuralholes_parity(
+        nx.constraint(G_lc, weight="w"),
+        nx.constraint(G_lc, nodes=list(G_lc), weight="w"),
+    )
+
+    # 2. effective_size: avoid losing +1 against large signed redundancies.
+    G_es = nx.Graph(
+        [
+            (0, 1, {"w": 1}),
+            (0, 2, {"w": 10**17}),
+            (0, 3, {"w": -(10**17)}),
+            (0, 4, {"w": 1}),
+            (0, 5, {"w": 1}),
+            (1, 2, {"w": 1}),
+            (4, 3, {"w": 1}),
+            (1, 5, {"w": 1}),
+            (2, 6, {"w": 10**17}),
+        ]
+    )
+    es_none = nx.effective_size(G_es, weight="w")
+    es_nodes = nx.effective_size(G_es, nodes=list(G_es), weight="w")
+    assert es_none[0] == pytest.approx(4.0, rel=1e-12, abs=0)
+    assert es_nodes[0] == pytest.approx(4.0, rel=1e-12, abs=0)
+    _assert_structuralholes_parity(es_none, es_nodes)
+
+    # Self-loop on ego alongside signed cancelling neighbors keeps parity.
+    G_es_loop = G_es.copy()
+    G_es_loop.add_edge(0, 0, w=1)
+    _assert_structuralholes_parity(
+        nx.effective_size(G_es_loop, weight="w"),
+        nx.effective_size(G_es_loop, nodes=list(G_es_loop), weight="w"),
+    )
+
+    # All-negative weights (m_{vw} > 1) stay accurate and match nodes=None vs nodes=.
+    G_neg = nx.Graph(
+        [
+            (0, 1, {"w": -1.0}),
+            (0, 2, {"w": -10.0}),
+            (1, 2, {"w": -100.0}),
+            (0, 3, {"w": -1.0}),
+        ]
+    )
+    _assert_structuralholes_parity(
+        nx.effective_size(G_neg, weight="w"),
+        nx.effective_size(G_neg, nodes=list(G_neg), weight="w"),
+    )
+
+    # 3. constraint: SciPy signed matmul must not drop terms or depend on node order.
+    edges_con = [
+        (0, 1, {"w": 1}),
+        (0, 2, {"w": 1}),
+        (0, 3, {"w": 1}),
+        (0, 4, {"w": 1}),
+        (2, 1, {"w": 10**18}),
+        (2, 5, {"w": -(10**18)}),
+        (3, 1, {"w": -(10**18)}),
+        (3, 6, {"w": 10**18}),
+        (1, 7, {"w": 10**18}),
+        (4, 1, {"w": 1}),
+        (4, 8, {"w": 1}),
+    ]
+    expected_c0 = 61 / 144
+    for order in (
+        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        [0, 2, 4, 3, 1, 5, 6, 7, 8],
+        list(reversed(range(9))),
+    ):
+        H = nx.Graph()
+        H.add_nodes_from(order)
+        H.add_edges_from(edges_con)
+        c_none = nx.constraint(H, weight="w")
+        c_nodes = nx.constraint(H, nodes=list(H), weight="w")
+        assert c_none[0] == pytest.approx(expected_c0, rel=1e-12, abs=0)
+        assert c_nodes[0] == pytest.approx(expected_c0, rel=1e-12, abs=0)
+        _assert_structuralholes_parity(c_none, c_nodes)
+
+    # Self-loop-only node with negative weight keeps existing upstream semantics.
+    G_sl = nx.Graph([(0, 0, {"w": -1.0})])
+    assert math.isnan(nx.constraint(G_sl, weight="w")[0])
+    assert nx.constraint(G_sl, nodes=[0], weight="w")[0] == 4
+
+    # NaN and +/-inf semantics with signed cancellation.
+    G_inf = nx.DiGraph(
+        [
+            (0, 1, {"w": float("inf")}),
+            (0, 2, {"w": -1.0}),
+            (1, 2, {"w": 1.0}),
+        ]
+    )
+    assert math.isnan(nx.local_constraint(G_inf, 0, 1, weight="w"))
+    _assert_structuralholes_parity(
+        nx.effective_size(G_inf, weight="w"),
+        nx.effective_size(G_inf, nodes=list(G_inf), weight="w"),
+    )
+    _assert_structuralholes_parity(
+        nx.constraint(G_inf, weight="w"),
+        nx.constraint(G_inf, nodes=list(G_inf), weight="w"),
+    )
+
+    # All-non-negative weights keep using the fast SciPy matmul path.
+    def _forbid_csr_row_dicts(M):
+        raise AssertionError("fast SciPy matmul path should be used")
+
+    monkeypatch.setattr(sh_mod, "_csr_row_dicts", _forbid_csr_row_dicts)
+    G_pos = nx.Graph(
+        [(0, 1, {"w": 1.0}), (1, 2, {"w": 2.0}), (0, 2, {"w": 3.0}), (2, 3, {"w": 0.5})]
+    )
+    _assert_structuralholes_parity(
+        nx.effective_size(G_pos, weight="w"),
+        nx.effective_size(G_pos, nodes=list(G_pos), weight="w"),
+    )
+    _assert_structuralholes_parity(
+        nx.constraint(G_pos, weight="w"),
+        nx.constraint(G_pos, nodes=list(G_pos), weight="w"),
+    )
+
+
+@pytest.mark.parametrize("rev_w", (10.0, -5.0, float("nan")))
+def test_to_undirected_as_view_parity(rev_w):
+    D = nx.DiGraph(
+        [
+            (0, 1, {"w": 1.0}),
+            (1, 0, {"w": rev_w}),
+            (0, 2, {"w": 1.0}),
+            (1, 2, {"w": 2.0}),
+        ]
+    )
+    V = D.to_undirected(as_view=True)
+    SV = nx.subgraph_view(V)
+
+    MD = nx.MultiDiGraph(
+        [
+            (0, 1, 0, {"w": 1.0}),
+            (1, 0, 0, {"w": rev_w}),
+            (0, 2, 0, {"w": 1.0}),
+            (1, 2, 0, {"w": 2.0}),
+        ]
+    )
+    MV = MD.to_undirected(as_view=True)
+    SMV = nx.subgraph_view(MV)
+
+    for view in (V, SV, MV, SMV):
+        _assert_structuralholes_parity(
+            nx.constraint(view, weight="w"),
+            nx.constraint(view, nodes=list(view), weight="w"),
+        )
+        _assert_structuralholes_parity(
+            nx.effective_size(view, weight="w"),
+            nx.effective_size(view, nodes=list(view), weight="w"),
+        )
+
+    # Confirm reverse-edge weight actually contributes on native undirected views.
+    if rev_w == 10.0 and not hasattr(V, "__networkx_backend__"):
+        assert nx.constraint(V, weight="w", backend="networkx")[0] == pytest.approx(
+            nx.constraint(V, nodes=[0], weight="w", backend="networkx")[0],
+            rel=1e-12,
+            abs=0,
+        )
+        D_wedge = nx.DiGraph(
+            [(0, 1, {"w": 1.0}), (1, 0, {"w": 10.0}), (0, 2, {"w": 1.0})]
+        )
+        V_wedge = D_wedge.to_undirected(as_view=True)
+        expected_0 = (11 / 13) ** 2 + (2 / 13) ** 2
+        assert nx.constraint(V_wedge, weight="w", backend="networkx")[
+            0
+        ] == pytest.approx(expected_0, rel=1e-12, abs=0)
+    elif math.isnan(rev_w):
+        assert math.isnan(nx.constraint(V, weight="w", backend="networkx")[0])
+        assert math.isnan(nx.effective_size(V, weight="w", backend="networkx")[0])
+        assert math.isnan(nx.constraint(MV, weight="w", backend="networkx")[0])
+        assert math.isnan(nx.effective_size(MV, weight="w", backend="networkx")[0])

@@ -582,8 +582,9 @@ def general_k_edge_subgraphs(G, k):
     # find_ccs is either connected_components/strongly_connected_components
     find_ccs = partial(_high_degree_components, k=k)
 
-    # Quick return optimization
-    if G.number_of_nodes() < k:
+    # Quick return optimization (only valid for simple graphs; multigraphs can
+    # achieve connectivity >= k with fewer than k nodes via parallel edges)
+    if not G.is_multigraph() and G.number_of_nodes() < k:
         for node in G.nodes():
             yield G.subgraph([node]).copy()
         return

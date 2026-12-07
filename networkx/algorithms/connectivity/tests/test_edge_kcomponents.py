@@ -596,3 +596,75 @@ def test_directed_high_degree_components_peels_predecessors():
     hdc_scc = list(_high_degree_components(D_scc, k=2))
     assert fset(hdc_scc) == expected
     assert fset(nx.k_edge_subgraphs(D_scc, k=2)) == expected
+
+
+def test_general_k_edge_subgraphs_multigraph():
+    # Parallel edges allow k-edge-connectivity with fewer than k nodes.
+    MG = nx.MultiGraph([(0, 1)] * 3)
+    MG_iso = MG.copy()
+    MG_iso.add_node(2)
+    for k in (1, 2, 3):
+        assert fset(g.nodes() for g in general_k_edge_subgraphs(MG, k=k)) == fset(
+            [{0, 1}]
+        )
+        assert fset(g.nodes() for g in general_k_edge_subgraphs(MG_iso, k=k)) == fset(
+            [{0, 1}, {2}]
+        )
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MG, k=4)) == fset(
+        [{0}, {1}]
+    )
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MG_iso, k=4)) == fset(
+        [{0}, {1}, {2}]
+    )
+
+    MDG = nx.MultiDiGraph([(0, 1)] * 3 + [(1, 0)] * 3)
+    MDG_iso = MDG.copy()
+    MDG_iso.add_node(2)
+    for k in (1, 2, 3):
+        assert fset(g.nodes() for g in general_k_edge_subgraphs(MDG, k=k)) == fset(
+            [{0, 1}]
+        )
+        assert fset(g.nodes() for g in general_k_edge_subgraphs(MDG_iso, k=k)) == fset(
+            [{0, 1}, {2}]
+        )
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MDG, k=4)) == fset(
+        [{0}, {1}]
+    )
+
+    # Asymmetric MultiDiGraph: connectivity is min(3, 2) = 2.
+    MDG_asym = nx.MultiDiGraph([(0, 1)] * 3 + [(1, 0)] * 2)
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MDG_asym, k=2)) == fset(
+        [{0, 1}]
+    )
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MDG_asym, k=3)) == fset(
+        [{0}, {1}]
+    )
+
+    # Self-loops inflate degree in _high_degree_components but must not inflate connectivity.
+    MG_loop = nx.MultiGraph([(0, 0), (0, 0), (1, 1), (1, 1), (0, 1)])
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MG_loop, k=3)) == fset(
+        [{0}, {1}]
+    )
+
+    # Two 3-edge-connected bundles linked by 2 edges (with string keys) split at k=3.
+    MG_split = nx.MultiGraph()
+    for key in ("a", "b", "c"):
+        MG_split.add_edge(0, 1, key=key)
+        MG_split.add_edge(2, 3, key=key)
+    MG_split.add_edge(1, 2, key="bridge1")
+    MG_split.add_edge(0, 3, key="bridge2")
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MG_split, k=2)) == fset(
+        [{0, 1, 2, 3}]
+    )
+    assert fset(g.nodes() for g in general_k_edge_subgraphs(MG_split, k=3)) == fset(
+        [{0, 1}, {2, 3}]
+    )
+
+    # Empty, single-node, and invalid k=0 on multigraphs.
+    for cls in (nx.MultiGraph, nx.MultiDiGraph):
+        assert list(general_k_edge_subgraphs(cls(), k=3)) == []
+        G1 = cls()
+        G1.add_node(0)
+        assert fset(g.nodes() for g in general_k_edge_subgraphs(G1, k=3)) == fset([{0}])
+        with pytest.raises(ValueError, match="k cannot be less than 1"):
+            list(general_k_edge_subgraphs(G1, k=0))

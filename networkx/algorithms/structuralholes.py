@@ -5,9 +5,11 @@ import math
 from decimal import Decimal
 from decimal import Overflow as DecimalOverflow
 from fractions import Fraction
+from itertools import chain
 from numbers import Integral
 
 import networkx as nx
+from networkx.classes.coreviews import UnionAdjacency
 
 __all__ = ["constraint", "local_constraint", "effective_size"]
 
@@ -454,6 +456,29 @@ def _row_normalized_weights(G, u, nbrs, weight, *, need_sum=True, need_max=False
     return p_map, m_map, False, False
 
 
+def _is_union_adj_view(adj):
+    seen = set()
+    while adj is not None and id(adj) not in seen:
+        seen.add(id(adj))
+        if isinstance(adj, UnionAdjacency):
+            return True
+        adj = getattr(adj, "_atlas", None)
+    return False
+
+
+def _csr_row_dicts(M):
+    indptr = M.indptr
+    indices = M.indices
+    data = M.data
+    return [
+        {
+            int(indices[idx]): float(data[idx])
+            for idx in range(int(indptr[i]), int(indptr[i + 1]))
+        }
+        for i in range(M.shape[0])
+    ]
+
+
 def _normalized_mutual_weight_matrices(G, weight, A, *, need_max=False):
     """Build row-normalized mutual weight CSR matrices aligned to adjacency ``A``."""
     import numpy as np
@@ -465,7 +490,9 @@ def _normalized_mutual_weight_matrices(G, weight, A, *, need_max=False):
     rows = np.repeat(np.arange(n, dtype=np.intp), np.diff(indptr))
 
     use_fast_scipy = weight is None
-    if not use_fast_scipy:
+    if not use_fast_scipy and (
+        G.is_directed() or not _is_union_adj_view(getattr(G, "_adj", None))
+    ):
         use_fast_scipy = all(
             _is_fast_float_weight(w) for _, _, w in G.edges(data=weight, default=1)
         )
@@ -753,16 +780,37 @@ def effective_size(G, nodes=None, weight=None):
 
     """
 
-    def redundancy(G, u, v, weight=None):
+    def _node_effective_size(G, v, nbrs, weight=None):
         nmw = normalized_mutual_weight
-        r = _fsum_or_inf(
-            _safe_mul(
-                nmw(G, u, w, weight=weight),
-                nmw(G, v, w, norm=max, weight=weight),
+        if weight is None:
+            p_v = {w: nmw(G, v, w, weight=None) for w in nbrs}
+            return _fsum_or_inf(
+                chain(
+                    (float(len(nbrs)),),
+                    (
+                        -_safe_mul(p_v[w], nmw(G, u, w, norm=max, weight=None))
+                        for u in nbrs
+                        for w in nbrs
+                    ),
+                )
             )
-            for w in set(nx.all_neighbors(G, u))
+        p_v, _, nan_sum, _ = _row_normalized_weights(
+            G, v, nbrs, weight, need_sum=True, need_max=False
         )
-        return 1 - r
+        if nan_sum or any(_is_nan(val) for val in p_v.values()):
+            return float("nan")
+        terms = [float(len(nbrs))]
+        for u in nbrs:
+            u_nbrs = set(nx.all_neighbors(G, u))
+            _, m_u, _, nan_max = _row_normalized_weights(
+                G, u, u_nbrs, weight, need_sum=False, need_max=True
+            )
+            if nan_max:
+                return float("nan")
+            for w in nbrs:
+                if w in m_u:
+                    terms.append(-_safe_mul(p_v[w], m_u[w]))
+        return _fsum_or_inf(terms)
 
     if len(G) == 0 and nodes is None:
         return {}
@@ -792,10 +840,41 @@ def effective_size(G, nodes=None, weight=None):
         n = A.shape[0]
         effective_size = np.zeros(n, dtype=float)
         if A.nnz:
-            with np.errstate(invalid="ignore", over="ignore"):
-                prod = (mutual_weights1 @ mutual_weights2.T).tocsr()
-                r = 1.0 - np.asarray(prod[rows, A.indices], dtype=float).ravel()
-                np.add.at(effective_size, rows, r)
+            has_signed = (
+                mutual_weights1.nnz > 0 and bool(np.any(mutual_weights1.data < 0))
+            ) or (
+                mutual_weights2.nnz > 0
+                and bool(
+                    np.any((mutual_weights2.data < 0) | (mutual_weights2.data > 1.0))
+                )
+            )
+            if has_signed:
+                p_rows = _csr_row_dicts(mutual_weights1)
+                m_rows = _csr_row_dicts(mutual_weights2)
+                for iu in range(n):
+                    start = int(A.indptr[iu])
+                    stop = int(A.indptr[iu + 1])
+                    if start == stop:
+                        continue
+                    p_u = p_rows[iu]
+                    u_nbrs = A.indices[start:stop]
+                    effective_size[iu] = _fsum_or_inf(
+                        chain(
+                            (float(stop - start),),
+                            (
+                                -_safe_mul(p_uw, m_v[iw])
+                                for iv in u_nbrs
+                                for m_v in (m_rows[int(iv)],)
+                                for iw, p_uw in p_u.items()
+                                if iw in m_v
+                            ),
+                        )
+                    )
+            else:
+                with np.errstate(invalid="ignore", over="ignore"):
+                    prod = (mutual_weights1 @ mutual_weights2.T).tocsr()
+                    r = 1.0 - np.asarray(prod[rows, A.indices], dtype=float).ravel()
+                    np.add.at(effective_size, rows, r)
 
             m1_has_nan = nan_sum.copy()
             if mutual_weights1.nnz:
@@ -832,9 +911,7 @@ def effective_size(G, nodes=None, weight=None):
                 if len(nbrs) == 1 and v in nbrs:
                     effective_size[v] = float("nan")
                 else:
-                    effective_size[v] = _fsum_or_inf(
-                        redundancy(G, v, u, weight) for u in nbrs
-                    )
+                    effective_size[v] = _node_effective_size(G, v, nbrs, weight)
                 continue
             E = nx.ego_graph(G, v, center=False, undirected=True)
             effective_size[v] = len(E) - (2 * E.size()) / len(E)
@@ -846,7 +923,7 @@ def effective_size(G, nodes=None, weight=None):
             if all(u == v for u in nbrs):
                 effective_size[v] = float("nan")
                 continue
-            effective_size[v] = _fsum_or_inf(redundancy(G, v, u, weight) for u in nbrs)
+            effective_size[v] = _node_effective_size(G, v, nbrs, weight)
     return effective_size
 
 
@@ -926,10 +1003,37 @@ def constraint(G, nodes=None, weight=None):
         n = A.shape[0]
         constraints = np.zeros(n, dtype=float)
         if A.nnz:
-            with np.errstate(invalid="ignore", over="ignore"):
-                total = (mutual_weights + mutual_weights @ mutual_weights).tocsr()
-                lc = np.asarray(total[rows, A.indices], dtype=float).ravel() ** 2
-                np.add.at(constraints, rows, lc)
+            has_signed = mutual_weights.nnz > 0 and bool(
+                np.any(mutual_weights.data < 0)
+            )
+            if has_signed:
+                p_rows = _csr_row_dicts(mutual_weights)
+                for iu in range(n):
+                    start = int(A.indptr[iu])
+                    stop = int(A.indptr[iu + 1])
+                    if start == stop:
+                        continue
+                    p_u = p_rows[iu]
+                    lc_terms = []
+                    for iv_raw in A.indices[start:stop]:
+                        iv = int(iv_raw)
+                        total = _fsum_or_inf(
+                            chain(
+                                (p_u.get(iv, 0.0),),
+                                (
+                                    _safe_mul(p_uw, p_rows[iw][iv])
+                                    for iw, p_uw in p_u.items()
+                                    if iv in p_rows[iw]
+                                ),
+                            )
+                        )
+                        lc_terms.append(total * total)
+                    constraints[iu] = _fsum_or_inf(lc_terms)
+            else:
+                with np.errstate(invalid="ignore", over="ignore"):
+                    total = (mutual_weights + mutual_weights @ mutual_weights).tocsr()
+                    lc = np.asarray(total[rows, A.indices], dtype=float).ravel() ** 2
+                    np.add.at(constraints, rows, lc)
 
             m1_has_nan = nan_sum.copy()
             if mutual_weights.nnz:
@@ -1015,9 +1119,13 @@ def local_constraint(G, u, v, weight=None):
     """
     nmw = normalized_mutual_weight
     direct = nmw(G, u, v, weight=weight)
-    indirect = _fsum_or_inf(
-        _safe_mul(nmw(G, u, w, weight=weight), nmw(G, w, v, weight=weight))
-        for w in set(nx.all_neighbors(G, u))
+    total = _fsum_or_inf(
+        chain(
+            (direct,),
+            (
+                _safe_mul(nmw(G, u, w, weight=weight), nmw(G, w, v, weight=weight))
+                for w in set(nx.all_neighbors(G, u))
+            ),
+        )
     )
-    total = direct + indirect
     return total * total

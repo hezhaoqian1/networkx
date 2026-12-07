@@ -3,6 +3,7 @@ Equitable coloring of graphs with bounded degree.
 """
 
 from collections import defaultdict
+from operator import index as _index
 
 import networkx as nx
 
@@ -31,6 +32,8 @@ def _unwrap_scalar(x):
 def is_coloring(G, coloring):
     """Determine if the coloring is a valid coloring for the graph G."""
     # Verify that the coloring is valid.
+    if not all(s in coloring for s in G):
+        return False
     return all(coloring[s] != coloring[d] for s in G for d in G[s])
 
 
@@ -43,27 +46,25 @@ def is_equitable(G, coloring, num_colors=None):
 
     # Verify whether it is equitable.
     color_set_size = defaultdict(int)
-    for color in coloring.values():
-        color_set_size[color] += 1
+    for node in G:
+        color_set_size[coloring[node]] += 1
 
+    all_set_sizes = set(color_set_size.values())
     if num_colors is not None:
-        num_colors = _unwrap_scalar(num_colors)
-        for color in range(num_colors):
-            if color not in color_set_size:
-                # These colors do not have any vertices attached to them.
-                color_set_size[color] = 0
+        num_colors = _index(_unwrap_scalar(num_colors))
+        if num_colors < 0 or len(color_set_size) > num_colors:
+            return False
+        if len(color_set_size) < num_colors:
+            # Unused colors have no vertices assigned to them.
+            all_set_sizes.add(0)
 
     # If there are more than 2 distinct values, the coloring cannot be equitable
-    all_set_sizes = set(color_set_size.values())
-    if len(all_set_sizes) == 0 and num_colors is None:  # Was an empty graph
+    if len(all_set_sizes) <= 1:
         return True
-    elif len(all_set_sizes) == 1:
-        return True
-    elif len(all_set_sizes) == 2:
-        a, b = list(all_set_sizes)
+    if len(all_set_sizes) == 2:
+        a, b = all_set_sizes
         return abs(a - b) <= 1
-    else:  # len(all_set_sizes) > 2:
-        return False
+    return False
 
 
 def make_C_from_F(F):
