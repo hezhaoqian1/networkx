@@ -209,6 +209,163 @@ def _hits_power_iteration(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=T
     return hubs, authorities
 
 
+def _scaled_sum_ratio(v):
+    import numpy as np
+
+    vmax = float(np.max(np.abs(v)))
+    if vmax == 0.0:
+        return 0.0
+    if not math.isfinite(vmax):
+        return 1.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = v / vmax
+        v_l1 = float(np.abs(scaled).sum())
+        if not (math.isfinite(v_l1) and v_l1 > 0.0):
+            return 0.0
+        return abs(float(scaled.sum())) / v_l1
+
+
+def _is_degenerate_singular_vector(v, rtol):
+    import numpy as np
+
+    vmax = float(np.max(np.abs(v)))
+    if vmax == 0.0:
+        return True
+    if not math.isfinite(vmax):
+        return False
+    if float(v.min()) < -rtol * vmax and float(v.max()) > rtol * vmax:
+        return True
+    return _scaled_sum_ratio(v) <= rtol
+
+
+def _eigen_residual(A, a, h, sigma):
+    import numpy as np
+
+    if not (math.isfinite(sigma) and sigma > 0.0):
+        return math.inf
+    with np.errstate(over="ignore", invalid="ignore"):
+        res = float(np.linalg.norm((A.T @ (h / sigma)) / sigma - a))
+    return res if math.isfinite(res) else math.inf
+
+
+def _default_svd_v0(A, N):
+    """Build a unit-norm default starting vector matching power iteration."""
+    import numpy as np
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        cand = A.T @ np.full(N, 1.0 / N)
+        cmax = float(np.max(np.abs(cand)))
+        if not (math.isfinite(cmax) and cmax > 0.0):
+            return None
+        cand /= cmax
+        cnorm = float(np.linalg.norm(cand))
+        if not (math.isfinite(cnorm) and cnorm > 0.0):
+            return None
+        return cand / cnorm
+
+
+def _lanczos_right_singular(A, v0, sigma, max_steps, tol):
+    """Compute a dominant right singular vector inside K(A.T @ A, v0).
+
+    Used when ARPACK ``svds`` hits an invariant-subspace breakdown on a
+    degenerate leading singular value and restarts in an orthogonal
+    mixed-sign direction.
+    """
+    import numpy as np
+    from scipy.linalg import eigh_tridiagonal
+
+    if max_steps <= 0 or not (math.isfinite(sigma) and sigma > 0.0):
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        vmax = float(np.max(np.abs(v0)))
+        if not (math.isfinite(vmax) and vmax > 0.0):
+            return None
+        v_scaled = v0 / vmax
+        norm_v = float(np.linalg.norm(v_scaled))
+    if not (math.isfinite(norm_v) and norm_v > 0.0):
+        return None
+
+    N = A.shape[1]
+    m = min(N, max_steps)
+    cap = min(m, 8)
+    Q = np.empty((cap, N), dtype=float)
+    Q[0] = v_scaled / norm_v
+    alphas = np.empty(m, dtype=float)
+    betas = np.empty(m, dtype=float)
+
+    # Match scipy.sparse.linalg.svds, which solves eigsh(A.T @ A, tol=tol**2).
+    tol_f = float(tol)
+    conv_tol = max(tol_f * tol_f, 1e-14)
+    eig_tol = max(10.0 * tol_f * tol_f, 1e-12)
+    breakdown_tol = 1e-13
+
+    def _top_ritz(k):
+        if k == 1:
+            return float(alphas[0]), np.ones(1, dtype=float)
+        evals, evecs = eigh_tridiagonal(
+            alphas[:k],
+            betas[: k - 1],
+            select="i",
+            select_range=(k - 1, k - 1),
+        )
+        return float(evals[0]), evecs[:, 0]
+
+    def _combine(y, k):
+        with np.errstate(over="ignore", invalid="ignore"):
+            a = y @ Q[:k]
+            a_norm = float(np.linalg.norm(a))
+        if math.isfinite(a_norm) and a_norm > 0.0:
+            return a / a_norm
+        return None
+
+    k = 0
+    for j in range(m):
+        k = j + 1
+        q = Q[j]
+        with np.errstate(over="ignore", invalid="ignore"):
+            u = (A @ q) / sigma
+            r = (A.T @ u) / sigma
+        if not np.all(np.isfinite(r)):
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            alpha = float(q @ r)
+            if not math.isfinite(alpha):
+                return None
+            alphas[j] = alpha
+            # Two-pass classical Gram-Schmidt keeps orthogonality across breakdown.
+            Qk = Q[:k]
+            r -= (Qk @ r) @ Qk
+            r -= (Qk @ r) @ Qk
+            beta = float(np.linalg.norm(r))
+        betas[j] = beta
+        if not math.isfinite(beta):
+            return None
+        if beta <= breakdown_tol:
+            break
+        if k < m:
+            if k >= 4 and k % 4 == 0:
+                lam, y = _top_ritz(k)
+                if lam >= 1.0 - eig_tol and beta * abs(float(y[-1])) <= conv_tol * max(
+                    1.0, lam
+                ):
+                    return _combine(y, k)
+            if k == cap:
+                cap = min(m, cap * 2)
+                Q_new = np.empty((cap, N), dtype=float)
+                Q_new[:k] = Q
+                Q = Q_new
+            Q[k] = r / beta
+
+    lam, y = _top_ritz(k)
+    if lam < 1.0 - eig_tol:
+        return None
+    if betas[k - 1] > breakdown_tol and betas[k - 1] * abs(
+        float(y[-1])
+    ) > conv_tol * max(1.0, lam):
+        return None
+    return _combine(y, k)
+
+
 def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
     import numpy as np
     import scipy as sp
@@ -247,18 +404,136 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
         A_svds.data = np.ldexp(A_svds.data, -math.frexp(max_abs)[1])
     else:
         A_svds = A
+
+    all_nonneg = bool(np.all(A_svds.data >= 0))
+    all_nonpos = bool(np.all(A_svds.data <= 0))
+    same_sign_weights = all_nonneg or all_nonpos
+
+    v0_default = None
+    if nstart is not None:
+        v0 = nstart
+    elif same_sign_weights:
+        v0_default = _default_svd_v0(A_svds, N)
+        v0 = v0_default
+    else:
+        v0 = None
+
     try:
-        _, _, vt = sp.sparse.linalg.svds(
-            A_svds, k=1, v0=nstart, maxiter=max_iter, tol=tol
-        )
+        _, s, vt = sp.sparse.linalg.svds(A_svds, k=1, v0=v0, maxiter=max_iter, tol=tol)
     except sp.sparse.linalg.ArpackNoConvergence as exc:
         raise nx.PowerIterationFailedConvergence(max_iter) from exc
 
     a = vt.flatten().real
+    sigma = float(s.flat[0].real)
     with np.errstate(over="ignore", invalid="ignore"):
-        h = (A_svds if normalized else A) @ a
-    if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+        h_scaled = A_svds @ a
+    if not (np.all(np.isfinite(h_scaled)) and np.all(np.isfinite(a))):
         raise ValueError("HITS values must be finite numbers")
+
+    if same_sign_weights:
+        tol_f = float(tol)
+        deg_tol = min(1e-3, max(1e-6, tol_f)) if tol_f > 0.0 else 1e-6
+        if _is_degenerate_singular_vector(a, deg_tol) or _is_degenerate_singular_vector(
+            h_scaled, deg_tol
+        ):
+            max_steps = min(max_iter, 200)
+
+            def _accept_candidate(a_cand):
+                if a_cand is None:
+                    return None
+                with np.errstate(over="ignore", invalid="ignore"):
+                    h_cand = A_svds @ a_cand
+                if not (np.all(np.isfinite(a_cand)) and np.all(np.isfinite(h_cand))):
+                    return None
+                if _is_degenerate_singular_vector(
+                    a_cand, deg_tol
+                ) or _is_degenerate_singular_vector(h_cand, deg_tol):
+                    return None
+                return a_cand, h_cand
+
+            fb = None
+            if v0 is not None:
+                fb = _accept_candidate(
+                    _lanczos_right_singular(A_svds, v0, sigma, max_steps, tol_f)
+                )
+            if fb is None:
+                if v0_default is None:
+                    v0_default = _default_svd_v0(A_svds, N)
+                if v0_default is not None and v0 is not v0_default:
+                    fb = _accept_candidate(
+                        _lanczos_right_singular(
+                            A_svds, v0_default, sigma, max_steps, tol_f
+                        )
+                    )
+            if fb is None and math.isfinite(sigma) and sigma > 0.0:
+                pi_tol = max(tol_f, 1e-14)
+                h_pi = np.full(N, 1.0 / N)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    for _ in range(max_iter):
+                        hlast = h_pi
+                        a_pi = (h_pi @ A_svds) / sigma
+                        h_pi = (A_svds @ a_pi) / sigma
+                        if not (
+                            np.all(np.isfinite(a_pi)) and np.all(np.isfinite(h_pi))
+                        ):
+                            break
+                        h_max = float(np.max(np.abs(h_pi)))
+                        if h_max == 0.0:
+                            break
+                        h_pi /= h_max
+                        if float(np.abs(h_pi - hlast).sum()) <= pi_tol:
+                            a_norm = float(np.linalg.norm(a_pi))
+                            if math.isfinite(a_norm) and a_norm > 0.0:
+                                fb = _accept_candidate(a_pi / a_norm)
+                            break
+
+            svds_ratio = min(_scaled_sum_ratio(a), _scaled_sum_ratio(h_scaled))
+            if fb is not None:
+                a_fb, h_fb = fb
+                use_fb = True
+                if svds_ratio > 0.99:
+                    res_svds = _eigen_residual(A_svds, a, h_scaled, sigma)
+                    res_fb = _eigen_residual(A_svds, a_fb, h_fb, sigma)
+                    if res_fb > max(10.0 * res_svds, 1e-12):
+                        use_fb = False
+                if use_fb:
+                    a, h_scaled = a_fb, h_fb
+            elif svds_ratio <= 0.5:
+                raise nx.PowerIterationFailedConvergence(max_iter)
+
+        # Orient authority vector (non-negative for A >= 0, non-positive for
+        # A <= 0 so h = A @ a >= 0), clamp opposite-sign tail noise, and
+        # re-normalize to preserve unit norm and h = A @ a.
+        amax = float(np.max(np.abs(a)))
+        if amax > 0.0 and math.isfinite(amax):
+            dominant = float(a[int(np.argmax(np.abs(a)))])
+            if (dominant < 0.0) != all_nonpos:
+                a = -a
+                h_scaled = -h_scaled
+            if not (
+                float(a.min()) < -deg_tol * amax and float(a.max()) > deg_tol * amax
+            ):
+                noise_mask = a > 0.0 if all_nonpos else a < 0.0
+                if np.any(noise_mask):
+                    a = a.copy()
+                    a[noise_mask] = 0.0
+                    amax_c = float(np.max(np.abs(a)))
+                    if amax_c > 0.0 and math.isfinite(amax_c):
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            a_scaled = a / amax_c
+                            a_norm = float(np.linalg.norm(a_scaled))
+                        if math.isfinite(a_norm) and a_norm > 0.0:
+                            a = a_scaled / a_norm
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        h_scaled = A_svds @ a
+
+    if normalized or A_svds is A:
+        h = h_scaled
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            h = A @ a
+        if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
+            raise ValueError("HITS values must be finite numbers")
     if normalized:
         with np.errstate(over="ignore", invalid="ignore"):
             h_sum = h.sum()
@@ -271,6 +546,8 @@ def _hits_svd(G, max_iter=100, tol=1.0e-8, nstart=None, normalized=True):
             a /= a_sum
         if not (np.all(np.isfinite(h)) and np.all(np.isfinite(a))):
             raise ValueError("HITS values must normalize to finite numbers")
+    h[h == 0.0] = 0.0
+    a[a == 0.0] = 0.0
     hubs = dict(zip(nodelist, map(float, h)))
     authorities = dict(zip(nodelist, map(float, a)))
     return hubs, authorities
